@@ -18,3 +18,6 @@ sample-workspace/
 *.rustcode-recovery-*
 *.json.old
 __pycache__/
+
+# 手元だけの引き継ぎメモ(公開しない)
+HANDOVER.md
