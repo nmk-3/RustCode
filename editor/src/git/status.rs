@@ -79,9 +79,22 @@ pub fn key(path: &Path) -> String {
     if cfg!(windows) { text.to_lowercase() } else { text }
 }
 
+/// 実際の場所(長い名前)。調べられないときと、ネットワークの先は、そのまま返す。
+fn long_path(path: &Path) -> std::path::PathBuf {
+    let Ok(real) = std::fs::canonicalize(path) else { return path.to_path_buf() };
+    let text = real.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+        Some(_) => path.to_path_buf(),
+        None => real,
+    }
+}
+
 pub fn load(root: &Path, trust: &Trust) -> Result<Load, String> {
     // 絶対パスは MSYS 版の git だと "/d/..." になるので、相対パスで受け取る。
-    let out = exec::run(root, &["rev-parse", "--is-inside-work-tree", "--show-cdup"], None, false)?;
+    // 判定は、短い名前(`RUNNER~1` など)を長い名前に直した場所で行う。短い名前のままだと、git が
+    // 作業ツリーとの位置関係を取り違え、上のフォルダーを指す設定を見落とす。
+    let out = exec::run(&long_path(root), &["rev-parse", "--is-inside-work-tree", "--show-cdup"], None, false)?;
     if !out.ok {
         if out.stderr.contains("not a git repository") {
             return Ok(None);
