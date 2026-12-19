@@ -1,0 +1,320 @@
+//! フォルダーとファイルを開く・保存する・読み直す(担当: editor エージェント)。
+use crate::i18n::tf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use super::{App, Dialog, TabContent};
+use crate::document::Document;
+use crate::plugin::PluginEvent;
+use crate::ui::View;
+
+/// 入力が止まってから自動保存するまで。
+const AUTO_SAVE_DELAY: Duration = Duration::from_millis(1000);
+const MAX_CLOSED: usize = 30;
+
+#[derive(Default)]
+pub(crate) struct FileState {
+    /// 閉じたファイル(新しいものが後ろ)。
+    closed: Vec<PathBuf>,
+    /// これから順に閉じるタブ(確認を 1 つずつ出すため)。
+    close_queue: Vec<u64>,
+    auto_save: HashMap<u64, AutoSave>,
+}
+
+struct AutoSave {
+    revision: u64,
+    since: Instant,
+    /// この版の保存は試した。
+    done: bool,
+    /// 保存時のプラグイン処理による次の変化は、自動保存のきっかけにしない。
+    swallow: bool,
+}
+
+/// 大文字と小文字の違いやリンクがあっても、同じファイルか。
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+}
+
+impl App {
+    pub(crate) fn open_folder(&mut self, folder: PathBuf) {
+        self.explorer.set_root(folder.clone());
+        self.settings.remember_folder(&folder);
+        self.sidebar = Some(View::Explorer);
+        self.save_settings();
+        self.git_root_changed();
+        let root = self.explorer.root().map(Path::to_path_buf);
+        self.emit_path(PluginEvent::Workspace, root.as_deref());
+    }
+
+    /// 最近使ったフォルダー。なくなっていれば一覧から外す。
+    pub(crate) fn open_recent(&mut self, folder: PathBuf) {
+        if folder.is_dir() {
+            self.open_folder(folder);
+        } else {
+            self.settings.recent_folders.retain(|p| *p != folder);
+            self.save_settings();
+            self.notify(tf("Folder not found: {path}", &[("path", &folder.display())]));
+        }
+    }
+
+    pub(crate) fn close_folder(&mut self) {
+        self.explorer = Default::default();
+        self.settings.last_folder = None;
+        self.save_settings();
+        self.git_root_changed();
+        self.emit_path(PluginEvent::Workspace, None);
+    }
+
+    /// 開けた(または既に開いている)ら true。
+    pub(crate) fn open_file(&mut self, path: &Path) -> bool {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(id) = self.doc_of_file(&path, None) {
+            self.activate_doc(id);
+            return true;
+        }
+        match Document::open(self.next_id, &path) {
+            Ok(mut doc) => {
+                self.next_id += 1;
+                // on_open が本文を変えても undo で戻せるように、変わる前を覚えておく。
+                doc.undo.begin(&doc.text);
+                let id = doc.id;
+                if self.plugin_opening {
+                    self.plugin_opened.insert(id);
+                }
+                self.docs.push(doc);
+                self.add_tab(TabContent::Text(id));
+                self.emit(PluginEvent::Open);
+                true
+            }
+            Err(e) => {
+                self.notify(crate::tr!("Cannot open {path}: {error}", path = path.display(), error = e));
+                false
+            }
+        }
+    }
+
+    /// `path` のファイルを開いているドキュメント(`except` を除く)。
+    /// 大文字と小文字の違いやリンクがあっても、同じファイルなら同じとみなす。
+    fn doc_of_file(&self, path: &Path, except: Option<u64>) -> Option<u64> {
+        let mut others = self.docs.iter().filter(|d| Some(d.id) != except);
+        if let Some(doc) = others.clone().find(|d| d.path.as_deref() == Some(path)) {
+            return Some(doc.id);
+        }
+        let real = path.canonicalize().ok()?;
+        others.find(|d| d.path.as_ref().is_some_and(|p| p.canonicalize().is_ok_and(|p| p == real))).map(|d| d.id)
+    }
+
+    /// 別名で保存した先を開いたままの(未編集の)ドキュメントは閉じる。
+    /// 同じファイルを 2 つ開いていると、片方の保存がもう片方の内容を消してしまう。
+    fn close_replaced(&mut self, id: u64) {
+        let Some(path) = self.index_of(id).and_then(|i| self.docs[i].path.clone()) else { return };
+        let other = self.doc_of_file(&path, Some(id));
+        if let Some(other) = other.filter(|&o| self.index_of(o).is_some_and(|i| !self.docs[i].is_dirty())) {
+            self.close_doc(other);
+        }
+    }
+
+    pub(crate) fn new_file(&mut self) {
+        self.untitled += 1;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.docs.push(Document::untitled(id, self.untitled));
+        self.add_tab(TabContent::Text(id));
+    }
+
+    /// 保存する。ユーザーがキャンセルした場合や失敗した場合は false。
+    pub(crate) fn save(&mut self, index: usize, save_as: bool, force: bool) -> bool {
+        let Some(doc) = self.docs.get(index) else { return false };
+        let id = doc.id;
+        let path = match (&doc.path, save_as) {
+            (Some(p), false) => {
+                if !force && doc.changed_on_disk() {
+                    self.dialog = Some(Dialog::Overwrite { id, close: false });
+                    return false;
+                }
+                p.clone()
+            }
+            _ => {
+                let mut dialog = rfd::FileDialog::new().set_file_name(doc.name());
+                if let Some(root) = self.explorer.root() {
+                    dialog = dialog.set_directory(root);
+                }
+                match dialog.save_file() {
+                    Some(p) => p,
+                    None => return false,
+                }
+            }
+        };
+        match self.docs[index].save_to(&path) {
+            Ok(()) => {
+                self.close_replaced(id);
+                if same_file(&path, &self.settings_file) {
+                    self.settings_edited = true;
+                }
+                if !self.quiet_save && self.active_file_doc().is_some_and(|i| self.docs[i].id == id) {
+                    self.emit(PluginEvent::Save);
+                }
+                self.git_after_save();
+                self.lsp_after_save(id);
+                true
+            }
+            Err(e) => {
+                self.notify(tf("Cannot save: {error}", &[("error", &e)]));
+                false
+            }
+        }
+    }
+
+    /// 1 つが失敗しても残りは保存する。すべて保存できたら true。
+    pub(crate) fn save_all(&mut self) -> bool {
+        // 保存でドキュメントが閉じると番号がずれるので、id でたどる。
+        let dirty: Vec<u64> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| d.id).collect();
+        let mut all = true;
+        // 上書き確認は 1 つずつしか出せないので、最初のものを残す。
+        let mut confirm = None;
+        for id in dirty {
+            let Some(i) = self.index_of(id) else { continue };
+            all &= self.save(i, false, false);
+            confirm = confirm.or(self.dialog.take());
+        }
+        self.dialog = confirm;
+        all
+    }
+
+    /// 保存時のプラグイン処理(on_save)で、保存したあとに本文が変わったか。
+    pub(crate) fn changed_after_save(&self, index: usize) -> bool {
+        let doc = &self.docs[index];
+        doc.is_dirty() || self.groups.iter().any(|g| g.editor.has_pending_edit(doc.id))
+    }
+
+    /// ほかのプログラムが変えたかもしれないので、読み直す。
+    pub(crate) fn reload_from_disk(&mut self, ctx: &egui::Context) {
+        self.docs.iter_mut().for_each(Document::reload_if_clean);
+        // 大量のファイル操作では監視の通知が落ちることがあるので、読み直す。
+        self.explorer.refresh(ctx);
+        self.git_after_save();
+    }
+
+    pub(crate) fn file_renamed(&mut self, from: &Path, to: &Path) {
+        for doc in &mut self.docs {
+            if let Some(rest) = doc.path.as_ref().and_then(|p| p.strip_prefix(from).ok()) {
+                doc.path = Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) });
+            }
+        }
+    }
+
+    pub(crate) fn file_deleted(&mut self, deleted: &Path) {
+        for doc in &mut self.docs {
+            if doc.path.as_ref().is_some_and(|p| p.starts_with(deleted)) {
+                doc.mark_unsaved();
+            }
+        }
+    }
+
+    pub(crate) fn remember_closed(&mut self, path: PathBuf) {
+        let closed = &mut self.files.closed;
+        closed.retain(|p| *p != path);
+        closed.push(path);
+        if closed.len() > MAX_CLOSED {
+            closed.remove(0);
+        }
+    }
+
+    pub(crate) fn reopen_closed(&mut self) {
+        while let Some(path) = self.files.closed.pop() {
+            if path.is_file() {
+                self.open_file(&path);
+                return;
+            }
+        }
+    }
+
+    /// タブを順に閉じる。未保存のものは 1 つずつ確認する。
+    pub(crate) fn queue_close(&mut self, tabs: Vec<u64>) {
+        self.files.close_queue = tabs;
+        self.run_close_queue();
+    }
+
+    /// 確認で「キャンセル」されたら、残りも閉じない。
+    pub(crate) fn cancel_close_queue(&mut self) {
+        self.files.close_queue.clear();
+    }
+
+    fn run_close_queue(&mut self) {
+        while self.dialog.is_none() && !self.files.close_queue.is_empty() {
+            let key = self.files.close_queue.remove(0);
+            if let Some((group, index)) = self.find_tab(key) {
+                self.request_close_tab(group, index);
+            }
+        }
+    }
+
+    /// 毎フレームの後処理: 順番待ちのタブを閉じる、自動保存。
+    pub(crate) fn files_frame(&mut self, ctx: &egui::Context) {
+        // フォルダーの中で開いているファイルは、外で書き換わったらすぐ読み直す(未保存のものは残す)。
+        self.explorer.watch_files(ctx, self.docs.iter().filter_map(|d| d.path.as_deref()));
+        if self.explorer.files_touched(ctx) {
+            self.docs.iter_mut().for_each(Document::reload_if_clean);
+        }
+        self.run_close_queue();
+        self.auto_save(ctx);
+    }
+
+    fn auto_save(&mut self, ctx: &egui::Context) {
+        if !self.settings.auto_save || self.dialog.is_some() || self.is_composing() {
+            return;
+        }
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for doc in &self.docs {
+            if !doc.is_dirty() || doc.path.is_none() {
+                continue;
+            }
+            let entry = self.files.auto_save.entry(doc.id).or_insert(AutoSave {
+                revision: doc.revision,
+                since: now,
+                done: false,
+                swallow: false,
+            });
+            if entry.revision != doc.revision {
+                entry.revision = doc.revision;
+                entry.since = now;
+                entry.done = std::mem::take(&mut entry.swallow);
+            }
+            if entry.done {
+                continue;
+            }
+            let wait = AUTO_SAVE_DELAY.saturating_sub(now - entry.since);
+            if wait.is_zero() {
+                entry.done = true;
+                due.push(doc.id);
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
+        for id in due {
+            let Some(i) = self.index_of(id) else { continue };
+            // 削除や外での変更があったファイルは、自動では書かない(手で保存するときに確認する)。
+            let doc = &self.docs[i];
+            let deleted = !doc.path.as_deref().is_some_and(Path::is_file);
+            if deleted || doc.changed_on_disk() {
+                let name = self.docs[i].name();
+                self.notify(if deleted {
+                    tf("Did not auto save {name} because it was deleted", &[("name", &name)])
+                } else {
+                    tf("Did not auto save {name} because it was changed outside the editor", &[("name", &name)])
+                });
+                continue;
+            }
+            if self.save(i, false, false)
+                && self.index_of(id).is_some_and(|i| self.changed_after_save(i))
+                && let Some(entry) = self.files.auto_save.get_mut(&id)
+            {
+                entry.swallow = true;
+            }
+        }
+    }
+}

@@ -1,0 +1,12 @@
+id = "spanish-language-pack"
+name = "Spanish Language Pack / Español"
+version = "1.0.0"
+description = "Spanish display language for RustCode. / Muestra RustCode en español."
+author = "RustCode"
+
+# Un complemento solo de traducciones: no ejecuta código, así que no necesita permisos ni aprobación.
+# A translation-only plugin: it runs no code, so it needs no permissions or approval.
+[[contributes.translations]]
+language = "es"
+name = "Español"
+file = "i18n/es.json"

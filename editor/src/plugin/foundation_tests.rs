@@ -1,0 +1,521 @@
+﻿//! 定義(v2)、権限の承認、書き込み先の制限、依頼の権限確認のテスト。
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{Value, json};
+
+use super::api::{HostCall, HostError};
+use super::contrib::{MenuContext, MenuLocation, UiEventKind, Widget};
+use super::guard::{PathGuard, within};
+use super::manifest::{Manifest, RuntimeKind};
+use super::permission::{Approval, Grant, Permission, PermissionStore};
+use super::state::CallState;
+use super::*;
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("rustcode-found-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        Self(dir)
+    }
+
+    fn plugins(&self) -> PathBuf {
+        self.0.join("plugins")
+    }
+
+    fn data(&self) -> PathBuf {
+        self.0.join("data")
+    }
+
+    fn plugin(&self, id: &str, extra: &str, script: &str) -> PathBuf {
+        let dir = self.plugins().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plugin.toml"), format!("id='{id}'\nname='{id}'\n{extra}")).unwrap();
+        std::fs::write(dir.join("main.rhai"), script).unwrap();
+        dir
+    }
+
+    fn host(&self) -> PluginHost {
+        let mut host = PluginHost::default();
+        host.set_data_dir(&self.data());
+        host.load(&self.plugins(), &BTreeSet::new());
+        host
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        crate::paths::remove_dir_retrying(&self.0);
+    }
+}
+
+fn ctx() -> EditorContext {
+    EditorContext { line: 1, col: 1, ..Default::default() }
+}
+
+const ACT: &str = "[[commands]]\nid='act'\ntitle='act'\n";
+
+#[test]
+fn manifest_v2_is_parsed_and_old_fields_still_work() {
+    let manifest = Manifest::parse(
+        r##"
+        id = "full"
+        name = "full"
+        runtime = "process"
+        command = ["python", "main.py"]
+        permissions = ["process", "workspace.read", "workspace.write", "fs", "network", "clipboard"]
+
+        [[settings]]
+        key = "level"
+        type = "number"
+        title = "レベル"
+        default = 3
+        min = 1
+        max = 5
+
+        [[commands]]
+        id = "a-b"
+        title = "t"
+
+        [[contributes.commands]]
+        id = "c"
+        title = "t"
+
+        [[contributes.views]]
+        id = "v"
+        title = "画面"
+        location = "panel"
+
+        [[contributes.menus]]
+        location = "explorer/context"
+        command = "c"
+        extensions = ["md"]
+
+        [[contributes.snippets]]
+        language = "rs"
+        prefix = "p"
+        body = "b"
+
+        [[contributes.languages]]
+        id = "x"
+        name = "X"
+        extensions = ["x"]
+        line_comment = "#"
+        icon = "rust"
+        color = "#336699"
+
+        [[contributes.keybindings]]
+        command = "c"
+        key = "Ctrl+Alt+9"
+        "##,
+    )
+    .unwrap();
+    assert_eq!(manifest.runtime, RuntimeKind::Process);
+    assert_eq!(manifest.permissions.len(), 6);
+    assert_eq!(manifest.commands.len(), 2);
+    assert_eq!(manifest.commands[0].function, "a_b");
+    assert_eq!(manifest.contributes.languages[0].icon, "rust");
+    assert_eq!(manifest.contributes.languages[0].color, "#336699");
+
+    let base = "id='x'\nname='x'\n";
+    for bad in [
+        "runtime='process'\ncommand=['a']",
+        "runtime='process'\npermissions=['process']",
+        "command=['a']",
+        "permissions=['admin']",
+        "runtime='wasm'",
+        "[[contributes.menus]]\nlocation='editor/context'\ncommand='none'",
+        "[[settings]]\nkey='k'\ntype='select'\ntitle='t'",
+        "[[settings]]\nkey='k'\ntype='boolean'\ntitle='t'\ndefault=1",
+        "[[contributes.views]]\nid='a b'\ntitle='t'",
+        "[[contributes.languages]]\nid='l'\nname='L'\ncolor='red'",
+        "[[contributes.languages]]\nid='l'\nname='L'\ncolor='#12345'",
+    ] {
+        assert!(Manifest::parse(&format!("{base}{bad}")).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn approvals_are_asked_again_when_anything_changes() {
+    let temp = Temp::new();
+    let file = temp.data().join("p.json");
+    let grant = Grant {
+        folder: "f".into(),
+        runtime: RuntimeKind::Process,
+        command: vec!["python".into(), "a.py".into()],
+        permissions: [Permission::Process].into(),
+    };
+    let mut store = PermissionStore::load(file.clone());
+    assert_eq!(store.approval("x", &grant), Approval::Needed);
+    store.grant("x", grant.clone()).unwrap();
+    let mut store = PermissionStore::load(file.clone());
+    assert_eq!(store.approval("x", &grant), Approval::Granted);
+    let mut more = grant.clone();
+    more.permissions.insert(Permission::Network);
+    let mut command = grant.clone();
+    command.command[1] = "b.py".into();
+    let mut moved = grant.clone();
+    moved.folder = "g".into();
+    for changed in [more, command, moved] {
+        assert_eq!(store.approval("x", &changed), Approval::Changed);
+    }
+    let none = Grant { permissions: BTreeSet::new(), ..grant.clone() };
+    assert_eq!(store.approval("x", &none), Approval::NotRequired);
+    store.revoke("x").unwrap();
+    assert_eq!(PermissionStore::load(file.clone()).approval("x", &grant), Approval::Needed);
+    std::fs::write(&file, "{ broken").unwrap();
+    assert_eq!(PermissionStore::load(file).approval("x", &grant), Approval::Needed);
+}
+
+#[test]
+fn a_plugin_with_permissions_runs_only_after_approval() {
+    let temp = Temp::new();
+    temp.plugin(
+        "p",
+        &format!("permissions=['network']\n{ACT}"),
+        "fn act() { notify(\"ran\") } fn on_startup() { notify(\"started\") }",
+    );
+    let mut host = temp.host();
+    assert_eq!(host.awaiting().len(), 1);
+    assert!(host.pending_review().is_none(), "読み込んだだけでは確認の画面を出さない");
+    assert!(host.emit(PluginEvent::Startup, &ctx()).is_empty());
+    assert_eq!(host.commands().len(), 1, "コマンドは一覧に出る");
+    assert_eq!(host.run_command("plugin.p.act", &ctx()), [PluginEffect::RequestPermission("p".into())]);
+
+    host.request_review("p");
+    let shown = host.pending_review().unwrap();
+    assert_eq!(shown.permissions, [Permission::Network]);
+    assert_eq!(host.approve(&shown, &ctx()), [PluginEffect::Notify("started".into())]);
+    assert_eq!(host.run_command("plugin.p.act", &ctx()), [PluginEffect::Notify("ran".into())]);
+    assert!(temp.data().join("plugin-permissions.json").is_file());
+
+    // 保存されているので、次の起動ではたずねない。
+    let mut host = temp.host();
+    assert!(host.awaiting().is_empty());
+    host.revoke("p").unwrap();
+    assert_eq!(host.run_command("plugin.p.act", &ctx()), [PluginEffect::RequestPermission("p".into())]);
+    host.review_all();
+    assert!(host.pending_review().is_none(), "取り消した直後は自動でたずねない");
+
+    // 権限が増えたら、もう一度たずねる。
+    let shown = {
+        host.request_review("p");
+        host.pending_review().unwrap()
+    };
+    host.approve(&shown, &ctx());
+    temp.plugin("p", &format!("permissions=['network','clipboard']\n{ACT}"), "fn act() {}");
+    host.load(&temp.plugins(), &BTreeSet::new());
+    host.review_all();
+    assert!(host.pending_review().unwrap().changed);
+}
+
+#[test]
+fn approval_is_refused_when_the_manifest_changed_after_it_was_shown() {
+    let temp = Temp::new();
+    temp.plugin("p", &format!("permissions=['network']\n{ACT}"), "fn act() {}");
+    let mut host = temp.host();
+    host.request_review("p");
+    let shown = host.pending_review().unwrap();
+    temp.plugin("p", &format!("permissions=['fs']\n{ACT}"), "fn act() {}");
+    host.load(&temp.plugins(), &BTreeSet::new());
+    host.approve(&shown, &ctx());
+    assert_eq!(host.awaiting().len(), 1);
+    assert!(!temp.data().join("plugin-permissions.json").exists());
+}
+
+fn minimal_calls() -> Vec<(&'static str, Value)> {
+    let path = json!({ "path": "a" });
+    vec![
+        ("workspace.list", json!({})),
+        ("workspace.findFiles", json!({ "pattern": "*" })),
+        ("workspace.search", json!({ "query": "a" })),
+        ("workspace.readFile", path.clone()),
+        ("workspace.writeFile", json!({ "path": "a", "text": "" })),
+        ("workspace.createDir", path.clone()),
+        ("workspace.rename", json!({ "from": "a", "to": "b" })),
+        ("workspace.delete", path.clone()),
+        ("fs.readFile", path.clone()),
+        ("fs.writeFile", json!({ "path": "a", "text": "" })),
+        ("fs.list", path.clone()),
+        ("fs.stat", path.clone()),
+        ("fs.createDir", path.clone()),
+        ("fs.rename", json!({ "from": "a", "to": "b" })),
+        ("fs.delete", path),
+        ("process.exec", json!({ "command": ["a"] })),
+        ("process.spawn", json!({ "command": ["a"] })),
+        ("process.write", json!({ "task": 1, "data": "" })),
+        ("http.request", json!({ "url": "http://127.0.0.1:1/" })),
+        ("clipboard.readText", Value::Null),
+        ("clipboard.writeText", json!({ "text": "" })),
+    ]
+}
+
+#[test]
+fn every_privileged_call_is_refused_without_its_permission() {
+    let temp = Temp::new();
+    temp.plugin("p", "", "");
+    let mut host = temp.host();
+    for (method, params) in minimal_calls() {
+        let request = HostCall::parse(method, params).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(request.permission().is_some(), "{method}");
+        let error = host.request(0, &mut CallState::new(&ctx()), request).unwrap_err();
+        assert_eq!(error.code, HostError::DENIED, "{method}: {}", error.message);
+    }
+    assert!(HostCall::parse("editor.getText", Value::Null).is_ok());
+    assert!(HostCall::parse("editor.getText", json!({})).is_ok());
+    assert!(HostCall::parse("no.such", Value::Null).is_err());
+    assert!(HostCall::parse("editor.goto", json!({ "line": "x" })).is_err());
+}
+
+#[test]
+fn a_plugin_cannot_use_a_more_privileged_plugin() {
+    let temp = Temp::new();
+    temp.plugin("low", ACT, "fn act() { run_command(\"plugin.high.act\") }");
+    temp.plugin("high", &format!("permissions=['process']\n{ACT}"), "fn act() {}");
+    let mut host = temp.host();
+    let effects = host.run_command("plugin.low.act", &ctx());
+    assert!(matches!(&effects[..], [PluginEffect::Notify(m)] if m.contains("process")), "{effects:?}");
+}
+
+#[test]
+fn plugins_cannot_edit_or_save_rustcode_data_and_other_plugins() {
+    let temp = Temp::new();
+    temp.plugin("p", ACT, "fn act() { set_text(\"x\") }");
+    temp.plugin("s", ACT, "fn act() { run_command(\"file.save\") }");
+    temp.plugin("other", "", "");
+    let mut host = temp.host();
+    for protected in [
+        temp.data().join("plugin-permissions.json"),
+        temp.data().join("trusted-folders.json"),
+        temp.plugins().join("other/main.rhai"),
+        temp.0.join("DATA/settings.json"),
+    ] {
+        let context = EditorContext { file_path: Some(protected.clone()), ..ctx() };
+        for id in ["plugin.p.act", "plugin.s.act"] {
+            let effects = host.run_command(id, &context);
+            assert!(matches!(&effects[..], [PluginEffect::Notify(m)] if m.contains("cannot change")), "{effects:?}");
+        }
+    }
+    let own = EditorContext { file_path: Some(temp.plugins().join("p/main.rhai")), ..ctx() };
+    assert_eq!(host.run_command("plugin.p.act", &own)[0], PluginEffect::SetText("x".into()));
+}
+
+fn junction(link: &Path, target: &Path) -> bool {
+    std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn the_path_guard_resolves_links_and_spellings() {
+    let temp = Temp::new();
+    let own = temp.plugin("own", "", "");
+    let other = temp.plugin("other", "", "");
+    let work = temp.0.join("work");
+    std::fs::create_dir_all(work.join(".git/hooks")).unwrap();
+    let folders = [own.clone(), other.clone()];
+    let guard = PathGuard::new(&temp.data(), &temp.plugins(), &folders, &own);
+
+    assert!(guard.writable(&work.join("新しい/a.txt")).is_ok());
+    assert!(guard.writable(&own.join("cache.json")).is_ok());
+    let mut refused = vec![
+        temp.data(),
+        temp.data().join("plugin-permissions.json"),
+        temp.0.join("Data/x"),
+        temp.0.join("data./x"),
+        temp.0.join("data /x"),
+        work.join("a.txt:stream"),
+        work.join("../data/x"),
+        work.join(".git/hooks/pre-commit"),
+        work.join(".GIT/config"),
+        other.join("main.rhai"),
+        temp.plugins().join("new-plugin/plugin.toml"),
+        PathBuf::from(r"\\localhost\c$\x"),
+        PathBuf::from(r"\\?\UNC\localhost\c$\x"),
+        PathBuf::from(r"\\.\pipe\x"),
+        PathBuf::from("relative/x"),
+    ];
+    let links = [(work.join("to-data"), temp.data()), (work.join("to-other"), other.clone())];
+    for (link, target) in &links {
+        assert!(junction(link, target), "ジャンクションを作れません");
+        refused.push(link.join("x.json"));
+    }
+    for path in &refused {
+        assert!(guard.writable(path).is_err(), "{}", path.display());
+    }
+    // 守るものを中に含むフォルダーは消せない。
+    assert!(guard.removable(&temp.0).is_err());
+    assert!(guard.removable(&temp.plugins()).is_err());
+    assert!(guard.removable(&work.join("新しい")).is_ok());
+
+    let inside = within(&work, "a/b.txt").unwrap();
+    assert!(inside.ends_with(r"work\a\b.txt"));
+    for outside in ["../data/x", "to-data/x", r"C:\Windows\win.ini", r"\\server\share\x", r"\x"] {
+        assert!(within(&work, outside).is_err(), "{outside}");
+    }
+    // ジャンクションは、中身を消さないように先に外す。
+    for (link, _) in &links {
+        std::fs::remove_dir(link).unwrap();
+    }
+}
+
+#[test]
+fn dialog_answers_reach_the_callback_and_stop_with_the_plugin() {
+    let temp = Temp::new();
+    temp.plugin(
+        "p",
+        ACT,
+        r#"fn act() { quick_pick("選ぶ", ["a", #{ label: "b", value: 2 }], "picked") }
+           fn picked(result) { notify(`${result.ok} ${result.value}`) }"#,
+    );
+    let mut host = temp.host();
+    assert!(host.run_command("plugin.p.act", &ctx()).is_empty());
+    assert!(host.has_dialog());
+    host.answer_dialog(json!(2));
+    let delivery = host.next_delivery().unwrap();
+    assert_eq!(host.deliver(delivery, &ctx()), [PluginEffect::Notify("true 2".into())]);
+    assert!(host.next_delivery().is_none());
+
+    // 一覧にない回答は、取り消しにする。
+    host.run_command("plugin.p.act", &ctx());
+    host.answer_dialog(json!("zzz"));
+    let delivery = host.next_delivery().unwrap();
+    assert_eq!(host.deliver(delivery, &ctx()), [PluginEffect::Notify("true ".into())]);
+
+    host.run_command("plugin.p.act", &ctx());
+    host.load(&temp.plugins(), &BTreeSet::new());
+    assert!(!host.has_dialog());
+    assert!(host.next_delivery().is_none());
+    assert_eq!(host.services.borrow().tasks.running(), 0);
+}
+
+#[test]
+fn views_menus_keybindings_and_widget_events() {
+    let temp = Temp::new();
+    temp.plugin(
+        "p",
+        r#"
+        [[commands]]
+        id='act'
+        title='実行'
+        [[contributes.views]]
+        id='side'
+        title='一覧'
+        [[contributes.menus]]
+        location='explorer/context'
+        command='act'
+        extensions=['md']
+        [[contributes.keybindings]]
+        command='act'
+        key='Ctrl+Alt+9'
+        "#,
+        r#"fn act() { let a = command_arg(); if a != () { notify(`${a.value}`) } }
+           fn on_ui(e) {
+               if e.kind == "open" {
+                   set_view("side", [#{ type: "input", id: "name", command: "act" }, #{ type: "checkbox", id: "c" }]);
+               } else {
+                   notify(`${e.widget}=${view_values("side").c}`);
+               }
+           }"#,
+    );
+    let mut host = temp.host();
+    assert_eq!(host.views().len(), 1);
+    let key = host.views()[0].key;
+    assert!(host.commands().iter().any(|c| c.id == format!("pluginview.{key}")));
+    assert_eq!(host.keybindings(), [("Ctrl+Alt+9".to_owned(), "plugin.p.act".to_owned())]);
+    assert_eq!(host.commands()[0].keybinding, "Ctrl+Alt+9");
+
+    let menus = host.menus();
+    let at = |name: &'static str| MenuContext { path: Some(Path::new(name)), ..Default::default() };
+    assert_eq!(menus.items(MenuLocation::ExplorerContext, &at("a.MD")).len(), 1);
+    assert!(menus.items(MenuLocation::ExplorerContext, &at("a.txt")).is_empty());
+    assert!(menus.items(MenuLocation::EditorContext, &at("a.md")).is_empty());
+
+    let open = host.open_view(key).unwrap();
+    assert!(host.ui_event(open, &ctx()).is_empty());
+    assert!(host.open_view(key).is_none());
+    let state = host.view_state("p", "side");
+    assert!(matches!(state.widgets[0], Widget::Input { .. }));
+
+    let mut event = contrib::UiEvent {
+        plugin: "p".into(),
+        view: "side".into(),
+        widget: "c".into(),
+        kind: UiEventKind::Change,
+        value: json!(true),
+        command: None,
+        arg: Value::Null,
+    };
+    assert_eq!(host.ui_event(event.clone(), &ctx()), [PluginEffect::Notify("c=true".into())]);
+    event.widget = "name".into();
+    event.value = json!("日本");
+    event.command = Some("plugin.p.act".into());
+    assert_eq!(host.ui_event(event, &ctx()), [PluginEffect::Notify("日本".into())]);
+    assert_eq!(host.view_state("p", "side").values["name"], json!("日本"));
+}
+
+#[test]
+fn status_items_views_and_decorations_disappear_with_the_plugin() {
+    let temp = Temp::new();
+    temp.plugin("p", ACT, "fn act() { set_status(\"s\"); set_panel([#{ type: \"label\", text: 5 }]); }");
+    let mut host = temp.host();
+    host.run_command("plugin.p.act", &ctx());
+    assert_eq!(host.status_items(), ["s"]);
+    assert_eq!(host.view_state("p", "").widgets.len(), 1);
+    host.load(&temp.plugins(), &["p".to_owned()].into());
+    assert!(host.status_items().is_empty());
+    assert!(host.view_state("p", "").widgets.is_empty());
+}
+
+#[test]
+fn settings_are_validated_and_persisted() {
+    let temp = Temp::new();
+    temp.plugin(
+        "p",
+        "[[settings]]\nkey='n'\ntype='number'\ntitle='n'\ndefault=2\nmax=9\n",
+        "fn on_config(c) { notify(`${c.key}=${c.value}`) }",
+    );
+    let mut host = temp.host();
+    assert_eq!(host.settings_sections()[0].settings[0].1, json!(2));
+    assert!(host.set_setting("p", "n", json!(10), &ctx()).is_err());
+    assert!(host.set_setting("p", "x", json!(1), &ctx()).is_err());
+    assert_eq!(host.set_setting("p", "n", json!(5), &ctx()).unwrap(), [PluginEffect::Notify("n=5".into())]);
+    assert_eq!(temp.host().settings_sections()[0].settings[0].1, json!(5));
+}
+
+#[test]
+fn an_approved_process_plugin_reports_its_start_result() {
+    let temp = Temp::new();
+    temp.plugin(
+        "p",
+        "runtime='process'\ncommand=['rustcode-no-such-program']\npermissions=['process']\n",
+        "",
+    );
+    let mut host = temp.host();
+    assert!(host.plugins[0].error.is_none(), "承認前は起動しない");
+    host.request_review("p");
+    let shown = host.pending_review().unwrap();
+    assert_eq!(shown.command, ["rustcode-no-such-program"]);
+    host.approve(&shown, &ctx());
+    // 存在しないプログラムは、起動時か直後に失敗として現れる。
+    for _ in 0..200 {
+        if host.plugins[0].error.is_some() || host.plugins[0].runtime_error.is_some() {
+            break;
+        }
+        if let Some(delivery) = host.next_delivery() {
+            host.deliver(delivery, &ctx());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(host.plugins[0].error.is_some() || host.plugins[0].runtime_error.is_some());
+}

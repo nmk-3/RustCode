@@ -1,0 +1,12 @@
+id = "japanese-language-pack"
+name = "Japanese Language Pack / 日本語 言語パック"
+version = "1.0.0"
+description = "Japanese display language for RustCode. / RustCode の表示を日本語にします。"
+author = "RustCode"
+
+# 翻訳だけのプラグイン。コードを実行しないので、権限も承認も要りません。
+# A translation-only plugin: it runs no code, so it needs no permissions or approval.
+[[contributes.translations]]
+language = "ja"
+name = "日本語"
+file = "i18n/ja.json"

@@ -1,0 +1,168 @@
+//! 「実行」メニュー: 開いているファイルやプロジェクトを、ターミナルで実行・ビルド・テストする。
+use crate::i18n::t;
+use std::path::{Path, PathBuf};
+
+use super::App;
+use crate::ui::BottomTab;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RunKind {
+    Active,
+    Build,
+    Test,
+}
+
+/// この拡張子(小文字)のファイルは、そのまま実行できる(タブに実行ボタンを出す)。
+pub(crate) fn runnable(extension: &str) -> bool {
+    matches!(extension, "rs" | "py" | "pyw" | "js" | "mjs" | "cjs" | "ps1" | "bat" | "cmd" | "go" | "html" | "htm")
+}
+
+/// PowerShell の単一引用符の文字列にする。曲がった引用符も区切りとして扱われるので重ねる。
+fn quote(text: &str) -> String {
+    let mut quoted = String::from("'");
+    for c in text.chars() {
+        quoted.push(c);
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// `file` のフォルダーから上へ(`root` の中なら `root` まで)`name` を探す。
+fn find_upward(name: &str, file: Option<&Path>, root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(file) = file {
+        let inside = root.filter(|r| file.starts_with(r));
+        for dir in file.ancestors().skip(1) {
+            if dir.join(name).is_file() {
+                return Some(dir.to_path_buf());
+            }
+            if inside == Some(dir) {
+                break;
+            }
+        }
+    }
+    root.filter(|r| r.join(name).is_file()).map(Path::to_path_buf)
+}
+
+/// ターミナルに入力する 1 行を作る。
+pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Path>) -> Result<String, String> {
+    let cargo = find_upward("Cargo.toml", file, root);
+    let npm = find_upward("package.json", file, root);
+    let go = find_upward("go.mod", file, root);
+    let in_dir = |dir: &Path, command: &str| {
+        format!("Set-Location -LiteralPath {}; {command}", quote(&dir.to_string_lossy()))
+    };
+    let project = |cargo_command: &str, npm_command: &str, go_command: &str| {
+        cargo
+            .as_deref()
+            .map(|d| in_dir(d, cargo_command))
+            .or_else(|| npm.as_deref().map(|d| in_dir(d, npm_command)))
+            .or_else(|| go.as_deref().map(|d| in_dir(d, go_command)))
+    };
+    match kind {
+        RunKind::Build => project("cargo build", "npm run build", "go build ./...")
+            .ok_or_else(|| t("No buildable project (such as Cargo.toml) was found").into_owned()),
+        RunKind::Test => project("cargo test", "npm test", "go test ./...")
+            .ok_or_else(|| t("No testable project (such as Cargo.toml) was found").into_owned()),
+        RunKind::Active => {
+            let extension = file
+                .and_then(Path::extension)
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if let Some(file) = file {
+                let dir = file.parent().unwrap_or(file);
+                let path = quote(&file.to_string_lossy());
+                let command = match extension.as_str() {
+                    "py" | "pyw" => Some(format!("python {path}")),
+                    "js" | "mjs" | "cjs" => Some(format!("node {path}")),
+                    "ps1" | "bat" | "cmd" => Some(format!("& {path}")),
+                    "go" => Some(format!("go run {path}")),
+                    "html" | "htm" => Some(format!("Start-Process {path}")),
+                    // プロジェクトに属さない Rust のファイルは、一時フォルダーにコンパイルする。
+                    "rs" if cargo.is_none() => Some(format!(
+                        "rustc {path} -o \"$env:TEMP\\rustcode-run.exe\"; if ($?) {{ & \"$env:TEMP\\rustcode-run.exe\" }}"
+                    )),
+                    _ => None,
+                };
+                if let Some(command) = command {
+                    return Ok(in_dir(dir, &command));
+                }
+            }
+            project("cargo run", "npm start", "go run .")
+                .ok_or_else(|| t("Open a runnable file (.py, .js, .ps1, .rs, etc.)").into_owned())
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn run_project(&mut self, kind: RunKind) {
+        let file = self.active_path().map(Path::to_path_buf);
+        let line = match command_line(kind, file.as_deref(), self.explorer.root()) {
+            Ok(line) => line,
+            Err(message) => {
+                self.notify(message);
+                return;
+            }
+        };
+        // 保存してから実行する(無題のものは、保存先を聞かずに残す。削除されたファイルは作り直さない)。
+        let dirty: Vec<u64> = self
+            .docs
+            .iter()
+            .filter(|d| d.path.as_deref().is_some_and(Path::is_file) && d.is_dirty())
+            .map(|d| d.id)
+            .collect();
+        for id in dirty {
+            let Some(i) = self.index_of(id) else { continue };
+            if !self.save(i, false, false) {
+                // 外で変更されたなどで保存できないときは、古い内容を実行しない。
+                return;
+            }
+        }
+        self.bottom_open = true;
+        self.bottom_tab = BottomTab::Terminal;
+        self.terminal.run_line(line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting_neutralizes_every_single_quote_form() {
+        assert_eq!(quote("a b"), "'a b'");
+        assert_eq!(quote("it's"), "'it''s'");
+        assert_eq!(quote("x\u{2019};calc;\u{2018}"), "'x\u{2019}\u{2019};calc;\u{2018}\u{2018}'");
+    }
+
+    #[test]
+    fn picks_a_command_from_the_file_and_project() {
+        let dir = std::env::temp_dir().join(format!("rustcode-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crate").join("src")).unwrap();
+        std::fs::write(dir.join("crate").join("Cargo.toml"), "").unwrap();
+        let rs = dir.join("crate").join("src").join("main.rs");
+
+        let line = command_line(RunKind::Active, Some(&rs), Some(&dir)).unwrap();
+        assert!(line.ends_with("; cargo run") && line.contains("crate'"), "{line}");
+        assert!(command_line(RunKind::Test, Some(&rs), Some(&dir)).unwrap().ends_with("cargo test"));
+        // ルートにはないので、ファイルがなければビルドできない。
+        assert!(command_line(RunKind::Build, None, Some(&dir)).is_err());
+
+        let script = dir.join("テスト.py");
+        let line = command_line(RunKind::Active, Some(&script), Some(&dir)).unwrap();
+        assert!(line.contains("python '") && line.contains("テスト.py'"), "{line}");
+        let single = dir.join("one.rs");
+        assert!(command_line(RunKind::Active, Some(&single), Some(&dir)).unwrap().contains("rustc "));
+        assert!(command_line(RunKind::Active, Some(&dir.join("memo.txt")), Some(&dir)).is_err());
+        assert!(command_line(RunKind::Active, None, None).is_err());
+        // 実行ボタンを出す拡張子は、どれも実行できる。
+        for extension in ["rs", "py", "pyw", "js", "mjs", "cjs", "ps1", "bat", "cmd", "go", "html", "htm"] {
+            let file = dir.join(format!("a.{extension}"));
+            assert!(runnable(extension) && command_line(RunKind::Active, Some(&file), None).is_ok(), "{extension}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

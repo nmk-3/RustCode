@@ -1,0 +1,1153 @@
+//! サイドバーのファイルツリー(担当: workbench エージェント)。
+pub(crate) mod icons;
+mod listing;
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align, Align2, FontId, Id, Key, Layout, Rect, Sense, pos2, vec2};
+use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
+
+use crate::commands::AppAction;
+use crate::git::FileStatus;
+use crate::lsp::path_key;
+use crate::plugin::contrib::{MenuContext, MenuItem, MenuLocation, Menus};
+use crate::theme::Theme;
+use icons::HeaderIcon;
+use listing::Entry;
+
+const ROW_HEIGHT: f32 = 22.0;
+const INDENT: f32 = 12.0;
+/// ツリーの左の余白。
+const LEFT: f32 = 6.0;
+/// 監視が使えないときに読み直す間隔。
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+type Listing = Result<Vec<Entry>, String>;
+
+#[derive(Default)]
+pub struct Explorer {
+    /// プラグインの右クリックメニュー。
+    pub(crate) plugin_menus: Menus,
+    /// ファイルとフォルダー(`path_key`)ごとの (エラー数, 警告数)。フォルダーは中身の合計。
+    pub(crate) diagnostics: HashMap<String, (usize, usize)>,
+    /// ルートの区画を折りたたんでいる。
+    collapsed: bool,
+    root: Option<PathBuf>,
+    expanded: HashSet<PathBuf>,
+    /// 読み込み済みのフォルダー。描画はここだけを参照し、毎フレームはディスクを読まない。
+    cache: HashMap<PathBuf, Listing>,
+    loader: Loader,
+    watch: Option<Watch>,
+    watch_tried: bool,
+    /// ルートの一覧を頼んだ。
+    listed: bool,
+    /// 開いているファイルと、書き換わったのに気づいた時刻。
+    touched: Arc<Mutex<Touched>>,
+    /// `touched` に伝えてあるファイル。
+    watched_files: Vec<PathBuf>,
+    last_poll: Option<Instant>,
+    selected: Option<PathBuf>,
+    last_active: Option<PathBuf>,
+    scroll_to: Option<PathBuf>,
+    visible_rows: Range<usize>,
+    input: Option<NameInput>,
+    /// 削除の確認中のパスと、それがフォルダーかどうか。
+    confirm_delete: Option<(PathBuf, bool)>,
+    deletes: Deletes,
+}
+
+/// フォルダーの読み取りを別スレッドで行う。
+struct Loader {
+    tx: Sender<(PathBuf, Listing)>,
+    rx: Receiver<(PathBuf, Listing)>,
+    /// 読み込み中のフォルダー。値は「終わったらもう一度読む」。
+    pending: HashMap<PathBuf, bool>,
+}
+
+impl Default for Loader {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Self { tx, rx, pending: HashMap::new() }
+    }
+}
+
+impl Loader {
+    fn request(&mut self, dir: &Path, ctx: &egui::Context) {
+        if let Some(again) = self.pending.get_mut(dir) {
+            *again = true;
+            return;
+        }
+        self.pending.insert(dir.to_path_buf(), false);
+        let (tx, ctx, dir) = (self.tx.clone(), ctx.clone(), dir.to_path_buf());
+        std::thread::spawn(move || {
+            let result = listing::read_entries(&dir);
+            if tx.send((dir, result)).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    }
+}
+
+struct Deletes {
+    tx: Sender<(PathBuf, Result<(), String>)>,
+    rx: Receiver<(PathBuf, Result<(), String>)>,
+}
+
+impl Default for Deletes {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Self { tx, rx }
+    }
+}
+
+#[derive(Default)]
+struct Dirty {
+    dirs: HashSet<PathBuf>,
+    all: bool,
+}
+
+/// 開いているファイルの外からの書き換え。
+#[derive(Default)]
+struct Touched {
+    files: HashSet<String>,
+    at: Option<Instant>,
+    /// 最後に読み直しを知らせた時刻。
+    told: Option<Instant>,
+}
+
+/// 書き込みが落ち着くのを待つ時間。
+const SETTLE: Duration = Duration::from_millis(200);
+const RELOAD_INTERVAL: Duration = Duration::from_millis(700);
+
+struct Watch {
+    _watcher: notify::RecommendedWatcher,
+    dirty: Arc<Mutex<Dirty>>,
+}
+
+impl Watch {
+    fn start(root: &Path, ctx: &egui::Context, touched: Arc<Mutex<Touched>>) -> Option<Self> {
+        let dirty = Arc::new(Mutex::new(Dirty::default()));
+        let (shared, ctx, base) = (dirty.clone(), ctx.clone(), root.to_path_buf());
+        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            // 開いているファイルの中身の変化は、一覧とは別に覚える。
+            if let Ok(event) = &event
+                && !matches!(event.kind, EventKind::Access(_))
+                && let Ok(mut touched) = touched.lock()
+                && !touched.files.is_empty()
+                && (event.need_rescan() || event.paths.iter().any(|p| touched.files.contains(&path_key(p))))
+            {
+                touched.at.get_or_insert_with(Instant::now);
+                ctx.request_repaint_after(SETTLE);
+            }
+            let Ok(mut dirty) = shared.lock() else { return };
+            match event {
+                Ok(event) if !event.need_rescan() => {
+                    // 中身の変更では一覧は変わらないので、増減と改名だけを見る。
+                    if !matches!(
+                        event.kind,
+                        EventKind::Create(_)
+                            | EventKind::Remove(_)
+                            | EventKind::Modify(ModifyKind::Name(_))
+                            | EventKind::Any
+                            | EventKind::Other
+                    ) {
+                        return;
+                    }
+                    let parents = event
+                        .paths
+                        .iter()
+                        .filter(|p| !p.strip_prefix(&base).is_ok_and(|r| r.starts_with(".git")))
+                        .filter_map(|p| p.parent());
+                    for parent in parents {
+                        if dirty.dirs.len() >= 1024 {
+                            dirty.all = true;
+                            break;
+                        }
+                        if !dirty.dirs.contains(parent) {
+                            dirty.dirs.insert(parent.to_path_buf());
+                        }
+                    }
+                }
+                _ => dirty.all = true,
+            }
+            if dirty.all || !dirty.dirs.is_empty() {
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
+        })
+        .ok()?;
+        watcher.watch(root, RecursiveMode::Recursive).ok()?;
+        Some(Self { _watcher: watcher, dirty })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum InputKind {
+    NewFile,
+    NewFolder,
+    Rename(PathBuf),
+}
+
+/// ツリー内の名前入力欄。
+struct NameInput {
+    kind: InputKind,
+    dir: PathBuf,
+    text: String,
+    /// 改名の対象がフォルダーか(アイコン用)。
+    folder: bool,
+    error: Option<String>,
+    just_opened: bool,
+}
+
+/// ツリーの 1 行。
+enum Row<'a> {
+    Entry { entry: &'a Entry, depth: usize, open: bool },
+    Input { depth: usize },
+    Message { depth: usize, text: &'a str },
+}
+
+enum Op {
+    Open(PathBuf),
+    Toggle(PathBuf),
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    Rename(PathBuf),
+    Delete(PathBuf),
+    CopyText(String),
+    Reveal(PathBuf),
+    Refresh,
+    CollapseAll,
+    /// プラグインのメニュー項目。
+    Plugin(MenuItem),
+}
+
+fn flatten<'a>(
+    rows: &mut Vec<Row<'a>>,
+    dir: &Path,
+    depth: usize,
+    cache: &'a HashMap<PathBuf, Listing>,
+    expanded: &HashSet<PathBuf>,
+    input: Option<&NameInput>,
+) {
+    if input.is_some_and(|i| !matches!(i.kind, InputKind::Rename(_)) && i.dir == dir) {
+        rows.push(Row::Input { depth });
+    }
+    match cache.get(dir) {
+        None => rows.push(Row::Message { depth, text: crate::i18n::mark("Loading…") }),
+        Some(Err(e)) => rows.push(Row::Message { depth, text: e }),
+        Some(Ok(entries)) => {
+            for entry in entries {
+                let open = entry.is_dir && expanded.contains(&entry.path);
+                if input.is_some_and(|i| matches!(&i.kind, InputKind::Rename(p) if *p == entry.path)) {
+                    rows.push(Row::Input { depth });
+                } else {
+                    rows.push(Row::Entry { entry, depth, open });
+                }
+                if open {
+                    flatten(rows, &entry.path, depth + 1, cache, expanded, input);
+                }
+            }
+        }
+    }
+}
+
+/// コンテキストメニューの「新規作成」などの共通部分。
+fn folder_menu(ui: &mut egui::Ui, dir: &Path, ops: &mut Vec<Op>) {
+    if ui.button(crate::i18n::t("New File")).clicked() {
+        ops.push(Op::NewFile(dir.to_path_buf()));
+        ui.close();
+    }
+    if ui.button(crate::i18n::t("New Folder")).clicked() {
+        ops.push(Op::NewFolder(dir.to_path_buf()));
+        ui.close();
+    }
+}
+
+fn entry_menu(ui: &mut egui::Ui, root: &Path, entry: &Entry, menus: &Menus, ops: &mut Vec<Op>) {
+    let context = MenuContext { path: Some(&entry.path), is_dir: entry.is_dir, has_selection: false };
+    let items = menus.items(MenuLocation::ExplorerContext, &context);
+    if !items.is_empty() {
+        for item in items {
+            if ui.button(&item.title).clicked() {
+                ops.push(Op::Plugin(item));
+                ui.close();
+            }
+        }
+        ui.separator();
+    }
+    let dir = if entry.is_dir { entry.path.as_path() } else { entry.path.parent().unwrap_or(root) };
+    folder_menu(ui, dir, ops);
+    ui.separator();
+    if ui.button(crate::i18n::t("Rename")).clicked() {
+        ops.push(Op::Rename(entry.path.clone()));
+        ui.close();
+    }
+    if ui.button(crate::i18n::t("Delete")).clicked() {
+        ops.push(Op::Delete(entry.path.clone()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button(crate::i18n::t("Copy Path")).clicked() {
+        ops.push(Op::CopyText(entry.path.display().to_string()));
+        ui.close();
+    }
+    if ui.button(crate::i18n::t("Copy Relative Path")).clicked() {
+        let relative = entry.path.strip_prefix(root).unwrap_or(&entry.path);
+        ops.push(Op::CopyText(relative.display().to_string()));
+        ui.close();
+    }
+    if ui.button(crate::i18n::t("Reveal in File Explorer")).clicked() {
+        ops.push(Op::Reveal(entry.path.clone()));
+        ui.close();
+    }
+}
+
+pub(crate) fn reveal_in_windows(path: &Path) -> std::io::Result<()> {
+    let mut command = std::process::Command::new("explorer.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Windows のパスに `"` は含まれないので、引用符で囲めば安全。
+        command.raw_arg(format!("/select,\"{}\"", path.display()));
+    }
+    #[cfg(not(windows))]
+    command.arg(path);
+    command.spawn().map(drop)
+}
+
+impl Explorer {
+    pub fn set_root(&mut self, root: PathBuf) {
+        if self.root.as_ref() == Some(&root) {
+            return;
+        }
+        *self = Self { root: Some(root), ..Self::default() };
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// 名前の入力欄(新規作成・名前の変更)が開いているか。
+    #[cfg(test)]
+    pub(crate) fn is_naming(&self) -> bool {
+        self.input.is_some()
+    }
+
+    /// `path` をツリーで選び、見える位置まで開く。
+    pub fn reveal(&mut self, path: &Path) {
+        let Some(root) = self.root.clone() else { return };
+        self.last_active = None;
+        self.follow_active(&root, Some(path));
+    }
+
+    /// 読み込み済みのフォルダーを読み直す。
+    pub fn refresh(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.root.clone() else { return };
+        let dirs: Vec<PathBuf> = self.cache.keys().cloned().collect();
+        for dir in dirs {
+            self.reload(&dir, &root, ctx);
+        }
+        self.loader.request(&root, ctx);
+    }
+
+    /// `status` はファイルやフォルダーの git の状態。
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        active: Option<&Path>,
+        status: &dyn Fn(&Path) -> Option<FileStatus>,
+    ) -> Vec<AppAction> {
+        let mut actions = Vec::new();
+        let Some(root) = self.root.clone() else {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 4)).show(ui, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(crate::i18n::t("You have not opened a folder yet.")).color(theme.text_dim)).wrap());
+                ui.add_space(8.0);
+                if crate::ui::widgets::button(ui, theme, &crate::i18n::t("Open Folder"), true).clicked() {
+                    actions.push(AppAction::RunCommand("file.openFolder".into()));
+                }
+                ui.add_space(4.0);
+                if ui.link(crate::i18n::t("Open Recent Folder")).clicked() {
+                    actions.push(AppAction::RunCommand("file.openRecent".into()));
+                }
+            });
+            return actions;
+        };
+        let ctx = ui.ctx().clone();
+        self.update(&root, &ctx, &mut actions);
+        self.follow_active(&root, active);
+
+        let mut ops = Vec::new();
+        self.header(ui, theme, &root, &mut ops);
+        if !self.collapsed || self.input.is_some() {
+            self.tree(ui, theme, &root, active, status, &mut ops, &mut actions);
+        }
+        for op in ops {
+            self.apply(op, &ctx, &mut actions);
+        }
+        self.delete_dialog(&ctx, theme, &root);
+        actions
+    }
+
+    fn start_watch(&mut self, root: &Path, ctx: &egui::Context) {
+        if !self.watch_tried {
+            self.watch_tried = true;
+            self.watch = Watch::start(root, ctx, self.touched.clone());
+        }
+    }
+
+    /// 開いているファイル。フォルダーの中のものは、外で書き換わったら `files_touched` で分かる。
+    /// (フォルダーの監視を使うので、ファイルごとの監視は増やさない。)
+    pub fn watch_files<'a>(&mut self, ctx: &egui::Context, files: impl Iterator<Item = &'a Path> + Clone) {
+        let Some(root) = self.root.clone() else { return };
+        self.start_watch(&root, ctx);
+        if files.clone().eq(self.watched_files.iter().map(PathBuf::as_path)) {
+            return;
+        }
+        self.watched_files = files.map(Path::to_path_buf).collect();
+        if let Ok(mut touched) = self.touched.lock() {
+            touched.files = self.watched_files.iter().map(|p| path_key(p)).collect();
+        }
+    }
+
+    /// 開いているファイルが書き換わって、書き込みが落ち着いた。
+    pub fn files_touched(&mut self, ctx: &egui::Context) -> bool {
+        let Ok(mut touched) = self.touched.lock() else { return false };
+        let Some(at) = touched.at else { return false };
+        let mut wait = SETTLE.saturating_sub(at.elapsed());
+        // 書き込まれ続けるファイル(ログなど)を、何度も読み直さない。
+        if let Some(told) = touched.told {
+            wait = wait.max(RELOAD_INTERVAL.saturating_sub(told.elapsed()));
+        }
+        if wait.is_zero() {
+            touched.at = None;
+            touched.told = Some(Instant::now());
+            true
+        } else {
+            ctx.request_repaint_after(wait);
+            false
+        }
+    }
+
+    /// 監視結果と別スレッドの結果を取り込む。
+    fn update(&mut self, root: &Path, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
+        self.start_watch(root, ctx);
+        if !std::mem::replace(&mut self.listed, true) {
+            self.loader.request(root, ctx);
+        }
+
+        while let Ok((dir, result)) = self.loader.rx.try_recv() {
+            let again = self.loader.pending.remove(&dir);
+            if again == Some(true) {
+                self.loader.request(&dir, ctx);
+            }
+            self.cache.insert(dir, result);
+        }
+
+        while let Ok((path, result)) = self.deletes.rx.try_recv() {
+            match result {
+                Ok(()) => {
+                    self.forget(&path);
+                    if let Some(parent) = path.parent() {
+                        self.loader.request(parent, ctx);
+                    }
+                    actions.push(AppAction::FileDeleted(path));
+                }
+                Err(e) => actions.push(AppAction::Notify(crate::i18n::tf("Cannot delete {path}: {error}", &[("path", &path.display()), ("error", &e)]))),
+            }
+        }
+
+        let dirty = match &self.watch {
+            Some(watch) => watch.dirty.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default(),
+            None => {
+                ctx.request_repaint_after(POLL_INTERVAL);
+                let due = self.last_poll.is_none_or(|t| t.elapsed() >= POLL_INTERVAL);
+                if due {
+                    self.last_poll = Some(Instant::now());
+                }
+                Dirty { dirs: HashSet::new(), all: due }
+            }
+        };
+        let changed: Vec<PathBuf> = if dirty.all {
+            self.cache.keys().cloned().collect()
+        } else {
+            // 読み込み中のフォルダーは、終わったあとにもう一度読む。
+            dirty
+                .dirs
+                .into_iter()
+                .filter(|d| self.cache.contains_key(d) || self.loader.pending.contains_key(d))
+                .collect()
+        };
+        for dir in changed {
+            self.reload(&dir, root, ctx);
+        }
+    }
+
+    /// 表示中なら読み直し、閉じているなら次に開くときまで捨てる。
+    fn reload(&mut self, dir: &Path, root: &Path, ctx: &egui::Context) {
+        if dir == root || self.expanded.contains(dir) {
+            self.loader.request(dir, ctx);
+        } else {
+            self.cache.remove(dir);
+        }
+    }
+
+    /// 削除・改名されたパス以下の状態を捨てる。
+    fn forget(&mut self, path: &Path) {
+        self.expanded.retain(|p| !p.starts_with(path));
+        self.cache.retain(|p, _| !p.starts_with(path));
+        if self.selected.as_ref().is_some_and(|p| p.starts_with(path)) {
+            self.selected = None;
+        }
+    }
+
+    /// アクティブなファイルが変わったら、ツリー上で見えるようにする。
+    fn follow_active(&mut self, root: &Path, active: Option<&Path>) {
+        if self.last_active.as_deref() == active {
+            return;
+        }
+        self.last_active = active.map(Path::to_path_buf);
+        let Some(active) = active.filter(|p| p.starts_with(root)) else { return };
+        for dir in active.ancestors().skip(1).take_while(|d| *d != root) {
+            self.expanded.insert(dir.to_path_buf());
+        }
+        self.selected = Some(active.to_path_buf());
+        self.scroll_to = Some(active.to_path_buf());
+    }
+
+    /// 新規作成の対象フォルダー: 選択中のフォルダー、または選択中のファイルの親。
+    fn target_dir(&self, root: &Path) -> PathBuf {
+        let Some(selected) = &self.selected else { return root.to_path_buf() };
+        let Some(parent) = selected.parent() else { return root.to_path_buf() };
+        let is_dir = match self.cache.get(parent) {
+            Some(Ok(entries)) => entries.iter().find(|e| e.path == *selected).map(|e| e.is_dir),
+            _ => None,
+        };
+        match is_dir {
+            Some(true) => selected.clone(),
+            Some(false) => parent.to_path_buf(),
+            None => root.to_path_buf(),
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, theme: &Theme, root: &Path, ops: &mut Vec<Op>) {
+        let name = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy().to_uppercase();
+        let count = self.cache.get(root).and_then(|l| l.as_ref().ok()).map(Vec::len);
+        let mut open = !self.collapsed;
+        let response = crate::ui::widgets::section_header(ui, theme, "explorer-root", &name, count, &mut open);
+        self.collapsed = !open;
+        let bar = response.rect;
+        response.on_hover_text(root.display().to_string());
+        // 操作ボタンは見出しの右端に重ねる(見出しはホバー中だけ出す)。
+        let hovered = ui.rect_contains_pointer(bar);
+        let reveal = crate::ui::widgets::ease(ui.ctx(), Id::unique("explorer-header-actions"), hovered);
+        if reveal > 0.0 {
+            let area = Rect::from_min_max(pos2(bar.right() - 92.0, bar.top()), pos2(bar.right() - 4.0, bar.bottom()));
+            // 見出しの文字が、ボタンの後ろに透けないように、見出しと同じ色で隠す(左端は薄くつなぐ)。
+            let cover = crate::theme::mix(theme.side_bar, theme.hover, 0.8 * reveal);
+            let solid = Rect::from_min_max(pos2(area.left(), bar.top()), bar.right_bottom());
+            let painter = ui.painter();
+            painter.rect_filled(solid, 0.0, cover);
+            let fade = Rect::from_min_max(pos2(area.left() - 14.0, bar.top()), pos2(area.left(), bar.bottom()));
+            let clear = cover.gamma_multiply(0.0);
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(fade.left_top(), clear);
+            mesh.colored_vertex(fade.right_top(), cover);
+            mesh.colored_vertex(fade.right_bottom(), cover);
+            mesh.colored_vertex(fade.left_bottom(), clear);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(egui::Shape::mesh(mesh));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                ui.set_opacity(reveal);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if icons::header_button(ui, theme, HeaderIcon::CollapseAll, &crate::i18n::t("Collapse All")).clicked() {
+                        ops.push(Op::CollapseAll);
+                    }
+                    if icons::header_button(ui, theme, HeaderIcon::Refresh, &crate::i18n::t("Refresh")).clicked() {
+                        ops.push(Op::Refresh);
+                    }
+                    if icons::header_button(ui, theme, HeaderIcon::NewFolder, &crate::i18n::t("New Folder")).clicked() {
+                        ops.push(Op::NewFolder(self.target_dir(root)));
+                    }
+                    if icons::header_button(ui, theme, HeaderIcon::NewFile, &crate::i18n::t("New File")).clicked() {
+                        ops.push(Op::NewFile(self.target_dir(root)));
+                    }
+                });
+            });
+        }
+        ui.add_space(2.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tree(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        root: &Path,
+        active: Option<&Path>,
+        status: &dyn Fn(&Path) -> Option<FileStatus>,
+        ops: &mut Vec<Op>,
+        actions: &mut Vec<AppAction>,
+    ) {
+        let ctx = ui.ctx().clone();
+        // 展開されていてまだ読んでいないフォルダーを読み込む。
+        let missing: Vec<PathBuf> = self
+            .expanded
+            .iter()
+            .filter(|d| !self.cache.contains_key(*d) && !self.loader.pending.contains_key(*d))
+            .cloned()
+            .collect();
+        for dir in missing {
+            self.loader.request(&dir, &ctx);
+        }
+
+        let mut rows = Vec::new();
+        flatten(&mut rows, root, 0, &self.cache, &self.expanded, self.input.as_ref());
+
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let viewport = ui.available_height();
+        let mut area = egui::ScrollArea::vertical().id_salt("explorer_tree").auto_shrink(false);
+
+        // 対象の行が画面外なら、そこまでスクロールする。
+        let input_row = self
+            .input
+            .as_ref()
+            .filter(|i| i.just_opened)
+            .and_then(|_| rows.iter().position(|r| matches!(r, Row::Input { .. })));
+        let target_row = input_row.or_else(|| {
+            let target = self.scroll_to.as_ref()?;
+            rows.iter().position(|r| matches!(r, Row::Entry { entry, .. } if entry.path == *target))
+        });
+        if let Some(index) = target_row {
+            let inner = self.visible_rows.start + 1..self.visible_rows.end.saturating_sub(1);
+            if !inner.contains(&index) {
+                let offset = index as f32 * ROW_HEIGHT - viewport / 2.0;
+                area = area.vertical_scroll_offset(offset.max(0.0));
+            }
+            self.scroll_to = None;
+        } else if self.loader.pending.is_empty() {
+            self.scroll_to = None;
+        }
+
+        let selected = self.selected.as_deref();
+        let menus = &self.plugin_menus;
+        let input = &mut self.input;
+        let visible_rows = &mut self.visible_rows;
+        let diagnostics = &self.diagnostics;
+        let mut finish = None;
+        area.show_rows(ui, ROW_HEIGHT, rows.len() + 1, |ui, range| {
+            *visible_rows = range.clone();
+            for index in range {
+                let width = ui.available_width();
+                match rows.get(index) {
+                    // 末尾の余白。右クリックするとルートに作成できる。
+                    None => {
+                        let height = ui.available_height().max(ROW_HEIGHT * 2.0);
+                        let (_, rect) = ui.allocate_space(vec2(width, height));
+                        let resp = ui.interact(rect, Id::unique("explorer_blank"), Sense::click());
+                        resp.context_menu(|ui| {
+                            folder_menu(ui, root, ops);
+                            if ui.button(crate::i18n::t("Refresh")).clicked() {
+                                ops.push(Op::Refresh);
+                                ui.close();
+                            }
+                        });
+                    }
+                    Some(Row::Message { depth, text }) => {
+                        let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
+                        ui.painter().text(
+                            pos2(rect.left() + LEFT + *depth as f32 * INDENT + 18.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            crate::i18n::t_dyn(text),
+                            FontId::proportional(12.0),
+                            theme.text_dim,
+                        );
+                    }
+                    Some(Row::Input { depth }) => {
+                        let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
+                        if let Some(input) = input.as_mut() {
+                            finish = name_input_row(ui, theme, rect, *depth, input);
+                        }
+                    }
+                    Some(Row::Entry { entry, depth, open }) => {
+                        let (_, rect) = ui.allocate_space(vec2(width, ROW_HEIGHT));
+                        // 行番号ではなくパスで識別する。一覧が変わっても、開いているメニューや
+                        // クリックが別の項目に移らないように。
+                        let resp = ui.interact(rect, Id::unique(("explorer_row", &entry.path)), Sense::click());
+                        let is_active = active == Some(entry.path.as_path());
+                        let is_selected = selected == Some(entry.path.as_path());
+                        let hovered = resp.hovered() || resp.context_menu_opened();
+                        let hover_t = crate::ui::widgets::ease(ui.ctx(), resp.id.with("hover"), hovered);
+                        // 角丸の行。左右に少し余白を取って、サイドバーの端から浮かせる。
+                        let pill = rect.shrink2(vec2(4.0, 1.0));
+                        let painter = ui.painter();
+                        if hover_t > 0.0 {
+                            painter.rect_filled(pill, crate::theme::tokens::radius::SM, theme.hover.gamma_multiply(hover_t));
+                        }
+                        if is_selected && !is_active {
+                            painter.rect_filled(pill, crate::theme::tokens::radius::SM, theme.raised(theme.side_bar, 0.08));
+                        }
+                        if is_active {
+                            painter.rect_filled(pill, crate::theme::tokens::radius::SM, theme.selected_row());
+                            let bar = Rect::from_center_size(pos2(pill.left() + 1.0, rect.center().y), vec2(3.0, 14.0));
+                            painter.rect_filled(bar, 1.5, theme.accent);
+                        }
+                        let x = rect.left() + LEFT + *depth as f32 * INDENT;
+                        let y = rect.center().y;
+                        // 階層の縦線。
+                        for level in 0..*depth {
+                            let guide = rect.left() + LEFT + level as f32 * INDENT + 6.0;
+                            painter.vline(guide, rect.y_range(), egui::Stroke::new(1.0, theme.indent_guide));
+                        }
+                        // 絵の色は、いまの行の背景(選択・ホバーで変わる)の上で見えるように決める。
+                        let row_bg = if is_active {
+                            theme.selected_row()
+                        } else {
+                            crate::ui::widgets::blend(theme.side_bar, theme.hover, hover_t)
+                        };
+                        if entry.is_dir {
+                            icons::chevron(painter, pos2(x + 6.0, y), *open, theme.text_dim);
+                            icons::folder_named_on(painter, pos2(x + 23.0, y), *open, &entry.name, row_bg);
+                        } else {
+                            icons::file_on(painter, pos2(x + 23.0, y), &entry.name, row_bg);
+                        }
+                        let git = status(&entry.path);
+                        let color = git.map_or(theme.text, |s| s.color(theme));
+                        let diag = diagnostics.get(&path_key(&entry.path)).copied().filter(|d| d.0 + d.1 > 0);
+                        let marker_width = 4.0 + if git.is_some() { 14.0 } else { 0.0 } + if diag.is_some() { 18.0 } else { 0.0 };
+                        let clip = rect.with_max_x(rect.right() - marker_width).intersect(painter.clip_rect());
+                        let name = crate::ui::widgets::fit(painter, &entry.name, FontId::proportional(13.0), color, clip.right() - (x + 36.0));
+                        painter.with_clip_rect(clip).galley(pos2(x + 36.0, y - name.size().y / 2.0), name, color);
+                        if let Some((errors, warnings)) = diag {
+                            let right = rect.right() - 10.0 - if git.is_some() { 14.0 } else { 0.0 };
+                            let (count, tint) = if errors > 0 { (errors, theme.error) } else { (warnings, theme.warning) };
+                            if entry.is_dir {
+                                painter.circle_filled(pos2(right - 3.0, y), 3.0, tint.gamma_multiply(0.85));
+                            } else {
+                                let label = if count > 9 { "9+".to_owned() } else { count.to_string() };
+                                let font = FontId::proportional(10.5);
+                                painter.text(pos2(right, y), Align2::RIGHT_CENTER, label, font, tint);
+                            }
+                        }
+                        if let Some(git) = git {
+                            let at = pos2(rect.right() - 8.0, y);
+                            if entry.is_dir {
+                                painter.circle_filled(at - vec2(3.0, 0.0), 3.0, color.gamma_multiply(0.8));
+                            } else {
+                                let font = FontId::proportional(11.5);
+                                painter.text(at, Align2::RIGHT_CENTER, git.letter(), font, color);
+                            }
+                        }
+                        if resp.clicked() {
+                            ops.push(if entry.is_dir {
+                                Op::Toggle(entry.path.clone())
+                            } else {
+                                Op::Open(entry.path.clone())
+                            });
+                        }
+                        resp.context_menu(|ui| entry_menu(ui, root, entry, menus, ops));
+                    }
+                }
+            }
+        });
+        drop(rows);
+
+        match finish {
+            Some(true) => self.commit_input(&ctx, actions),
+            Some(false) => self.input = None,
+            None => {}
+        }
+    }
+
+    fn apply(&mut self, op: Op, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
+        ctx.request_repaint();
+        match op {
+            Op::Plugin(item) => actions.push(AppAction::PluginCommand { id: item.command, arg: item.arg }),
+            Op::Open(path) => {
+                self.selected = Some(path.clone());
+                // クリックで開いたときはツリーを動かさない。
+                self.last_active = Some(path.clone());
+                actions.push(AppAction::OpenFile(path));
+            }
+            Op::Toggle(path) => {
+                self.selected = Some(path.clone());
+                if !self.expanded.remove(&path) {
+                    self.loader.request(&path, ctx);
+                    self.expanded.insert(path);
+                }
+            }
+            Op::NewFile(dir) => self.open_input(InputKind::NewFile, dir, String::new(), ctx),
+            Op::NewFolder(dir) => self.open_input(InputKind::NewFolder, dir, String::new(), ctx),
+            Op::Rename(path) => {
+                if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+                    let (dir, name) = (dir.to_path_buf(), name.to_string_lossy().into_owned());
+                    self.open_input(InputKind::Rename(path), dir, name, ctx);
+                }
+            }
+            // 削除すると、末尾のピリオドや空白を除いた名前の別の項目が消える。
+            Op::Delete(path) if listing::windows_would_trim(&path) => actions.push(AppAction::Notify(
+                crate::i18n::t("Items ending in a period or space cannot be deleted here").into_owned(),
+            )),
+            Op::Delete(path) => {
+                let is_dir = path.is_dir();
+                self.confirm_delete = Some((path, is_dir));
+            }
+            Op::CopyText(text) => ctx.copy_text(text),
+            Op::Reveal(path) => {
+                if let Err(e) = reveal_in_windows(&path) {
+                    actions.push(AppAction::Notify(crate::i18n::tf("Cannot launch File Explorer: {error}", &[("error", &e)])));
+                }
+            }
+            Op::Refresh => self.refresh(ctx),
+            Op::CollapseAll => self.expanded.clear(),
+        }
+    }
+
+    fn open_input(&mut self, kind: InputKind, dir: PathBuf, text: String, ctx: &egui::Context) {
+        if self.root.as_deref() != Some(dir.as_path()) && !matches!(kind, InputKind::Rename(_)) {
+            // 折りたたまれた親の中に作るときも入力欄が見えるように、ルートの手前まで開く。
+            let root = self.root.as_deref();
+            let folders = dir.ancestors().take_while(|d| Some(*d) != root);
+            self.expanded.extend(folders.map(Path::to_path_buf));
+            self.loader.request(&dir, ctx);
+        }
+        let folder = matches!(&kind, InputKind::Rename(p) if p.is_dir());
+        self.input = Some(NameInput { kind, dir, text, folder, error: None, just_opened: true });
+    }
+
+    /// 入力欄の名前で作成・改名する。失敗したら入力欄にエラーを出して残す。
+    fn commit_input(&mut self, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
+        ctx.request_repaint();
+        let Some(mut input) = self.input.take() else { return };
+        match self.perform(&input, actions) {
+            Ok(()) => self.loader.request(&input.dir, ctx),
+            Err(e) => {
+                input.error = Some(e);
+                input.just_opened = true;
+                self.input = Some(input);
+            }
+        }
+    }
+
+    fn perform(&mut self, input: &NameInput, actions: &mut Vec<AppAction>) -> Result<(), String> {
+        let renaming = match &input.kind {
+            InputKind::Rename(from) => Some(from.as_path()),
+            _ => None,
+        };
+        let target = listing::target_path(&input.dir, &input.text, renaming)?;
+        match &input.kind {
+            InputKind::NewFile => {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                    .map_err(|e| crate::i18n::tf("Cannot create: {error}", &[("error", &e)]))?;
+                self.selected = Some(target.clone());
+                actions.push(AppAction::OpenFile(target));
+            }
+            InputKind::NewFolder => {
+                std::fs::create_dir(&target).map_err(|e| crate::i18n::tf("Cannot create: {error}", &[("error", &e)]))?;
+                self.selected = Some(target);
+            }
+            InputKind::Rename(from) if *from != target => {
+                std::fs::rename(from, &target).map_err(|e| crate::i18n::tf("Cannot rename: {error}", &[("error", &e)]))?;
+                self.expanded =
+                    self.expanded.drain().map(|p| listing::remap(&p, from, &target).unwrap_or(p)).collect();
+                self.cache.retain(|p, _| !p.starts_with(from));
+                self.selected = Some(target.clone());
+                actions.push(AppAction::FileRenamed { from: from.clone(), to: target });
+            }
+            InputKind::Rename(_) => {}
+        }
+        Ok(())
+    }
+
+    fn delete_dialog(&mut self, ctx: &egui::Context, theme: &Theme, root: &Path) {
+        let Some((path, is_dir)) = &self.confirm_delete else { return };
+        let mut answer = None;
+        let frame = theme.popup_frame().inner_margin(16.0);
+        let modal = egui::Modal::new(Id::unique("explorer_delete")).frame(frame).show(ctx, |ui| {
+            ui.set_width(360.0);
+            let shown = path.strip_prefix(root).unwrap_or(path).display();
+            ui.label(crate::i18n::tf("Move \"{name}\" to the Recycle Bin?", &[("name", &shown)]));
+            if *is_dir {
+                ui.label(egui::RichText::new(crate::i18n::t("All files in the folder will be moved too.")).color(theme.text_dim));
+            }
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if crate::ui::widgets::button(ui, theme, &crate::i18n::t("Cancel"), false).clicked() {
+                    answer = Some(false);
+                }
+                if crate::ui::widgets::button(ui, theme, &crate::i18n::t("Move to Recycle Bin"), true).clicked() {
+                    answer = Some(true);
+                }
+            });
+        });
+        if answer.is_none() && modal.should_close() {
+            answer = Some(false);
+        }
+        let Some(confirmed) = answer else { return };
+        let Some((path, _)) = self.confirm_delete.take() else { return };
+        if confirmed {
+            let (tx, ctx) = (self.deletes.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let result = trash::delete(&path).map_err(|e| e.to_string());
+                if tx.send((path, result)).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+        }
+    }
+}
+
+/// 名前入力欄を描く。Some(true) で確定、Some(false) で取り消し。
+fn name_input_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    rect: Rect,
+    depth: usize,
+    input: &mut NameInput,
+) -> Option<bool> {
+    let x = rect.left() + LEFT + depth as f32 * INDENT;
+    let center = pos2(x + 23.0, rect.center().y);
+    match &input.kind {
+        InputKind::NewFolder => icons::folder(ui.painter(), center, false),
+        InputKind::Rename(_) if input.folder => icons::folder(ui.painter(), center, false),
+        _ => icons::file(ui.painter(), center, &input.text),
+    }
+    let field = Rect::from_min_max(pos2(x + 33.0, rect.top() + 1.0), pos2(rect.right() - 6.0, rect.bottom() - 1.0));
+    let id = Id::unique("explorer_name_input");
+    let builder = egui::UiBuilder::new().max_rect(field).layout(Layout::left_to_right(Align::Center));
+    let mut output = ui
+        .scope_builder(builder, |ui| {
+            egui::TextEdit::singleline(&mut input.text)
+                .id(id)
+                .desired_width(f32::INFINITY)
+                .margin(vec2(4.0, 1.0))
+                .show(ui)
+        })
+        .inner;
+
+    if input.just_opened {
+        input.just_opened = false;
+        output.response.response.request_focus();
+        // 改名では拡張子を除いた部分を選択しておく。
+        let stem = input.text.rfind('.').filter(|&i| i > 0).unwrap_or(input.text.len());
+        let chars = input.text[..stem].chars().count();
+        use egui::text::{CCursor, CCursorRange};
+        output.state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(chars))));
+        output.state.store(ui.ctx(), id);
+    }
+
+    if output.response.response.changed() {
+        input.error = None;
+    }
+    if let Some(error) = &input.error {
+        // 行の高さを変えないように、ツールチップとして手前に出す。
+        egui::Area::new(Id::unique("explorer_name_error"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(field.left_bottom())
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).fill(theme.side_bar).show(ui, |ui| {
+                    ui.set_max_width(260.0);
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                });
+            });
+    }
+
+    if !output.response.response.lost_focus() {
+        return None;
+    }
+    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    Some(enter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, is_dir: bool) -> Entry {
+        let path = PathBuf::from(path);
+        Entry { name: path.file_name().unwrap().to_string_lossy().into_owned(), path, is_dir }
+    }
+
+    fn names(rows: &[Row<'_>]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                Row::Entry { entry, depth, .. } => format!("{depth}:{}", entry.name),
+                Row::Input { depth } => format!("{depth}:<input>"),
+                Row::Message { depth, .. } => format!("{depth}:<msg>"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn flatten_shows_only_expanded_folders_and_places_inputs() {
+        let root = Path::new("C:\\w");
+        let mut cache: HashMap<PathBuf, Listing> = HashMap::new();
+        cache.insert(root.into(), Ok(vec![entry("C:\\w\\src", true), entry("C:\\w\\a.txt", false)]));
+        cache.insert("C:\\w\\src".into(), Ok(vec![entry("C:\\w\\src\\main.rs", false)]));
+        let mut expanded = HashSet::new();
+
+        let mut rows = Vec::new();
+        flatten(&mut rows, root, 0, &cache, &expanded, None);
+        assert_eq!(names(&rows), ["0:src", "0:a.txt"]);
+
+        expanded.insert(PathBuf::from("C:\\w\\src"));
+        let input = NameInput {
+            kind: InputKind::NewFile,
+            dir: "C:\\w\\src".into(),
+            text: String::new(),
+            folder: false,
+            error: None,
+            just_opened: false,
+        };
+        rows.clear();
+        flatten(&mut rows, root, 0, &cache, &expanded, Some(&input));
+        assert_eq!(names(&rows), ["0:src", "1:<input>", "1:main.rs", "0:a.txt"]);
+    }
+
+    /// 1 フレーム描いて、表示された文字列とその位置を返す。
+    fn frame(ctx: &egui::Context, explorer: &mut Explorer, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 600.0)));
+        let input = egui::RawInput { screen_rect, events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            explorer.ui(ui, &Theme::dark(), None, &|_| None);
+        });
+        let mut out = Vec::new();
+        output.shapes.iter().for_each(|s| texts(&s.shape, &mut out));
+        output.textures_delta.clear();
+        out
+    }
+
+    fn click(ctx: &egui::Context, explorer: &mut Explorer, pos: egui::Pos2, button: egui::PointerButton) {
+        let event = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(pos)], vec![event(true)], vec![event(false)], Vec::new()] {
+            frame(ctx, explorer, events);
+        }
+    }
+
+    fn position(texts: &[(String, egui::Pos2)], text: &str) -> egui::Pos2 {
+        texts.iter().find(|(t, _)| t == text).map(|(_, p)| *p).unwrap_or_else(|| panic!("{text} not found: {texts:?}"))
+    }
+
+    #[test]
+    fn context_menu_stays_on_its_entry_when_the_list_changes() {
+        let root = PathBuf::from("C:\\rustcode-menu-test");
+        let ctx = egui::Context::default();
+        let mut explorer = Explorer::default();
+        explorer.set_root(root.clone());
+        // 実際のフォルダーは読まず、一覧だけを差し替える。
+        explorer.watch_tried = true;
+        explorer.listed = true;
+        explorer.last_poll = Some(Instant::now());
+        let target = entry("C:\\rustcode-menu-test\\b.txt", false);
+        explorer.cache.insert(root.clone(), Ok(vec![target.clone()]));
+
+        frame(&ctx, &mut explorer, Vec::new());
+        let row = position(&frame(&ctx, &mut explorer, Vec::new()), "b.txt");
+        click(&ctx, &mut explorer, row, egui::PointerButton::Secondary);
+
+        // メニューを開いている間に、外部で作られたファイルが上に増える。
+        let added = entry("C:\\rustcode-menu-test\\a.txt", false);
+        explorer.cache.insert(root.clone(), Ok(vec![added, target.clone()]));
+        frame(&ctx, &mut explorer, Vec::new());
+        let delete = position(&frame(&ctx, &mut explorer, Vec::new()), "Delete");
+        click(&ctx, &mut explorer, delete, egui::PointerButton::Primary);
+        assert_eq!(explorer.confirm_delete, Some((target.path, false)));
+    }
+
+    #[test]
+    fn new_file_input_is_visible_inside_collapsed_folders() {
+        let root = PathBuf::from("C:\\rustcode-collapsed-test");
+        let ctx = egui::Context::default();
+        let mut explorer = Explorer::default();
+        explorer.set_root(root.clone());
+        let sub = root.join("src").join("sub");
+        explorer.open_input(InputKind::NewFile, sub.clone(), String::new(), &ctx);
+        assert!(explorer.expanded.contains(&sub));
+        assert!(explorer.expanded.contains(&root.join("src")));
+        assert!(!explorer.expanded.contains(&root));
+    }
+
+    #[test]
+    fn create_and_rename_through_the_input() {
+        let dir = std::env::temp_dir().join(format!("rustcode-explorer-input-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut explorer = Explorer::default();
+        explorer.set_root(dir.clone());
+        let mut actions = Vec::new();
+        let mut input = NameInput {
+            kind: InputKind::NewFolder,
+            dir: dir.clone(),
+            text: "古い".into(),
+            folder: true,
+            error: None,
+            just_opened: false,
+        };
+        explorer.perform(&input, &mut actions).unwrap();
+        assert!(dir.join("古い").is_dir());
+        // 同じ名前はもう作れない。
+        assert!(explorer.perform(&input, &mut actions).is_err());
+
+        explorer.expanded.insert(dir.join("古い").join("sub"));
+        input.kind = InputKind::Rename(dir.join("古い"));
+        input.text = "新しい".into();
+        explorer.perform(&input, &mut actions).unwrap();
+        assert!(dir.join("新しい").is_dir());
+        assert!(explorer.expanded.contains(&dir.join("新しい").join("sub")));
+        assert!(matches!(&actions[..], [AppAction::FileRenamed { .. }]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn watcher_refreshes_listing_and_keeps_folders_renamable() {
+        let dir = std::env::temp_dir().join(format!("rustcode-explorer-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let ctx = egui::Context::default();
+        let mut explorer = Explorer::default();
+        explorer.set_root(dir.clone());
+        explorer.expanded.insert(dir.join("sub"));
+        explorer.loader.request(&dir.join("sub"), &ctx);
+
+        let wait = |explorer: &mut Explorer, folder: &Path, name: &str| {
+            let start = Instant::now();
+            loop {
+                explorer.update(&dir, &ctx, &mut Vec::new());
+                if let Some(Ok(entries)) = explorer.cache.get(folder)
+                    && entries.iter().any(|e| e.name == name)
+                {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "{name} did not appear in the listing");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait(&mut explorer, &dir, "sub");
+        assert!(explorer.watch.is_some());
+
+        std::fs::write(dir.join("sub").join("外部で作成.txt"), "").unwrap();
+        wait(&mut explorer, &dir.join("sub"), "外部で作成.txt");
+
+        // 監視中でもサブフォルダーは改名できる。
+        std::fs::rename(dir.join("sub"), dir.join("renamed")).unwrap();
+        wait(&mut explorer, &dir, "renamed");
+        drop(explorer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -1,0 +1,378 @@
+//! 疑似コンソール(ConPTY)上のシェル 1 つ分(egui に依存しない部分)。
+use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+const SCROLLBACK_LINES: usize = 3000;
+
+pub type Parser = vt100::Parser<Responder>;
+
+/// 端末への問い合わせに対する返事をためる。
+#[derive(Default)]
+pub struct Responder {
+    replies: Vec<u8>,
+}
+
+impl vt100::Callbacks for Responder {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        _i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+        match (c, i1, first) {
+            // カーソル位置の問い合わせ。ConPTY は起動時に返事を待つ。
+            ('n', None | Some(b'?'), 6) => {
+                let (row, col) = screen.cursor_position();
+                let col = col.min(screen.size().1.saturating_sub(1));
+                let mark = if i1.is_some() { "?" } else { "" };
+                let reply = format!("\x1b[{mark}{};{}R", row + 1, col + 1);
+                self.replies.extend_from_slice(reply.as_bytes());
+            }
+            ('n', None, 5) => self.replies.extend_from_slice(b"\x1b[0n"),
+            // 端末の種類の問い合わせ。
+            ('c', None, 0) => self.replies.extend_from_slice(b"\x1b[?1;2c"),
+            ('c', Some(b'>'), 0) => self.replies.extend_from_slice(b"\x1b[>0;10;1c"),
+            _ => {}
+        }
+    }
+}
+
+pub fn new_parser(rows: u16, cols: u16) -> Parser {
+    vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK_LINES, Responder::default())
+}
+
+/// 出力を解釈して、シェルへ返すべきバイト列を返す。
+pub fn feed(parser: &mut Parser, bytes: &[u8]) -> Vec<u8> {
+    // vt100 が想定外の入力で panic しても、画面を作り直して続ける。
+    if catch_unwind(AssertUnwindSafe(|| parser.process(bytes))).is_err() {
+        let (rows, cols) = parser.screen().size();
+        *parser = new_parser(rows, cols);
+    }
+    std::mem::take(&mut parser.callbacks_mut().replies)
+}
+
+/// 画面の大きさを変える。行が減るときは、カーソル行が残るように上へ送る
+/// (ConPTY は自分では描き直さないので、同じ動きをする必要がある)。
+pub fn resize_screen(parser: &mut Parser, rows: u16, cols: u16) {
+    let screen = parser.screen();
+    let old_rows = screen.size().0;
+    let (row, col) = screen.cursor_position();
+    if !screen.alternate_screen() && rows < old_rows && row >= rows {
+        let excess = row + 1 - rows;
+        let sequence = format!(
+            "\x1b[{old_rows};1H{}\x1b[{};{}H",
+            "\n".repeat(usize::from(excess)),
+            row - excess + 1,
+            col + 1
+        );
+        feed(parser, sequence.as_bytes());
+    }
+    let offset = parser.screen().scrollback();
+    parser.screen_mut().set_scrollback(0);
+    clear_split_wide(parser, cols);
+    if parser.screen().alternate_screen() {
+        // 裏にある通常画面も同じように直す。
+        feed(parser, b"\x1b[?47l");
+        clear_split_wide(parser, cols);
+        feed(parser, b"\x1b[?47h");
+    }
+    parser.screen_mut().set_size(rows, cols);
+    parser.screen_mut().set_scrollback(offset);
+}
+
+/// vt100 は幅を縮めると全角文字を半分に切ることがあり、後でそこへ書くと panic する。
+/// 新しい右端をまたぐ文字は、先に空白にしておく。
+fn clear_split_wide(parser: &mut Parser, new_cols: u16) {
+    let screen = parser.screen();
+    let (rows, cols) = screen.size();
+    if new_cols >= cols || new_cols == 0 {
+        return;
+    }
+    let mut sequence: String = (0..rows)
+        .filter(|&row| screen.cell(row, new_cols - 1).is_some_and(vt100::Cell::is_wide))
+        .map(|row| format!("\x1b[{};{new_cols}H ", row + 1))
+        .collect();
+    if !sequence.is_empty() {
+        let (row, col) = screen.cursor_position();
+        sequence.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
+        feed(parser, sequence.as_bytes());
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 親から「Ctrl+C を無視する」設定を引き継いでいると、子のシェルでも Ctrl+C が
+/// 効かなくなるので、起動前に通常の状態へ戻す。
+fn restore_ctrl_c() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        // SAFETY: ハンドラーに NULL、add に FALSE を渡すのは、属性を解除するだけの呼び出し。
+        unsafe { SetConsoleCtrlHandler(None, 0) };
+    }
+}
+
+/// 起動するシェル。
+pub fn shell_command(cwd: Option<&Path>) -> CommandBuilder {
+    let mut command = CommandBuilder::new("powershell.exe");
+    command.arg("-NoLogo");
+    if let Some(cwd) = cwd.filter(|p| p.is_dir()) {
+        command.cwd(cwd);
+    }
+    command.env("TERM_PROGRAM", "RustCode");
+    command.env("COLORTERM", "truecolor");
+    add_bundled_toolchain(&mut command, &crate::paths::app_root());
+    command
+}
+
+/// PATH に cargo がなければ、アプリと同じ場所にある Rust の環境を使えるようにする。
+fn add_bundled_toolchain(command: &mut CommandBuilder, app_root: &Path) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if std::env::split_paths(&path).any(|dir| dir.join("cargo.exe").is_file()) {
+        return;
+    }
+    let rustup = app_root.join("rustup");
+    let bin = rustup.join("toolchains\\stable-x86_64-pc-windows-msvc\\bin");
+    if !bin.join("cargo.exe").is_file() {
+        return;
+    }
+    if let Ok(joined) = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))) {
+        command.env("PATH", joined);
+    }
+    command.env("RUSTUP_HOME", rustup);
+    if std::env::var_os("CARGO_HOME").is_none() {
+        command.env("CARGO_HOME", app_root.join("cargo"));
+    }
+}
+
+pub struct Session {
+    parser: Arc<Mutex<Parser>>,
+    input: Sender<Vec<u8>>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    exit: Arc<Mutex<Option<u32>>>,
+    size: (u16, u16),
+}
+
+impl Session {
+    /// `wake` は画面や状態が変わったときに別スレッドから呼ばれる。
+    pub fn spawn(
+        command: CommandBuilder,
+        rows: u16,
+        cols: u16,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let text = |e: &dyn std::fmt::Display| e.to_string();
+        let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
+        let pair = native_pty_system().openpty(size).map_err(|e| text(&e))?;
+        let mut reader = pair.master.try_clone_reader().map_err(|e| text(&e))?;
+        let mut writer = pair.master.take_writer().map_err(|e| text(&e))?;
+        restore_ctrl_c();
+        let mut child = pair.slave.spawn_command(command).map_err(|e| text(&e))?;
+        drop(pair.slave);
+        let killer = child.clone_killer();
+
+        let parser = Arc::new(Mutex::new(new_parser(rows, cols)));
+        let exit = Arc::new(Mutex::new(None));
+        let wake = Arc::new(wake);
+        let (input, queue) = channel::<Vec<u8>>();
+
+        // 書き込みはパイプが詰まると止まるので、専用のスレッドで行う。
+        std::thread::spawn(move || {
+            for bytes in queue {
+                if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (shared, replies, notify) = (parser.clone(), input.clone(), wake.clone());
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let reply = feed(&mut lock(&shared), &buffer[..n]);
+                        if !reply.is_empty() {
+                            let _ = replies.send(reply);
+                        }
+                        notify();
+                    }
+                }
+            }
+        });
+
+        let status = exit.clone();
+        std::thread::spawn(move || {
+            let code = child.wait().map_or(1, |s| s.exit_code());
+            *lock(&status) = Some(code);
+            wake();
+        });
+
+        Ok(Self { parser, input, master: Some(pair.master), killer, exit, size: (rows, cols) })
+    }
+
+    pub fn send(&self, bytes: impl Into<Vec<u8>>) {
+        let _ = self.input.send(bytes.into());
+    }
+
+    pub fn parser(&self) -> MutexGuard<'_, Parser> {
+        lock(&self.parser)
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        self.size
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        if self.size == (rows, cols) {
+            return;
+        }
+        self.size = (rows, cols);
+        resize_screen(&mut lock(&self.parser), rows, cols);
+        if let Some(master) = &self.master {
+            // シェルの終了直後などは失敗するが、画面側の大きさは合わせてある。
+            let _ = master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        }
+    }
+
+    /// シェルが終了していれば終了コード。
+    pub fn exit_code(&self) -> Option<u32> {
+        *lock(&self.exit)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.exit_code().is_none() {
+            let _ = self.killer.kill();
+        }
+        // ClosePseudoConsole は出力が読み切られるまで戻らないことがあるので、UI では待たない。
+        if let Some(master) = self.master.take() {
+            std::thread::spawn(move || drop(master));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn replies_to_cursor_and_device_queries() {
+        let mut parser = new_parser(24, 80);
+        assert_eq!(feed(&mut parser, b"\x1b[6n"), b"\x1b[1;1R");
+        assert_eq!(feed(&mut parser, "ab\r\n日本\x1b[6n".as_bytes()), b"\x1b[2;5R");
+        assert_eq!(feed(&mut parser, b"\x1b[5n\x1b[c"), b"\x1b[0n\x1b[?1;2c");
+        assert!(feed(&mut parser, b"plain text").is_empty());
+    }
+
+    #[test]
+    fn shrinking_keeps_the_cursor_line() {
+        let mut parser = new_parser(10, 20);
+        for i in 0..9 {
+            feed(&mut parser, format!("line{i}\r\n").as_bytes());
+        }
+        feed(&mut parser, b"prompt>");
+        resize_screen(&mut parser, 4, 20);
+        assert_eq!(parser.screen().cursor_position(), (3, 7));
+        assert_eq!(parser.screen().contents(), "line6\nline7\nline8\nprompt>");
+        // 押し出された行はスクロールバックに残る。
+        parser.screen_mut().set_scrollback(usize::MAX);
+        assert_eq!(parser.screen().scrollback(), 6);
+        parser.screen_mut().set_scrollback(0);
+        resize_screen(&mut parser, 8, 30);
+        assert_eq!(parser.screen().cursor_position(), (3, 7));
+    }
+
+    #[test]
+    fn narrowing_through_a_wide_char_stays_usable() {
+        for alternate in [false, true] {
+            let mut parser = new_parser(3, 10);
+            feed(&mut parser, "abcd日\r\nkeep".as_bytes());
+            if alternate {
+                feed(&mut parser, "\x1b[?47habcd日".as_bytes());
+            }
+            resize_screen(&mut parser, 3, 5);
+            if alternate {
+                feed(&mut parser, b"\x1b[1;5Hy\x1b[?47l");
+            }
+            // 切れた位置へ書いても画面が作り直されない(= panic していない)。
+            feed(&mut parser, b"\x1b[1;5Hx");
+            assert_eq!(parser.screen().contents(), "abcdx\nkeep");
+        }
+    }
+
+    fn wait_for(session: &Session, what: &str, mut done: impl FnMut(&Session) -> bool) {
+        let start = Instant::now();
+        while !done(session) {
+            assert!(
+                start.elapsed() < Duration::from_secs(90),
+                "タイムアウト: {what}\n画面:\n{}",
+                session.parser().screen().contents()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn screen_contains(session: &Session, needle: &str) -> bool {
+        session.parser().screen().contents().contains(needle)
+    }
+
+    #[test]
+    fn powershell_starts_and_echoes_japanese() {
+        let mut command = shell_command(Some(&std::env::temp_dir()));
+        command.arg("-NoProfile");
+        let mut session = Session::spawn(command, 30, 100, || {}).expect("シェルを起動できません");
+        wait_for(&session, "プロンプト", |s| screen_contains(s, "PS "));
+
+        // 入力した行には連結前の形しか現れないので、出力だけに一致する。
+        session.send("Write-Output ('RC-' + '日本語テスト' + '-OK')\r".as_bytes());
+        wait_for(&session, "日本語の出力", |s| screen_contains(s, "RC-日本語テスト-OK"));
+
+        session.resize(20, 70);
+        session.send("Write-Output ('SIZE=' + $Host.UI.RawUI.WindowSize.Width)\r".as_bytes());
+        wait_for(&session, "サイズ変更", |s| screen_contains(s, "SIZE=70"));
+
+        assert_eq!(session.exit_code(), None);
+        session.send("exit 7\r".as_bytes());
+        wait_for(&session, "終了", |s| s.exit_code().is_some());
+        assert_eq!(session.exit_code(), Some(7));
+    }
+
+    #[test]
+    fn ctrl_c_interrupts_a_running_command() {
+        let mut command = shell_command(None);
+        command.arg("-NoProfile");
+        let session = Session::spawn(command, 30, 100, || {}).expect("シェルを起動できません");
+        wait_for(&session, "プロンプト", |s| screen_contains(s, "PS "));
+        session.send("Write-Output ('SLEEP' + 'ING'); Start-Sleep 300\r".as_bytes());
+        wait_for(&session, "開始", |s| screen_contains(s, "SLEEPING"));
+        session.send(vec![0x03]);
+        // 中断で入力バッファが捨てられるので、次のプロンプトを待ってから入力する。
+        wait_for(&session, "中断", |s| {
+            s.parser().screen().contents().matches("PS ").count() >= 2
+        });
+        session.send("Write-Output ('BACK' + 'AGAIN')\r".as_bytes());
+        wait_for(&session, "中断", |s| screen_contains(s, "BACKAGAIN"));
+    }
+}

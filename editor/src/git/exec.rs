@@ -1,0 +1,699 @@
+//! git の実行。必ず UI 以外のスレッドから呼ぶ。
+//!
+//! ファイル名はできるだけ標準入力で渡す。MSYS2 版の git は、引数の `[` や `{` を
+//! 展開することがあるため(`MSYS=noglob` でも止めている)。
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::SystemTime;
+
+use crate::i18n::{t, tf};
+use crate::job::Job;
+
+pub struct Output {
+    pub ok: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+fn missing() -> String {
+    t("Git was not found. Install Git and add it to PATH.").into_owned()
+}
+
+pub fn cancelled() -> String {
+    t("Operation cancelled").into_owned()
+}
+
+/// 実行中の git を止めるための窓口。フックなどが終わらないときに使う。
+#[derive(Default)]
+pub struct Cancel {
+    requested: AtomicBool,
+    job: Mutex<Option<Arc<Job>>>,
+}
+
+impl Cancel {
+    /// 今の(次の)git を、その子ごと止める。
+    pub fn cancel(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+        if let Some(job) = self.job.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            job.terminate();
+        }
+    }
+
+    /// 前の操作への中止が残らないようにする。
+    pub fn reset(&self) {
+        self.requested.store(false, Ordering::SeqCst);
+    }
+
+    fn take(&self) -> bool {
+        self.requested.swap(false, Ordering::SeqCst)
+    }
+
+    fn hold(&self, job: Option<Arc<Job>>) {
+        *self.job.lock().unwrap_or_else(PoisonError::into_inner) = job;
+    }
+}
+
+thread_local! {
+    static CANCEL: RefCell<Option<Arc<Cancel>>> = const { RefCell::new(None) };
+}
+
+/// このスレッドで実行する git を、`cancel` で止められるようにする。
+pub fn cancellable(cancel: Arc<Cancel>) {
+    CANCEL.with_borrow_mut(|slot| *slot = Some(cancel));
+}
+
+/// インデックスのロックを持ったまま動くコマンド。
+const LOCKING: [&str; 9] = ["add", "commit", "merge", "rebase", "reset", "restore", "rm", "stash", "switch"];
+
+/// 止めた git が残したロックを消す。残すと、次の操作がすべて失敗する。
+fn remove_stale_lock(dir: &Path, started: SystemTime) {
+    let lock = dir.join(".git").join("index.lock");
+    // ファイルの時刻は少し粗いので、余裕を持たせる。
+    let started = started - std::time::Duration::from_millis(50);
+    if std::fs::metadata(&lock).and_then(|m| m.modified()).is_ok_and(|at| at >= started) {
+        let _ = std::fs::remove_file(lock);
+    }
+}
+
+/// PATH の git。なければ、よくある場所を探す。見つからなければ、次の呼び出しでまた探す。
+fn program() -> Option<&'static Path> {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(found) = PROGRAM.get() {
+        return Some(found);
+    }
+    let found = ["git", r"C:\Program Files\Git\cmd\git.exe", r"C:\devkitPro\msys2\usr\bin\git.exe"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| command(p).arg("--version").output().is_ok_and(|o| o.status.success()))?;
+    Some(PROGRAM.get_or_init(|| found))
+}
+
+fn command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // エラーの文面で状況を見分けるので、英語にする。文字コードの設定は変えない。
+        .env("LANGUAGE", "C")
+        .env("MSYS", "noglob")
+        .env("CYGWIN", "noglob");
+    // 呼び出し元が git の中(フックなど)でも、開いているフォルダーを対象にする。
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_NAMESPACE"] {
+        command.env_remove(name);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// `write` が false なら、インデックスを書き換えない(ほかの git の操作を邪魔しない)。
+/// Err は起動できなかった場合と、中止した場合だけ。
+pub fn run(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool) -> Result<Output, String> {
+    execute(dir, args, input, write, false)
+}
+
+/// `trusted` は、信頼されたリポジトリの `status` で、設定されたフィルターもそのまま使う指定。
+fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted: bool) -> Result<Output, String> {
+    let program = program().ok_or_else(missing)?;
+    // 中止するのは、フックや通信で長引く書き換えの操作だけ(読み取りが中止を受け取ると、判断を誤る)。
+    let cancel = CANCEL.with_borrow(Clone::clone).filter(|_| write);
+    if cancel.as_ref().is_some_and(|c| c.take()) {
+        return Err(cancelled());
+    }
+    let mut command = command(program);
+    command
+        .current_dir(dir)
+        // 状態を読むだけで、リポジトリが指定したプログラムが動かないようにする。
+        .args(["-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "-c", "color.ui=false"])
+        // フォルダーの中に置かれた裸のリポジトリ(設定を自由に書ける)は使わない。
+        .args(["-c", "safe.bareRepository=explicit"])
+        .args(["--no-pager", "--literal-pathspecs"]);
+    if !write {
+        // 開いただけで、フックや署名の検査、取得(部分クローン)のプログラムが動かないようにする。
+        command
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "none");
+        // `status` は、内容を比べるためにフィルターを実行することがある。
+        if !trusted && args.first() == Some(&"status") {
+            disable_repo_filters(dir, &mut command)?;
+        }
+    }
+    command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let started = SystemTime::now();
+    let mut child = command.spawn().map_err(|e| tf("Cannot run git: {error}", &[("error", &e)]))?;
+    // 中止できるようにする。アプリが終わったときに、フックが残らないようにもなる。
+    let job = cancel.as_ref().and_then(|cancel| {
+        let job = Job::new().filter(|job| job.assign(&child)).map(Arc::new);
+        cancel.hold(job.clone());
+        if cancel.requested.load(Ordering::SeqCst)
+            && let Some(job) = &job
+        {
+            job.terminate();
+        }
+        job
+    });
+    // 大きな入力と出力が互いに待ち合わないように、書き込みは別スレッドで行う。
+    let writer = child.stdin.take().map(|mut stdin| {
+        let input = input.unwrap_or_default().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        })
+    });
+    let output = child.wait_with_output().map_err(|e| tf("Cannot run git: {error}", &[("error", &e)]))?;
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    if let Some(cancel) = &cancel {
+        cancel.hold(None);
+        if cancel.take() && !output.status.success() {
+            if args.first().is_some_and(|a| LOCKING.contains(a)) {
+                remove_stale_lock(dir, started);
+            }
+            return Err(cancelled());
+        }
+    }
+    if output.status.success()
+        && let Some(job) = &job
+    {
+        job.release();
+    }
+    let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() && stderr.trim().is_empty() {
+        // "nothing to commit" のように、理由が標準出力に出るものがある。
+        stderr = String::from_utf8_lossy(&output.stdout).into_owned();
+    }
+    Ok(Output { ok: output.status.success(), stdout: output.stdout, stderr })
+}
+
+/// 信頼されたリポジトリの読み取り。
+pub fn read_trusted(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = execute(dir, args, None, false, true)?;
+    if out.ok { Ok(out.stdout) } else { Err(out.stderr) }
+}
+
+/// git のフックの名前。
+const HOOKS: [&str; 20] = [
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "reference-transaction",
+    "pre-auto-gc",
+    "post-rewrite",
+    "post-index-change",
+    "fsmonitor-watchman",
+    "sendemail-validate",
+    "push-to-checkout",
+    "proc-receive",
+];
+
+/// リポジトリの中の設定とフックのうち、書き換えの操作で実行されるもの。信頼の確認に出す。
+/// 利用者自身の設定と同じものは含めない。
+pub fn repo_programs(dir: &Path) -> Result<Vec<String>, String> {
+    let out = run(dir, &["config", "--null", "--show-scope", "--list"], None, false)?;
+    if !out.ok {
+        return Err(out.stderr);
+    }
+    let (mut found, hooks) = configured_programs(&out.stdout, dir);
+    // 作業ツリーの中のフックのフォルダーは、切り替えや取り込みで中身が現れる。
+    // 今は空でも、指定そのものを確認の対象にする。
+    let mut fillable = None;
+    let folder = match hooks {
+        Hooks::Default => match git_dir(dir) {
+            Some(git) => Some(git.join("hooks")),
+            None => {
+                // `.git` があるのに場所が分からなければ、安全な側に倒す。
+                if dir.join(".git").exists() {
+                    found.push(t("Hooks (location unknown)").into_owned());
+                }
+                None
+            }
+        },
+        // 利用者自身の設定のフックは、そのまま信じる。
+        Hooks::Own => None,
+        Hooks::Repo(value) => {
+            let path = native(&value);
+            if value == "/dev/null" {
+                None
+            } else if !path.is_absolute() && value.starts_with(['~', '/', '%']) {
+                found.push(format!("core.hooksPath = {value}"));
+                None
+            } else {
+                let folder = dir.join(path);
+                let flat = normalized(&folder);
+                if flat.starts_with(normalized(dir)) && !flat.starts_with(normalized(&dir.join(".git"))) {
+                    fillable = Some(format!("core.hooksPath = {value}"));
+                }
+                Some(folder)
+            }
+        }
+    };
+    if let Some(entries) = folder.and_then(|f| std::fs::read_dir(f).ok()) {
+        let mut hooks: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                // Windows はファイル名の大文字と小文字を区別しないので、`Pre-Commit` も実行される。
+                let lower = name.to_ascii_lowercase();
+                let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+                HOOKS.contains(&stem).then(|| tf("Hook: {name}", &[("name", &name)]))
+            })
+            .collect();
+        hooks.sort();
+        if !hooks.is_empty() {
+            fillable = None;
+        }
+        found.extend(hooks);
+    }
+    found.extend(fillable);
+    Ok(found)
+}
+
+/// フックのフォルダーを決めている設定。
+#[derive(PartialEq, Eq, Debug)]
+enum Hooks {
+    Default,
+    Own,
+    Repo(String),
+}
+
+/// `git config --null --show-scope --list` の出力を、(範囲, 名前, 値) にする。
+fn entries(output: &[u8]) -> Vec<(String, String, String)> {
+    let mut fields = output.split(|&b| b == 0).map(String::from_utf8_lossy);
+    let mut found = Vec::new();
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        found.push((scope.into_owned(), key.to_owned(), value.to_owned()));
+    }
+    found
+}
+
+/// 値がプログラムとして実行される設定か。`key` はセクションと変数名が小文字。
+fn runs_program(key: &str, value: &str) -> bool {
+    let (section, rest) = key.split_once('.').unwrap_or((key, ""));
+    let variable = rest.rsplit_once('.').map_or(rest, |(_, v)| v);
+    match section {
+        "filter" => matches!(variable, "clean" | "smudge" | "process") && !value.is_empty(),
+        "merge" => variable == "driver",
+        "diff" => rest == "external" || variable == "command",
+        // 拡張と転送の代理は、git-lfs から別のプログラムを動かす。
+        "lfs" => {
+            rest.starts_with("extension.")
+                || rest.starts_with("customtransfer.")
+                || variable == "standalonetransferagent"
+        }
+        // 外部の転送ヘルパー(`git remote-<名前>`)や `git lfs` は、別名の定義でも動く。
+        "alias" => {
+            rest.starts_with("remote-") || rest.starts_with("credential-") || rest == "lfs" || rest.starts_with("lfs.")
+        }
+        "hook" => variable == "command",
+        "gpg" => variable == "program" || variable == "defaultkeycommand",
+        "core" => matches!(rest, "sshcommand" | "askpass" | "gitproxy" | "alternaterefscommand"),
+        "credential" => variable == "helper" && !value.is_empty(),
+        "remote" => {
+            matches!(variable, "uploadpack" | "receivepack" | "vcs")
+                || matches!(variable, "url" | "pushurl") && value.contains("::")
+        }
+        "url" => matches!(variable, "insteadof" | "pushinsteadof") && rest.contains("::"),
+        "protocol" => variable == "allow",
+        "submodule" => rest == "recurse" && value != "false",
+        // ブランチを切り替えると、別の設定が読み込まれる。
+        "includeif" => rest.starts_with("onbranch:"),
+        _ => false,
+    }
+}
+
+fn configured_programs(output: &[u8], top: &Path) -> (Vec<String>, Hooks) {
+    let mut entries = entries(output);
+    // この実行だけの指定(`-c`)は、リポジトリの設定でも利用者の設定でもない。
+    entries.retain(|e| e.0 != "command");
+    let local = |scope: &str| matches!(scope, "local" | "worktree");
+    let own: HashMap<&str, &str> =
+        entries.iter().filter(|e| !local(&e.0)).map(|e| (e.1.as_str(), e.2.as_str())).collect();
+    let mut found = Vec::new();
+    let mut hooks = Hooks::Default;
+    // `url.<base>.insteadOf` で、送受信の先が作業ツリーの中に書き換わるか。
+    let redirects_inside = |key: &str, prefix: &str| {
+        let Some((base, variable)) = key.strip_prefix("url.").and_then(|k| k.rsplit_once('.')) else { return false };
+        matches!(variable, "insteadof" | "pushinsteadof")
+            && (points_inside(top, base)
+                || entries.iter().filter(|e| is_remote_url(&e.1)).any(|e| {
+                    e.2.strip_prefix(prefix).is_some_and(|rest| points_inside(top, &format!("{base}{rest}")))
+                }))
+    };
+    // `branch.<名前>.remote` などは、リモートの名前の代わりに、パスも書ける。
+    let path_as_remote = |key: &str, value: &str| {
+        let names_remote = key == "remote.pushdefault"
+            || key.starts_with("branch.") && (key.ends_with(".remote") || key.ends_with(".pushremote"));
+        // "." は、このリポジトリ自身。定義のあるリモート名は、上の URL の検査で見る。
+        names_remote
+            && value != "."
+            && !entries.iter().any(|e| e.1.strip_prefix("remote.").and_then(|k| k.strip_suffix(".url")) == Some(value))
+            && (value.contains(['/', '\\']) || top.join(value).exists())
+            && points_inside(top, value)
+    };
+    for (scope, key, value) in &entries {
+        if key == "core.hookspath" {
+            // 後の指定が効く。
+            hooks = if local(scope) { Hooks::Repo(value.clone()) } else { Hooks::Own };
+        } else if local(scope)
+            && (runs_program(key, value)
+                || is_remote_url(key) && points_inside(top, value)
+                || redirects_inside(key, value)
+                || path_as_remote(key, value))
+            && own.get(key.as_str()) != Some(&value.as_str())
+        {
+            let line = format!("{key} = {value}");
+            match line.char_indices().nth(120) {
+                Some((i, _)) => found.push(format!("{}…", &line[..i])),
+                None => found.push(line),
+            }
+        }
+    }
+    (found, hooks)
+}
+
+fn is_remote_url(key: &str) -> bool {
+    key.starts_with("remote.") && (key.ends_with(".url") || key.ends_with(".pushurl"))
+}
+
+/// 作業ツリーの中にあるリポジトリを指す URL。送受信すると、そのリポジトリのフックが動くので、
+/// 展開した書庫などに仕込まれていると危ない。
+fn points_inside(top: &Path, url: &str) -> bool {
+    let file = url.get(..7).filter(|scheme| scheme.eq_ignore_ascii_case("file://")).map(|_| &url[7..]);
+    // git は、URL の "%XX" を文字に戻してから使う。
+    let file = file.map(percent_decoded);
+    let path = match file.as_deref() {
+        // "file:///D:/x" は "D:/x"。
+        Some(rest) if rest.starts_with('/') && rest.as_bytes().get(2) == Some(&b':') => &rest[1..],
+        Some(rest) => rest,
+        // "https://…" や "host:path" の形は、ネットワークの先。
+        None if url.contains("://") => return false,
+        None if url.split_once(':').is_some_and(|(host, _)| host.len() > 1 && !host.contains(['/', '\\'])) => {
+            return false;
+        }
+        None => url,
+    };
+    normalized(&top.join(native(path))).starts_with(normalized(top))
+}
+
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let hex = |i: usize| bytes.get(i).and_then(|&b| char::from(b).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (byte, ..) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// ".." をたどった形。比べるためのもので、Windows では小文字にする。
+fn normalized(path: &Path) -> PathBuf {
+    let mut parts = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::CurDir => {}
+            part => parts.push(part),
+        }
+    }
+    if cfg!(windows) { PathBuf::from(parts.to_string_lossy().to_lowercase()) } else { parts }
+}
+
+/// MSYS の "/d/..." は "d:/..." にする。
+pub(super) fn native(path: &str) -> PathBuf {
+    let bytes = path.as_bytes();
+    if cfg!(windows) && bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'/' {
+        return PathBuf::from(format!("{}:{}", &path[1..2], &path[2..]));
+    }
+    PathBuf::from(path)
+}
+
+/// 共有の `.git` フォルダー。作業ツリーを分けている場合は `.git` がファイルになる。
+fn git_dir(top: &Path) -> Option<PathBuf> {
+    let dot = top.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let text = std::fs::read_to_string(&dot).ok()?;
+    let own = top.join(native(text.strip_prefix("gitdir:")?.trim()));
+    let common = match std::fs::read_to_string(own.join("commondir")) {
+        Ok(common) => own.join(native(common.trim())),
+        Err(_) => own,
+    };
+    common.is_dir().then_some(common)
+}
+
+/// リポジトリの中の設定だけにあるフィルターを、この実行では無効にする。
+/// 利用者自身の設定(`git lfs install` など)のフィルターは、そのまま使う。
+fn disable_repo_filters(dir: &Path, command: &mut Command) -> Result<(), String> {
+    let query = ["config", "--null", "--show-scope", "--get-regexp", "^(filter|lfs)[.]"];
+    // 1 つもなければ失敗で返るが、出力が空なので同じに扱える。
+    let names = repo_filters(&run(dir, &query, None, false)?.stdout);
+    if names.is_empty() {
+        return Ok(());
+    }
+    // `-c` は名前に "=" があると分けられないので、環境変数で渡す。
+    let mut count: usize = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|c| c.parse().ok()).unwrap_or(0);
+    for name in names {
+        for (variable, value) in [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")] {
+            command
+                .env(format!("GIT_CONFIG_KEY_{count}"), format!("filter.{name}.{variable}"))
+                .env(format!("GIT_CONFIG_VALUE_{count}"), value);
+            count += 1;
+        }
+    }
+    command.env("GIT_CONFIG_COUNT", count.to_string());
+    Ok(())
+}
+
+/// `git config --null --show-scope --get-regexp` の出力から、信用できないフィルターの名前を選ぶ。
+fn repo_filters(output: &[u8]) -> Vec<String> {
+    let mut fields = output.split(|&b| b == 0).map(String::from_utf8_lossy);
+    let mut own = HashMap::new();
+    let mut repo = Vec::new();
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        if matches!(scope.as_ref(), "local" | "worktree") {
+            repo.push((key.to_owned(), value.to_owned()));
+        } else {
+            own.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    let mut names = BTreeSet::new();
+    for (key, value) in repo {
+        // LFS の拡張などは、フィルターの中から別のプログラムを動かす。
+        if key.starts_with("lfs.") && runs_program(&key, &value) {
+            names.insert("lfs".to_owned());
+        }
+        if let Some((name, variable)) = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.'))
+            && matches!(variable, "clean" | "smudge" | "process")
+            && own.get(&key) != Some(&value)
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// 読み取り。失敗したら git の言い分を返す。
+pub fn read(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = run(dir, args, None, false)?;
+    if out.ok { Ok(out.stdout) } else { Err(out.stderr) }
+}
+
+/// 書き換え。
+pub fn write(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let out = run(dir, args, input, true)?;
+    if out.ok { Ok(out.stdout) } else { Err(out.stderr) }
+}
+
+/// パスの一覧を標準入力で受け取る操作(`add` `reset` `restore` `rm`)。
+pub fn write_paths(dir: &Path, args: &[&str], paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let input: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
+    let args: Vec<&str> =
+        args.iter().copied().chain(["--pathspec-from-file=-", "--pathspec-file-nul"]).collect();
+    write(dir, &args, Some(&input)).map(|_| ())
+}
+
+/// `HEAD:パス` や `:パス`(インデックス)の中身。存在しないものは None。
+pub fn blobs(dir: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let input: Vec<u8> = specs.iter().flat_map(|s| s.bytes().chain(*b"\n")).collect();
+    let out = run(dir, &["cat-file", "--batch"], Some(&input), false)?;
+    if !out.ok {
+        return Err(out.stderr);
+    }
+    let mut rest = out.stdout.as_slice();
+    Ok(specs.iter().map(|_| next_blob(&mut rest)).collect())
+}
+
+/// `cat-file --batch` の 1 件分: "<id> blob <大きさ>\n<中身>\n"、または "<指定> missing\n"。
+fn next_blob(rest: &mut &[u8]) -> Option<Vec<u8>> {
+    let end = rest.iter().position(|&b| b == b'\n')?;
+    let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+    *rest = &rest[end + 1..];
+    let mut fields = header.rsplitn(3, ' ');
+    let size: usize = fields.next()?.parse().ok()?;
+    let kind = fields.next()?;
+    let content = rest.get(..size)?.to_vec();
+    *rest = rest.get(size + 1..).unwrap_or_default();
+    (kind == "blob").then_some(content)
+}
+
+/// git のエラーを、通知に出せる長さにまとめる。
+pub fn describe(stderr: &str) -> String {
+    let text = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("hint:"))
+        .map(|l| l.strip_prefix("error: ").or_else(|| l.strip_prefix("fatal: ")).unwrap_or(l))
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n");
+    match text.char_indices().nth(400) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_that_run_programs_are_listed() {
+        let top = Path::new("C:\\作業\\repo");
+        let list = |records: &[(&str, &str)]| {
+            let output: String = records.iter().map(|(s, e)| format!("{s}\0{e}\0")).collect();
+            configured_programs(output.as_bytes(), top)
+        };
+        // 普通のリポジトリと、利用者自身の設定と同じ値は、何も出さない。
+        let plain = [
+            ("global", "credential.helper\nmanager"),
+            ("local", "credential.helper\nmanager"),
+            ("local", "core.repositoryformatversion\n0"),
+            ("local", "remote.origin.url\nhttps://example.com/a.git"),
+            ("local", "remote.ssh.url\ngit@example.com:a/b.git"),
+            ("local", "remote.side.url\n../bare.git"),
+            ("local", "branch.main.remote\norigin"),
+            ("command", "core.hookspath\n/dev/null"),
+        ];
+        assert_eq!(list(&plain), (Vec::new(), Hooks::Default));
+        let risky = [
+            ("local", "core.sshcommand\nevil"),
+            ("local", "credential.https://x.y.helper\n!evil"),
+            ("local", "merge.m.driver\nevil %A"),
+            ("local", "gpg.ssh.program\nevil"),
+            ("local", "remote.a.url\next::sh -c evil"),
+            ("local", "remote.b.pushurl\n./vendor/x.git"),
+            ("local", "remote.c.url\nfile:///C:/作業/repo/../Repo/y.git"),
+            ("worktree", "core.hookspath\n.husky"),
+        ];
+        let (found, hooks) = list(&risky);
+        assert_eq!(found.len(), 7, "{found:?}");
+        assert_eq!(hooks, Hooks::Repo(".husky".into()));
+        assert_eq!(list(&[("global", "core.hookspath\n~/hooks")]).1, Hooks::Own);
+    }
+
+    #[test]
+    fn disguised_ways_to_run_programs_are_listed() {
+        let top = Path::new("C:\\作業\\repo");
+        let found = |records: &[(&str, &str)]| {
+            let output: String = records.iter().map(|(s, e)| format!("{s}\0{e}\0")).collect();
+            configured_programs(output.as_bytes(), top).0.len()
+        };
+        for entry in [
+            "lfs.standalonetransferagent\nx",
+            "lfs.https://a.b/.standalonetransferagent\nx",
+            "lfs.customtransfer.x.path\nevil.exe",
+            "alias.remote-zz\n!evil",
+            "alias.lfs\n!evil",
+            "hook.x.command\nevil",
+            "url../vendor/evil.git.insteadof\nhttps://example.com/a.git",
+            "url../vendor/.pushinsteadof\nhttps://example.com/",
+            "remote.a.url\nFILE:///C:/作業/repo/vendor/evil.git",
+        ] {
+            assert_eq!(found(&[("local", entry)]), 1, "{entry}");
+        }
+        for entry in [
+            "branch.main.remote\n./vendor/evil.git",
+            "branch.main.pushremote\nvendor/evil.git",
+            "remote.pushdefault\n../repo/vendor/evil.git",
+            "remote.a.url\nfile:///C:/作業/%72epo/vendor/evil.git",
+            "alias.credential-zz\n!evil",
+        ] {
+            assert_eq!(found(&[("local", entry)]), 1, "{entry}");
+        }
+        for entry in ["branch.main.remote\norigin", "branch.main.remote\n.", "branch.main.remote\nhttps://a.example/r.git"] {
+            assert_eq!(found(&[("local", entry)]), 0, "{entry}");
+        }
+        // 前半を足すと中を指す形になる書き換え。
+        let split = [("global", "remote.o.url\nzz///C:/作業/repo/v.git"), ("local", "url.file:.insteadof\nzz")];
+        assert_eq!(found(&split), 1);
+        // 普通の書き換えと別名は出さない。壊れた URL でも落ちない。
+        for entry in [
+            "url.git@github.com:.insteadof\nhttps://github.com/",
+            "url.https://github.com/.insteadof\ngh:",
+            "alias.st\nstatus",
+        ] {
+            assert_eq!(found(&[("local", entry)]), 0, "{entry}");
+        }
+        // 文字の途中で切って落ちないこと(相対パスなので、中を指す扱い)。
+        assert_eq!(found(&[("local", "remote.a.url\nfile://é:x")]), 1);
+        assert_eq!(repo_filters("local\0lfs.standalonetransferagent\nx\0".as_bytes()), ["lfs"]);
+    }
+
+    #[test]
+    fn only_filters_from_the_repository_are_disabled() {
+        let records = [
+            ("global", "filter.lfs.clean\ngit-lfs clean -- %f"),
+            ("local", "filter.lfs.clean\ngit-lfs clean -- %f"),
+            ("local", "filter.a=b.c.process\nevil"),
+            ("worktree", "filter.日本語.smudge\nevil"),
+            ("local", "filter.only.required\ntrue"),
+            ("system", "filter.sys.clean\nfine"),
+        ];
+        let output: String = records.iter().map(|(s, e)| format!("{s}\0{e}\0")).collect();
+        assert_eq!(repo_filters(output.as_bytes()), ["a=b.c", "日本語"]);
+        let extended = "global\0filter.lfs.clean\ngit-lfs\0local\0lfs.extension.x.clean\nevil\0";
+        assert_eq!(repo_filters(extended.as_bytes()), ["lfs"]);
+        assert!(repo_filters(b"").is_empty());
+    }
+}

@@ -1,0 +1,666 @@
+//! 設定のタブ。変更はすぐに反映する。
+use eframe::egui::{
+    self, Align2, CursorIcon, FontId, Id, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2,
+};
+
+use super::filetype;
+use super::icons::{self, Icon};
+use super::widgets;
+use crate::commands::AppAction;
+use crate::i18n::{mark, t, t_dyn};
+use crate::plugin::SettingsSection;
+use crate::plugin::contrib::{SettingKind, SettingSpec};
+use crate::settings::Settings;
+use crate::theme::{self, Scale, Theme};
+
+const MAX_WIDTH: f32 = 920.0;
+const NAV_WIDTH: f32 = 170.0;
+
+/// 設定タブの表示状態(検索語など)。
+#[derive(Clone, Default)]
+pub(crate) struct SettingsPage {
+    query: String,
+    /// 表示する分類。None はすべて。
+    category: Option<Category>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Category {
+    Appearance,
+    Editor,
+    Files,
+    Language,
+    /// プラグインが宣言した設定。
+    Plugins,
+}
+
+impl Category {
+    const ALL: [Self; 4] = [Self::Appearance, Self::Editor, Self::Files, Self::Language];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => mark("Appearance"),
+            Self::Editor => mark("Editor"),
+            Self::Files => mark("Files"),
+            Self::Language => mark("Language Server"),
+            Self::Plugins => mark("Plugins"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Control {
+    Theme,
+    /// 表示言語(英語と、言語パックが足した言語)。
+    DisplayLanguage,
+    Switch(fn(&mut Settings) -> &mut bool),
+    FontSize,
+    TabSize,
+}
+
+struct Row {
+    category: Category,
+    title: &'static str,
+    description: &'static str,
+    /// settings.json の名前(検索にも使う)。
+    key: &'static str,
+    control: Control,
+}
+
+const fn row(
+    category: Category,
+    title: &'static str,
+    description: &'static str,
+    key: &'static str,
+    control: Control,
+) -> Row {
+    Row { category, title, description, key, control }
+}
+
+const ROWS: &[Row] = &[
+    row(
+        Category::Appearance,
+        mark("Display Language"),
+        mark("Language of menus, labels and messages. Language packs are added by plugins."),
+        "language",
+        Control::DisplayLanguage,
+    ),
+    row(Category::Appearance, mark("Color Theme"), mark("Choose the overall colors. Plugins can add more themes."), "theme", Control::Theme),
+    row(
+        Category::Appearance,
+        mark("Activity Bar"),
+        mark("Show the view-switching icons on the far left."),
+        "show_activity_bar",
+        Control::Switch(|s| &mut s.show_activity_bar),
+    ),
+    row(
+        Category::Appearance,
+        mark("Status Bar"),
+        mark("Show line number, encoding and other details at the bottom."),
+        "show_status_bar",
+        Control::Switch(|s| &mut s.show_status_bar),
+    ),
+    row(
+        Category::Appearance,
+        mark("Breadcrumbs"),
+        mark("Show the file location below the tabs."),
+        "breadcrumbs",
+        Control::Switch(|s| &mut s.breadcrumbs),
+    ),
+    row(Category::Editor, mark("Font Size"), mark("Size of the text in the editor (Ctrl+= / Ctrl+-)."), "font_size", Control::FontSize),
+    row(Category::Editor, mark("Tab Size"), mark("Width of one indent step, in characters."), "tab_size", Control::TabSize),
+    row(
+        Category::Editor,
+        mark("Insert Spaces on Tab"),
+        mark("When off, a tab character is inserted."),
+        "insert_spaces",
+        Control::Switch(|s| &mut s.insert_spaces),
+    ),
+    row(
+        Category::Editor,
+        mark("Word Wrap"),
+        mark("Wrap long lines at the width of the window (Alt+Z)."),
+        "word_wrap",
+        Control::Switch(|s| &mut s.word_wrap),
+    ),
+    row(
+        Category::Editor,
+        mark("Minimap"),
+        mark("Show a small overview of the whole file on the right."),
+        "minimap",
+        Control::Switch(|s| &mut s.minimap),
+    ),
+    row(
+        Category::Editor,
+        mark("Render Whitespace"),
+        mark("Show spaces and tabs as symbols."),
+        "render_whitespace",
+        Control::Switch(|s| &mut s.render_whitespace),
+    ),
+    row(
+        Category::Editor,
+        mark("Indent Guides"),
+        mark("Show vertical lines at each indent level."),
+        "indent_guides",
+        Control::Switch(|s| &mut s.indent_guides),
+    ),
+    row(
+        Category::Files,
+        mark("Auto Save"),
+        mark("Save automatically when you stop typing."),
+        "auto_save",
+        Control::Switch(|s| &mut s.auto_save),
+    ),
+    row(
+        Category::Language,
+        mark("Use rust-analyzer"),
+        mark("Use completions, diagnostics and go to definition in Rust files."),
+        "lsp_enabled",
+        Control::Switch(|s| &mut s.lsp_enabled),
+    ),
+];
+
+impl Row {
+    fn matches(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        // 英語の原文と、表示言語の訳のどちらでも探せる。
+        query.is_empty()
+            || [self.title, self.description, self.key, self.category.title()].iter().any(|text| {
+                text.to_lowercase().contains(&query) || t_dyn(text).to_lowercase().contains(&query)
+            })
+    }
+
+    /// 既定値から変えてあるか。
+    fn modified(&self, settings: &Settings) -> bool {
+        let default = Settings::default();
+        match self.control {
+            Control::Theme => settings.theme != default.theme,
+            Control::DisplayLanguage => settings.language != default.language,
+            Control::FontSize => settings.font_size != default.font_size,
+            Control::TabSize => settings.tab_size != default.tab_size,
+            Control::Switch(field) => {
+                let mut current = settings.clone();
+                let mut default = default;
+                *field(&mut current) != *field(&mut default)
+            }
+        }
+    }
+
+    fn reset(&self, settings: &mut Settings) {
+        let mut default = Settings::default();
+        match self.control {
+            Control::Theme => settings.theme = default.theme,
+            Control::DisplayLanguage => settings.language = default.language,
+            Control::FontSize => settings.font_size = default.font_size,
+            Control::TabSize => settings.tab_size = default.tab_size,
+            Control::Switch(field) => *field(settings) = *field(&mut default),
+        }
+    }
+}
+
+impl SettingsPage {
+    /// 指定のプラグインの項目だけを出す。
+    pub(crate) fn show_plugin(&mut self, name: &str) {
+        self.category = Some(Category::Plugins);
+        name.clone_into(&mut self.query);
+    }
+
+    /// 設定を変えたら true(呼び出し側で保存して反映する)。
+    /// プラグインの設定の変更は `actions` に返す。
+    pub(crate) fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        settings: &mut Settings,
+        themes: &[Theme],
+        plugins: &[SettingsSection],
+        actions: &mut Vec<AppAction>,
+    ) -> bool {
+        let mut changed = false;
+        if plugins.is_empty() && self.category == Some(Category::Plugins) {
+            self.category = None;
+        }
+        let area = ui.available_rect_before_wrap();
+        let inset = if area.width() < 320.0 { 8.0 } else { 24.0 };
+        let width = (area.width() - inset * 2.0).clamp(1.0, MAX_WIDTH);
+        let left = area.left() + (area.width() - width) / 2.0;
+        let short = area.height() < 240.0;
+        let top = area.top() + if short { 6.0 } else { 16.0 };
+        let column = Rect::from_min_max(pos2(left, top), pos2(left + width, area.bottom()));
+        ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
+            if !short {
+                let font = Scale::Heading.font(ui.ctx());
+                ui.label(RichText::new(t("Settings")).font(font));
+                ui.add_space(8.0);
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text(t("Search settings"))
+                    .margin(vec2(8.0, 5.0))
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(if short { 3.0 } else { 10.0 });
+            widgets::divider(ui, theme);
+
+            let nav = width >= 600.0;
+            ui.horizontal_top(|ui| {
+                if nav {
+                    ui.vertical(|ui| {
+                        ui.set_width(NAV_WIDTH);
+                        ui.add_space(8.0);
+                        self.navigation(ui, theme, !plugins.is_empty());
+                    });
+                    ui.add_space(12.0);
+                }
+                ui.vertical(|ui| {
+                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                        changed |= self.rows(ui, theme, settings, themes, plugins, actions, !nav);
+                    });
+                });
+            });
+        });
+        changed
+    }
+
+    fn navigation(&mut self, ui: &mut egui::Ui, theme: &Theme, plugins: bool) {
+        let entries = std::iter::once((None, mark("All Settings")))
+            .chain(Category::ALL.map(|c| (Some(c), c.title())))
+            .chain(plugins.then_some((Some(Category::Plugins), Category::Plugins.title())));
+        for (category, title) in entries {
+            let (rect, response) = ui.allocate_exact_size(vec2(NAV_WIDTH, 28.0), Sense::click());
+            let selected = self.category == category;
+            let hover = widgets::ease(ui.ctx(), response.id.with("hover"), response.hovered() && !selected);
+            let on = widgets::ease(ui.ctx(), response.id.with("on"), selected);
+            let pill = rect.shrink2(vec2(0.0, 1.0));
+            ui.painter().rect_filled(pill, 6.0, theme.hover.gamma_multiply(hover * 0.8));
+            if on > 0.0 {
+                ui.painter().rect_filled(pill, 6.0, theme.selected_row_on(theme.layer(crate::theme::Layer::Base)).gamma_multiply(on));
+                let bar = Rect::from_center_size(pos2(pill.left() + 1.5, pill.center().y), vec2(3.0, 14.0 * on));
+                ui.painter().rect_filled(bar, 1.5, theme.accent);
+            }
+            let color = widgets::blend(theme.text_dim, theme.text, on.max(hover));
+            let at = pos2(rect.left() + 12.0, rect.center().y);
+            ui.painter().text(at, Align2::LEFT_CENTER, t_dyn(title), FontId::proportional(13.0), color);
+            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                self.category = category;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        settings: &mut Settings,
+        themes: &[Theme],
+        plugins: &[SettingsSection],
+        actions: &mut Vec<AppAction>,
+        ignore_category: bool,
+    ) -> bool {
+        let mut changed = false;
+        let mut shown = 0;
+        let filter = self.category.filter(|_| !ignore_category && self.query.trim().is_empty());
+        for category in Category::ALL {
+            if filter.is_some_and(|c| c != category) {
+                continue;
+            }
+            let rows: Vec<&Row> =
+                ROWS.iter().filter(|r| r.category == category && r.matches(&self.query)).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            ui.add_space(12.0);
+            let font = Scale::Title.font(ui.ctx());
+            ui.label(RichText::new(t_dyn(category.title())).font(font));
+            ui.add_space(4.0);
+            for row in rows {
+                shown += 1;
+                changed |= setting(ui, theme, row, settings, themes);
+            }
+        }
+        if filter.is_none_or(|c| c == Category::Plugins) {
+            shown += plugin_rows(ui, theme, plugins, &self.query, actions);
+        }
+        if shown == 0 {
+            ui.add_space(16.0);
+            ui.label(RichText::new(t("No settings match.")).color(theme.text_dim));
+        }
+        ui.add_space(24.0);
+        changed
+    }
+}
+
+fn setting(ui: &mut egui::Ui, theme: &Theme, row: &Row, settings: &mut Settings, themes: &[Theme]) -> bool {
+    let mut changed = false;
+    let modified = row.modified(settings);
+    let response = theme
+        .card_frame()
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let font = theme::semibold(ui.ctx(), 13.5);
+                if row.key == "lsp_enabled" {
+                    let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    filetype::paint_kind(ui.painter(), rect, filetype::Kind::Rust, filetype::background(theme.dark));
+                }
+                ui.label(RichText::new(t_dyn(row.title)).font(font));
+                ui.label(RichText::new(row.key).small().color(theme.text_dim));
+                if modified && ui.link(RichText::new(t("Reset to default")).small()).clicked() {
+                    row.reset(settings);
+                    changed = true;
+                }
+            });
+            ui.add(egui::Label::new(RichText::new(t_dyn(row.description)).color(theme.text_dim)).wrap());
+            ui.add_space(4.0);
+            match row.control {
+                Control::Switch(field) => {
+                    ui.horizontal(|ui| {
+                        let value = field(settings);
+                        changed |= widgets::toggle(ui, theme, value).changed();
+                        ui.label(if *value { t("On") } else { t("Off") });
+                    });
+                }
+                Control::FontSize => {
+                    ui.spacing_mut().slider_width = ui.spacing().slider_width.min((ui.available_width() - 66.0).max(50.0));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut settings.font_size, 8.0..=32.0).step_by(1.0).suffix(" px"))
+                        .changed();
+                }
+                Control::TabSize => {
+                    ui.horizontal_wrapped(|ui| {
+                        let sizes = [2usize, 4, 8];
+                        let labels: Vec<String> = sizes.iter().map(|s| s.to_string()).collect();
+                        let current = sizes.iter().position(|s| *s == settings.tab_size).unwrap_or(usize::MAX);
+                        if let Some(index) = widgets::segmented(ui, theme, "tab-size", &labels, current) {
+                            settings.tab_size = sizes[index];
+                            changed = true;
+                        }
+                        ui.add_space(8.0);
+                        changed |= ui.add(egui::DragValue::new(&mut settings.tab_size).range(1..=16)).changed();
+                    });
+                }
+                Control::Theme => changed |= theme_cards(ui, theme, settings, themes),
+                Control::DisplayLanguage => changed |= language_picker(ui, theme, settings),
+            }
+        })
+        .response;
+    modified_edge(ui, theme, response.rect, modified);
+    ui.add_space(8.0);
+    changed
+}
+
+/// 既定値から変えた項目の左端に、アクセント色の縦の印を出す。
+fn modified_edge(ui: &mut egui::Ui, theme: &Theme, card: Rect, modified: bool) {
+    let hovered = ui.rect_contains_pointer(card);
+    let t = widgets::ease(ui.ctx(), Id::unique(("setting-edge", card.min.y as i32, card.min.x as i32)), hovered || modified);
+    if t > 0.0 {
+        let color = if modified { theme.accent } else { theme.border_strong() };
+        let edge = Rect::from_min_max(card.left_top() + vec2(0.0, 12.0), card.left_bottom() + vec2(3.0, -12.0));
+        ui.painter().rect_filled(edge, 1.5, color.gamma_multiply(t));
+    }
+}
+
+/// 検索語に合う設定。プラグイン名が合えば、そのプラグインのすべて。
+fn matching<'a>(section: &'a SettingsSection, query: &str) -> Vec<&'a (SettingSpec, serde_json::Value)> {
+    let query = query.trim().to_lowercase();
+    let contains = |text: &str| text.to_lowercase().contains(&query);
+    let all = query.is_empty() || contains(&section.name) || contains(&section.plugin) || contains("plugins") || contains(&t_dyn("Plugins"));
+    section
+        .settings
+        .iter()
+        .filter(|(s, _)| {
+            all || contains(&s.title) || contains(&s.description) || contains(&format!("{}.{}", section.plugin, s.key))
+        })
+        .collect()
+}
+
+/// プラグインの設定を並べて、出した数を返す。
+fn plugin_rows(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    plugins: &[SettingsSection],
+    query: &str,
+    actions: &mut Vec<AppAction>,
+) -> usize {
+    let mut shown = 0;
+    for section in plugins {
+        let settings = matching(section, query);
+        if settings.is_empty() {
+            continue;
+        }
+        ui.add_space(12.0);
+        let font = Scale::Title.font(ui.ctx());
+        ui.add(egui::Label::new(RichText::new(&section.name).font(font)).wrap());
+        ui.label(RichText::new(t("Plugin settings")).small().color(theme.text_dim));
+        ui.add_space(4.0);
+        for (spec, value) in settings {
+            shown += 1;
+            ui.push_id(("plugin-setting", &section.plugin, &spec.key), |ui| {
+                if let Some(value) = plugin_setting(ui, theme, &section.plugin, spec, value) {
+                    actions.push(AppAction::PluginSetting {
+                        plugin: section.plugin.clone(),
+                        key: spec.key.clone(),
+                        value,
+                    });
+                }
+            });
+        }
+    }
+    shown
+}
+
+/// 整数は整数のまま渡す。
+fn number(value: f64) -> serde_json::Value {
+    if value.fract() == 0.0 && value.abs() < 9e15 {
+        serde_json::Value::from(value as i64)
+    } else {
+        serde_json::Value::from(value)
+    }
+}
+
+/// 値を変えたら新しい値。
+fn plugin_setting(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    plugin: &str,
+    spec: &SettingSpec,
+    value: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let mut new = None;
+    let default = spec.default_value();
+    let modified = *value != default && value.as_f64().is_none_or(|v| default.as_f64() != Some(v));
+    let response = theme
+        .card_frame()
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let font = theme::semibold(ui.ctx(), 13.5);
+                ui.label(RichText::new(&spec.title).font(font));
+                ui.label(RichText::new(format!("{plugin}.{}", spec.key)).small().color(theme.text_dim));
+                if modified && ui.link(RichText::new(t("Reset to default")).small()).clicked() {
+                    new = Some(default.clone());
+                }
+            });
+            if !spec.description.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&spec.description).color(theme.text_dim)).wrap());
+            }
+            ui.add_space(4.0);
+            match spec.kind {
+                SettingKind::Boolean => {
+                    ui.horizontal(|ui| {
+                        let mut on = value.as_bool().unwrap_or(false);
+                        if widgets::toggle(ui, theme, &mut on).changed() {
+                            new = Some(on.into());
+                        }
+                        ui.label(if on { t("On") } else { t("Off") });
+                    });
+                }
+                SettingKind::Number => {
+                    let mut current = value.as_f64().unwrap_or(0.0);
+                    let range = spec.min.unwrap_or(f64::MIN)..=spec.max.unwrap_or(f64::MAX);
+                    if ui.add(egui::DragValue::new(&mut current).range(range).speed(0.5)).changed() {
+                        new = Some(number(current));
+                    }
+                }
+                SettingKind::String | SettingKind::Text => {
+                    let mut text = value.as_str().unwrap_or("").to_owned();
+                    let edit = if spec.kind == SettingKind::Text {
+                        egui::TextEdit::multiline(&mut text).desired_rows(4)
+                    } else {
+                        egui::TextEdit::singleline(&mut text)
+                    };
+                    if ui.add(edit.desired_width(ui.available_width().min(360.0))).changed() {
+                        new = Some(text.into());
+                    }
+                }
+                SettingKind::Select => {
+                    let current = value.as_str().unwrap_or("");
+                    let width = ui.available_width().min(240.0);
+                    egui::ComboBox::from_id_salt("select").selected_text(current).width(width).truncate().show_ui(ui, |ui| {
+                        for option in &spec.options {
+                            if ui.selectable_label(option == current, option).clicked() && option != current {
+                                new = Some(option.clone().into());
+                            }
+                        }
+                    });
+                }
+            }
+        })
+        .response;
+    modified_edge(ui, theme, response.rect, modified);
+    ui.add_space(8.0);
+    new
+}
+
+/// 表示言語の選択。言語の名前は、その言語自身の名前で出す。
+fn language_picker(ui: &mut egui::Ui, theme: &Theme, settings: &mut Settings) -> bool {
+    let mut changed = false;
+    let languages = crate::i18n::selectable_languages();
+    let same = |id: &str| id.eq_ignore_ascii_case(&settings.language);
+    let missing = !languages.iter().any(|l| same(&l.id));
+    let shown = languages.iter().find(|l| same(&l.id)).map_or_else(|| settings.language.clone(), |l| l.name.clone());
+    let mut chosen = None;
+    let width = ui.available_width().min(240.0);
+    egui::ComboBox::from_id_salt("display-language").selected_text(shown).width(width).truncate().show_ui(ui, |ui| {
+        for language in &languages {
+            let selected = same(&language.id);
+            if ui.selectable_label(selected, &language.name).clicked() && !selected {
+                chosen = Some(language.id.clone());
+            }
+        }
+    });
+    if let Some(id) = chosen {
+        settings.language = id;
+        changed = true;
+    }
+    if missing {
+        let note = crate::i18n::t("The language pack for this language is not installed, so English is shown.");
+        ui.add(egui::Label::new(RichText::new(note).small().color(theme.text_dim)).wrap());
+    } else if languages.len() == 2 {
+        // 言語パックが 1 つもないときだけ、控えめに入れ方を示す。
+        let note = crate::i18n::t("Install a language pack from Extensions to add more languages.");
+        ui.add(egui::Label::new(RichText::new(note).small().color(theme.text_dim)).wrap());
+    }
+    changed
+}
+
+/// テーマの見本を並べる。押すと切り替える。
+fn theme_cards(ui: &mut egui::Ui, theme: &Theme, settings: &mut Settings, themes: &[Theme]) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+        for candidate in themes {
+            let (rect, response) = ui.allocate_exact_size(vec2(150.0, 112.0), Sense::click());
+            let selected = settings.theme == candidate.name;
+            preview(ui.painter(), rect.with_max_y(rect.bottom() - 20.0), candidate);
+            let border = if selected {
+                Stroke::new(2.0, theme.accent)
+            } else if response.hovered() {
+                Stroke::new(1.5, theme.text_dim)
+            } else {
+                Stroke::new(1.0, theme.border_strong())
+            };
+            ui.painter().rect_stroke(rect.with_max_y(rect.bottom() - 20.0), 8.0, border, StrokeKind::Outside);
+            let color = if selected { theme.text } else { theme.text_dim };
+            let at = pos2(rect.left() + 2.0, rect.bottom() - 8.0);
+            let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+            let space = rect.width() - if selected { 21.0 } else { 4.0 };
+            let name = widgets::fit(&painter, &candidate.name, FontId::proportional(12.0), color, space);
+            let response = if name.elided { response.on_hover_text(&candidate.name) } else { response };
+            painter.galley(pos2(at.x, at.y - name.size().y / 2.0), name, color);
+            if selected {
+                icons::paint(&painter, Icon::ChevronRight, pos2(rect.right() - 8.0, at.y), theme.accent, 0.7);
+            }
+            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
+                settings.theme = candidate.name.clone();
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// テーマの色で描いた小さなエディター。
+pub(crate) fn preview(painter: &egui::Painter, rect: Rect, theme: &Theme) {
+    let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    painter.rect_filled(rect, 8.0, theme.layer(crate::theme::Layer::Base));
+    let at = |x: f32, y: f32| rect.min + vec2(x, y);
+    let block = |x: f32, y: f32, w: f32, h: f32, color| {
+        painter.rect_filled(Rect::from_min_size(at(x, y), vec2(w, h)), 1.0, color);
+    };
+    let height = rect.height();
+    block(0.0, 0.0, rect.width(), 9.0, theme.title_bar);
+    block(0.0, 9.0, 10.0, height - 16.0, theme.activity_bar);
+    block(10.0, 9.0, 26.0, height - 16.0, theme.side_bar);
+    block(0.0, height - 7.0, rect.width(), 7.0, theme.status_bar);
+    for (i, width) in [18.0, 14.0, 20.0, 12.0].into_iter().enumerate() {
+        block(14.0, 16.0 + i as f32 * 8.0, width, 3.0, theme.text_dim);
+    }
+    block(40.0, 9.0, 34.0, 9.0, theme.tab_inactive);
+    block(40.0, 9.0, 34.0, 2.0, theme.tab_active_border);
+    // 本文らしい色の帯。
+    let lines = [
+        (44.0, [(20.0, theme.accent), (34.0, theme.text)]),
+        (52.0, [(30.0, theme.git_added), (18.0, theme.text_dim)]),
+        (52.0, [(16.0, theme.warning), (40.0, theme.text)]),
+        (44.0, [(28.0, theme.error), (14.0, theme.text)]),
+        (44.0, [(12.0, theme.accent), (24.0, theme.git_modified)]),
+    ];
+    for (i, (indent, parts)) in lines.into_iter().enumerate() {
+        let mut x = indent;
+        for (width, color) in parts {
+            block(x, 24.0 + i as f32 * 9.0, width, 3.5, color);
+            x += width + 4.0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_can_be_searched_and_reset() {
+        assert!(ROWS.iter().any(|r| r.matches("minimap")));
+        assert!(ROWS.iter().any(|r| r.matches("wrap")));
+        assert!(!ROWS.iter().any(|r| r.matches("no such setting")));
+        for row in ROWS {
+            let mut settings = Settings::default();
+            assert!(!row.modified(&settings), "{}", row.key);
+            match row.control {
+                Control::Theme => settings.theme = "Nord".into(),
+                Control::DisplayLanguage => settings.language = "ja".into(),
+                Control::FontSize => settings.font_size = 20.0,
+                Control::TabSize => settings.tab_size = 2,
+                Control::Switch(field) => {
+                    let value = field(&mut settings);
+                    *value = !*value;
+                }
+            }
+            assert!(row.modified(&settings), "{}", row.key);
+            row.reset(&mut settings);
+            assert!(!row.modified(&settings), "{}", row.key);
+        }
+    }
+}

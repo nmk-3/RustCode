@@ -1,0 +1,196 @@
+//! ディレクトリの読み取りと、ファイル名の検証(UI に依存しない部分)。
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
+/// フォルダーが先、その中は大文字小文字を区別しない名前順。
+pub fn sort_entries(entries: &mut [Entry]) {
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
+}
+
+/// `dir` の中身を読む。`.git` は表示しない。
+pub fn read_entries(dir: &Path) -> Result<Vec<Entry>, String> {
+    let read = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    for item in read.flatten() {
+        let raw = item.file_name();
+        if raw == ".git" {
+            continue;
+        }
+        let path = item.path();
+        let is_dir = match item.file_type() {
+            // リンクは指している先の種類で扱う。
+            Ok(t) if t.is_symlink() => path.is_dir(),
+            Ok(t) => t.is_dir(),
+            Err(_) => false,
+        };
+        entries.push(Entry { name: raw.to_string_lossy().into_owned(), path, is_dir });
+    }
+    sort_entries(&mut entries);
+    Ok(entries)
+}
+
+/// ファイル名として使えるかを調べる(存在確認はしない)。
+pub fn validate_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err(crate::i18n::t("Enter a name").into_owned());
+    }
+    if name == "." || name == ".." {
+        return Err(crate::i18n::t("\".\" and \"..\" cannot be used").into_owned());
+    }
+    if name.contains(['/', '\\']) {
+        return Err(crate::i18n::t("A name cannot contain path separators (/ \\)").into_owned());
+    }
+    if name.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c)) {
+        return Err(crate::i18n::t("The name contains invalid characters (< > : \" | ? *)").into_owned());
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(crate::i18n::t("A name cannot end with a period or space").into_owned());
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| n.len() == 1 && n.chars().all(|c| matches!(c, '1'..='9')))
+    };
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT") {
+        return Err(crate::i18n::t("This is a reserved name in Windows").into_owned());
+    }
+    Ok(())
+}
+
+/// Windows は末尾のピリオドと空白を取り除くので、そういう名前を含むパスは別の項目を指してしまう。
+pub fn windows_would_trim(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(name) => {
+            let bytes = name.as_encoded_bytes();
+            bytes.ends_with(b".") || bytes.ends_with(b" ")
+        }
+        _ => false,
+    })
+}
+
+/// `dir` の下に `name` を作る(または改名する)ときのパス。
+/// `renaming` は改名元。大文字小文字だけの変更は許可する。
+pub fn target_path(dir: &Path, name: &str, renaming: Option<&Path>) -> Result<PathBuf, String> {
+    validate_name(name)?;
+    // そういう名前を改名すると、別の項目が対象になる。
+    let source = renaming.and_then(Path::file_name);
+    if renaming.is_some_and(windows_would_trim) {
+        return Err(crate::i18n::t("Items ending in a period or space cannot be renamed here").into_owned());
+    }
+    let target = dir.join(name);
+    let same_file = renaming.is_some_and(|from| {
+        from.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase()
+            // 小文字化が同じでも別のファイルのことがある(区別するフォルダーや K と U+212A)。
+            // 改名は上書きするので、指定どおりの名前が他にないことを確かめる。
+            && (source == Some(name.as_ref()) || !has_exact_name(dir, name))
+    });
+    if !same_file && std::fs::symlink_metadata(&target).is_ok() {
+        return Err(crate::i18n::tf("\"{name}\" already exists", &[("name", &name)]));
+    }
+    Ok(target)
+}
+
+fn has_exact_name(dir: &Path, name: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|read| read.flatten().any(|item| item.file_name() == name))
+}
+
+/// `path` が `from` 以下なら、`to` 以下に置き換えたパスを返す。
+pub fn remap(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustcode-explorer-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn folders_first_case_insensitive_and_git_hidden() {
+        let dir = temp("sort");
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        std::fs::create_dir(dir.join("src")).unwrap();
+        std::fs::create_dir(dir.join("Docs")).unwrap();
+        for name in ["b.txt", "A.txt", ".gitignore", "日本語.md"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let names: Vec<String> = read_entries(&dir).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["Docs", "src", ".gitignore", "A.txt", "b.txt", "日本語.md"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_directory_is_an_error_not_a_panic() {
+        assert!(read_entries(Path::new("Z:\\does\\not\\exist\\rustcode")).is_err());
+    }
+
+    #[test]
+    fn name_validation() {
+        for ok in ["main.rs", ".env", "a..b", "日本語 メモ.txt", "console.log", "COM10"] {
+            assert!(validate_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "  ", ".", "..", "a/b", "a\\b", "..\\x", "a:b", "x?", "end.", "end ", "nul", "con.txt", "Com1"] {
+            assert!(validate_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn target_must_not_exist_except_case_change() {
+        let dir = temp("target");
+        let file = dir.join("readme.md");
+        std::fs::write(&file, "").unwrap();
+        assert!(target_path(&dir, "readme.md", None).is_err());
+        assert_eq!(target_path(&dir, "README.md", Some(&file)).unwrap(), dir.join("README.md"));
+        assert_eq!(target_path(&dir, "new.md", None).unwrap(), dir.join("new.md"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn case_only_rename_never_replaces_another_file() {
+        let dir = temp("kelvin");
+        // Rust の小文字化では同じでも、NTFS では別の名前(U+212A は KELVIN SIGN)。
+        let file = dir.join("k.txt");
+        std::fs::write(&file, "k").unwrap();
+        std::fs::write(dir.join("\u{212A}.txt"), "kelvin").unwrap();
+        assert!(target_path(&dir, "\u{212A}.txt", Some(&file)).is_err());
+        assert!(target_path(&dir, "K.txt", Some(&file)).is_ok());
+        assert!(target_path(&dir, "k.txt", Some(&file)).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn names_windows_would_trim_are_not_renamed() {
+        let dir = temp("dotted");
+        // `a.` は `\\?\` でしか作れず、普通の API に渡すと隣の `a` を指してしまう。
+        let verbatim = PathBuf::from(format!(r"\\?\{}", dir.display()));
+        std::fs::write(verbatim.join("a"), "").unwrap();
+        std::fs::write(verbatim.join("a."), "").unwrap();
+        assert!(target_path(&dir, "b", Some(&dir.join("a."))).is_err());
+        assert!(target_path(&dir, "b", Some(&dir.join("a"))).is_ok());
+        // 削除も同じ理由で断る。
+        assert!(windows_would_trim(&dir.join("a.")) && windows_would_trim(&dir.join("x ").join("a")));
+        assert!(!windows_would_trim(&dir.join(".env")));
+        std::fs::remove_dir_all(verbatim).unwrap();
+    }
+
+    #[test]
+    fn remap_follows_renamed_folders() {
+        let from = Path::new("C:\\w\\old");
+        let to = Path::new("C:\\w\\new");
+        assert_eq!(remap(&from.join("a\\b"), from, to), Some(to.join("a\\b")));
+        assert_eq!(remap(from, from, to), Some(to.to_path_buf()));
+        assert_eq!(remap(Path::new("C:\\w\\older"), from, to), None);
+    }
+}

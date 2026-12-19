@@ -1,0 +1,15 @@
+{
+    "rust-analyzer.linkedProjects": ["editor/Cargo.toml"],
+    "rust-analyzer.server.extraEnv": {
+        "RUSTUP_HOME": "${workspaceFolder}\\rustup",
+        "CARGO_HOME": "${workspaceFolder}\\cargo",
+        "CARGO_TARGET_DIR": "${workspaceFolder}\\target\\rust-analyzer"
+    },
+    "terminal.integrated.env.windows": {
+        "RUSTUP_HOME": "${workspaceFolder}\\rustup",
+        "CARGO_HOME": "${workspaceFolder}\\cargo",
+        "CARGO_TARGET_DIR": "${workspaceFolder}\\target",
+        "PATH": "${workspaceFolder}\\rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\bin;${env:PATH}"
+    },
+    "files.exclude": { "cargo": true, "rustup": true, "target": true }
+}

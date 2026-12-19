@@ -1,0 +1,20 @@
+# ビルドの成果物
+target/
+target-*/
+dist/
+
+# このフォルダーの中に置いたツールチェーン
+rustup/
+cargo/
+
+# 実行時のデータ(設定、承認、信頼したフォルダー)
+data/
+
+# 手元の控えと試し用フォルダー
+backup-*/
+sample-workspace/
+
+*.log
+*.rustcode-recovery-*
+*.json.old
+__pycache__/

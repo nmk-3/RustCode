@@ -1,0 +1,39 @@
+# JavaScript (Node.js) で書いた外部プロセス型の例。拡張機能の「フォルダーからインストール」で取り込みます。
+id = "js-json-tools"
+name = "JSON ツール(JavaScript)"
+version = "1.0.0"
+description = "JSON の整形と圧縮、キーの並べ替え。壊れた JSON は「問題」パネルに出します。"
+author = "RustCode"
+runtime = "process"
+command = ["node", "main.js"]
+permissions = ["process"]
+
+[[settings]]
+key = "indent"
+type = "select"
+title = "整形の字下げ"
+options = ["2", "4", "tab"]
+default = "2"
+
+[[commands]]
+id = "format"
+title = "JSON: 整形"
+
+[[commands]]
+id = "minify"
+title = "JSON: 1 行に圧縮"
+
+[[commands]]
+id = "choose"
+title = "JSON: 変換の方法を選ぶ"
+keybinding = "Ctrl+Alt+J"
+
+[[contributes.menus]]
+location = "editor/context"
+command = "format"
+extensions = ["json"]
+
+[[contributes.menus]]
+location = "editor/context"
+command = "choose"
+extensions = ["json"]

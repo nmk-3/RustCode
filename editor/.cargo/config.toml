@@ -1,0 +1,3 @@
+# 配布した exe が Visual C++ ランタイムなしで動くように、CRT を静的に組み込む。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

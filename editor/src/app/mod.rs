@@ -1,0 +1,506 @@
+//! アプリの状態と、1 フレームの処理の流れ(担当: design エージェント)。
+//!
+//! 分担: 画面の部品は `crate::ui`、コマンドの振り分けは `dispatch`、タブと左右の分割は `groups`、
+//! ファイルは `files`、編集コマンドは `editing`、git と言語サーバーへの橋渡しは `git_glue` / `lsp_glue`。
+mod dialogs;
+mod dispatch;
+mod editing;
+mod files;
+mod git_glue;
+mod groups;
+mod lsp_glue;
+mod plugins;
+#[cfg(test)]
+mod review_tests;
+mod run;
+mod trust;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod chrome_tests;
+mod consent;
+mod new_plugin;
+#[cfg(test)]
+mod plugin_tests;
+#[cfg(test)]
+mod security_tests;
+mod plugin_ui;
+#[cfg(test)]
+mod plugin_ui_tests;
+#[cfg(test)]
+mod visual_audit;
+#[cfg(test)]
+mod visual_tests;
+#[cfg(test)]
+mod i18n_app_tests;
+
+use crate::i18n::{t, tf};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use eframe::egui;
+
+pub(crate) use dialogs::Dialog;
+pub(crate) use files::FileState;
+pub(crate) use git_glue::GitGlue;
+pub(crate) use groups::{Group, TabContent};
+pub(crate) use lsp_glue::{IntelRequests, LspGlue};
+pub(crate) use new_plugin::NewPluginForm;
+pub(crate) use run::{RunKind, runnable};
+
+use crate::commands::AppAction;
+use crate::document::Document;
+use crate::explorer::Explorer;
+use crate::git::GitState;
+use crate::lsp::LanguageService;
+use crate::palette::Palette;
+use crate::plugin::{PluginEvent, PluginHost};
+use crate::search::SearchPanel;
+use crate::settings::Settings;
+use crate::terminal::TerminalPanel;
+use crate::theme::{self, Theme};
+use crate::trust::Trust;
+use crate::ui::{BottomTab, ChromeState, PendingInput, PluginDialogs, View};
+
+pub struct App {
+    pub(crate) settings: Settings,
+    pub(crate) theme: Theme,
+    pub(crate) docs: Vec<Document>,
+    /// 左右のエディターグループ(1 つか 2 つ)。
+    pub(crate) groups: Vec<Group>,
+    /// 操作中のグループ。
+    pub(crate) focused: usize,
+    pub(crate) next_id: u64,
+    pub(crate) untitled: usize,
+    pub(crate) next_tab: u64,
+    pub(crate) next_salt: u64,
+    /// フックや言語サーバーを実行してよいフォルダー。
+    pub(crate) trust: Trust,
+    pub(crate) explorer: Explorer,
+    pub(crate) search: SearchPanel,
+    pub(crate) terminal: TerminalPanel,
+    pub(crate) plugins: PluginHost,
+    pub(crate) palette: Palette,
+    pub(crate) git: GitState,
+    pub(crate) lsp: LanguageService,
+    pub(crate) sidebar: Option<View>,
+    pub(crate) bottom_open: bool,
+    pub(crate) bottom_tab: BottomTab,
+    pub(crate) chrome: ChromeState,
+    pub(crate) dialog: Option<Dialog>,
+    /// 今のダイアログをもう描いたか。
+    pub(crate) dialog_shown: bool,
+    pub(crate) toasts: Vec<(String, Instant)>,
+    /// プラグインの操作を適用している入れ子の段数と、連鎖を打ち切る時刻。
+    pub(crate) plugin_depth: u8,
+    /// プラグインの `open_file` で新しく開いたタブ。権限(`workspace.write`)なしでは、プラグインは本文を書き換えられない
+    /// (自動保存や、利用者の保存で、ディスクのファイルが変わってしまうため)。
+    pub(crate) plugin_opened: std::collections::BTreeSet<u64>,
+    /// プラグインの依頼でファイルを開いている最中。
+    pub(crate) plugin_opening: bool,
+    pub(crate) chain_deadline: Instant,
+    /// パレットかダイアログの表示中は Some。中身は出す前にフォーカスがあった欄。
+    pub(crate) overlay: Option<Option<egui::Id>>,
+    pub(crate) quit_confirmed: bool,
+    pub(crate) was_focused: bool,
+    /// Change イベントを最後に送った状態と時刻。
+    pub(crate) change_seen: (u64, u64, usize, usize),
+    pub(crate) change_sent: Instant,
+    pub(crate) files: FileState,
+    pub(crate) git_glue: GitGlue,
+    pub(crate) lsp_glue: LspGlue,
+    /// テーマの一覧で試している間は true。
+    pub(crate) previewing_theme: bool,
+    /// 表示したファイル(新しい順)。ファイルへ移動の一覧の先頭に出す。
+    pub(crate) recent_files: Vec<String>,
+    /// 設定画面で変えた内容を、ドラッグが終わってから保存する。
+    pub(crate) settings_unsaved: bool,
+    /// 設定ファイルの場所(テストでは差し替える)。
+    pub(crate) settings_file: PathBuf,
+    /// 設定ファイルをエディターで保存した(次の描画で読み直す)。
+    pub(crate) settings_edited: bool,
+    /// 設定ファイルに誤りがある。直るまで、上書きしない。
+    pub(crate) settings_broken: bool,
+    /// 先に打った文字を本文へ入れてから実行するコマンド。
+    pub(crate) deferred_command: Option<String>,
+    /// ウィンドウに最後に設定したタイトル。
+    window_title: String,
+    /// 直前のフレームで、ターミナルがキー入力を受けていた。
+    terminal_had_focus: bool,
+    /// プラグインがクリップボードに入れる文字列。
+    pub(crate) plugin_clipboard: Option<String>,
+    /// プラグインがディスクを変えた。
+    pub(crate) plugin_files_changed: bool,
+    /// 保存のイベントを出さずに保存している。
+    pub(crate) quiet_save: bool,
+    /// ActiveEditor イベントを最後に送ったドキュメント。
+    pub(crate) plugin_active_doc: Option<u64>,
+    /// 閉じたドキュメントのパス(Close イベントをまだ送っていない)。
+    pub(crate) plugin_closed: Vec<Option<PathBuf>>,
+    /// 画面に出しているプラグインのダイアログ。
+    pub(crate) plugin_dialogs: PluginDialogs,
+    /// 設定画面で入力中の、まだプラグインに渡していない値。
+    pub(crate) plugin_setting_drafts: Vec<plugin_ui::SettingDraft>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+        let ctx = &cc.egui_ctx;
+        theme::install_fonts(ctx);
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let (settings, broken) = Settings::load();
+        let mut app = Self::with_settings(settings);
+        app.note_broken_settings(broken);
+        app.start_plugins(ctx);
+        app.apply_theme(ctx);
+        app.emit(PluginEvent::Startup);
+        match initial.map(|p| std::path::absolute(&p).unwrap_or(p)) {
+            Some(p) if p.is_dir() => app.open_folder(p),
+            Some(p) => {
+                app.open_file(&p);
+            }
+            None => {
+                if let Some(folder) = app.settings.last_folder.clone().filter(|p| p.is_dir()) {
+                    app.open_folder(folder);
+                }
+            }
+        }
+        app
+    }
+
+    /// 読めない設定ファイルは、直して保存するまで上書きしない(起動直後にフォルダーを開くだけでも保存が走る)。
+    fn note_broken_settings(&mut self, backup: Option<PathBuf>) {
+        // 控えを書けなかった場合も守れるように、ファイルそのものを調べる。
+        self.settings_broken = self.settings_file.is_file() && Settings::read(&self.settings_file).is_none();
+        if let Some(backup) = backup {
+            self.notify(tf("Cannot read settings. The original was kept at {path}", &[("path", &backup.display())]));
+        } else if self.settings_broken {
+            self.notify(t("settings.json has a syntax error. Settings will not be rewritten until you fix and save it."));
+        }
+    }
+
+    /// ディスクに触れずに組み立てる。
+    fn with_settings(settings: Settings) -> Self {
+        crate::i18n::set_language(&settings.language);
+        let trust = Trust::default();
+        let mut git = GitState::default();
+        git.set_trust(trust.clone());
+        let mut lsp = LanguageService::default();
+        lsp.set_trust(trust.clone());
+        Self {
+            settings,
+            theme: Theme::dark_modern(),
+            docs: Vec::new(),
+            groups: vec![Group::new(0)],
+            focused: 0,
+            next_id: 1,
+            untitled: 0,
+            next_tab: 1,
+            next_salt: 1,
+            trust,
+            explorer: Explorer::default(),
+            search: SearchPanel::default(),
+            terminal: TerminalPanel::default(),
+            plugins: PluginHost::default(),
+            palette: Palette::default(),
+            git,
+            lsp,
+            sidebar: Some(View::Explorer),
+            bottom_open: false,
+            bottom_tab: BottomTab::Terminal,
+            chrome: ChromeState::default(),
+            dialog: None,
+            dialog_shown: false,
+            toasts: Vec::new(),
+            plugin_depth: 0,
+            plugin_opened: Default::default(),
+            plugin_opening: false,
+            chain_deadline: Instant::now(),
+            overlay: None,
+            quit_confirmed: false,
+            was_focused: true,
+            change_seen: (0, 0, 0, 0),
+            change_sent: Instant::now(),
+            files: FileState::default(),
+            git_glue: GitGlue::default(),
+            lsp_glue: LspGlue::default(),
+            previewing_theme: false,
+            recent_files: Vec::new(),
+            settings_unsaved: false,
+            settings_file: Settings::path(),
+            settings_edited: false,
+            settings_broken: false,
+            deferred_command: None,
+            window_title: String::new(),
+            terminal_had_focus: false,
+            plugin_clipboard: None,
+            plugin_files_changed: false,
+            quiet_save: false,
+            plugin_active_doc: None,
+            plugin_closed: Vec::new(),
+            plugin_dialogs: PluginDialogs::default(),
+            plugin_setting_drafts: Vec::new(),
+        }
+    }
+
+    pub(crate) fn notify(&mut self, message: impl Into<String>) {
+        self.toasts.push((message.into(), Instant::now()));
+        if self.toasts.len() > 5 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub(crate) fn save_settings(&mut self) {
+        // テストは利用者の設定ファイルを書き換えない。誤りのあるファイルは、直している途中なので残す。
+        if cfg!(test) || self.settings_broken {
+            return;
+        }
+        if let Err(e) = self.settings.save() {
+            self.notify(tf("Cannot save settings: {error}", &[("error", &e)]));
+        }
+        // 開いている settings.json にも反映する(古い内容を保存し直さないように)。
+        self.docs
+            .iter_mut()
+            .filter(|d| d.path.as_ref() == Some(&self.settings_file))
+            .for_each(Document::reload_if_clean);
+    }
+
+    /// エディターで保存した settings.json を反映する。
+    fn settings_frame(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.settings_edited) {
+            return;
+        }
+        match Settings::read(&self.settings_file) {
+            Some(settings) => {
+                let plugins_changed = settings.disabled_plugins != self.settings.disabled_plugins;
+                self.settings = settings;
+                self.settings_broken = false;
+                self.apply_theme(ctx);
+                if plugins_changed {
+                    self.reload_plugins(ctx);
+                }
+                self.notify(t("Settings applied"));
+            }
+            None => {
+                self.settings_broken = true;
+                self.notify(t("settings.json has a syntax error. Settings will not be rewritten until you fix and save it."));
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// 設定のファイルを開く。まだなければ、今の内容で作る。
+    pub(crate) fn open_settings_file(&mut self) {
+        if !self.settings_file.is_file() {
+            self.save_settings();
+        }
+        let path = self.settings_file.clone();
+        self.open_file(&path);
+    }
+
+    /// 設定画面で値が変わった。すぐに反映し、保存は操作が終わってから。
+    pub(crate) fn chrome_settings_changed(&mut self, ctx: &egui::Context) {
+        self.apply_theme(ctx);
+        self.settings_unsaved = true;
+        ctx.request_repaint();
+    }
+
+    /// メニューの編集操作を、本文にフォーカスが移ってから送る。
+    fn send_pending_input(&mut self, ctx: &egui::Context) {
+        let Some((input, wait)) = self.chrome.pending_input.take() else { return };
+        ctx.request_repaint();
+        if wait > 0 {
+            self.chrome.pending_input = Some((input, wait - 1));
+            return;
+        }
+        match input {
+            PendingInput::Event(event) => ctx.input_mut(|i| i.events.push(event)),
+            PendingInput::Viewport(command) => ctx.send_viewport_cmd(command),
+        }
+    }
+
+    /// 表示中のファイルを、最近使ったものの先頭にする。
+    fn track_recent_file(&mut self) {
+        let Some(path) = self.active_path().map(|p| p.to_string_lossy().into_owned()) else { return };
+        if self.recent_files.first() != Some(&path) {
+            self.recent_files.retain(|p| *p != path);
+            self.recent_files.insert(0, path);
+            self.recent_files.truncate(50);
+        }
+    }
+
+    /// いずれかのエディターで IME の変換中。
+    pub(crate) fn is_composing(&self) -> bool {
+        self.groups.iter().any(|g| g.editor.is_composing())
+    }
+
+    /// 1 フレーム分の処理。
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        // 表示言語は毎フレーム合わせる(同じなら何もしない)。文字列は描くたびに引き直すので、すぐ切り替わる。
+        if crate::i18n::set_language(&self.settings.language) {
+            ctx.request_repaint();
+        }
+        // プラグインの言語のアイコン(内容が変わったときだけ入れ替わる)。
+        crate::ui::filetype::sync_plugin_languages(&self.plugins.editor_contributions());
+        let focus_before = ctx.memory(|m| m.focused());
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quit_confirmed
+            && self.docs.iter().any(Document::is_dirty)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // タスクバーから閉じた場合も、確認が見えるようにする。
+            if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            self.dialog = Some(Dialog::Quit);
+        }
+
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
+            self.reload_from_disk(&ctx);
+        }
+        self.was_focused = focused;
+        // ターミナルから戻ったら、そこで実行した整形や git が変えたファイルを読み直す。
+        let in_terminal = ctx.memory(|m| m.has_focus(crate::terminal::view_id()));
+        if std::mem::replace(&mut self.terminal_had_focus, in_terminal) && !in_terminal {
+            self.reload_from_disk(&ctx);
+        }
+
+        let dropped: Vec<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        for path in dropped {
+            if path.is_dir() {
+                self.open_folder(path);
+            } else {
+                self.open_file(&path);
+            }
+        }
+
+        self.yield_to_dialog(&ctx);
+        self.yield_to_plugin_dialog(&ctx);
+        if let Some(id) = self.deferred_command.take()
+            && self.dialog.is_none()
+            && !self.palette.is_open()
+        {
+            self.run_command(&id, Some(&ctx));
+        }
+        // パレット表示中はキー操作をパレットに渡す。
+        if !self.palette.is_open() {
+            self.handle_shortcuts(&ctx);
+        }
+        self.palette_frame(&ctx);
+        self.send_pending_input(&ctx);
+
+        self.yield_to_dialog(&ctx);
+        let mut actions = Vec::new();
+        let mut intel = Vec::new();
+        // 画面の部品。パネルは先に足したものほど外側になる。
+        let zen = self.chrome.zen;
+        // 枠なしのウィンドウなので、集中モードでも移動と閉じるボタンは残す。
+        self.title_bar(ui, &mut actions);
+        if !zen {
+            if self.settings.show_status_bar {
+                self.status_bar(ui, &mut actions);
+            }
+            if self.settings.show_activity_bar {
+                self.activity_bar(ui, &mut actions);
+            }
+            self.side_bar(ui, &mut actions);
+        }
+        self.bottom_panel(ui, &mut actions);
+        if !self.panel_covers_editor() {
+            self.editor_area(ui, &mut actions, &mut intel);
+        }
+        self.window_resize_handles(&ctx);
+        self.plugin_dialogs(&ctx, &mut actions);
+        let ran_command =
+            actions.iter().any(|a| matches!(a, AppAction::RunCommand(_) | AppAction::PluginCommand { .. }));
+        for action in actions {
+            self.handle_action(action, &ctx);
+        }
+        // メニューやボタンを押すと本文からフォーカスが外れるので、ほかに入力先がなければ戻す。
+        if ran_command {
+            self.groups[self.focused].editor.focus_if_free();
+            ctx.request_repaint();
+        }
+        self.track_recent_file();
+        if self.settings_unsaved && !ctx.input(|i| i.pointer.any_down()) {
+            self.settings_unsaved = false;
+            self.save_settings();
+        }
+
+        // 変換中の文字は本文の版に数えない。
+        if !self.is_composing() {
+            let mut changed = false;
+            for doc in &mut self.docs {
+                changed |= doc.sync_revision();
+            }
+            // 版に合わせて更新する表示(変更の印など)のために、もう一度描く。
+            if changed {
+                ctx.request_repaint();
+            }
+        }
+        self.files_frame(&ctx);
+        self.settings_frame(&ctx);
+        self.flush_plugin_settings(&ctx);
+        self.git_frame(&ctx);
+        self.lsp_frame(&ctx, intel);
+        self.plugin_frame(&ctx);
+
+        self.dialogs(&ctx);
+        self.restore_focus(&ctx, focus_before);
+        // タイトルバーやその上のボタンを押しただけなら、使っていた欄に戻す。
+        if std::mem::take(&mut self.chrome.title_clicked)
+            && ctx.memory(|m| m.focused()).is_none()
+            && let Some(id) = focus_before
+        {
+            ctx.memory_mut(|m| m.request_focus(id));
+            ctx.request_repaint();
+        }
+        self.change_events(&ctx);
+        self.toasts(&ctx);
+
+        let title = match self.active_file_doc().map(|i| &self.docs[i]) {
+            Some(d) => format!("{}{} - RustCode", if d.is_dirty() { "● " } else { "" }, d.name()),
+            None => "RustCode".to_owned(),
+        };
+        // 変わったときだけ送る。ウィンドウ側の表記と毎回比べると、少しでも違えば描き続けてしまう。
+        if title != self.window_title {
+            self.window_title.clone_from(&title);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        theme::sync_fonts(ui.ctx());
+        self.draw(ui);
+    }
+}
+
+#[cfg(test)]
+mod broken_settings_tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_settings_file_is_not_overwritten_from_startup_on() {
+        let path = std::env::temp_dir().join(format!("rustcode-broken-settings-{}.json", std::process::id()));
+        let mut app = App::with_settings(Settings::default());
+        app.settings_file = path.clone();
+        app.note_broken_settings(None);
+        assert!(!app.settings_broken, "ファイルがないのは誤りではない");
+        std::fs::write(&path, "{\"font_size\":20,}").unwrap();
+        // 控えを書けたかどうかに関係なく、上書きを止める。
+        for backup in [None, Some(path.with_extension("json.bak"))] {
+            app.settings_broken = false;
+            app.toasts.clear();
+            app.note_broken_settings(backup);
+            assert!(app.settings_broken && app.toasts.len() == 1);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}

@@ -1,0 +1,12 @@
+id = "russian-language-pack"
+name = "Russian Language Pack / Русский"
+version = "1.0.0"
+description = "Russian display language for RustCode. / Русский язык интерфейса RustCode."
+author = "RustCode"
+
+# A translation-only plugin: it runs no code, so it needs no permissions or approval.
+# Плагин только с переводом: он не выполняет код, поэтому разрешения и подтверждение не нужны.
+[[contributes.translations]]
+language = "ru"
+name = "Русский"
+file = "i18n/ru.json"

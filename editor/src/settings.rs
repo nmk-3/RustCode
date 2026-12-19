@@ -1,0 +1,173 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+const MAX_RECENT_FOLDERS: usize = 10;
+const MAX_RECENT_COMMANDS: usize = 8;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub font_size: f32,
+    pub word_wrap: bool,
+    pub minimap: bool,
+    /// 選択中のテーマ名。組み込み(`Theme::builtin`)のほか、プラグインが追加できる。
+    pub theme: String,
+    /// 表示言語の ID。"auto"(既定)は、入っている言語パックを使う。"en" は英語に固定。ほかは、言語パックのプラグインが足す(i18n.rs)。
+    /// 保存名を `display_language` にしてあるのは、最初の版が既定として書き込んだ `language: "en"` を引き継がないため。
+    #[serde(rename = "display_language")]
+    pub language: String,
+    pub disabled_plugins: BTreeSet<String>,
+    pub last_folder: Option<PathBuf>,
+    /// 1〜16。
+    pub tab_size: usize,
+    pub insert_spaces: bool,
+    /// 入力が止まったら自動で保存する。
+    pub auto_save: bool,
+    pub render_whitespace: bool,
+    pub indent_guides: bool,
+    pub breadcrumbs: bool,
+    pub show_activity_bar: bool,
+    pub show_status_bar: bool,
+    pub lsp_enabled: bool,
+    /// 新しい順。
+    pub recent_folders: Vec<PathBuf>,
+    /// コマンドパレットで使ったコマンド(新しい順)。
+    pub recent_commands: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            font_size: 14.0,
+            word_wrap: false,
+            minimap: true,
+            theme: "Dark Modern".into(),
+            language: crate::i18n::AUTO_LANGUAGE.into(),
+            disabled_plugins: BTreeSet::new(),
+            last_folder: None,
+            tab_size: 4,
+            insert_spaces: true,
+            auto_save: false,
+            render_whitespace: false,
+            indent_guides: true,
+            breadcrumbs: true,
+            show_activity_bar: true,
+            show_status_bar: true,
+            lsp_enabled: true,
+            recent_folders: Vec::new(),
+            recent_commands: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn path() -> PathBuf {
+        crate::paths::data_dir().join("settings.json")
+    }
+
+    /// 読めなければ None。メモ帳などが付ける BOM は読み飛ばす。
+    fn parse(json: &str) -> Option<Self> {
+        let mut settings: Self = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
+        settings.sanitize();
+        Some(settings)
+    }
+
+    /// ファイルを読む。読めない、または誤りがあれば None。
+    pub fn read(path: &Path) -> Option<Self> {
+        Self::parse(&std::fs::read_to_string(path).ok()?)
+    }
+
+    /// 手で書き換えられた値でも落ちないように、範囲に収める。
+    pub fn sanitize(&mut self) {
+        self.font_size = if self.font_size.is_finite() { self.font_size.clamp(8.0, 32.0) } else { 14.0 };
+        self.tab_size = self.tab_size.clamp(1, 16);
+        self.language = self.language.trim().to_owned();
+        if !crate::i18n::valid_language_id(&self.language) {
+            self.language = crate::i18n::AUTO_LANGUAGE.into();
+        }
+        self.recent_folders.truncate(MAX_RECENT_FOLDERS);
+        self.recent_commands.truncate(MAX_RECENT_COMMANDS);
+    }
+
+    pub fn remember_command(&mut self, id: &str) {
+        self.recent_commands.retain(|c| c != id);
+        self.recent_commands.insert(0, id.to_owned());
+        self.recent_commands.truncate(MAX_RECENT_COMMANDS);
+    }
+
+    pub fn remember_folder(&mut self, folder: &Path) {
+        self.recent_folders.retain(|p| p != folder);
+        self.recent_folders.insert(0, folder.to_path_buf());
+        self.recent_folders.truncate(MAX_RECENT_FOLDERS);
+        self.last_folder = Some(folder.to_path_buf());
+    }
+
+    /// 設定を読む。壊れていて読めなかった場合は、既定値と、控えた先を返す。
+    pub fn load() -> (Self, Option<PathBuf>) {
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> (Self, Option<PathBuf>) {
+        let Ok(bytes) = std::fs::read(path) else { return Default::default() };
+        if let Some(settings) = std::str::from_utf8(&bytes).ok().and_then(Self::parse) {
+            return (settings, None);
+        }
+        // 次の保存で上書きされるので、手で直せるように控えを残す。
+        let backup = path.with_extension("json.bak");
+        let kept = std::fs::write(&backup, &bytes).is_ok();
+        (Self::default(), kept.then_some(backup))
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(crate::paths::data_dir())?;
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(Self::path(), json)
+    }
+}
+
+/// 言語の選択肢の先頭に出す「自動」の名前。
+pub fn auto_language_label() -> String {
+    crate::i18n::t_dyn(crate::i18n::mark("Automatic (use an installed language pack)"))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_files_still_load() {
+        let old = r#"{"font_size":16.0,"word_wrap":true,"minimap":false,"theme":"Light+","disabled_plugins":["a"],"last_folder":"C:\\w"}"#;
+        let s = Settings::parse(old).unwrap();
+        assert_eq!((s.font_size, s.word_wrap, s.theme.as_str()), (16.0, true, "Light+"));
+        assert_eq!((s.tab_size, s.insert_spaces, s.indent_guides, s.lsp_enabled), (4, true, true, true));
+        assert!(s.recent_folders.is_empty());
+        assert_eq!(Settings::parse(r#"{"tab_size":0,"font_size":1000}"#).unwrap().tab_size, 1);
+    }
+
+    #[test]
+    fn a_bom_is_accepted_and_a_broken_file_is_backed_up() {
+        let dir = std::env::temp_dir().join(format!("rustcode-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "\u{feff}{\"font_size\":20}").unwrap();
+        let (s, backup) = Settings::load_from(&path);
+        assert_eq!((s.font_size, backup), (20.0, None));
+        std::fs::write(&path, "{\"font_size\":20,}").unwrap();
+        let (s, backup) = Settings::load_from(&path);
+        assert_eq!(s.font_size, 14.0);
+        assert_eq!(std::fs::read_to_string(backup.unwrap()).unwrap(), "{\"font_size\":20,}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recent_folders_are_unique_and_newest_first() {
+        let mut s = Settings::default();
+        for i in 0..15 {
+            s.remember_folder(Path::new(&format!("C:\\{i}")));
+        }
+        s.remember_folder(Path::new("C:\\10"));
+        assert_eq!(s.recent_folders.len(), MAX_RECENT_FOLDERS);
+        assert_eq!(s.recent_folders[..2], [PathBuf::from("C:\\10"), PathBuf::from("C:\\14")]);
+    }
+}

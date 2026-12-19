@@ -1,0 +1,108 @@
+//! タブの下のパンくずリスト。フォルダーを押すとツリーで選び、ファイルを押すと移動の一覧を出す。
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{self, Align2, CursorIcon, FontId, Frame, Id, Panel, Sense, pos2, vec2};
+
+use super::View;
+use super::icons::{self, Icon};
+use crate::app::App;
+use crate::explorer::icons as file_icons;
+
+const HEIGHT: f32 = 24.0;
+
+impl App {
+    pub(super) fn breadcrumbs(&mut self, ui: &mut egui::Ui, g: usize) {
+        if !self.settings.breadcrumbs {
+            return;
+        }
+        let group = &self.groups[g];
+        let Some(doc) = group.active_tab().and_then(|t| t.content.doc_id()) else { return };
+        let Some(path) = self.index_of(doc).and_then(|i| self.docs[i].path.clone()) else { return };
+        let salt = group.salt;
+        let root = self.explorer.root().map(Path::to_path_buf);
+        let base = root.as_deref().filter(|r| path.starts_with(r));
+        let shown = base.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(&path);
+
+        // (表示名, そこまでのパス)。
+        let mut at = base.map_or_else(PathBuf::new, Path::to_path_buf);
+        let parts: Vec<(String, PathBuf)> = shown
+            .components()
+            .map(|c| {
+                at.push(c);
+                (c.as_os_str().to_string_lossy().into_owned(), at.clone())
+            })
+            .collect();
+
+        let mut clicked = None;
+        let theme = &self.theme;
+        Panel::top(("breadcrumbs", salt))
+            .exact_size(HEIGHT)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(theme.editor_bg))
+            .show(ui, |ui| {
+                let bar = ui.max_rect();
+                let font = FontId::proportional(12.5);
+                let widths: Vec<f32> = parts
+                    .iter()
+                    .map(|(name, _)| {
+                        ui.painter().layout_no_wrap(name.clone(), font.clone(), theme.text_dim).size().x
+                    })
+                    .collect();
+                // 入りきらないときは、前の階層から省く。
+                let step = |w: f32| w + 24.0;
+                let mut skip = 0;
+                let mut total: f32 = widths.iter().map(|&w| step(w)).sum::<f32>() + 40.0;
+                while total > bar.width() && skip + 1 < parts.len() {
+                    total -= step(widths[skip]);
+                    skip += 1;
+                }
+                let y = bar.center().y;
+                let mut x = bar.left() + 12.0;
+                if skip > 0 {
+                    ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, "…", font.clone(), theme.text_dim);
+                    x += 14.0;
+                }
+                for (i, (name, part)) in parts.iter().enumerate().skip(skip) {
+                    let last = i + 1 == parts.len();
+                    let icon = if last { 20.0 } else { 0.0 };
+                    let rect = egui::Rect::from_min_size(
+                        pos2(x, bar.top() + 2.0),
+                        vec2((widths[i] + icon + 6.0).min(bar.right() - x - 4.0), HEIGHT - 4.0),
+                    );
+                    let response = ui.interact(rect, Id::unique(("crumb", salt, i)), Sense::click());
+                    let hover = super::widgets::ease(ui.ctx(), response.id.with("hover"), response.hovered());
+                    if hover > 0.0 {
+                        ui.painter().rect_filled(rect, 6.0, theme.hover.gamma_multiply(hover));
+                    }
+                    let rest = if last { theme.text } else { theme.text_dim };
+                    let color = super::widgets::blend(rest, theme.text, hover);
+                    if last {
+                        file_icons::file(ui.painter(), pos2(x + 10.0, y), name);
+                    }
+                    let label = super::widgets::fit(ui.painter(), name, font.clone(), color, rect.width() - icon - 6.0);
+                    let response = if label.elided { response.on_hover_text(name) } else { response };
+                    ui.painter().galley(pos2(x + 3.0 + icon, y - label.size().y / 2.0), label, color);
+                    x = rect.right() + 2.0;
+                    if !last {
+                        icons::paint(ui.painter(), Icon::ChevronRight, pos2(x + 6.0, y), theme.text_dim, 0.7);
+                        x += 14.0;
+                    }
+                    if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        clicked = Some((part.clone(), last));
+                    }
+                }
+            });
+
+        match clicked {
+            Some((_, true)) => {
+                let ctx = ui.ctx().clone();
+                self.run_command("workbench.quickOpen", Some(&ctx));
+            }
+            Some((folder, false)) if self.explorer.root().is_some_and(|r| folder.starts_with(r)) => {
+                self.sidebar = Some(View::Explorer);
+                self.explorer.reveal(&folder);
+            }
+            Some(_) | None => {}
+        }
+    }
+}

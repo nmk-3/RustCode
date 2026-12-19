@@ -1,0 +1,12 @@
+id = "chinese-traditional-language-pack"
+name = "Chinese (Traditional) Language Pack / 繁體中文 語言套件"
+version = "1.0.0"
+description = "Traditional Chinese (Taiwan) display language for RustCode. / 將 RustCode 的顯示語言變更為繁體中文 (台灣)。"
+author = "RustCode"
+
+# 僅含翻譯的外掛程式。它不會執行程式碼，因此不需要權限或核准。
+# A translation-only plugin: it runs no code, so it needs no permissions or approval.
+[[contributes.translations]]
+language = "zh-TW"
+name = "繁體中文"
+file = "i18n/zh-TW.json"

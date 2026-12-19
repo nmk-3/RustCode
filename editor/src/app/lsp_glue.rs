@@ -1,0 +1,370 @@
+//! アプリと `LanguageService` の橋渡し(担当: lsp エージェント)。
+use crate::i18n::{t, tf};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use eframe::egui;
+
+use super::App;
+use crate::editor::EditorRequest;
+use crate::editor::intel::{IntelCommand, IntelRequest, ResolveToken};
+use crate::lsp::{LspEvent, Pos, RequestId};
+
+/// これより大きい本文は言語サーバーに送らない(打鍵のたびに全文を送るため)。
+const MAX_SYNC_BYTES: usize = 3 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct LspGlue {
+    /// 言語サーバーに開いたと伝えたドキュメント: (パス, 伝えた版)。
+    synced: HashMap<u64, (PathBuf, u64)>,
+    /// 返事を待っている依頼。
+    pending: HashMap<RequestId, Pending>,
+}
+
+/// 依頼したエディター(salt)とドキュメント、依頼した位置。
+struct Pending {
+    salt: u64,
+    doc: u64,
+    at: Pos,
+    /// 補完候補の詳しい情報を聞いた場合の宛先。
+    token: ResolveToken,
+}
+
+/// エディターからの依頼: (salt, ドキュメント, 内容)。
+pub(crate) type IntelRequests = Vec<(u64, u64, IntelRequest)>;
+
+fn version(revision: u64) -> i32 {
+    i32::try_from(revision).unwrap_or(i32::MAX)
+}
+
+impl App {
+    pub(crate) fn lsp_frame(&mut self, ctx: &egui::Context, requests: IntelRequests) {
+        self.lsp.configure(self.settings.lsp_enabled, self.explorer.root(), ctx);
+        self.lsp_sync();
+        for (salt, doc, request) in requests {
+            self.lsp_request(salt, doc, request);
+        }
+        for event in self.lsp.poll() {
+            match event {
+                LspEvent::Completion { id, items, incomplete } => {
+                    self.lsp_reply(id, |p| IntelCommand::Completion { at: p.at, items, incomplete });
+                }
+                LspEvent::Resolved { id, item } => {
+                    self.lsp_reply(id, |p| IntelCommand::Resolved { token: p.token, item: item.map(Box::new) });
+                }
+                LspEvent::Hover { id, hover } => {
+                    self.lsp_reply(id, |p| IntelCommand::Hover { at: p.at, hover });
+                }
+                LspEvent::SignatureHelp { id, help } => {
+                    self.lsp_reply(id, |p| IntelCommand::SignatureHelp { at: p.at, help });
+                }
+                LspEvent::Formatting { id, edits } => {
+                    if edits.is_empty() && self.lsp_glue.pending.contains_key(&id) {
+                        self.notify(t("Nothing to format (the file cannot be formatted while it has syntax errors)"));
+                    }
+                    self.lsp_reply(id, |_| IntelCommand::Formatted { edits });
+                }
+                LspEvent::Definition { id, locations } => {
+                    if self.lsp_glue.pending.remove(&id).is_none() {
+                        continue;
+                    }
+                    match locations.into_iter().next() {
+                        Some(location) => {
+                            let start = location.span.start;
+                            self.show_definition(ctx, &location.path, start.line, start.col);
+                        }
+                        None => self.notify(t("Definition not found")),
+                    }
+                }
+                LspEvent::Diagnostics => ctx.request_repaint(),
+                LspEvent::Message(message) => self.notify(message),
+            }
+        }
+    }
+
+    /// 定義の場所へ移る。返事を待つ間に別の欄へ移っていたら、移らない。
+    pub(crate) fn show_definition(&mut self, ctx: &egui::Context, path: &Path, line: usize, col: usize) {
+        if !self.typing_elsewhere(ctx) && self.open_file(path) {
+            self.request(EditorRequest::GotoPosition { line, col });
+        }
+    }
+
+    fn lsp_request(&mut self, salt: u64, doc: u64, request: IntelRequest) {
+        let Some(path) = self.index_of(doc).and_then(|i| self.docs[i].path.clone()) else { return };
+        // 整形の字下げは、そのエディターで実際に使っているものに合わせる。
+        let indent = self
+            .groups
+            .iter()
+            .find(|g| g.salt == salt)
+            .map(|g| (g.cursor.indent_size, g.cursor.insert_spaces))
+            .filter(|&(size, _)| size > 0)
+            .unwrap_or((self.settings.tab_size, self.settings.insert_spaces));
+        let mut token = (0, 0);
+        let empty = match request {
+            IntelRequest::Completion { at, .. } => {
+                Some(IntelCommand::Completion { at, items: Vec::new(), incomplete: false })
+            }
+            IntelRequest::Hover { at } => Some(IntelCommand::Hover { at, hover: None }),
+            IntelRequest::SignatureHelp { at } => Some(IntelCommand::SignatureHelp { at, help: None }),
+            _ => None,
+        };
+        // 利用者が自分で頼んだ操作は、できないときに理由を知らせる。
+        let explicit = matches!(request, IntelRequest::Definition { .. } | IntelRequest::Format { .. });
+        let (id, at) = match request {
+            IntelRequest::Completion { at, trigger } => (self.lsp.completion(&path, at, trigger), at),
+            IntelRequest::Hover { at } => (self.lsp.hover(&path, at), at),
+            IntelRequest::Definition { at } => (self.lsp.definition(&path, at), at),
+            IntelRequest::SignatureHelp { at } => (self.lsp.signature_help(&path, at), at),
+            IntelRequest::Resolve { at, token: wanted, item } => {
+                token = wanted;
+                (self.lsp.resolve(&path, &item), at)
+            }
+            IntelRequest::Format { at } => (self.lsp.format(&path, indent.0, indent.1), at),
+        };
+        if let Some(id) = id {
+            self.lsp_glue.pending.insert(id, Pending { salt, doc, at, token });
+            return;
+        }
+        // 送れなかった依頼には、ここで空の返事をして、エディター側の待ちを終わらせる。
+        if let Some(command) = empty {
+            self.lsp_send(salt, doc, command);
+        }
+        if explicit {
+            let why = match self.lsp.status() {
+                Some(status) => tf("The language server is unavailable ({status})", &[("status", &status)]),
+                None => t("The language server is not available for this file").into_owned(),
+            };
+            self.notify(why);
+        }
+    }
+
+    fn lsp_send(&mut self, salt: u64, doc: u64, command: IntelCommand) {
+        if let Some(group) = self.groups.iter_mut().find(|g| g.salt == salt) {
+            group.editor.request_quietly(doc, EditorRequest::Intel(command));
+        }
+    }
+
+    fn lsp_reply(&mut self, id: RequestId, command: impl FnOnce(&Pending) -> IntelCommand) {
+        let Some(pending) = self.lsp_glue.pending.remove(&id) else { return };
+        let command = command(&pending);
+        self.lsp_send(pending.salt, pending.doc, command);
+    }
+
+    /// 開いた・変わった・閉じたドキュメントを伝える。
+    fn lsp_sync(&mut self) {
+        let (lsp, synced, docs) = (&mut self.lsp, &mut self.lsp_glue.synced, &self.docs);
+        let wanted = |doc: &crate::document::Document| doc.text.len() <= MAX_SYNC_BYTES;
+        synced.retain(|id, (path, _)| {
+            let still = docs.iter().any(|d| d.id == *id && d.path.as_ref() == Some(path) && wanted(d))
+                && lsp.handles(path);
+            if !still {
+                lsp.did_close(path);
+            }
+            still
+        });
+        for doc in docs {
+            let Some(path) = doc.path.as_ref().filter(|p| lsp.handles(p) && wanted(doc)) else { continue };
+            match synced.get_mut(&doc.id) {
+                None => {
+                    lsp.did_open(path, version(doc.revision), &doc.text);
+                    synced.insert(doc.id, (path.clone(), doc.revision));
+                }
+                Some((_, revision)) if *revision != doc.revision => {
+                    *revision = doc.revision;
+                    lsp.did_change(path, version(doc.revision), &doc.text);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn lsp_after_save(&mut self, id: u64) {
+        let Some(i) = self.index_of(id) else { return };
+        self.docs[i].sync_revision();
+        self.lsp_sync();
+        if let Some(path) = &self.docs[i].path
+            && self.lsp.handles(path)
+        {
+            self.lsp.did_save(path, &self.docs[i].text);
+        }
+    }
+
+    pub(crate) fn restart_lsp(&mut self) {
+        self.lsp.restart();
+        self.lsp_glue = LspGlue::default();
+    }
+
+    /// 言語サーバーのコマンドなら実行して true。
+    pub(crate) fn run_lsp_command(&mut self, id: &str) -> bool {
+        // 使えないファイル(無題や未対応の言語)では、黙って無視せず理由を知らせる。
+        if matches!(id, "editor.showHover" | "editor.goToDefinition" | "editor.formatDocument")
+            && let Some(i) = self.active_text_doc()
+            && !self.docs[i].path.as_deref().is_some_and(|p| self.lsp.handles(p))
+        {
+            let why = match self.lsp.status() {
+                Some(status) => tf("The language server is unavailable ({status})", &[("status", &status)]),
+                None => t("The language server is not available for this file").into_owned(),
+            };
+            self.notify(why);
+            return true;
+        }
+        match id {
+            "editor.triggerSuggest" => self.request(EditorRequest::Intel(IntelCommand::TriggerSuggest)),
+            "editor.showHover" => self.request(EditorRequest::Intel(IntelCommand::ShowHover)),
+            "editor.goToDefinition" => self.request(EditorRequest::Intel(IntelCommand::GoToDefinition)),
+            "editor.formatDocument" => self.request(EditorRequest::Intel(IntelCommand::FormatDocument)),
+            "editor.nextProblem" => self.jump_to_problem(false),
+            "editor.previousProblem" => self.jump_to_problem(true),
+            "lsp.restart" => {
+                self.restart_lsp();
+                self.notify(t("Restarting the language server"));
+            }
+            "preferences.toggleLsp" => {
+                self.settings.lsp_enabled = !self.settings.lsp_enabled;
+                self.save_settings();
+                self.notify(if self.settings.lsp_enabled {
+                    t("Language server enabled")
+                } else {
+                    t("Language server disabled")
+                });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn jump_to_problem(&mut self, back: bool) {
+        let Some(path) = self.active_text_doc().and_then(|i| self.docs[i].path.clone()) else { return };
+        let cursor = &self.group().cursor;
+        let here = Pos { line: cursor.line, col: cursor.col };
+        let mut starts: Vec<Pos> = self.lsp.diagnostics(&path).iter().map(|d| d.span.start).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let target = if back {
+            starts.iter().rev().find(|&&p| p < here).or(starts.last())
+        } else {
+            starts.iter().find(|&&p| p > here).or(starts.first())
+        };
+        if let Some(&Pos { line, col }) = target {
+            self.request(EditorRequest::GotoPosition { line, col });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use eframe::egui::{Key, Modifiers};
+
+    use crate::app::tests::Harness;
+    use crate::editor::EditorRequest;
+    use crate::lsp::LanguageService;
+
+    struct Project(PathBuf);
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            crate::paths::remove_dir_retrying(&self.0);
+            let _ = std::fs::remove_dir_all(LanguageService::build_dir(&self.0));
+        }
+    }
+
+    /// `done` になるまで、実時間を進めながらフレームを回す。
+    fn until(h: &mut Harness, seconds: u64, mut done: impl FnMut(&mut Harness) -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(seconds) {
+            h.frame(Vec::new());
+            if done(h) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn settle(h: &mut Harness) {
+        assert!(until(h, 30, |h| h.app.lsp_glue.pending.is_empty()));
+        h.idle();
+    }
+
+    /// 画面を出さずに、エディターから rust-analyzer までをつないで操作する。
+    #[test]
+    fn completion_and_definition_work_through_the_editor() {
+        let project = Project(std::env::temp_dir().join(format!("rustcode-glue-{}", std::process::id())));
+        let root = project.0.clone();
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/helper.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        let main = root.join("src").join("main.rs");
+        let text = "mod helper;\n\nfn main() {\n    helper::add(1, 2);\n    let 名前 = String::new(); 名前.\n}\n";
+        std::fs::write(&main, text).unwrap();
+
+        let mut h = Harness::new();
+        h.app.lsp.enable_discovery();
+        h.app.explorer.set_root(root.clone());
+        assert!(h.app.open_file(&main));
+        h.idle();
+        if !until(&mut h, 30, |h| h.app.lsp.handles(&main)) {
+            eprintln!("rust-analyzer がないので省略");
+            return;
+        }
+        assert!(
+            until(&mut h, 180, |h| h.app.lsp.is_ready(&main) && !h.app.lsp.diagnostics(&main).is_empty()),
+            "{:?}",
+            h.app.lsp.status()
+        );
+
+        // `名前.` の後ろで打つと、候補が出て Enter で確定できる。
+        let col = text.lines().nth(4).unwrap().chars().count() + 1;
+        h.app.request(EditorRequest::GotoPosition { line: 5, col });
+        h.idle();
+        for c in ["l", "e", "n"] {
+            h.text(c);
+            h.idle();
+        }
+        // 負荷が高いと、読み込みの途中で空の返事が来ることがある。候補が出るまで聞き直す。
+        let mut asked = Instant::now();
+        let shown = until(&mut h, 90, |h| {
+            if h.app.group().editor.selected_completion().is_some_and(|label| label.starts_with("len")) {
+                return true;
+            }
+            if h.app.lsp_glue.pending.is_empty() && asked.elapsed() > Duration::from_secs(2) {
+                h.app.run_command("editor.triggerSuggest", Some(&h.ctx.clone()));
+                asked = Instant::now();
+            }
+            false
+        });
+        assert!(shown, "{:?}", h.app.group().editor.selected_completion());
+        h.press(Key::Enter, Modifiers::NONE);
+        // 詳しい情報を待ってから確定することがある。
+        let active = h.app.active_text_doc().unwrap();
+        let accepted = until(&mut h, 30, |h| h.doc(active).contains("名前.len()\n"));
+        assert!(accepted, "{}", h.doc(active));
+
+        // Shift+F1 でホバー、F12 で別のファイルの定義へ。
+        h.app.request(EditorRequest::GotoPosition { line: 4, col: 13 });
+        h.idle();
+        h.app.run_command("editor.showHover", Some(&h.ctx.clone()));
+        h.idle();
+        settle(&mut h);
+        h.app.run_command("editor.goToDefinition", Some(&h.ctx.clone()));
+        h.idle();
+        let jumped = until(&mut h, 30, |h| {
+            h.app.active_file_doc().is_some_and(|i| h.app.docs[i].name() == "helper.rs")
+        });
+        assert!(jumped, "{:?}", h.app.toasts);
+        h.idle();
+        let cursor = &h.app.group().cursor;
+        assert_eq!((cursor.line, cursor.col), (1, 8));
+
+        h.app.run_command("view.problems", Some(&h.ctx.clone()));
+        h.idle();
+    }
+}

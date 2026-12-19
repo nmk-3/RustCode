@@ -1,0 +1,25 @@
+name: Release
+# v0.1.0 のようなタグを push すると、zip を作ってリリースの下書きに添付する。
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update; rustup default stable
+      - name: Check that the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path editor/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME does not match version $v" }
+      - run: ./package.ps1
+        shell: pwsh
+      - name: Create draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist/*.zip*).FullName --draft --title "RustCode $env:GITHUB_REF_NAME" --notes-file CHANGELOG.md

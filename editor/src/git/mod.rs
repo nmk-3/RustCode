@@ -1,0 +1,867 @@
+//! Git との連携(担当: git エージェント)。
+//!
+//! アプリとの約束:
+//! - `App` が `GitState` を持ち、フォルダーを開いたら `set_root`、保存とウィンドウのフォーカスで `refresh`、
+//!   毎フレーム `poll` を呼ぶ。git の実行はすべて別スレッドで行い、終わったら `ctx.request_repaint()` する。
+//! - 画面側は `status_of`(エクスプローラーとタブの色)、`branch`(ステータスバー)、
+//!   `change_count`(アクティビティバーのバッジ)、`line_markers`(行番号の横の印)を毎フレーム参照する。
+//!   どれも手元の結果を返すだけにする。
+//!
+//! 中身: `exec`(git の実行)、`status`(状態の読み取り)、`ops`(書き換え)、`lines`(差分の計算)、
+//! `panel`(サイドバー)、`dialogs`(確認とブランチの選択)、`diff_view`(差分タブ)、`watch`(変更の監視)。
+mod dialogs;
+mod diff_view;
+mod exec;
+mod icons;
+mod lines;
+mod ops;
+mod panel;
+mod status;
+#[cfg(test)]
+mod tests;
+mod watch;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32};
+
+use crate::commands::AppAction;
+use crate::i18n::{t, tf};
+use crate::trust::Trust;
+use crate::theme::Theme;
+
+pub use diff_view::{DiffView, Source};
+use ops::{Failure, Op, Target};
+use status::{CommitFile, Entry, Snapshot};
+
+/// 読み込んだ、コミットで変わったファイル。
+type CommitFiles = Result<Arc<[CommitFile]>, String>;
+
+/// これより大きい本文には、行の印を付けない。
+const MAX_MARKER_BYTES: usize = 2 * 1024 * 1024;
+/// 監視で気づいてから読み直すまでと、読み直しの最短の間隔。
+const WATCH_DELAY: Duration = Duration::from_millis(400);
+const WATCH_INTERVAL: Duration = Duration::from_millis(1500);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileStatus {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflicted,
+}
+
+impl FileStatus {
+    /// エクスプローラーやソース管理の一覧に出す 1 文字。
+    pub fn letter(self) -> &'static str {
+        match self {
+            Self::Modified => "M",
+            Self::Added => "A",
+            Self::Deleted => "D",
+            Self::Renamed => "R",
+            Self::Untracked => "U",
+            Self::Conflicted => "!",
+        }
+    }
+
+    pub fn color(self, theme: &Theme) -> Color32 {
+        match self {
+            Self::Modified | Self::Renamed => theme.git_modified,
+            Self::Added => theme.git_added,
+            Self::Deleted => theme.git_deleted,
+            Self::Untracked => theme.git_untracked,
+            Self::Conflicted => theme.git_conflict,
+        }
+    }
+
+    pub(crate) fn describe(self) -> Cow<'static, str> {
+        match self {
+            Self::Modified => t("Modified"),
+            Self::Added => t("Added"),
+            Self::Deleted => t("Deleted"),
+            Self::Renamed => t("Renamed"),
+            Self::Untracked => t("Untracked"),
+            Self::Conflicted => t("Conflicted"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MarkerKind {
+    Added,
+    Modified,
+    /// 行が削除された。`start` の行の直前(末尾で消えた場合は「最終行 + 1」)。
+    Deleted,
+}
+
+/// 行番号の横に出す変更の印。行は 1 始まりで、`end` を含む。`Deleted` は `start == end`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LineMarker {
+    pub start: usize,
+    pub end: usize,
+    pub kind: MarkerKind,
+}
+
+/// ソース管理の画面などから `AppAction::Git` で返す操作。`app/git_glue.rs` が `GitState::run` に渡す。
+#[derive(Clone, Debug)]
+pub enum GitAction {
+    Refresh,
+    Init,
+    Stage(Vec<PathBuf>),
+    Unstage(Vec<PathBuf>),
+    StageAll,
+    UnstageAll,
+    /// 確認してから破棄する。
+    Discard(Vec<PathBuf>),
+    DiscardAll,
+    /// コミット欄の文でコミットする。
+    Commit,
+    /// すべての変更をステージしてからコミットする。
+    CommitAll,
+    /// 確認してから、直前のコミットを取り消す。
+    UndoCommit,
+    Stash,
+    StashPop,
+    /// ブランチを選ぶ画面を開く。
+    PickBranch,
+    /// 指定のコミットから新しいブランチを作る画面を開く。
+    BranchFrom(String),
+    /// 差分の 1 か所だけをステージする(`stage` が false なら戻す)。
+    Hunk { path: PathBuf, old: Range<usize>, new: Range<usize>, seen: ops::Seen, stage: bool },
+    Fetch,
+    Pull,
+    Push,
+    /// 実行中の操作を止める。
+    Cancel,
+}
+
+#[derive(Default)]
+enum Repo {
+    #[default]
+    Loading,
+    Missing,
+    Ready(Arc<Snapshot>),
+    Failed(String),
+}
+
+enum Msg {
+    Loaded(u64, Result<status::Load, String>),
+    Watching(u64, Option<watch::Watch>),
+    CommitFiles(u64, String, Result<Vec<CommitFile>, String>),
+    Done(u64, Op, Result<ops::Done, Failure>),
+    Base { generation: u64, key: String, text: Option<Arc<str>> },
+    Markers { generation: u64, key: String, version: (u64, u64), markers: Arc<[LineMarker]> },
+}
+
+/// ファイル 1 つ分の行の印。
+#[derive(Default)]
+struct Marker {
+    /// 比べる元(インデックス)の本文。
+    base: Option<Arc<str>>,
+    /// `base` が変わるたびに増える。
+    base_version: u64,
+    /// `base` を読みに行ったときの `epoch`。
+    asked: u64,
+    loading: bool,
+    /// `markers` を計算した (本文の版, `base_version`)。
+    computed: (u64, u64),
+    computing: bool,
+    markers: Arc<[LineMarker]>,
+}
+
+struct Job {
+    generation: u64,
+    dir: PathBuf,
+    op: Op,
+    ctx: egui::Context,
+}
+
+#[derive(Default)]
+pub struct GitState {
+    root: Option<PathBuf>,
+    /// フォルダーを切り替えるたびに増える。前のフォルダーの結果を捨てるため。
+    generation: u64,
+    channel: Option<(Sender<Msg>, Receiver<Msg>)>,
+    repo: Repo,
+    /// 状態を読み直すたびに増える。差分や行の印の更新に使う。
+    epoch: u64,
+    reading: bool,
+    read_again: bool,
+    last_read: Option<Instant>,
+    worker: Option<Sender<Job>>,
+    /// 実行待ちと実行中の操作の数。
+    busy: usize,
+    /// 操作が始まった時刻(すぐ終わる操作では、実行中の表示を出さない)。
+    busy_since: Option<Instant>,
+    watch: Option<watch::Watch>,
+    watch_tried: bool,
+    label: Option<String>,
+    markers: HashMap<String, Marker>,
+    panel: panel::PanelState,
+    dialog: Option<dialogs::Dialog>,
+    /// ダイアログを出す前にフォーカスがあった欄。
+    dialog_return: Option<egui::Id>,
+    /// エディターで未保存のファイルの数(操作の確認に使う)。
+    unsaved: usize,
+    /// フックなどを実行してよいフォルダー。言語サーバーと共有する。
+    trust: Trust,
+    cancel: Arc<exec::Cancel>,
+    /// 開いた履歴のコミットと、その中身(None は読み込み中)。
+    expanded: Option<String>,
+    commit_files: HashMap<String, Option<CommitFiles>>,
+    /// テストで、ごみ箱の代わりを使う。
+    trash: Option<ops::Trash>,
+}
+
+impl GitState {
+    /// 開いているフォルダーが変わった。
+    pub fn set_root(&mut self, root: Option<&Path>) {
+        if self.root.as_deref() == root {
+            return;
+        }
+        *self = Self {
+            root: root.map(Path::to_path_buf),
+            generation: self.generation + 1,
+            channel: self.channel.take(),
+            epoch: self.epoch + 1,
+            trash: self.trash,
+            trust: self.trust.clone(),
+            ..Self::default()
+        };
+    }
+
+    /// 信頼の一覧を、ほかの機能(言語サーバー)と共有する。
+    pub fn set_trust(&mut self, trust: Trust) {
+        self.trust = trust;
+    }
+
+    fn sender(&mut self) -> Sender<Msg> {
+        self.channel.get_or_insert_with(channel).0.clone()
+    }
+
+    /// 別スレッドで `work` を実行して、結果を受け取る。
+    fn spawn(&mut self, ctx: &egui::Context, work: impl FnOnce() -> Msg + Send + 'static) {
+        let (sender, ctx) = (self.sender(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+            ctx.request_repaint();
+        });
+    }
+
+    /// 状態を別スレッドで読み直すよう依頼する。
+    pub fn refresh(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.root.clone() else { return };
+        if self.reading {
+            self.read_again = true;
+            return;
+        }
+        self.reading = true;
+        self.last_read = Some(Instant::now());
+        let generation = self.generation;
+        let trust = self.trust.clone();
+        self.spawn(ctx, move || Msg::Loaded(generation, status::load(&root, &trust)));
+    }
+
+    /// 別スレッドの結果を取り込む。通知(`Notify`)や `FilesChangedOnDisk` を返せる。
+    pub fn poll(&mut self, ctx: &egui::Context) -> Vec<AppAction> {
+        let mut actions = Vec::new();
+        let messages: Vec<Msg> = match &self.channel {
+            Some((_, receiver)) => receiver.try_iter().collect(),
+            None => Vec::new(),
+        };
+        for message in messages {
+            self.receive(message, ctx, &mut actions);
+        }
+        self.poll_watch(ctx);
+        actions
+    }
+
+    fn receive(&mut self, message: Msg, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
+        match message {
+            Msg::Loaded(generation, result) if generation == self.generation => {
+                self.reading = false;
+                self.epoch += 1;
+                let was_merging = self.snapshot().is_some_and(|s| s.merging.is_some());
+                self.repo = match result {
+                    Ok(Some(snapshot)) => Repo::Ready(Arc::from(snapshot)),
+                    Ok(None) => Repo::Missing,
+                    Err(e) => Repo::Failed(exec::describe(&e)),
+                };
+                self.label = self.snapshot().map(|s| branch_label(s));
+                // マージが始まったら、用意されたメッセージを一度だけ入れる。
+                if !was_merging
+                    && self.panel.message.is_empty()
+                    && let Some(message) = self.snapshot().and_then(|s| s.merging.clone())
+                {
+                    self.panel.message = message;
+                }
+                self.start_watch(ctx);
+                if std::mem::take(&mut self.read_again) {
+                    self.refresh(ctx);
+                }
+            }
+            Msg::Watching(generation, watch) if generation == self.generation => self.watch = watch,
+            Msg::CommitFiles(generation, id, files) if generation == self.generation => {
+                self.commit_files.insert(id, Some(files.map(Arc::from).map_err(|e| exec::describe(&e))));
+            }
+            Msg::Done(generation, op, result) if generation == self.generation => {
+                self.busy = self.busy.saturating_sub(1);
+                self.finished(op, result, ctx, actions);
+            }
+            Msg::Base { generation, key, text } if generation == self.generation => {
+                if let Some(marker) = self.markers.get_mut(&key) {
+                    marker.loading = false;
+                    if marker.base != text || marker.base_version == 0 {
+                        marker.base = text;
+                        marker.base_version += 1;
+                    }
+                }
+            }
+            Msg::Markers { generation, key, version, markers } if generation == self.generation => {
+                if let Some(marker) = self.markers.get_mut(&key) {
+                    marker.computing = false;
+                    marker.computed = version;
+                    marker.markers = markers;
+                }
+            }
+            // 前のフォルダーの結果。
+            _ => {}
+        }
+    }
+
+    fn finished(
+        &mut self,
+        op: Op,
+        result: Result<ops::Done, Failure>,
+        ctx: &egui::Context,
+        actions: &mut Vec<AppAction>,
+    ) {
+        // 作成者を設定してやり直した場合は、元の操作として扱う。
+        let inner = match &op {
+            Op::Identity { then, .. } => then.as_ref(),
+            op => op,
+        };
+        match result {
+            Ok(done) => {
+                if let Op::Commit { message, .. } = inner {
+                    // 実行中に書き換えられていたら残す。
+                    if self.panel.message.trim() == message.trim() {
+                        self.panel.message.clear();
+                    }
+                    self.panel.amend = false;
+                }
+                if let Some(message) = done.message {
+                    self.panel.message = message;
+                }
+                if !done.toast.is_empty() {
+                    actions.push(AppAction::Notify(done.toast));
+                }
+            }
+            Err(Failure::Identity) => {
+                self.open_dialog(ctx, dialogs::Dialog::identity(inner.clone()));
+            }
+            Err(Failure::Blocked) => match inner {
+                Op::Switch { name, remote } => {
+                    let dialog = dialogs::Dialog::stash_and_switch(name.clone(), *remote);
+                    self.open_dialog(ctx, dialog);
+                }
+                _ => actions.push(AppAction::Notify(
+                    t("Cancelled because your uncommitted changes would be lost. Commit or stash them first.").into_owned(),
+                )),
+            },
+            Err(Failure::Untrusted(programs)) => {
+                if let Some(top) = self.snapshot().map(|s| s.top.clone()) {
+                    self.open_dialog(ctx, dialogs::Dialog::trust(top, programs, op.clone()));
+                }
+            }
+            Err(Failure::Diverged) => self.open_dialog(ctx, dialogs::Dialog::diverged()),
+            Err(Failure::Publish { remote, branch }) => {
+                self.open_dialog(ctx, dialogs::Dialog::publish(&remote, &branch));
+            }
+            Err(Failure::Other(e)) => actions.push(AppAction::Notify(format!("Git: {e}"))),
+        }
+        if op.changes_disk() || matches!(inner, Op::Commit { .. }) {
+            // 失敗しても途中まで書き換わっていることがある。
+            actions.push(AppAction::FilesChangedOnDisk);
+        }
+        self.refresh(ctx);
+    }
+
+    /// 書き換えの操作を順番に実行する。
+    fn start(&mut self, op: Op, ctx: &egui::Context) {
+        let dir = match (&op, self.snapshot()) {
+            (Op::Init, _) => self.root.clone(),
+            (_, Some(snapshot)) => Some(snapshot.top.clone()),
+            (_, None) => None,
+        };
+        let Some(dir) = dir else { return };
+        let results = self.sender();
+        let trash = self.trash.unwrap_or(ops::system_trash);
+        let (trust, cancel) = (self.trust.clone(), self.cancel.clone());
+        let worker = self.worker.get_or_insert_with(|| {
+            let (sender, jobs) = channel::<Job>();
+            std::thread::spawn(move || {
+                exec::cancellable(cancel.clone());
+                for job in jobs {
+                    cancel.reset();
+                    let result = ops::check_trust(&job.dir, &trust).and_then(|()| ops::run(&job.dir, &job.op, trash));
+                    let _ = results.send(Msg::Done(job.generation, job.op, result));
+                    job.ctx.request_repaint();
+                }
+            });
+            sender
+        });
+        if worker.send(Job { generation: self.generation, dir, op, ctx: ctx.clone() }).is_ok() {
+            if self.busy == 0 {
+                self.busy_since = Some(Instant::now());
+            }
+            self.busy += 1;
+        }
+    }
+
+    fn start_watch(&mut self, ctx: &egui::Context) {
+        if self.watch_tried {
+            return;
+        }
+        let Some(top) = self.snapshot().map(|s| s.top.clone()) else { return };
+        self.watch_tried = true;
+        let (generation, repaint) = (self.generation, ctx.clone());
+        self.spawn(ctx, move || Msg::Watching(generation, watch::Watch::start(&top, repaint)));
+    }
+
+    /// ターミナルなど、アプリの外での操作を反映する。
+    fn poll_watch(&mut self, ctx: &egui::Context) {
+        let Some(watch) = &self.watch else { return };
+        let Some(first) = watch.changed_at() else { return };
+        // 読み込み中なら、終わったときにもう一度調べる。
+        if self.reading {
+            return;
+        }
+        let mut at = first + WATCH_DELAY;
+        if let Some(last) = self.last_read {
+            at = at.max(last + WATCH_INTERVAL);
+        }
+        let wait = at.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            watch.clear();
+            self.refresh(ctx);
+        } else {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    fn snapshot(&self) -> Option<&Arc<Snapshot>> {
+        match &self.repo {
+            Repo::Ready(snapshot) => Some(snapshot),
+            _ => None,
+        }
+    }
+
+    /// 確認やブランチ選択の画面を出している。
+    pub fn dialog_open(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    /// ステータスバーに出すブランチ名。リポジトリでなければ None。
+    pub fn branch(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    /// アクティビティバーのバッジに出す、変更のあるファイルの数。
+    pub fn change_count(&self) -> usize {
+        self.snapshot().map_or(0, |s| s.entries.len())
+    }
+
+    /// ファイル(またはフォルダー)の状態。`path` は絶対パス。
+    pub fn status_of(&self, path: &Path) -> Option<FileStatus> {
+        let snapshot = self.snapshot()?;
+        if snapshot.marks.is_empty() {
+            return None;
+        }
+        snapshot.marks.get(&status::key(path)).copied()
+    }
+
+    /// 編集中の本文と HEAD(またはインデックス)の違い。`revision` が同じなら同じ本文。
+    /// 計算は別スレッドで行い、できるまでは前の結果を返す。
+    pub fn line_markers(
+        &mut self,
+        path: &Path,
+        revision: u64,
+        text: &str,
+        ctx: &egui::Context,
+    ) -> Arc<[LineMarker]> {
+        let none = || Arc::from([]);
+        let Repo::Ready(snapshot) = &self.repo else { return none() };
+        if text.len() > MAX_MARKER_BYTES {
+            return none();
+        }
+        let Some(rel) = relative(&snapshot.top, path) else { return none() };
+        let (epoch, generation) = (self.epoch, self.generation);
+        let key = status::key(path);
+        let marker = self.markers.entry(key.clone()).or_default();
+        let mut load = None;
+        if marker.asked != epoch && !marker.loading {
+            (marker.asked, marker.loading) = (epoch, true);
+            // 競合中はインデックスに 1 つの版がないので、HEAD と比べる。
+            let conflicted = entry_of(snapshot, &rel).is_some_and(|e| e.work == Some(FileStatus::Conflicted));
+            let spec = if conflicted { format!("HEAD:{rel}") } else { format!(":{rel}") };
+            load = Some((snapshot.top.clone(), spec));
+        }
+        let version = (revision, marker.base_version);
+        let mut compare = None;
+        if marker.base_version > 0 && marker.computed != version && !marker.computing {
+            match &marker.base {
+                Some(base) => {
+                    marker.computing = true;
+                    compare = Some(base.clone());
+                }
+                // 追跡していないファイルには、印を付けない。
+                None => (marker.computed, marker.markers) = (version, none()),
+            }
+        }
+        let result = marker.markers.clone();
+        if let Some((top, spec)) = load {
+            let key = key.clone();
+            self.spawn(ctx, move || {
+                let text = exec::blobs(&top, &[spec])
+                    .ok()
+                    .and_then(|blobs| blobs.into_iter().next().flatten())
+                    .and_then(|bytes| crate::document::decode(&bytes).ok())
+                    .map(|(text, _)| Arc::from(text.replace("\r\n", "\n")));
+                Msg::Base { generation, key, text }
+            });
+        }
+        if let Some(base) = compare {
+            let text = text.to_owned();
+            self.spawn(ctx, move || {
+                let markers = lines::markers(&base, &text).into();
+                Msg::Markers { generation, key, version, markers }
+            });
+        }
+        result
+    }
+
+    /// ステージした変更だけがある(差分はそちらを開く)。
+    pub(crate) fn only_staged(&self, path: &Path) -> bool {
+        self.snapshot()
+            .and_then(|s| entry_of(s, &relative(&s.top, path)?))
+            .is_some_and(|e| e.index.is_some() && e.work.is_none())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_message(&mut self, message: &str) {
+        self.panel.message = message.to_owned();
+    }
+
+    /// 実行中の操作(フックや通信で終わらないもの)を止める。
+    pub fn cancel(&mut self) {
+        if self.busy > 0 {
+            self.cancel.cancel();
+        }
+    }
+
+    /// 履歴のコミットを開く(閉じる)。中身は別スレッドで読む。
+    fn toggle_commit(&mut self, ctx: &egui::Context, id: &str) {
+        if self.expanded.as_deref() == Some(id) {
+            self.expanded = None;
+            return;
+        }
+        self.expanded = Some(id.to_owned());
+        if self.commit_files.contains_key(id) {
+            return;
+        }
+        let Some(top) = self.snapshot().map(|s| s.top.clone()) else { return };
+        self.commit_files.insert(id.to_owned(), None);
+        let (generation, id) = (self.generation, id.to_owned());
+        self.spawn(ctx, move || {
+            let files = status::commit_files(&top, &id);
+            Msg::CommitFiles(generation, id, files)
+        });
+    }
+
+    /// 差分タブの中身を作る。
+    pub fn diff_view(&self, path: &Path, source: Source) -> DiffView {
+        DiffView::new(path.to_path_buf(), source)
+    }
+
+    /// 操作の確認に使う、エディターで未保存のファイルの数を受け取る。
+    pub(crate) fn set_unsaved(&mut self, count: usize) {
+        self.unsaved = count;
+    }
+
+    /// `AppAction::Git` の操作を実行する。
+    pub fn run(&mut self, action: GitAction, ctx: &egui::Context) {
+        if matches!(action, GitAction::Refresh) {
+            if matches!(self.repo, Repo::Failed(_)) {
+                self.repo = Repo::Loading;
+            }
+            self.refresh(ctx);
+            return;
+        }
+        if matches!(action, GitAction::Init) {
+            if matches!(self.repo, Repo::Missing) {
+                // 二度押しできないように。
+                self.repo = Repo::Loading;
+                self.start(Op::Init, ctx);
+            }
+            return;
+        }
+        let Some(snapshot) = self.snapshot().cloned() else { return };
+        let unborn = snapshot.head.unborn;
+        // 対象の変更。`None` は「すべて」。
+        let chosen = |paths: Option<&[PathBuf]>, pick: fn(&Entry) -> bool| -> Vec<&Entry> {
+            let wanted: Option<Vec<String>> =
+                paths.map(|p| p.iter().filter_map(|p| relative(&snapshot.top, p)).collect());
+            snapshot
+                .entries
+                .iter()
+                .filter(|e| pick(e))
+                .filter(|e| {
+                    wanted.as_ref().is_none_or(|w| {
+                        w.iter().any(|w| {
+                            // 大文字と小文字だけが違う別のファイルを、巻き込まない。
+                            let exact = snapshot.entries.iter().any(|o| o.rel.trim_end_matches('/') == w);
+                            if exact { e.rel.trim_end_matches('/') == w } else { same_rel(w, &e.rel) }
+                        })
+                    })
+                })
+                .collect()
+        };
+        let conflicted = |e: &Entry| e.work == Some(FileStatus::Conflicted);
+        match action {
+            GitAction::Stage(paths) => {
+                let entries = chosen(Some(&paths), |e| e.work.is_some());
+                let resolving = entries.iter().any(|e| conflicted(e));
+                let paths: Vec<String> = entries.iter().map(|e| e.rel.clone()).collect();
+                if resolving {
+                    self.open_dialog(ctx, dialogs::Dialog::mark_resolved(paths));
+                } else if !paths.is_empty() {
+                    self.start(Op::Stage(paths), ctx);
+                }
+            }
+            GitAction::StageAll => {
+                // 競合は、1 つずつ確認して解決済みにする。
+                let paths: Vec<String> = chosen(None, |e| {
+                    e.work.is_some_and(|w| w != FileStatus::Conflicted)
+                })
+                .iter()
+                .map(|e| e.rel.clone())
+                .collect();
+                if !paths.is_empty() {
+                    self.start(Op::Stage(paths), ctx);
+                }
+            }
+            GitAction::Unstage(paths) => {
+                let entries = chosen(Some(&paths), |e| e.index.is_some());
+                let paths = with_originals(&entries);
+                self.start(Op::Unstage { paths, unborn }, ctx);
+            }
+            GitAction::UnstageAll => {
+                let paths = with_originals(&chosen(None, |e| e.index.is_some()));
+                if !paths.is_empty() {
+                    self.start(Op::Unstage { paths, unborn }, ctx);
+                }
+            }
+            GitAction::Discard(_) | GitAction::DiscardAll => {
+                let paths = match &action {
+                    GitAction::Discard(paths) => Some(paths.as_slice()),
+                    _ => None,
+                };
+                let entries = chosen(paths, |e| e.work.is_some());
+                let targets: Vec<Target> = entries
+                    .iter()
+                    .filter(|e| !conflicted(e) && !e.submodule)
+                    // 中にある別のリポジトリは、「すべて破棄」では消さない(1 つずつなら消せる)。
+                    .filter(|e| paths.is_some() || !e.rel.ends_with('/'))
+                    .flat_map(|e| targets_of(e))
+                    .collect();
+                if !targets.is_empty() {
+                    let dialog = dialogs::Dialog::discard(targets, self.unsaved);
+                    self.open_dialog(ctx, dialog);
+                }
+            }
+            GitAction::Commit => self.commit(&snapshot, false, ctx),
+            GitAction::CommitAll => self.commit(&snapshot, true, ctx),
+            GitAction::UndoCommit => {
+                if !unborn {
+                    let pushed = snapshot.head.upstream.is_some() && snapshot.head.ahead == 0;
+                    if let Some(commit) = snapshot.history.first() {
+                        let (id, subject) = (commit.id.clone(), commit.subject.clone());
+                        self.open_dialog(ctx, dialogs::Dialog::undo_commit(id, subject, pushed));
+                    }
+                }
+            }
+            GitAction::Stash => self.start(Op::Stash, ctx),
+            GitAction::StashPop => self.start(Op::StashPop, ctx),
+            GitAction::PickBranch => self.open_dialog(ctx, dialogs::Dialog::branches(None)),
+            GitAction::BranchFrom(commit) => self.open_dialog(ctx, dialogs::Dialog::branches(Some(commit))),
+            GitAction::Fetch => self.start(Op::Fetch, ctx),
+            GitAction::Pull => self.start(Op::Pull { merge: false }, ctx),
+            GitAction::Push => self.start(Op::Push { publish: false }, ctx),
+            GitAction::Cancel => self.cancel(),
+            GitAction::Hunk { path, old, new, seen, stage } => {
+                if let Some(rel) = relative(&snapshot.top, &path) {
+                    let entry = entry_of(&snapshot, &rel);
+                    let rel = entry.map_or(rel, |e| e.rel.clone());
+                    let orig = entry.and_then(|e| e.orig.clone());
+                    self.start(Op::Hunk { rel, orig, old, new, seen, stage }, ctx);
+                }
+            }
+            GitAction::Refresh | GitAction::Init => {}
+        }
+    }
+
+    /// コミット欄の内容でコミットする。`everything` は、先にすべての変更をステージする。
+    fn commit(&mut self, snapshot: &Snapshot, everything: bool, ctx: &egui::Context) {
+        if self.busy > 0 {
+            return;
+        }
+        let message = self.panel.message.trim().to_owned();
+        let amend = self.panel.amend && !snapshot.head.unborn;
+        if message.is_empty() {
+            self.panel.focus_commit = true;
+            self.panel.hint_message = true;
+            return;
+        }
+        if snapshot.entries.iter().any(|e| e.work == Some(FileStatus::Conflicted)) {
+            self.open_dialog(ctx, dialogs::Dialog::resolve_first());
+            return;
+        }
+        let staged = snapshot.entries.iter().any(|e| e.index.is_some());
+        let all: Vec<String> =
+            snapshot.entries.iter().filter(|e| e.work.is_some()).map(|e| e.rel.clone()).collect();
+        if everything {
+            self.start(Op::Commit { message, amend, stage: all }, ctx);
+        } else if staged || amend || snapshot.merging.is_some() {
+            self.start(Op::Commit { message, amend, stage: Vec::new() }, ctx);
+        } else if all.is_empty() {
+            self.open_dialog(ctx, dialogs::Dialog::nothing_to_commit());
+        } else {
+            self.open_dialog(ctx, dialogs::Dialog::commit_all(Op::Commit { message, amend, stage: all }));
+        }
+    }
+
+    /// `git.*` コマンド(`git.openChanges` と変更箇所の移動はアプリ側で処理する)。
+    /// `active` は表示中のファイル。
+    pub fn command(&mut self, id: &str, active: Option<&Path>, ctx: &egui::Context) -> Vec<AppAction> {
+        let notify = |text: &str| vec![AppAction::Notify(text.into())];
+        match &self.repo {
+            _ if self.root.is_none() => return notify(&t("No folder is open")),
+            Repo::Missing if id == "git.init" => {
+                self.run(GitAction::Init, ctx);
+                return Vec::new();
+            }
+            Repo::Missing => return notify(&t("This folder is not a Git repository")),
+            Repo::Loading => return notify(&t("Loading Git status")),
+            Repo::Failed(e) => return notify(&tf("Git: {error}", &[("error", &e)])),
+            Repo::Ready(_) => {}
+        }
+        let file = || active.map(|p| vec![p.to_path_buf()]);
+        let action = match id {
+            "git.refresh" => Some(GitAction::Refresh),
+            "git.stageFile" => file().map(GitAction::Stage),
+            "git.unstageFile" => file().map(GitAction::Unstage),
+            "git.discardFile" => file().map(GitAction::Discard),
+            "git.stageAll" => Some(GitAction::StageAll),
+            "git.unstageAll" => Some(GitAction::UnstageAll),
+            "git.checkout" => Some(GitAction::PickBranch),
+            "git.fetch" => Some(GitAction::Fetch),
+            "git.pull" => Some(GitAction::Pull),
+            "git.push" => Some(GitAction::Push),
+            "git.cancel" if self.busy == 0 => return notify(&t("No Git operation is running")),
+            "git.cancel" => Some(GitAction::Cancel),
+            "git.commit" => Some(GitAction::Commit),
+            "git.init" => return notify(&t("This is already a Git repository")),
+            _ => return notify(&tf("Unknown command: {id}", &[("id", &id)])),
+        };
+        let Some(action) = action else { return notify(&t("Open a file first")) };
+        // 対象にならないファイルを指定されたら、何もしない理由を知らせる。
+        if let GitAction::Stage(paths) | GitAction::Unstage(paths) | GitAction::Discard(paths) = &action {
+            let entry = self
+                .snapshot()
+                .and_then(|s| entry_of(s, &relative(&s.top, paths.first()?)?));
+            let applies = entry.is_some_and(|e| match action {
+                GitAction::Unstage(_) => e.index.is_some(),
+                _ => e.work.is_some(),
+            });
+            if !applies {
+                return notify(&t("This file has no applicable changes"));
+            }
+        }
+        // コミット欄が空なら、入力できるようにソース管理を開く。
+        let show = matches!(action, GitAction::Commit) && self.panel.message.trim().is_empty();
+        self.run(action, ctx);
+        if show { vec![AppAction::RunCommand("view.scm".into())] } else { Vec::new() }
+    }
+
+    /// 読み込みや操作が終わって、結果を取り込める状態。
+    #[cfg(test)]
+    fn is_idle(&self) -> bool {
+        !self.reading
+            && self.busy == 0
+            && self.markers.values().all(|m| !m.loading && !m.computing)
+            && self.commit_files.values().all(Option::is_some)
+    }
+}
+
+/// ステータスバーの表示: "main*  ↓1 ↑2"。
+fn branch_label(snapshot: &Snapshot) -> String {
+    let head = &snapshot.head;
+    let mut label = if head.detached { format!("({})", head.name) } else { head.name.clone() };
+    if !snapshot.entries.is_empty() {
+        label.push('*');
+    }
+    if head.ahead > 0 || head.behind > 0 {
+        label.push_str(&format!("  ↓{} ↑{}", head.behind, head.ahead));
+    }
+    label
+}
+
+/// `top` からの "/" 区切りのパス。外なら None。Windows では大文字と小文字を区別しない。
+fn relative(top: &Path, path: &Path) -> Option<String> {
+    let mut parts = path.components();
+    for expected in top.components() {
+        let part = parts.next()?;
+        if status::key(part.as_ref()) != status::key(expected.as_ref()) {
+            return None;
+        }
+    }
+    let rest: Vec<String> = parts.map(|p| p.as_os_str().to_string_lossy().into_owned()).collect();
+    (!rest.is_empty()).then(|| rest.join("/"))
+}
+
+fn same_rel(a: &str, b: &str) -> bool {
+    let b = b.trim_end_matches('/');
+    // 一覧が大きくても毎フレーム調べられるように、文字列を作らずに比べる。
+    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+fn entry_of<'a>(snapshot: &'a Snapshot, rel: &str) -> Option<&'a Entry> {
+    snapshot.entries.iter().find(|e| same_rel(rel, &e.rel))
+}
+
+/// ステージの解除は、名前を変えた場合は元の名前も必要。
+fn with_originals(entries: &[&Entry]) -> Vec<String> {
+    entries.iter().flat_map(|e| std::iter::once(e.rel.clone()).chain(e.orig.clone())).collect()
+}
+
+fn targets_of(entry: &Entry) -> Vec<Target> {
+    // 作業ツリー側の名前の変更は、新しい名前(名前だけの登録)を消して、元の名前を戻す。
+    let renamed = entry.work == Some(FileStatus::Renamed);
+    let intent = renamed || entry.work == Some(FileStatus::Added);
+    let untracked = intent || entry.work == Some(FileStatus::Untracked);
+    let deleted = entry.work == Some(FileStatus::Deleted);
+    let mut found = vec![Target { rel: entry.rel.clone(), untracked, intent, deleted }];
+    if renamed && let Some(orig) = &entry.orig {
+        found.push(Target { rel: orig.clone(), untracked: false, intent: false, deleted: true });
+    }
+    found
+}

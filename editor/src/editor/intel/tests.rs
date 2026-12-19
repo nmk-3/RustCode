@@ -1,0 +1,387 @@
+use eframe::egui::{self, Color32, Event, FontId, Key, Modifiers, Pos2, RawInput, Rect, Sense, vec2};
+
+use super::completion::{accept, apply_changes, map_position, score};
+use super::*;
+use crate::lsp::{Severity, Span};
+
+fn item(label: &str) -> CompletionItem {
+    CompletionItem {
+        label: label.into(),
+        insert_text: label.into(),
+        filter_text: label.into(),
+        sort_text: label.into(),
+        ..Default::default()
+    }
+}
+
+fn span(a: (usize, usize), b: (usize, usize)) -> Span {
+    Span { start: Pos { line: a.0, col: a.1 }, end: Pos { line: b.0, col: b.1 } }
+}
+
+#[test]
+fn snippets_expand_and_select_the_first_stop() {
+    let cases = [
+        ("foo($0)", "", "foo()", (4, 4)),
+        ("foo()$0", "", "foo()", (5, 5)),
+        ("${1:名前} = $2;$0", "", "名前 = ;", (0, 2)),
+        ("if $1 {\n    $0\n}", "  ", "if  {\n      \n  }", (3, 3)),
+        (r"cost: \$5 $TM_FILENAME$0", "", "cost: $5 ", (9, 9)),
+        ("${1|pub,crate|} fn", "", "pub fn", (0, 3)),
+        ("a ${2:b ${1:c}} d", "", "a b c d", (4, 5)),
+        ("plain", "", "plain", (5, 5)),
+    ];
+    for (source, indent, text, select) in cases {
+        let expanded = snippet::expand(source, indent);
+        assert_eq!((expanded.text.as_str(), expanded.select), (text, select), "{source}");
+    }
+}
+
+#[test]
+fn fuzzy_matching_prefers_prefixes_and_word_boundaries() {
+    let tier = |pattern, candidate| score(pattern, candidate).map(|s| s.0);
+    assert_eq!(tier("to_s", "to_string"), Some(4));
+    assert_eq!(tier("str", "String"), Some(3));
+    assert_eq!(score("ts", "to_string"), Some((2, vec![0, 3])));
+    assert_eq!(score("hm", "HashMap"), Some((2, vec![0, 4])));
+    assert_eq!(tier("gs", "to_string"), None);
+    assert_eq!(tier("rng", "read_to_string"), Some(1));
+    assert_eq!(tier("xyz", "to_string"), None);
+    assert_eq!(tier("挨", "挨拶する"), Some(4));
+    assert_eq!(tier("", "anything"), Some(0));
+}
+
+#[test]
+fn changes_are_applied_by_char_index() {
+    let (text, applied) =
+        apply_changes("あい😀うえ", vec![(3, 4, "X".into()), (0, 1, "長い".into()), (0, 2, "no".into())]);
+    assert_eq!(text, "長いい😀Xえ");
+    assert_eq!(map_position(5, &applied), 6);
+    assert_eq!(map_position(0, &applied), 0);
+    assert_eq!(map_position(1, &applied), 2);
+}
+
+#[test]
+fn accepting_replaces_the_word_and_adds_imports() {
+    let text = "fn main() {\n    let 地図 = Hash\n}\n";
+    let caret = text.chars().position(|c| c == 'H').unwrap() + 4;
+    let mut completion = item("HashMap");
+    completion.replace = Some(span((2, 14), (2, 18)));
+    completion.extra_edits =
+        vec![TextChange { span: span((1, 1), (1, 1)), new_text: "use std::collections::HashMap;\n".into() }];
+    let edit = accept(text, caret, caret - 4, &completion);
+    assert_eq!(edit.text, "use std::collections::HashMap;\nfn main() {\n    let 地図 = HashMap\n}\n");
+    let expected = edit.text.chars().take_while(|&c| c != 'H').count();
+    let second = edit.text.char_indices().filter(|c| c.1 == 'H').nth(1).unwrap().0;
+    assert!(edit.sel.head > expected);
+    assert_eq!(edit.sel.head, edit.text[..second].chars().count() + 7);
+
+    let mut call = item("push_str");
+    call.insert_text = "push_str($0)".into();
+    call.snippet = true;
+    let edit = accept("s.pu", 4, 2, &call);
+    assert_eq!((edit.text.as_str(), edit.sel), ("s.push_str()", Sel::caret(11)));
+}
+
+#[test]
+fn trigger_characters_and_words() {
+    assert!(is_trigger("s.", 2, '.'));
+    assert!(!is_trigger("1.", 2, '.'));
+    assert!(!is_trigger("a..", 3, '.'));
+    assert!(is_trigger("v2.", 3, '.'));
+    assert!(is_trigger("std::", 5, ':'));
+    assert!(!is_trigger("a:", 2, ':'));
+    assert!(is_trigger("p->", 3, '>'));
+    assert_eq!(word_around("あ 挨拶_1 x", 3), (2, 6));
+    assert_eq!(slice("a😀挨拶", 1, 3), "😀挨");
+}
+
+#[test]
+fn markdown_is_split_into_blocks() {
+    use markdown::{Block, Kind, blocks};
+    let found = blocks("```rust\n# hidden\nfn f()\n```\n\n---\n\n# 見出し\n使う [`Vec`] と **強調**。\n\n- a\n- b\n");
+    assert_eq!(found[0], Block::Code("fn f()".into()));
+    assert_eq!(found[1], Block::Rule);
+    assert!(matches!(&found[2], Block::Text { heading: true, .. }));
+    let Block::Text { spans, .. } = &found[3] else { panic!("{found:?}") };
+    assert!(spans.iter().any(|s| s.1 == Kind::Code && s.0 == "Vec"));
+    assert!(spans.iter().any(|s| s.1 == Kind::Strong && s.0 == "強調"));
+    assert_eq!(found.len(), 6);
+    // 長すぎる説明は、文字の途中で切らずに短くする。
+    assert!(!blocks(&"あ".repeat(20_000)).is_empty());
+}
+
+/// 本文を持たずに `IntelState` を 1 フレームずつ動かす。
+struct Driver {
+    ctx: egui::Context,
+    state: IntelState,
+    text: String,
+    sel: Sel,
+    diagnostics: Vec<Diagnostic>,
+    time: f64,
+}
+
+impl Driver {
+    fn new(text: &str) -> Self {
+        let sel = Sel::caret(text.chars().count());
+        let mut driver = Self {
+            ctx: egui::Context::default(),
+            state: IntelState::default(),
+            text: text.into(),
+            sel,
+            diagnostics: Vec::new(),
+            time: 0.0,
+        };
+        driver.frame(Vec::new(), false);
+        driver
+    }
+
+    /// `before_keys` と `after_layout` の返した編集を本文に反映する。
+    fn frame(&mut self, events: Vec<Event>, changed: bool) -> (Option<Edit>, Vec<Event>) {
+        self.time += 0.05;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+            time: Some(self.time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut made = None;
+        let mut left = Vec::new();
+        let (state, text, sel, diagnostics) = (&mut self.state, &mut self.text, &mut self.sel, &self.diagnostics);
+        let mut output = self.ctx.run_ui(input, |ui| {
+            if made.is_some() {
+                return;
+            }
+            let early = state.before_keys(ui, text, *sel);
+            left = ui.input(|i| i.events.clone());
+            let changed = changed || early.is_some();
+            if let Some(edit) = &early {
+                *text = edit.text.clone();
+                *sel = edit.sel;
+            }
+            let galley =
+                ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), FontId::monospace(14.0), Color32::WHITE));
+            let rows = Rows::new(&galley);
+            let response = ui.allocate_response(vec2(900.0, 600.0), Sense::click());
+            response.request_focus();
+            let frame = IntelFrame {
+                galley: &galley,
+                origin: response.rect.min,
+                rows: &rows,
+                clip: response.rect,
+                response: &response,
+                text,
+                sel: *sel,
+                theme: &Theme::dark(),
+                diagnostics,
+                focused: true,
+                changed,
+                enabled: true,
+                composing: false,
+            };
+            let late = state.after_layout(ui, &frame);
+            if let Some(edit) = &late {
+                *text = edit.text.clone();
+                *sel = edit.sel;
+            }
+            made = early.or(late);
+        });
+        output.textures_delta.clear();
+        (made, left)
+    }
+
+    fn type_char(&mut self, c: char) {
+        let edit = ops::replace_selection(&self.text, self.sel, &c.to_string());
+        self.text = edit.text;
+        self.sel = edit.sel;
+        self.frame(vec![Event::Text(c.to_string())], true);
+    }
+
+    fn press(&mut self, key: Key) -> (Option<Edit>, Vec<Event>) {
+        let event = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        self.frame(vec![event], false)
+    }
+
+    fn reply(&mut self, labels: &[&str]) {
+        let at = position(&self.text, self.sel.head);
+        let items = labels.iter().map(|l| item(l)).collect();
+        let command = IntelCommand::Completion { at, items, incomplete: false };
+        self.state.command(command, &self.text, self.sel);
+        self.frame(Vec::new(), false);
+    }
+
+    fn shown(&self) -> Vec<&str> {
+        match &self.state.completion {
+            Some(c) if c.visible() => c.filtered.iter().map(|&i| c.items[i].label.as_str()).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[test]
+fn completion_opens_filters_and_accepts_with_the_keyboard() {
+    let mut d = Driver::new("s");
+    d.type_char('.');
+    let requests = d.state.take_requests();
+    assert!(
+        matches!(requests[..], [IntelRequest::Completion { at: Pos { line: 1, col: 3 }, trigger: Some('.') }]),
+        "{requests:?}"
+    );
+    d.reply(&["len", "lines", "push"]);
+    assert_eq!(d.shown(), ["len", "lines", "push"]);
+    d.type_char('l');
+    assert_eq!(d.shown(), ["len", "lines"]);
+    let (_, left) = d.press(Key::ArrowDown);
+    assert!(left.is_empty(), "一覧のキーは本文に渡さない");
+    let (edit, left) = d.press(Key::Enter);
+    assert_eq!(edit.map(|e| e.text), Some("s.lines".into()));
+    assert!(left.is_empty());
+    assert!(d.shown().is_empty());
+    // 一覧がなければ、Enter は本文に渡る。
+    assert_eq!(d.press(Key::Enter).1.len(), 1);
+}
+
+#[test]
+fn escape_closes_the_list_for_that_word() {
+    let mut d = Driver::new("");
+    d.type_char('p');
+    d.reply(&["print", "println"]);
+    assert_eq!(d.shown().len(), 2);
+    let (_, left) = d.press(Key::Escape);
+    assert!(left.is_empty() && d.shown().is_empty());
+    d.state.take_requests();
+    d.type_char('r');
+    assert!(d.state.take_requests().is_empty(), "閉じた単語では自動で出さない");
+    d.type_char(' ');
+    d.type_char('p');
+    assert_eq!(d.state.take_requests().len(), 1);
+}
+
+#[test]
+fn late_replies_and_caret_moves_close_the_list() {
+    let mut d = Driver::new("");
+    d.type_char('a');
+    d.type_char('b');
+    d.reply(&["abc", "abd"]);
+    assert_eq!(d.shown().len(), 2);
+    d.sel = Sel::caret(0);
+    d.frame(Vec::new(), false);
+    assert!(d.shown().is_empty());
+    d.reply(&["abc"]);
+    assert!(d.state.completion.is_none());
+}
+
+#[test]
+fn unresolved_items_wait_briefly_for_details() {
+    let mut d = Driver::new("");
+    d.type_char('H');
+    let mut wanted = item("HashMap");
+    wanted.data = Some(Default::default());
+    let at = position(&d.text, d.sel.head);
+    let command = IntelCommand::Completion { at, items: vec![wanted.clone()], incomplete: false };
+    d.state.command(command, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    let token = d.state.take_requests().iter().find_map(|r| match r {
+        IntelRequest::Resolve { token, .. } => Some(*token),
+        _ => None,
+    });
+    let token = token.expect("選択中の候補の詳しい情報を聞く");
+    assert!(d.press(Key::Tab).0.is_none(), "返事を待つ");
+    // 待つ間に次の一覧が届いても、選んだ候補は失われない。
+    let command = IntelCommand::Completion { at, items: vec![item("Hash")], incomplete: true };
+    d.state.command(command, &d.text, d.sel);
+    wanted.extra_edits = vec![TextChange { span: span((1, 1), (1, 1)), new_text: "use x::HashMap;\n".into() }];
+    let command = IntelCommand::Resolved { token, item: Some(Box::new(wanted)) };
+    d.state.command(command, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    assert_eq!(d.text, "use x::HashMap;\nHashMap");
+    assert_eq!(d.sel, Sel::caret(d.text.chars().count()));
+}
+
+#[test]
+fn diagnostics_and_popups_draw_over_multibyte_text() {
+    let mut d = Driver::new("let 値 = \"😀\";\n\nfn f(");
+    let mk = |span, severity, unnecessary| Diagnostic {
+        span,
+        severity,
+        message: "型が合いません".into(),
+        source: "rustc".into(),
+        code: "E0308".into(),
+        unnecessary,
+    };
+    d.diagnostics = vec![
+        mk(span((1, 5), (1, 6)), Severity::Error, false),
+        mk(span((2, 1), (2, 1)), Severity::Warning, false),
+        mk(span((3, 6), (9, 9)), Severity::Hint, true),
+        mk(span((99, 1), (99, 2)), Severity::Info, false),
+    ];
+    d.sel = Sel::caret(4);
+    d.frame(Vec::new(), false);
+    d.state.command(IntelCommand::ShowHover, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    let hover = d.state.hover.as_ref().expect("hover");
+    assert_eq!(hover.diagnostics.len(), 1);
+    let at = hover.at;
+    let reply = IntelCommand::Hover { at, hover: Some(Hover { contents: "`i32`".into(), span: None }) };
+    d.state.command(reply, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    assert!(d.state.hover.as_ref().is_some_and(|h| h.rect.is_some()));
+    d.press(Key::Escape);
+    assert!(d.state.hover.is_none());
+
+    d.sel = Sel::caret(d.text.chars().count() - 1);
+    d.frame(Vec::new(), false);
+    d.sel = Sel::caret(d.text.chars().count());
+    d.type_char('1');
+    let help = SignatureHelp {
+        label: "fn f(値: i32)".into(),
+        active: Some((5, 11)),
+        documentation: "説明".into(),
+        index: 0,
+        count: 2,
+    };
+    d.text.push(',');
+    d.sel = Sel::caret(d.text.chars().count());
+    d.frame(vec![Event::Text(",".into())], true);
+    let at = position(&d.text, d.sel.head);
+    d.state.command(IntelCommand::SignatureHelp { at, help: Some(help) }, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    assert!(d.state.signature.as_ref().is_some_and(|s| s.rect.is_some()));
+}
+
+#[test]
+fn formatting_is_dropped_when_the_text_changed_meanwhile() {
+    let mut d = Driver::new("fn  f(){}");
+    let edits = vec![TextChange { span: span((1, 3), (1, 5)), new_text: " ".into() }];
+    d.state.command(IntelCommand::FormatDocument, &d.text, d.sel);
+    d.state.command(IntelCommand::Formatted { edits: edits.clone() }, "other", d.sel);
+    d.frame(Vec::new(), false);
+    assert_eq!(d.text, "fn  f(){}");
+    d.state.command(IntelCommand::FormatDocument, &d.text, d.sel);
+    d.state.command(IntelCommand::Formatted { edits }, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    assert_eq!(d.text, "fn f(){}");
+    // 受け取ってから当てるまで(IME の確定待ちなど)に本文が変わった場合も捨てる。
+    let edits = vec![TextChange { span: span((1, 1), (1, 3)), new_text: "xx".into() }];
+    d.state.command(IntelCommand::FormatDocument, &d.text, d.sel);
+    d.state.command(IntelCommand::Formatted { edits }, &d.text, d.sel);
+    d.text.insert(0, 'あ');
+    d.frame(Vec::new(), true);
+    assert_eq!(d.text, "あfn f(){}");
+}
+
+/// 一覧を出したあとで前の行が変わったら、位置がずれているので確定しない。
+#[test]
+fn a_completion_is_not_applied_after_earlier_lines_changed() {
+    let mut d = Driver::new("x = 1\n");
+    d.type_char('H');
+    let mut wanted = item("HashMap");
+    wanted.extra_edits = vec![TextChange { span: span((1, 1), (1, 1)), new_text: "use x::HashMap;\n".into() }];
+    let at = position(&d.text, d.sel.head);
+    d.state.command(IntelCommand::Completion { at, items: vec![wanted], incomplete: false }, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    // 同じ長さの書き換え(キャレットの位置は変わらない)。
+    d.text = d.text.replacen("x = 1", "y = 2", 1);
+    d.press(Key::Enter);
+    assert_eq!(d.text, "y = 2\nH");
+}

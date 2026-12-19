@@ -1,0 +1,400 @@
+//! 端末画面の描画と、文字の選択。
+use eframe::egui::{
+    self, Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind, TextFormat, pos2, text::LayoutJob, vec2,
+};
+
+use super::colors;
+use crate::theme::Theme;
+
+/// 1 文字分の大きさ。
+pub struct Metrics {
+    pub font: FontId,
+    pub cell: egui::Vec2,
+}
+
+impl Metrics {
+    pub fn new(ui: &egui::Ui, size: f32) -> Self {
+        let font = FontId::monospace(size);
+        // 連続した文字を 1 度に描くので、実際の並びの幅から求める。
+        let width = ui.painter().layout_no_wrap("M".repeat(100), font.clone(), Color32::WHITE).size().x / 100.0;
+        let height = ui.fonts_mut(|f| f.row_height(&font)).ceil() + 1.0;
+        Self { font, cell: vec2(width.max(1.0), height.max(1.0)) }
+    }
+}
+
+/// ロックを短くするための、表示中の画面の写し。
+pub struct Snapshot {
+    pub rows: u16,
+    pub cols: u16,
+    /// 行優先。幅を広げる前の古い行には、右側のセルがない(None)。
+    cells: Vec<Option<vt100::Cell>>,
+    /// (行, 列)。スクロールバック表示中は画面外になることがある。
+    cursor: (usize, u16),
+    cursor_hidden: bool,
+    /// 表示の先頭行が、全体(スクロールバック込み)の何行目か。
+    pub top_line: usize,
+    /// 何行さかのぼって表示しているか。
+    pub offset: usize,
+    pub history: usize,
+}
+
+impl Snapshot {
+    fn cell(&self, row: u16, col: u16) -> Option<&vt100::Cell> {
+        self.cells.get(usize::from(row) * usize::from(self.cols) + usize::from(col))?.as_ref()
+    }
+
+    /// カーソルのある位置(画面内の場合)。
+    pub fn cursor_cell(&self) -> Option<(u16, u16)> {
+        (self.cursor.0 < usize::from(self.rows)).then_some((self.cursor.0 as u16, self.cursor.1))
+    }
+}
+
+/// スクロールバックの行数。
+pub fn history_len(screen: &mut vt100::Screen) -> usize {
+    let offset = screen.scrollback();
+    screen.set_scrollback(usize::MAX);
+    let len = screen.scrollback();
+    screen.set_scrollback(offset);
+    len
+}
+
+pub fn snapshot(screen: &mut vt100::Screen) -> Snapshot {
+    let history = history_len(screen);
+    let offset = screen.scrollback();
+    let (rows, cols) = screen.size();
+    let mut cells = Vec::with_capacity(usize::from(rows) * usize::from(cols));
+    for row in 0..rows {
+        for col in 0..cols {
+            cells.push(screen.cell(row, col).cloned());
+        }
+    }
+    let (cursor_row, cursor_col) = screen.cursor_position();
+    Snapshot {
+        rows,
+        cols,
+        cells,
+        cursor: (usize::from(cursor_row) + offset, cursor_col.min(cols.saturating_sub(1))),
+        cursor_hidden: screen.hide_cursor(),
+        top_line: history - offset,
+        offset,
+        history,
+    }
+}
+
+/// 選択の端。`line` はスクロールバックの先頭からの行、`col` は文字の境目。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Point {
+    pub line: usize,
+    pub col: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Selection {
+    pub anchor: Point,
+    pub head: Point,
+}
+
+impl Selection {
+    pub fn range(&self) -> (Point, Point) {
+        (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+/// 選択された文字列。折り返された行はつなげる。
+pub fn selection_text(screen: &mut vt100::Screen, selection: Selection) -> String {
+    let (start, end) = selection.range();
+    let history = history_len(screen);
+    let original = screen.scrollback();
+    let (rows, cols) = screen.size();
+    let mut text = String::new();
+    for line in start.line..=end.line {
+        screen.set_scrollback(history.saturating_sub(line));
+        let Some(row) = line.checked_sub(history - screen.scrollback()) else { break };
+        if row >= usize::from(rows) {
+            break;
+        }
+        let row = row as u16;
+        let from = if line == start.line { start.col.min(cols) } else { 0 };
+        let to = if line == end.line { end.col.min(cols) } else { cols };
+        let mut part = String::new();
+        for col in from..to {
+            let Some(cell) = screen.cell(row, col) else { continue };
+            if cell.is_wide_continuation() {
+                // 全角文字の右半分から選び始めた場合は、その文字を含める。
+                if col == from
+                    && let Some(left) = col.checked_sub(1).and_then(|c| screen.cell(row, c))
+                {
+                    part.push_str(left.contents());
+                }
+            } else if cell.has_contents() {
+                part.push_str(cell.contents());
+            } else {
+                part.push(' ');
+            }
+        }
+        let wrapped = screen.row_wrapped(row);
+        if !wrapped && to == cols {
+            part.truncate(part.trim_end_matches(' ').len());
+        }
+        text.push_str(&part);
+        if line != end.line && !wrapped {
+            text.push('\n');
+        }
+    }
+    screen.set_scrollback(original);
+    text
+}
+
+/// `col` を含む単語の範囲(ダブルクリック用)。
+pub fn word_at(snap: &Snapshot, row: u16, col: u16) -> (u16, u16) {
+    let is_word = |c: u16| {
+        snap.cell(row, c).is_some_and(|cell| {
+            cell.is_wide_continuation()
+                || cell.contents().chars().next().is_some_and(|ch| {
+                    !ch.is_whitespace() && !"\"'`()[]{}<>,;|。、「」()".contains(ch)
+                })
+        })
+    };
+    if !is_word(col) {
+        return (col, (col + 1).min(snap.cols));
+    }
+    let start = (0..col).rev().find(|&c| !is_word(c)).map_or(0, |c| c + 1);
+    let end = (col..snap.cols).find(|&c| !is_word(c)).unwrap_or(snap.cols);
+    (start, end)
+}
+
+/// セルの前景色と背景色(背景が既定なら None)。
+fn cell_colors(cell: &vt100::Cell, theme: &Theme) -> (Color32, Option<Color32>) {
+    let fg = colors::resolve(cell.fgcolor(), cell.bold(), theme.text, theme.dark);
+    let bg = match cell.bgcolor() {
+        vt100::Color::Default => None,
+        color => Some(colors::resolve(color, false, theme.panel_bg, theme.dark)),
+    };
+    let (mut fg, bg) =
+        if cell.inverse() { (bg.unwrap_or(theme.panel_bg), Some(fg)) } else { (fg, bg) };
+    if cell.dim() {
+        fg = fg.gamma_multiply(0.65);
+    }
+    (fg, bg)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Style {
+    color: Color32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+fn draw_text(painter: &egui::Painter, at: Pos2, width: f32, centered: bool, text: &str, font: &FontId, style: Style) {
+    let mut format = TextFormat { font_id: font.clone(), color: style.color, ..Default::default() };
+    format.italics = style.italic;
+    let galley = painter.layout_job(LayoutJob::single_section(text.to_owned(), format));
+    let at = if centered { at + vec2((width - galley.size().x) / 2.0, 0.0) } else { at };
+    if style.bold {
+        // 太字フォントはないので、少しずらして重ねる。
+        painter.galley(at + vec2(0.6, 0.0), galley.clone(), style.color);
+    }
+    painter.galley(at, galley, style.color);
+}
+
+pub struct PaintOptions<'a> {
+    pub theme: &'a Theme,
+    pub metrics: &'a Metrics,
+    pub selection: Option<Selection>,
+    pub focused: bool,
+    /// IME で変換中の文字列。
+    pub preedit: &'a str,
+}
+
+/// 画面を描いて、カーソル位置の矩形(IME の候補ウィンドウ用)を返す。
+pub fn paint(painter: &egui::Painter, area: Rect, snap: &Snapshot, options: &PaintOptions<'_>) -> Rect {
+    let PaintOptions { theme, metrics, selection, focused, preedit } = *options;
+    let cell = metrics.cell;
+    let at = |row: u16, col: u16| area.min + vec2(f32::from(col) * cell.x, f32::from(row) * cell.y);
+
+    for row in 0..snap.rows {
+        // 背景は同じ色をまとめて塗る(すき間ができないように)。
+        let mut run: Option<(u16, Color32)> = None;
+        for col in 0..=snap.cols {
+            let bg = snap.cell(row, col).filter(|_| col < snap.cols).and_then(|c| {
+                if c.is_wide_continuation() {
+                    run.map(|r| r.1)
+                } else {
+                    cell_colors(c, theme).1
+                }
+            });
+            if run.map(|r| r.1) != bg {
+                if let Some((start, color)) = run {
+                    let end = at(row, col) + vec2(0.0, cell.y);
+                    painter.rect_filled(Rect::from_min_max(at(row, start), end), 0.0, color);
+                }
+                run = bg.map(|color| (col, color));
+            }
+        }
+
+        if let Some(selection) = selection.filter(|s| !s.is_empty()) {
+            let (start, end) = selection.range();
+            let line = snap.top_line + usize::from(row);
+            if (start.line..=end.line).contains(&line) {
+                let from = if line == start.line { start.col.min(snap.cols) } else { 0 };
+                let to = if line == end.line { end.col.min(snap.cols) } else { snap.cols };
+                if to > from {
+                    let rect = Rect::from_min_max(at(row, from), at(row, to) + vec2(0.0, cell.y));
+                    painter.rect_filled(rect, 0.0, theme.selection);
+                }
+            }
+        }
+
+        // 半角英数は同じ書式をまとめ、それ以外は 1 文字ずつ升目に合わせて描く。
+        let mut text = String::new();
+        let mut text_start = 0;
+        let mut text_style = None;
+        let flush = |text: &mut String, start: u16, style: Option<Style>| {
+            if let Some(style) = style {
+                let width = cell.x * text.len() as f32;
+                if !text.trim_end().is_empty() {
+                    draw_text(painter, at(row, start), width, false, text.trim_end(), &metrics.font, style);
+                }
+                if style.underline {
+                    let y = at(row, start).y + cell.y - 1.5;
+                    let x = at(row, start).x;
+                    painter.line_segment([pos2(x, y), pos2(x + width, y)], Stroke::new(1.0, style.color));
+                }
+            }
+            text.clear();
+        };
+        for col in 0..snap.cols {
+            let Some(c) = snap.cell(row, col) else { continue };
+            if c.is_wide_continuation() {
+                continue;
+            }
+            let style = Style {
+                color: cell_colors(c, theme).0,
+                bold: c.bold(),
+                italic: c.italic(),
+                underline: c.underline(),
+            };
+            let contents = c.contents();
+            let simple = match contents.as_bytes() {
+                [] => Some(' '),
+                [b] if b.is_ascii_graphic() || *b == b' ' => Some(char::from(*b)),
+                _ => None,
+            };
+            match simple {
+                Some(ch) => {
+                    if text_style != Some(style) {
+                        flush(&mut text, text_start, text_style);
+                        text_start = col;
+                        text_style = Some(style);
+                    }
+                    text.push(ch);
+                }
+                None => {
+                    flush(&mut text, text_start, text_style.take());
+                    let width = cell.x * if c.is_wide() { 2.0 } else { 1.0 };
+                    draw_text(painter, at(row, col), width, true, contents, &metrics.font, style);
+                    if style.underline {
+                        let (x, y) = (at(row, col).x, at(row, col).y + cell.y - 1.5);
+                        painter.line_segment([pos2(x, y), pos2(x + width, y)], Stroke::new(1.0, style.color));
+                    }
+                }
+            }
+        }
+        flush(&mut text, text_start, text_style);
+    }
+
+    // 変換中はシェルがカーソルを隠していても位置を使う。
+    let (row, col) = snap.cursor_cell().unwrap_or((snap.rows.saturating_sub(1), 0));
+    let under = snap.cell(row, col);
+    let width = cell.x * if under.is_some_and(vt100::Cell::is_wide) { 2.0 } else { 1.0 };
+    let mut cursor = Rect::from_min_size(at(row, col), vec2(width, cell.y));
+
+    if !preedit.is_empty() {
+        let galley = painter.layout_no_wrap(preedit.to_owned(), metrics.font.clone(), theme.text);
+        let x = cursor.left().min(area.right() - galley.size().x).max(area.left());
+        let rect = Rect::from_min_size(pos2(x, cursor.top()), vec2(galley.size().x, cell.y));
+        painter.rect_filled(rect, 0.0, theme.line_highlight);
+        painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, theme.text));
+        painter.galley(rect.min, galley, theme.text);
+        cursor = Rect::from_min_size(rect.right_top(), vec2(cell.x, cell.y));
+    } else if !snap.cursor_hidden && snap.cursor_cell().is_some() {
+        if focused {
+            painter.rect_filled(cursor, 0.0, theme.text);
+            if let Some(c) = under.filter(|c| c.has_contents()) {
+                let style = Style { color: theme.panel_bg, bold: false, italic: false, underline: false };
+                draw_text(painter, cursor.min, width, true, c.contents(), &metrics.font, style);
+            }
+        } else {
+            painter.rect_stroke(cursor, 0.0, Stroke::new(1.0, theme.text_dim), StrokeKind::Inside);
+        }
+    }
+
+    // 右端にスクロール位置を表示する。
+    if snap.offset > 0 {
+        let total = (snap.history + usize::from(snap.rows)) as f32;
+        let height = (area.height() * f32::from(snap.rows) / total).max(12.0);
+        let top = area.top() + (area.height() - height) * (snap.top_line as f32 / snap.history.max(1) as f32);
+        let thumb = Rect::from_min_size(pos2(area.right() - 4.0, top), vec2(4.0, height));
+        painter.rect_filled(thumb, 2.0, theme.text_dim.gamma_multiply(0.7));
+        painter.text(
+            pos2(area.right() - 8.0, area.top()),
+            Align2::RIGHT_TOP,
+            format!("↑{}", snap.offset),
+            FontId::monospace(11.0),
+            theme.text_dim,
+        );
+    }
+    cursor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(line: usize, col: u16) -> Point {
+        Point { line, col }
+    }
+
+    #[test]
+    fn selection_spans_history_wrapped_lines_and_wide_chars() {
+        let mut parser = vt100::Parser::new(3, 10, 100);
+        parser.process("日本語abc\r\n0123456789WRAP\r\nlast\r\n".as_bytes());
+        let screen = parser.screen_mut();
+        assert_eq!(history_len(screen), 2);
+        let all = Selection { anchor: point(4, 10), head: point(0, 0) };
+        assert_eq!(selection_text(screen, all), "日本語abc\n0123456789WRAP\nlast\n");
+        // 全角の右半分(列 1)から選んでも文字は欠けない。
+        let wide = Selection { anchor: point(0, 1), head: point(0, 4) };
+        assert_eq!(selection_text(screen, wide), "日本");
+        assert_eq!(screen.scrollback(), 0, "表示位置は変えない");
+    }
+
+    #[test]
+    fn narrow_history_rows_do_not_shift_the_grid() {
+        let mut parser = vt100::Parser::new(2, 3, 10);
+        parser.process(b"ab\r\ncd\r\nef");
+        parser.screen_mut().set_size(2, 6);
+        parser.screen_mut().set_scrollback(1);
+        let snap = snapshot(parser.screen_mut());
+        assert!(snap.cell(0, 4).is_none());
+        assert_eq!(snap.cell(1, 0).map(vt100::Cell::contents), Some("c"));
+    }
+
+    #[test]
+    fn snapshot_follows_scrollback_and_words() {
+        let mut parser = vt100::Parser::new(3, 20, 100);
+        parser.process("a\r\nb\r\nc\r\ncd src/main.rs".as_bytes());
+        let snap = snapshot(parser.screen_mut());
+        assert_eq!((snap.history, snap.top_line, snap.cursor_cell()), (1, 1, Some((2, 14))));
+        assert_eq!(word_at(&snap, 2, 5), (3, 14));
+        assert_eq!(word_at(&snap, 2, 2), (2, 3));
+        parser.screen_mut().set_scrollback(1);
+        let snap = snapshot(parser.screen_mut());
+        assert_eq!((snap.top_line, snap.offset, snap.cursor_cell()), (0, 1, None));
+    }
+}

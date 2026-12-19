@@ -1,0 +1,1711 @@
+//! テキストエディター本体(担当: editor エージェント)。
+//!
+//! 入力そのものは egui の TextEdit に任せる(IME・選択・クリップボード)。
+//! 字下げなどの補助と undo は、TextEdit より先にキー入力を処理して実現する。
+mod analysis;
+mod decor;
+mod find;
+mod highlight;
+mod history;
+pub mod intel;
+mod line_ops;
+mod matcher;
+mod ops;
+mod paint;
+mod plugin_decor;
+mod plugin_lang;
+mod suggest;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::epaint::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat};
+use eframe::egui::text::{CCursor, CCursorRange};
+use eframe::egui::text_edit::TextEditState;
+use eframe::egui::{
+    self, Align, Color32, Event, EventFilter, FontId, Frame, Id, ImeEvent, Key, Margin, Modifiers, Pos2, Rect, Sense,
+    Shape, Stroke, StrokeKind, TextBuffer, TextEdit, UiBuilder, pos2, vec2,
+};
+use syntect::parsing::SyntaxReference;
+
+use self::analysis::{Analysis, Lang};
+use self::find::{FindAction, FindState, GotoResult, GotoState};
+use self::highlight::HighlightCache;
+pub use self::highlight::{code_job, language_names, language_of_token};
+
+/// 言語の割り当て表(色分けの代わりの構文と、コメントの形)にある、すべての拡張子とファイル名。
+/// アイコンのテストが、どれにも絵があることを確かめるのに使う。
+#[cfg(test)]
+pub fn mapped_extensions() -> Vec<&'static str> {
+    highlight::SUBSTITUTES.iter().map(|&(key, _)| key).chain(ops::comment_keys()).collect()
+}
+pub use self::history::UndoState;
+use self::intel::{IntelCommand, IntelFrame, IntelRequest, IntelState};
+pub use self::line_ops::EditCommand;
+use self::matcher::Matcher;
+use self::ops::{Edit, Indent, Sel};
+use self::suggest::Suggest;
+use crate::document::Document;
+use crate::git::{LineMarker, MarkerKind};
+use crate::i18n::t;
+use crate::lsp::{Diagnostic, Severity};
+use crate::plugin::contrib::{Decoration, EditorContributions, MenuContext, MenuItem, MenuLocation, Menus};
+use crate::theme::Theme;
+
+pub struct EditorOptions<'a> {
+    pub theme: &'a Theme,
+    pub font_size: f32,
+    pub word_wrap: bool,
+    pub minimap: bool,
+    pub tab_size: usize,
+    pub insert_spaces: bool,
+    pub render_whitespace: bool,
+    pub indent_guides: bool,
+    /// git の変更の印。
+    pub line_markers: &'a [LineMarker],
+    pub diagnostics: &'a [Diagnostic],
+    /// このファイルで言語サーバーが使える。
+    pub lsp: bool,
+    /// このエディターがフォーカスを取ってよい(分割時は操作中の側だけ)。
+    pub focus_allowed: bool,
+    /// プラグインが足した言語・スニペット・候補。
+    pub contributions: &'a EditorContributions,
+    /// このファイルへのプラグインの飾り。
+    pub decorations: &'a [Rc<Vec<Decoration>>],
+    /// プラグインのメニュー項目。
+    pub menus: &'a Menus,
+}
+
+/// 1 フレーム描いた結果。
+#[derive(Default)]
+pub struct EditorResponse {
+    pub cursor: CursorInfo,
+    /// 言語サーバーへの依頼。
+    pub intel: Vec<IntelRequest>,
+    /// 右クリックのメニューで選ばれた、プラグインの項目。
+    pub menu: Option<MenuItem>,
+    /// 右クリックのメニューで選ばれた、組み込みのコマンド(切り取り・コピーなど)。
+    pub command: Option<&'static str>,
+}
+
+/// 直近に描画したドキュメントのカーソル状態。
+#[derive(Clone, Default, Debug)]
+pub struct CursorInfo {
+    /// 1 始まり。
+    pub line: usize,
+    /// 1 始まり(文字数)。
+    pub col: usize,
+    /// 選択範囲(文字インデックス)。選択がなければ start == end。
+    pub selection: std::ops::Range<usize>,
+    pub language: String,
+    /// このファイルで使っている字下げ: 1 段の幅と、空白かタブか。
+    pub indent_size: usize,
+    pub insert_spaces: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum EditorRequest {
+    Find,
+    Replace,
+    GotoLineDialog,
+    ToggleComment,
+    /// 行の移動や複製などの編集。
+    Edit(EditCommand),
+    /// line / col は 1 始まり。対象行を画面内へスクロールする。
+    GotoPosition { line: usize, col: usize },
+    /// 選択範囲(なければカーソル位置)を置き換える。
+    ReplaceSelection(String),
+    /// 本文全体を置き換える(プラグイン)。
+    SetText(String),
+    /// 入力候補・ホバー・定義ジャンプ(editor/intel.rs が処理する)。
+    Intel(IntelCommand),
+}
+
+/// これより前に積まれた要求は、対象を取り違えないよう捨てる。
+const REQUEST_LIFETIME: Duration = Duration::from_secs(2);
+/// 1 フレームでハイライトに使う時間の目安。
+const HIGHLIGHT_BUDGET: Duration = Duration::from_millis(8);
+/// 入力があるフレームは、反応を優先して短くする。
+const TYPING_BUDGET: Duration = Duration::from_millis(2);
+/// 時間を使い切っていても、編集した付近の色がすぐ付くように進める行数。
+const HIGHLIGHT_MIN_LINES: usize = 24;
+const MINIMAP_WIDTH: f32 = 84.0;
+const RULER_WIDTH: f32 = 13.0;
+/// 色を付ける行数と、画面の先頭より前に含める行数。ミニマップに映る範囲より広くする。
+const WINDOW_LINES: usize = 1600;
+const WINDOW_MARGIN: usize = 700;
+/// 固定表示する見出しの最大数。
+const MAX_STICKY: usize = 5;
+
+#[derive(Default)]
+pub struct EditorView {
+    /// 分割した左右の表示で egui の Id がぶつからないようにする番号。
+    salt: u64,
+    /// (対象のドキュメント, 操作, 本文へフォーカスを移すか, 積んだ時刻)。
+    pending: Vec<(u64, EditorRequest, bool, Instant)>,
+    docs: HashMap<u64, DocView>,
+    find: FindState,
+    goto: Option<GotoState>,
+    last_doc: Option<u64>,
+    /// 他に入力先がなければ本文へフォーカスを移す(残りの試行回数)。
+    want_focus: u8,
+    /// 次の描画で必ず本文へフォーカスを移す。
+    force_focus: bool,
+    ctx: Option<egui::Context>,
+}
+
+/// 表示の位置(分割やタブの移動で引き継ぐ)。
+#[derive(Clone, Copy)]
+pub struct ViewPosition {
+    sel: Sel,
+    offset: f32,
+}
+
+/// ドキュメントごとの表示状態とキャッシュ。undo の履歴は `Document::undo` にある。
+#[derive(Default)]
+struct DocView {
+    salt: u64,
+    sel: Sel,
+    /// 直前に記録した時点の選択範囲。
+    committed_sel: Sel,
+    path: Option<PathBuf>,
+    syntax: Option<&'static SyntaxReference>,
+    /// `syntax` を決めたときの、利用者が選んだ言語。
+    language: Option<String>,
+    /// `syntax` を決めたときの、プラグインが足した言語の版。
+    contrib_rev: u64,
+    layout: LayoutCache,
+    composing: bool,
+    /// カーソルが見える位置へスクロールする(Some(align))。
+    scroll_to_cursor: Option<Option<Align>>,
+    pending_scroll: Option<f32>,
+    minimap_grab: Option<f32>,
+    intel: IntelState,
+    suggest: Suggest,
+    /// (本文の版と長さ, 解析結果)。
+    analysis: Option<((u64, usize), Rc<Analysis>)>,
+    /// 内容から推定した字下げ(`analysis::detect_indent`)。
+    detected: Option<(bool, Option<usize>)>,
+    /// 画面に入る行数。
+    page: usize,
+    /// 固定表示している見出しの数。
+    sticky: usize,
+    /// カーソルが固定表示に隠れないかを調べる残りのフレーム数と、前回の位置。
+    reveal: u8,
+    last_head: usize,
+    /// 行番号をドラッグして行を選んでいるときの起点の行。
+    gutter_anchor: Option<usize>,
+    /// 直近に描いた縦のスクロール位置。
+    offset: f32,
+    /// 別の表示から引き継いだ選択を、次の描画で反映する。
+    restore: bool,
+}
+
+/// (ハイライトの版, 色を付ける先頭行, フォントサイズ, タブの追加幅, 文字色)。
+type JobKey = (u64, usize, u32, u32, Color32);
+
+#[derive(Default)]
+struct LayoutCache {
+    highlight: Option<HighlightCache>,
+    /// 色を付ける論理行の先頭。画面から遠い行は 1 区間にまとめて、毎フレームの負荷を抑える。
+    window_start: usize,
+    /// 直近の LayoutJob と、それを作った条件。
+    job: Option<(JobKey, LayoutJob)>,
+}
+
+struct Style<'a> {
+    syntax: &'static SyntaxReference,
+    theme_name: &'a str,
+    color: Color32,
+    font: FontId,
+    line_height: f32,
+    /// タブの幅を 4 桁から変えるための追加の幅。
+    tab_spacing: f32,
+}
+
+impl Style<'_> {
+    fn format(&self, color: Color32) -> TextFormat {
+        TextFormat {
+            font_id: self.font.clone(),
+            color,
+            line_height: Some(self.line_height),
+            ..Default::default()
+        }
+    }
+}
+
+impl LayoutCache {
+    fn job(&mut self, text: &str, style: &Style, deadline: Instant) -> LayoutJob {
+        let enabled = text.len() <= highlight::MAX_HIGHLIGHT_BYTES && style.syntax.name != "Plain Text";
+        if !enabled {
+            self.highlight = None;
+        } else if !self
+            .highlight
+            .as_ref()
+            .is_some_and(|h| h.matches(style.syntax, style.theme_name, style.color))
+        {
+            self.highlight = Some(HighlightCache::new(style.syntax, style.theme_name, style.color));
+            self.job = None;
+        }
+        let generation = match &mut self.highlight {
+            Some(h) => {
+                h.set_text(text);
+                h.advance(deadline, HIGHLIGHT_MIN_LINES);
+                h.generation
+            }
+            None => 0,
+        };
+        let key = (generation, self.window_start, style.font.size.to_bits(), style.tab_spacing.to_bits(), style.color);
+        if let Some((cached_key, job)) = &self.job
+            && *cached_key == key
+            && job.text == text
+        {
+            return job.clone();
+        }
+        let window = self.window_start..self.window_start + WINDOW_LINES;
+        let job = build_job(text, self.highlight.as_ref(), style, window);
+        self.job = Some((key, job.clone()));
+        job
+    }
+
+    /// 固定表示の見出しに使う、1 行分の描画内容。
+    fn line_job(&self, line: usize, fallback: &str, style: &Style) -> LayoutJob {
+        let mut job = LayoutJob::default();
+        let cached = self.highlight.as_ref().and_then(|h| h.line(line));
+        match cached.filter(|(text, spans)| !spans.is_empty() && text.trim_end_matches('\n') == fallback) {
+            Some((text, spans)) => {
+                let mut at = 0;
+                for &(length, color) in spans {
+                    let end = at + length as usize;
+                    let piece = text.get(at..end).unwrap_or("").trim_end_matches('\n');
+                    job.append(piece, 0.0, style.format(color));
+                    at = end;
+                }
+            }
+            None => job.append(fallback, 0.0, style.format(style.color)),
+        }
+        job.sections = expand_tabs(&job.text, job.sections, style.tab_spacing);
+        job
+    }
+}
+
+/// タブの幅を変える。文字間隔は区間の 2 文字目以降の前にだけ入るので、
+/// タブの並びと次の 1 文字を 1 つの区間にまとめる(行末のタブの幅は変わらない)。
+fn expand_tabs(text: &str, sections: Vec<LayoutSection>, spacing: f32) -> Vec<LayoutSection> {
+    if spacing == 0.0 || !text.contains('\t') {
+        return sections;
+    }
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for (start, _) in text.match_indices('\t') {
+        if groups.last().is_some_and(|g| start < g.1) {
+            continue;
+        }
+        let mut end = start + text[start..].len() - text[start..].trim_start_matches('\t').len();
+        if let Some(next) = text[end..].chars().next().filter(|&c| c != '\n') {
+            end += next.len_utf8();
+        }
+        groups.push((start, end));
+    }
+    let mut out = Vec::with_capacity(sections.len() + groups.len() * 2);
+    let mut groups = groups.into_iter().peekable();
+    let piece = |range: std::ops::Range<usize>, format: &TextFormat| {
+        LayoutSection::new(ByteIndex(range.start)..ByteIndex(range.end), format.clone())
+    };
+    for section in sections {
+        let (mut at, end) = (section.byte_range.start.0, section.byte_range.end.0);
+        while at < end {
+            match groups.peek() {
+                Some(&(start, stop)) if start <= at => {
+                    // まとまりが次の区間まで続くなら、終わる区間の色で出す。
+                    if stop <= end {
+                        let mut format = section.format.clone();
+                        format.extra_letter_spacing = spacing;
+                        out.push(piece(start..stop, &format));
+                        groups.next();
+                    }
+                    at = stop.min(end);
+                }
+                Some(&(start, _)) if start < end => {
+                    out.push(piece(at..start, &section.format));
+                    at = start;
+                }
+                _ => {
+                    out.push(piece(at..end, &section.format));
+                    at = end;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_job(
+    text: &str,
+    highlight: Option<&HighlightCache>,
+    style: &Style,
+    window: std::ops::Range<usize>,
+) -> LayoutJob {
+    let mut sections: Vec<LayoutSection> = Vec::new();
+    let mut at = 0;
+    let mut push = |len: usize, color: Color32| {
+        let end = (at + len).min(text.len());
+        match sections.last_mut() {
+            Some(last) if last.format.color == color => last.byte_range.end = ByteIndex(end),
+            _ => sections.push(LayoutSection::new(ByteIndex(at)..ByteIndex(end), style.format(color))),
+        }
+        at = end;
+    };
+    if let Some(highlight) = highlight {
+        for (line, (len, spans)) in highlight.lines().enumerate() {
+            if spans.is_empty() || !window.contains(&line) {
+                push(len, style.color);
+            } else {
+                for &(len, color) in spans {
+                    push(len as usize, color);
+                }
+            }
+        }
+    }
+    // ハイライトがない場合の本文全体(空でも 1 区間は必要)。
+    if highlight.is_none() || text.is_empty() {
+        push(text.len(), style.color);
+    }
+    LayoutJob {
+        text: text.to_owned(),
+        sections: expand_tabs(text, sections, style.tab_spacing),
+        keep_trailing_whitespace: true,
+        ..Default::default()
+    }
+}
+
+fn editor_id(salt: u64, doc_id: u64) -> Id {
+    Id::unique(("rustcode-editor", salt, doc_id))
+}
+
+fn cursor_range(sel: Sel) -> CCursorRange {
+    CCursorRange::two(CCursor::new(sel.anchor), CCursor::new(sel.head))
+}
+
+fn load_state(ctx: &egui::Context, id: Id) -> TextEditState {
+    TextEdit::load_state(ctx, id).unwrap_or_default()
+}
+
+impl DocView {
+    /// TextEdit の状態に選択範囲を書き込む。
+    fn store_sel(&self, ctx: &egui::Context, id: Id) {
+        let mut state = load_state(ctx, id);
+        state.cursor.set_char_range(Some(cursor_range(self.sel)));
+        state.store(ctx, id);
+    }
+
+    /// 本文を変えずに選択だけを移す。
+    fn select(&mut self, ctx: &egui::Context, id: Id, sel: Sel) {
+        self.sel = sel;
+        self.committed_sel = sel;
+        self.scroll_to_cursor = Some(None);
+        self.store_sel(ctx, id);
+    }
+
+    /// この表示か、同じ本文を開いたもう一方の表示が IME の変換中。本文を書き換えてはいけない。
+    fn busy(&self, undo: &UndoState) -> bool {
+        self.composing || undo.composing.is_some_and(|salt| salt != self.salt)
+    }
+
+    /// 本文の変化を undo に記録する。
+    fn record(&mut self, undo: &mut UndoState, text: &str, time: f64) {
+        // 左右のどちらかが IME の変換中なら、確定前の文字は記録しない。
+        if self.busy(undo) {
+            return;
+        }
+        let baseline = undo.baseline.get_or_insert_with(|| text.to_owned());
+        if baseline != text {
+            if undo.last_editor != self.salt {
+                undo.last_editor = self.salt;
+                undo.history.seal();
+            }
+            undo.history.record(baseline, text, self.committed_sel, self.sel, time);
+            text.clone_into(baseline);
+            undo.version += 1;
+        }
+        self.committed_sel = self.sel;
+    }
+
+    /// プログラムからの編集(1 回で 1 つの undo 単位)。
+    fn apply(&mut self, ctx: &egui::Context, id: Id, doc: &mut Document, edit: Edit) {
+        let time = ctx.input(|i| i.time);
+        // 直前までの入力と混ざらないように区切る。
+        self.record(&mut doc.undo, &doc.text, time);
+        if doc.text != edit.text {
+            doc.text = edit.text;
+            let undo = &mut doc.undo;
+            undo.history.seal();
+            let baseline = undo.baseline.get_or_insert_default();
+            undo.history.record(baseline, &doc.text, self.sel, edit.sel, time);
+            undo.history.seal();
+            doc.text.clone_into(baseline);
+            undo.version += 1;
+        }
+        self.sel = edit.sel;
+        self.committed_sel = edit.sel;
+        self.scroll_to_cursor = Some(None);
+        self.store_sel(ctx, id);
+    }
+
+    fn undo_redo(&mut self, ctx: &egui::Context, id: Id, doc: &mut Document, redo: bool) {
+        self.record(&mut doc.undo, &doc.text, ctx.input(|i| i.time));
+        let undo = &mut doc.undo;
+        let sel = if redo { undo.history.redo(&mut doc.text) } else { undo.history.undo(&mut doc.text) };
+        if let Some(sel) = sel {
+            self.sel = sel.clamp(doc.text.chars().count());
+            self.committed_sel = self.sel;
+            doc.text.clone_into(undo.baseline.get_or_insert_default());
+            undo.version += 1;
+            self.scroll_to_cursor = Some(None);
+            self.store_sel(ctx, id);
+        }
+    }
+
+    /// IME の変換中かどうかを更新し、このフレームに IME の入力があれば true。
+    fn track_ime(&mut self, ui: &egui::Ui, focused: bool) -> bool {
+        let mut any = false;
+        ui.input(|i| {
+            for event in &i.events {
+                match event {
+                    Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                        any = true;
+                        self.composing = !text.is_empty();
+                    }
+                    Event::Ime(_) => {
+                        any = true;
+                        self.composing = false;
+                    }
+                    Event::Text(_) | Event::PointerButton { pressed: true, .. } => self.composing = false,
+                    _ => {}
+                }
+            }
+        });
+        if !focused {
+            self.composing = false;
+        }
+        any
+    }
+
+    fn file_key(&self) -> String {
+        match (&self.language, self.syntax) {
+            // 言語を選んでいれば、コメントや字下げの決まりもそれに合わせる。
+            (Some(_), Some(syntax)) => {
+                let extensions = &syntax.file_extensions;
+                let known = extensions.iter().find(|e| !matches!(ops::comment_for(e), ops::Comment::None));
+                known.or_else(|| extensions.first()).map(|e| e.to_lowercase()).unwrap_or_default()
+            }
+            _ => ops::file_key(self.path.as_deref()),
+        }
+    }
+
+    /// このファイルで使う字下げ。利用者が選んでいればそれを、
+    /// なければ内容から判定し、分からないところは設定に従う。
+    fn indent(&self, chosen: Option<(bool, usize)>, tab_size: usize, insert_spaces: bool) -> Indent {
+        if let Some((spaces, size)) = chosen {
+            return Indent { size: size.clamp(1, 16), spaces };
+        }
+        let tab_size = tab_size.clamp(1, 16);
+        match self.detected {
+            Some((spaces, size)) => Indent { size: size.unwrap_or(tab_size), spaces },
+            None => Indent { size: tab_size, spaces: insert_spaces },
+        }
+    }
+
+    fn analyze(&mut self, doc: &Document) -> Rc<Analysis> {
+        let key = (doc.undo.version, doc.text.len());
+        // 変換中は版が進まないので、毎回作り直す。
+        let stable = !self.composing && doc.undo.composing.is_none();
+        match &self.analysis {
+            Some((cached, analysis)) if stable && *cached == key => analysis.clone(),
+            _ => {
+                let analysis = Rc::new(Analysis::new(&doc.text, Lang::for_key(&self.file_key())));
+                self.analysis = Some((key, analysis.clone()));
+                analysis
+            }
+        }
+    }
+
+    /// コマンドによる編集と選択。
+    fn run(
+        &mut self,
+        ctx: &egui::Context,
+        id: Id,
+        doc: &mut Document,
+        command: EditCommand,
+        indent: Indent,
+    ) {
+        use EditCommand as E;
+        let sel = self.sel.clamp(doc.text.chars().count());
+        self.sel = sel;
+        let text = &doc.text;
+        let edit = match command {
+            E::MoveLinesUp => line_ops::move_lines(text, sel, true),
+            E::MoveLinesDown => line_ops::move_lines(text, sel, false),
+            E::CopyLinesUp => Some(line_ops::copy_lines(text, sel, true)),
+            E::CopyLinesDown => Some(line_ops::copy_lines(text, sel, false)),
+            E::DeleteLines => Some(line_ops::delete_lines(text, sel)),
+            E::SelectLine => {
+                let next = line_ops::select_line(text, sel);
+                self.select(ctx, id, next);
+                None
+            }
+            E::SelectNextOccurrence => {
+                if let Some(next) = line_ops::select_next_occurrence(text, sel) {
+                    self.select(ctx, id, next);
+                }
+                None
+            }
+            E::JumpToBracket => {
+                let analysis = self.analyze(doc);
+                let target = match analysis.bracket_at(sel.head) {
+                    // 右側の括弧なら相手の手前、左側の括弧なら相手の後ろへ(往復できる)。
+                    Some((at, other)) => Some(if at == sel.head { other } else { other + 1 }),
+                    None => analysis.enclosing(sel.head).map(|pair| pair.1),
+                };
+                if let Some(target) = target {
+                    self.select(ctx, id, Sel::caret(target));
+                }
+                None
+            }
+            E::IndentLines => line_ops::indent_lines(text, sel, indent),
+            E::OutdentLines => ops::outdent(text, sel, indent),
+            E::JoinLines => line_ops::join_lines(text, sel),
+            E::SortLines => line_ops::sort_lines(text, sel),
+            E::UpperCase => line_ops::transform_case(text, sel, true),
+            E::LowerCase => line_ops::transform_case(text, sel, false),
+            E::TrimTrailingWhitespace => line_ops::trim_trailing_whitespace(text, sel),
+        };
+        if let Some(edit) = edit {
+            self.apply(ctx, id, doc, edit);
+        }
+    }
+}
+
+/// エディターが先に処理するキー入力。
+enum Special {
+    Tab { shift: bool, ctrl: bool },
+    Enter { ctrl: bool, shift: bool },
+    Backspace,
+    Home { shift: bool },
+    Page { down: bool, shift: bool },
+    Text(String),
+    Undo,
+    Redo,
+}
+
+enum Input {
+    Special(Special),
+    /// カーソルや本文を動かすので、これ以降は TextEdit に任せる。
+    Barrier,
+    Ignore,
+}
+
+fn classify(event: &Event, wrap: bool) -> Input {
+    match event {
+        Event::Key { key, pressed: true, modifiers, .. } => classify_key(*key, *modifiers, wrap),
+        Event::Text(text) if !text.is_empty() && text != "\n" && text != "\r" => {
+            Input::Special(Special::Text(text.clone()))
+        }
+        Event::Paste(_) | Event::Cut | Event::Ime(_) => Input::Barrier,
+        _ => Input::Ignore,
+    }
+}
+
+fn classify_key(key: Key, m: Modifiers, wrap: bool) -> Input {
+    let plain = !m.command && !m.alt;
+    match key {
+        Key::Tab if !m.alt => Input::Special(Special::Tab { shift: m.shift, ctrl: m.command }),
+        Key::Enter if !m.alt => Input::Special(Special::Enter { ctrl: m.command, shift: m.shift }),
+        Key::Backspace if plain && !m.shift => Input::Special(Special::Backspace),
+        Key::Z if m.command && !m.alt => Input::Special(if m.shift { Special::Redo } else { Special::Undo }),
+        Key::Y if m.command && !m.alt => Input::Special(Special::Redo),
+        // 折り返し中の Home は、表示行の先頭へ(TextEdit に任せる)。
+        Key::Home if plain && !wrap => Input::Special(Special::Home { shift: m.shift }),
+        Key::PageUp | Key::PageDown if plain => {
+            Input::Special(Special::Page { down: key == Key::PageDown, shift: m.shift })
+        }
+        Key::Backspace
+        | Key::Delete
+        | Key::ArrowLeft
+        | Key::ArrowRight
+        | Key::ArrowUp
+        | Key::ArrowDown
+        | Key::Home
+        | Key::End => Input::Barrier,
+        Key::A | Key::H | Key::K | Key::U | Key::W if m.command => Input::Barrier,
+        _ => Input::Ignore,
+    }
+}
+
+/// `handle_keys` が参照する、このファイルの書き方。
+struct KeyContext<'a> {
+    language: &'a str,
+    indent: Indent,
+    wrap: bool,
+}
+
+/// 字下げ・括弧の補完・undo などを TextEdit より先に処理し、そのイベントを取り除く。
+fn handle_keys(ui: &mut egui::Ui, view: &mut DocView, id: Id, doc: &mut Document, how: &KeyContext) {
+    let inputs: Vec<Input> = ui.input(|i| i.events.iter().map(|e| classify(e, how.wrap)).collect());
+    // 通常の文字入力だけなら TextEdit に任せる。
+    let needs_handling = |input: &Input| match input {
+        Input::Special(Special::Text(t)) => t.chars().count() == 1 && "()[]{}\"'`".contains(t.as_str()),
+        Input::Special(_) => true,
+        _ => false,
+    };
+    let Some(last) = inputs.iter().rposition(needs_handling) else { return };
+
+    let ctx = ui.ctx().clone();
+    let key = view.file_key();
+    let python = how.language == "Python" && matches!(key.as_str(), "py" | "pyw");
+    let ind = how.indent;
+    let mut consumed = vec![false; inputs.len()];
+    for (index, input) in inputs.into_iter().enumerate().take(last + 1) {
+        let special = match input {
+            Input::Special(special) => special,
+            Input::Barrier => break,
+            Input::Ignore => continue,
+        };
+        let sel = view.sel.clamp(doc.text.chars().count());
+        view.sel = sel;
+        let moved = |target: usize, shift: bool| {
+            if shift { Sel::new(sel.anchor, target) } else { Sel::caret(target) }
+        };
+        match special {
+            Special::Undo => view.undo_redo(&ctx, id, doc, false),
+            Special::Redo => view.undo_redo(&ctx, id, doc, true),
+            Special::Tab { shift, ctrl } => {
+                if ctrl {
+                    // Ctrl+Tab でタブ文字が入らないようにする。
+                } else if shift {
+                    if let Some(edit) = ops::outdent(&doc.text, sel, ind) {
+                        view.apply(&ctx, id, doc, edit);
+                    }
+                } else {
+                    let edit = ops::indent(&doc.text, sel, ind);
+                    view.apply(&ctx, id, doc, edit);
+                }
+            }
+            Special::Enter { ctrl, shift } => {
+                let sel = if ctrl {
+                    // Ctrl+Enter は下に、Ctrl+Shift+Enter は上に行を追加する。
+                    let (line, _) = ops::line_col(&doc.text, sel.head);
+                    let end = if shift && line == 1 {
+                        0
+                    } else {
+                        let target = if shift { line - 1 } else { line };
+                        ops::index_of_line_col(&doc.text, target, usize::MAX)
+                    };
+                    Sel::caret(end)
+                } else {
+                    sel
+                };
+                let mut edit = ops::newline(&doc.text, sel, ind, python);
+                if ctrl && shift && sel.head == 0 {
+                    edit.sel = Sel::caret(0);
+                }
+                view.apply(&ctx, id, doc, edit);
+            }
+            Special::Backspace => match ops::backspace(&doc.text, sel, ind) {
+                Some(edit) => view.apply(&ctx, id, doc, edit),
+                // 通常の削除は TextEdit に任せる。
+                None => break,
+            },
+            Special::Home { shift } => {
+                let target = line_ops::smart_home(&doc.text, sel.head);
+                view.select(&ctx, id, moved(target, shift));
+            }
+            Special::Page { down, shift } => {
+                let (line, col) = ops::line_col(&doc.text, sel.head);
+                let page = view.page.max(1);
+                let line = if down { line + page } else { line.saturating_sub(page).max(1) };
+                let target = ops::index_of_line_col(&doc.text, line, col);
+                view.select(&ctx, id, moved(target, shift));
+            }
+            Special::Text(typed) => {
+                let single = typed.chars().next().filter(|_| typed.chars().count() == 1);
+                match single.and_then(|c| ops::type_char(&doc.text, sel, c, &key)) {
+                    Some(edit) => view.apply(&ctx, id, doc, edit),
+                    None => {
+                        // 同じフレームの後続キーと順序が入れ替わらないようにここで入力する。
+                        let edit = ops::replace_selection(&doc.text, sel, &typed);
+                        doc.text = edit.text;
+                        view.sel = edit.sel;
+                        view.record(&mut doc.undo, &doc.text, ctx.input(|i| i.time));
+                        view.scroll_to_cursor = Some(None);
+                        view.store_sel(&ctx, id);
+                    }
+                }
+            }
+        }
+        consumed[index] = true;
+    }
+    ui.input_mut(|i| {
+        let mut consumed = consumed.iter();
+        i.events.retain(|_| !consumed.next().copied().unwrap_or(false));
+    });
+}
+
+/// 本文を描いた結果。飾りはこの情報をもとに、あとから重ねる。
+struct Painted {
+    galley: std::sync::Arc<egui::Galley>,
+    origin: Pos2,
+    painter: egui::Painter,
+    /// 文字の下に描くために確保した場所。
+    background: egui::layers::ShapeIdx,
+    response: egui::Response,
+}
+
+/// カーソル位置の画面上の矩形。
+fn caret_rect(galley: &egui::Galley, origin: Pos2, index: usize) -> Rect {
+    galley.pos_from_cursor(CCursor::new(index)).translate(origin.to_vec2())
+}
+
+/// 表示行の範囲を、同じものが重ならないように目印にする。
+fn marks_for(
+    rows: &paint::Rows,
+    ranges: impl Iterator<Item = (usize, usize)>,
+    lane: decor::Lane,
+    color: Color32,
+    out: &mut Vec<decor::Mark>,
+) {
+    let mut last = usize::MAX;
+    for (from, to) in ranges {
+        let (first, end) = (rows.row_of(from), rows.row_of(to) + 1);
+        if first != last {
+            out.push(decor::Mark { rows: first..end, lane, color });
+            last = first;
+        }
+    }
+}
+
+impl EditorView {
+    /// `salt` は分割した表示ごとに違う値にする。
+    pub fn new(salt: u64) -> Self {
+        let find = FindState { salt, ..Default::default() };
+        Self { salt, find, ..Default::default() }
+    }
+
+    /// ドキュメント `doc_id` を次に描くときに処理する操作を積む。
+    pub fn request(&mut self, doc_id: u64, request: EditorRequest) {
+        self.push_request(doc_id, request, true);
+    }
+
+    /// `request` と同じだが、入力中の別の欄からフォーカスを奪わない(自動で動くプラグイン用)。
+    pub fn request_quietly(&mut self, doc_id: u64, request: EditorRequest) {
+        self.push_request(doc_id, request, false);
+    }
+
+    fn push_request(&mut self, doc_id: u64, request: EditorRequest, take_focus: bool) {
+        self.pending.push((doc_id, request, take_focus, Instant::now()));
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    /// まだ本文に反映していない、そのドキュメントへの置き換えがあるか。
+    pub fn has_pending_edit(&self, doc_id: u64) -> bool {
+        // 期限切れの依頼は適用されないので、数えない(閉じられなくなってしまう)。
+        self.pending.iter().any(|p| {
+            let edit = matches!(p.1, EditorRequest::ReplaceSelection(_) | EditorRequest::SetText(_));
+            p.0 == doc_id && edit && p.3.elapsed() <= REQUEST_LIFETIME
+        })
+    }
+
+    /// 入力候補で選んでいる項目の名前(テスト用)。
+    #[cfg(test)]
+    pub fn selected_completion(&self) -> Option<&str> {
+        self.docs.get(&self.last_doc?)?.intel.selected_label()
+    }
+
+    /// 表示中の本文で IME の変換をしている。
+    pub fn is_composing(&self) -> bool {
+        self.last_doc.and_then(|id| self.docs.get(&id)).is_some_and(|v| v.composing)
+    }
+
+    /// 他に入力先がなければ、本文へフォーカスを戻す。
+    pub fn focus_if_free(&mut self) {
+        self.want_focus = 3;
+    }
+
+    /// 次の描画で必ず本文へフォーカスを移す(操作するグループを切り替えたときなど)。
+    pub fn grab_focus(&mut self) {
+        self.force_focus = true;
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    /// 本文にキーボードフォーカスがある。
+    pub fn has_focus(&self, ctx: &egui::Context) -> bool {
+        self.last_doc.is_some_and(|id| ctx.memory(|m| m.has_focus(editor_id(self.salt, id))))
+    }
+
+    /// ドキュメントの選択とスクロール位置。
+    pub fn position_of(&self, doc_id: u64) -> Option<ViewPosition> {
+        self.docs.get(&doc_id).map(|v| ViewPosition { sel: v.sel, offset: v.offset })
+    }
+
+    /// 別の表示で使っていた位置を引き継ぐ。
+    pub fn set_position(&mut self, doc_id: u64, at: ViewPosition) {
+        let salt = self.salt;
+        let view = self.docs.entry(doc_id).or_insert_with(|| DocView { salt, ..Default::default() });
+        (view.sel, view.committed_sel, view.pending_scroll, view.restore) = (at.sel, at.sel, Some(at.offset), true);
+    }
+
+    /// ドキュメントが閉じられたときにキャッシュを捨てる。
+    pub fn forget(&mut self, doc_id: u64) {
+        self.docs.remove(&doc_id);
+        if let Some(ctx) = &self.ctx {
+            ctx.data_mut(|d| d.remove::<TextEditState>(editor_id(self.salt, doc_id)));
+        }
+        if self.last_doc == Some(doc_id) {
+            self.last_doc = None;
+            self.goto = None;
+        }
+    }
+
+    fn handle_requests(&mut self, ui: &egui::Ui, doc: &mut Document, id: Id, opts: &EditorOptions) {
+        let ctx = ui.ctx().clone();
+        let requests = std::mem::take(&mut self.pending);
+        let Some(view) = self.docs.get_mut(&doc.id) else { return };
+        for (target, request, take_focus, at) in requests {
+            let replaces = matches!(request, EditorRequest::ReplaceSelection(_) | EditorRequest::SetText(_));
+            // 変換中の本文は書き換えない。確定するまで待つ(待つ間は古くならない)。
+            if replaces && target == doc.id && view.busy(&doc.undo) {
+                self.pending.push((target, request, take_focus, Instant::now()));
+                continue;
+            }
+            if at.elapsed() > REQUEST_LIFETIME {
+                continue;
+            }
+            // 別のドキュメントへの操作は、そのドキュメントに戻るまで残す。
+            if target != doc.id {
+                self.pending.push((target, request, take_focus, at));
+                continue;
+            }
+            match request {
+                EditorRequest::Find | EditorRequest::Replace => {
+                    self.find.open = true;
+                    self.find.replace_visible = matches!(request, EditorRequest::Replace);
+                    let (from, to) = if view.sel.is_empty() {
+                        line_ops::word_at(&doc.text, view.sel.head).unwrap_or_default()
+                    } else {
+                        (view.sel.min(), view.sel.max())
+                    };
+                    let seed: String = doc.text.chars().skip(from).take(to - from).collect();
+                    if !seed.is_empty() && !seed.contains('\n') {
+                        self.find.query = if self.find.options.regex { regex::escape(&seed) } else { seed };
+                    }
+                    self.find.focus_query = true;
+                    self.find.had_focus = true;
+                    self.find.key = None;
+                    self.goto = None;
+                    self.want_focus = 0;
+                }
+                EditorRequest::GotoLineDialog => {
+                    self.find.had_focus = false;
+                    self.goto = Some(GotoState::new(self.salt));
+                    self.want_focus = 0;
+                }
+                EditorRequest::ToggleComment => {
+                    if view.busy(&doc.undo) {
+                        continue;
+                    }
+                    let style = plugin_lang::comment_for(opts.contributions, &view.file_key());
+                    if let Some(edit) = ops::toggle_comment(&doc.text, view.sel, style) {
+                        view.apply(&ctx, id, doc, edit);
+                    }
+                    self.force_focus = true;
+                }
+                EditorRequest::Edit(command) => {
+                    // 変換中の本文は組み替えない。
+                    if !view.busy(&doc.undo) {
+                        let indent = view.indent(doc.indent_override, opts.tab_size, opts.insert_spaces);
+                        view.run(&ctx, id, doc, command, indent);
+                        view.suggest.close();
+                        self.force_focus |= take_focus;
+                    }
+                }
+                EditorRequest::GotoPosition { line, col } => {
+                    view.sel = Sel::caret(ops::index_of_line_col(&doc.text, line, col));
+                    view.committed_sel = view.sel;
+                    view.scroll_to_cursor = Some(Some(Align::Center));
+                    view.store_sel(&ctx, id);
+                    if take_focus {
+                        self.goto = None;
+                        self.force_focus = true;
+                    }
+                }
+                EditorRequest::Intel(command) => {
+                    self.force_focus |= take_focus;
+                    if matches!(command, IntelCommand::TriggerSuggest) && !opts.lsp {
+                        view.suggest.requested = true;
+                    } else {
+                        view.intel.command(command, &doc.text, view.sel);
+                    }
+                }
+                EditorRequest::SetText(new) => {
+                    let text = new.replace("\r\n", "\n");
+                    let sel = view.sel.clamp(text.chars().count());
+                    view.apply(&ctx, id, doc, Edit { text, sel });
+                }
+                EditorRequest::ReplaceSelection(insert) => {
+                    let edit = ops::replace_selection(&doc.text, view.sel, &insert.replace("\r\n", "\n"));
+                    view.apply(&ctx, id, doc, edit);
+                    self.force_focus |= take_focus;
+                }
+            }
+        }
+    }
+
+    fn update_matches(&mut self, doc: &Document) {
+        let find = &mut self.find;
+        let fresh = find.key.as_ref().is_some_and(|k| {
+            k.0 == doc.id && k.1 == doc.undo.version && k.2 == find.query && k.3 == find.options
+        });
+        if fresh {
+            return;
+        }
+        match Matcher::new(&find.query, &find.options) {
+            Ok(matcher) => {
+                find.matches = matcher.as_ref().map(|m| m.find_all(&doc.text)).unwrap_or_default();
+                find.matcher = matcher;
+                find.error = None;
+            }
+            Err(error) => {
+                find.matches.clear();
+                find.matcher = None;
+                find.error = Some(error);
+            }
+        }
+        find.key = Some((doc.id, doc.undo.version, find.query.clone(), find.options.clone()));
+    }
+
+    fn handle_find(&mut self, ctx: &egui::Context, doc: &mut Document, id: Id, action: FindAction) {
+        if action == FindAction::Close {
+            self.find.open = false;
+            self.find.had_focus = false;
+            self.force_focus = true;
+            return;
+        }
+        self.update_matches(doc);
+        let Some(view) = self.docs.get_mut(&doc.id) else { return };
+        let select = |view: &mut DocView, matches: &[(usize, usize)], index: Option<usize>| {
+            if let Some(&(a, b)) = index.and_then(|i| matches.get(i)) {
+                view.select(ctx, id, Sel::new(a, b));
+            }
+        };
+        match action {
+            FindAction::Changed => {
+                let next = find::next_match(&self.find.matches, view.sel.min());
+                select(view, &self.find.matches, next);
+            }
+            FindAction::Next => {
+                let next = find::next_match(&self.find.matches, view.sel.max());
+                select(view, &self.find.matches, next);
+            }
+            FindAction::Previous => {
+                let previous = find::previous_match(&self.find.matches, view.sel.min());
+                select(view, &self.find.matches, previous);
+            }
+            FindAction::Replace | FindAction::ReplaceAll if view.busy(&doc.undo) => {}
+            FindAction::Replace => {
+                if self.find.matches.contains(&(view.sel.min(), view.sel.max()))
+                    && let Some(matcher) = &self.find.matcher
+                    && let Some(with) = matcher.replacement_at(
+                        &doc.text,
+                        ops::byte_of(&doc.text, view.sel.min()),
+                        &self.find.replacement,
+                    )
+                {
+                    let edit = ops::replace_selection(&doc.text, view.sel, &with);
+                    view.apply(ctx, id, doc, edit);
+                    self.update_matches(doc);
+                }
+                let Some(view) = self.docs.get_mut(&doc.id) else { return };
+                let next = find::next_match(&self.find.matches, view.sel.max());
+                select(view, &self.find.matches, next);
+            }
+            FindAction::ReplaceAll => {
+                let replaced =
+                    self.find.matcher.as_ref().and_then(|m| m.replace_all(&doc.text, &self.find.replacement));
+                if let Some(text) = replaced {
+                    let sel = Sel::caret(view.sel.min().min(text.chars().count()));
+                    view.apply(ctx, id, doc, Edit { text, sel });
+                }
+            }
+            FindAction::Close => {}
+        }
+    }
+
+    fn close_find_on_escape(&mut self, ui: &mut egui::Ui) {
+        if self.find.open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.find.open = false;
+            self.find.had_focus = false;
+            self.force_focus = true;
+        }
+    }
+
+    /// F3 / Shift+F3。検索欄を開いていなくても、選択中の語を次々に探せる。
+    fn find_key(&mut self, ui: &mut egui::Ui, doc: &mut Document, id: Id) {
+        let action = ui.input_mut(|i| {
+            if i.consume_key(Modifiers::SHIFT, Key::F3) {
+                Some(FindAction::Previous)
+            } else {
+                i.consume_key(Modifiers::NONE, Key::F3).then_some(FindAction::Next)
+            }
+        });
+        let Some(action) = action else { return };
+        if self.find.query.is_empty()
+            && let Some(view) = self.docs.get(&doc.id)
+        {
+            let (from, to) = if view.sel.is_empty() {
+                line_ops::word_at(&doc.text, view.sel.head).unwrap_or_default()
+            } else {
+                (view.sel.min(), view.sel.max())
+            };
+            let seed: String = doc.text.chars().skip(from).take(to - from).collect();
+            self.find.query = if self.find.options.regex { regex::escape(&seed) } else { seed };
+        }
+        if !self.find.query.is_empty() {
+            self.find.open = true;
+            let ctx = ui.ctx().clone();
+            self.handle_find(&ctx, doc, id, action);
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, opts: &EditorOptions) -> EditorResponse {
+        let ctx = ui.ctx().clone();
+        self.ctx = Some(ctx.clone());
+        let salt = self.salt;
+        let id = editor_id(salt, doc.id);
+        let time = ctx.input(|i| i.time);
+        // ダイアログ(モーダル)の下ではキーもフォーカスも扱わない。
+        let modal_free = ui.memory(|m| m.allows_interaction(ui.layer_id()));
+
+        let mut previous_editor = None;
+        if self.last_doc != Some(doc.id) {
+            previous_editor = self.last_doc.map(|last| editor_id(salt, last));
+            self.last_doc = Some(doc.id);
+            self.want_focus = 3;
+            self.goto = None;
+        }
+        if !opts.focus_allowed {
+            self.want_focus = 0;
+            self.force_focus = false;
+        }
+        doc.undo.begin(&doc.text);
+        let view = self.docs.entry(doc.id).or_insert_with(|| DocView { salt, ..Default::default() });
+        if view.syntax.is_none()
+            || view.path != doc.path
+            || view.language != doc.language
+            || view.contrib_rev != opts.contributions.revision
+        {
+            view.contrib_rev = opts.contributions.revision;
+            view.language.clone_from(&doc.language);
+            view.path = doc.path.clone();
+            let first_line = doc.text.lines().next().unwrap_or("");
+            let chosen = doc.language.as_deref().and_then(highlight::syntax_named);
+            view.syntax = Some(chosen.unwrap_or_else(|| {
+                plugin_lang::syntax_for(opts.contributions, doc.path.as_deref(), first_line)
+            }));
+            view.detected = analysis::detect_indent(&doc.text);
+            view.analysis = None;
+        }
+        if std::mem::take(&mut view.restore) {
+            view.store_sel(&ctx, id);
+        }
+        let syntax = view.syntax.unwrap_or_else(|| highlight::syntax_for(None, ""));
+        // 入力を受ける側が優先。閉じられた表示の変換中の印が残らないようにする。
+        if modal_free && ui.memory(|m| m.has_focus(id)) && doc.undo.composing != Some(salt) {
+            doc.undo.composing = None;
+        }
+        // プラグインや再読み込みなど、外からの変更も undo できるようにする。
+        let length = doc.text.chars().count();
+        view.sel = view.sel.clamp(length);
+        view.record(&mut doc.undo, &doc.text, time);
+        let version_before = doc.undo.version;
+
+        // 検索欄で押した Esc。本文で押した場合は、候補などを閉じたあとに調べる。
+        if self.find.had_focus && !ui.memory(|m| m.has_focus(id)) && modal_free {
+            self.close_find_on_escape(ui);
+        }
+        self.handle_requests(ui, doc, id, opts);
+        if modal_free && (self.find.had_focus || ui.memory(|m| m.has_focus(id))) {
+            self.find_key(ui, doc, id);
+        }
+        let Some(view) = self.docs.get_mut(&doc.id) else { return EditorResponse::default() };
+        let indent = view.indent(doc.indent_override, opts.tab_size, opts.insert_spaces);
+        if opts.lsp {
+            view.suggest.close();
+        }
+
+        let focused = modal_free && ui.memory(|m| m.has_focus(id));
+        let was_composing = view.composing;
+        let ime_event = view.track_ime(ui, focused);
+        // 確定を待っていた書き換えを、次の描画で反映する。
+        if was_composing && !view.composing && self.pending.iter().any(|p| p.0 == doc.id) {
+            ctx.request_repaint();
+        }
+        if view.composing {
+            doc.undo.composing = Some(salt);
+        } else if doc.undo.composing == Some(salt) {
+            doc.undo.composing = None;
+        }
+        if focused && !ime_event && !view.composing {
+            if !opts.lsp
+                && let Some(edit) = view.suggest.before_keys(ui, &doc.text, view.sel, indent)
+            {
+                view.apply(&ctx, id, doc, edit);
+            }
+            if let Some(edit) = view.intel.before_keys(ui, &doc.text, view.sel) {
+                view.apply(&ctx, id, doc, edit);
+            }
+            if self.find.open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.find.open = false;
+                self.force_focus = true;
+            }
+            let how = KeyContext { language: &syntax.name, indent, wrap: opts.word_wrap };
+            handle_keys(ui, view, id, doc, &how);
+        }
+
+        // ---- 配置 -------------------------------------------------------
+        let theme = opts.theme;
+        let full = ui.available_rect_before_wrap();
+        let font = FontId::monospace(opts.font_size);
+        let line_height = (opts.font_size * 1.4).round();
+        let (char_width, space_width) = ui.fonts_mut(|f| (f.glyph_width(&font, '0'), f.glyph_width(&font, ' ')));
+        let line_count = doc.text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let digits = line_count.to_string().len().max(3);
+        let gutter_width = digits as f32 * char_width + 32.0;
+        let ruler_width = if full.width() > 320.0 { RULER_WIDTH } else { 0.0 };
+        let minimap_width = if opts.minimap && full.width() > 420.0 { MINIMAP_WIDTH } else { 0.0 };
+        let gutter_rect = Rect::from_min_max(full.min, pos2(full.left() + gutter_width, full.bottom()));
+        let text_rect = Rect::from_min_max(
+            pos2(gutter_rect.right(), full.top()),
+            pos2((full.right() - minimap_width - ruler_width).max(gutter_rect.right()), full.bottom()),
+        );
+        let minimap_rect = Rect::from_min_max(
+            pos2(text_rect.right(), full.top()),
+            pos2(full.right() - ruler_width, full.bottom()),
+        );
+        let ruler_rect = Rect::from_min_max(pos2(full.right() - ruler_width, full.top()), full.max);
+
+        // ---- 本文 -------------------------------------------------------
+        let style = Style {
+            syntax,
+            theme_name: &theme.syntax,
+            color: theme.text,
+            font: font.clone(),
+            line_height,
+            tab_spacing: (indent.size as f32 - 4.0) * space_width,
+        };
+        let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { .. } | Event::Text(_) | Event::Ime(_))));
+        let deadline = Instant::now() + if typing { TYPING_BUDGET } else { HIGHLIGHT_BUDGET };
+        let wrap = opts.word_wrap;
+        let cache = &mut view.layout;
+        let mut layouter = |ui: &egui::Ui, buffer: &dyn TextBuffer, wrap_width: f32| {
+            let mut job = cache.job(buffer.as_str(), &style, deadline);
+            job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+
+        let mut area = egui::ScrollArea::new([!wrap, true])
+            .id_salt(("rustcode-editor-scroll", salt, doc.id))
+            .auto_shrink(false);
+        if let Some(offset) = view.pending_scroll.take() {
+            area = area.vertical_scroll_offset(offset);
+        }
+        let mut child = ui.new_child(UiBuilder::new().max_rect(text_rect).id_salt(("rustcode-editor-area", salt)));
+        child.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+        child.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        child.style_mut().scroll_animation = egui::style::ScrollAnimation::none();
+
+        let mut sel = view.sel;
+        let mut scroll_request = view.scroll_to_cursor.take();
+        let above = (view.sticky + 2) as f32 * line_height;
+        let text = &mut doc.text;
+        let mut clicked_below = false;
+        let scrolled = area.show(&mut child, |ui| {
+            // 背景の強調は文字の下に描くので、先に場所を確保する。
+            let background = ui.painter().add(Shape::Noop);
+            let output = TextEdit::multiline(text)
+                .id(id)
+                .font(font.clone())
+                .frame(Frame::NONE.inner_margin(Margin { left: 4, right: 16, top: 2, bottom: 2 }))
+                .desired_width(f32::INFINITY)
+                .desired_rows(1)
+                .min_size(vec2(0.0, text_rect.height()))
+                .cursor_at_end(false)
+                .event_filter(EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                })
+                .layouter(&mut layouter)
+                .show(ui);
+            // 最後の行を画面の上の方まで送れるようにする。
+            let extra = (text_rect.height() - line_height * 2.0).max(0.0);
+            let below = ui.allocate_response(vec2((text_rect.width() - 20.0).max(0.0), extra), Sense::click());
+
+            let has_focus = ui.memory(|m| m.has_focus(id));
+            let mut state = output.state.clone();
+            if below.clicked() {
+                sel = Sel::caret(text.chars().count());
+                state.cursor.set_char_range(Some(cursor_range(sel)));
+                state.clone().store(ui.ctx(), id);
+                clicked_below = true;
+            } else if has_focus {
+                if let Some(range) = state.cursor.char_range() {
+                    let now = Sel::new(range.secondary.index.0, range.primary.index.0);
+                    // 選択の中の右クリックでは選択を保つ(メニューの「切り取り」「コピー」が効くように)。
+                    let secondary = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary));
+                    if secondary && !sel.is_empty() && now.is_empty() && (sel.min()..=sel.max()).contains(&now.head) {
+                        state.cursor.set_char_range(Some(cursor_range(sel)));
+                        state.clone().store(ui.ctx(), id);
+                    } else {
+                        sel = now;
+                    }
+                }
+            } else {
+                // TextEdit はフォーカスがないと選択を捨てるので、戻しておく。
+                state.cursor.set_char_range(Some(cursor_range(sel)));
+                state.clone().store(ui.ctx(), id);
+            }
+            // undo は history が担当する。TextEdit 側に本文の複製を溜めない。
+            state.clear_undoer();
+
+            let origin = output.galley_pos;
+            if let Some(align) = scroll_request.take() {
+                // 折り返し位置でどちらの行にいるかは state にしかない。
+                let head = state
+                    .cursor
+                    .char_range()
+                    .map(|r| r.primary)
+                    .filter(|c| c.index.0 == sel.head)
+                    .unwrap_or_else(|| CCursor::new(sel.head));
+                let cursor = output.galley.pos_from_cursor(head).translate(origin.to_vec2());
+                let target = match align {
+                    Some(_) => cursor,
+                    // 端に張り付かないよう少し余裕を持たせる。上は固定表示の分も空ける。
+                    None => Rect::from_min_max(
+                        cursor.min - vec2(40.0, above),
+                        cursor.max + vec2(40.0, line_height * 2.0),
+                    ),
+                };
+                ui.scroll_to_rect(target, align);
+                ui.ctx().request_repaint();
+            }
+            Painted {
+                galley: output.galley.clone(),
+                origin,
+                painter: ui.painter().clone(),
+                background,
+                response: output.response.response.clone(),
+            }
+        });
+        let Painted { galley, origin, painter, background, response } = scrolled.inner;
+        let clip = scrolled.inner_rect;
+        let offset = scrolled.state.clamped_offset().y;
+        view.offset = offset;
+        if clicked_below {
+            self.force_focus = true;
+        }
+
+        view.sel = sel;
+        view.record(&mut doc.undo, &doc.text, time);
+        let analysis = view.analyze(doc);
+        let rows = paint::Rows::new(&galley);
+        let visible = paint::Rows::visible(&galley, origin, clip);
+        let page = decor::Page { galley: &galley, rows: &rows, origin, clip, visible: visible.clone() };
+        view.page = ((clip.height() / line_height) as usize).saturating_sub(2);
+        let (current_line, _) = analysis.line_col(sel.head);
+        let lang = Lang::for_key(&view.file_key());
+
+        // ---- 文字の下の飾り ---------------------------------------------
+        let has_focus = ui.memory(|m| m.has_focus(id));
+        let caret = caret_rect(&galley, origin, sel.head);
+        let mut shapes = Vec::new();
+        if sel.is_empty() {
+            let line = Rect::from_x_y_ranges(clip.x_range(), caret.y_range());
+            shapes.push(Shape::rect_filled(line, 0.0, theme.line_highlight));
+        }
+        if opts.indent_guides {
+            decor::indent_guides(
+                &mut shapes,
+                &page,
+                &analysis,
+                &doc.text,
+                indent.size,
+                lang.offside,
+                current_line - 1,
+                space_width,
+                theme,
+            );
+        }
+        let placed = plugin_decor::visible(&page, &analysis, &doc.text, opts.decorations);
+        plugin_decor::background(&mut shapes, &page, theme, &placed);
+        let mut rects = Vec::new();
+        let finding = self.find.open && !self.find.matches.is_empty();
+        if !finding && !view.composing {
+            for range in decor::occurrences(&page, &analysis, &doc.text, sel, has_focus) {
+                page.rects(range, &mut rects);
+                let fill = theme.selection.gamma_multiply(0.45);
+                shapes.extend(rects.iter().map(|&r| Shape::rect_filled(r, 2.0, fill)));
+            }
+        }
+        if finding {
+            let start = rows.start_of(visible.start);
+            let from = self.find.matches.partition_point(|m| m.1 <= start);
+            let last = galley.cursor_from_pos(vec2(f32::MAX, clip.bottom() - origin.y)).index.0;
+            for &(a, b) in self.find.matches[from..].iter().take_while(|m| m.0 <= last) {
+                page.rects(a..b, &mut rects);
+                let current = (a, b) == (sel.min(), sel.max());
+                let color = if current { theme.find_match_current } else { theme.find_match };
+                shapes.extend(rects.iter().map(|&r| Shape::rect_filled(r, 2.0, color)));
+            }
+        }
+        if has_focus && sel.is_empty() && let Some((a, b)) = analysis.bracket_at(sel.head) {
+            for at in [a, b] {
+                page.rects(at..at + 1, &mut rects);
+                shapes.extend(rects.iter().map(|&r| {
+                    let fill = theme.bracket_match.gamma_multiply(0.2);
+                    Shape::Rect(egui::epaint::RectShape::new(
+                        r,
+                        2.0,
+                        fill,
+                        Stroke::new(1.0, theme.bracket_match),
+                        StrokeKind::Inside,
+                    ))
+                }));
+            }
+        }
+        if !has_focus && !sel.is_empty() {
+            page.rects(sel.min()..sel.max(), &mut rects);
+            let color = theme.selection.gamma_multiply(0.6);
+            shapes.extend(rects.iter().map(|&r| Shape::rect_filled(r, 0.0, color)));
+        }
+        painter.set(background, Shape::Vec(shapes));
+
+        // 全角空白は、文章以外では常に見えるようにする。
+        let key = view.file_key();
+        let wide = !matches!(key.as_str(), "" | "md" | "markdown" | "txt" | "log" | "csv");
+        if opts.render_whitespace || !sel.is_empty() || wide {
+            let selection = sel.min()..sel.max();
+            decor::whitespace(&painter, &page, theme, selection, opts.render_whitespace, wide);
+        }
+
+        // ---- 固定表示の見出し ---------------------------------------------
+        let top_row = (visible.start..visible.end)
+            .find(|&r| origin.y + galley.rows[r].max_y() > clip.top() + 1.0)
+            .unwrap_or(visible.start);
+        let top_line = rows.lines.get(top_row).copied().unwrap_or(0);
+        let max = ((clip.height() / line_height) as usize / 3).min(MAX_STICKY);
+        let headers = analysis::sticky_lines(&analysis.scopes, top_line, max);
+        view.sticky = headers.len();
+        let sticky_height = headers.len() as f32 * line_height;
+
+        // 固定表示の下にカーソルが隠れたら、見える位置まで戻す。
+        if view.last_head != sel.head {
+            view.last_head = sel.head;
+            view.reveal = 2;
+        }
+        if view.reveal > 0 {
+            view.reveal -= 1;
+            let content = caret.top() - origin.y;
+            let hidden = sticky_height > 0.0 && content - offset < sticky_height;
+            if hidden && !ui.input(|i| i.pointer.any_down()) {
+                view.pending_scroll = Some((content - sticky_height).max(0.0));
+                ctx.request_repaint();
+            }
+        }
+
+        // ---- 行番号 -------------------------------------------------------
+        let gutter_clip = Rect::from_x_y_ranges(gutter_rect.x_range(), clip.y_range());
+        paint::gutter(ui.painter(), gutter_clip, theme, &font, &galley, &rows, origin, current_line - 1);
+        paint::line_markers(ui.painter(), gutter_clip, theme, &galley, &rows, origin, opts.line_markers);
+        // プラグインの行番号の印・行末の文字。吹き出しは、ポインターが他の部品の上にあるときは出さない。
+        let hovers = plugin_decor::overlay(ui.painter(), gutter_clip, &page, theme, opts.font_size, &placed);
+        if !hovers.is_empty() {
+            let pointer = ui.input(|i| i.pointer.hover_pos());
+            let on_top = pointer.is_some_and(|p| ctx.layer_id_at(p).is_none_or(|l| l == ui.layer_id()));
+            plugin_decor::tooltip(ui, id.with("plugin-hover"), pointer.filter(|_| on_top), &hovers);
+        }
+        // 行番号を押すと行を選ぶ。ドラッグで複数行。
+        let gutter = ui.interact(gutter_clip, id.with("gutter"), Sense::click_and_drag());
+        let pressed = gutter.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+        match gutter.interact_pointer_pos().filter(|_| pressed) {
+            Some(pointer) => {
+                let y = pointer.y - origin.y;
+                let row = galley.rows.partition_point(|r| r.max_y() < y).min(galley.rows.len() - 1);
+                let line = rows.lines[row];
+                let shift = ui.input(|i| i.modifiers.shift);
+                let anchor = *view
+                    .gutter_anchor
+                    .get_or_insert_with(|| if shift { analysis.line_of(view.sel.anchor) } else { line });
+                let start = analysis.line_start(line.min(anchor));
+                let end = analysis.line_start(line.max(anchor) + 1);
+                view.sel = if line >= anchor { Sel::new(start, end) } else { Sel::new(end, start) };
+                view.committed_sel = view.sel;
+                view.store_sel(&ctx, id);
+                self.force_focus = true;
+            }
+            None => view.gutter_anchor = None,
+        }
+
+        let sticky = decor::Sticky {
+            theme,
+            font: &font,
+            line_height,
+            gutter: gutter_clip,
+            text: Rect::from_x_y_ranges(text_rect.x_range(), clip.y_range()),
+            text_x: origin.x,
+            salt,
+        };
+        let layout = &view.layout;
+        let jump = sticky.show(ui, &headers, |line| layout.line_job(line, analysis.line(&doc.text, line), &style));
+        if let Some(line) = jump {
+            let content = analysis.line(&doc.text, line);
+            let indent_chars = content.chars().take_while(|c| c.is_whitespace()).count();
+            view.sel = Sel::caret(analysis.line_start(line) + indent_chars);
+            view.committed_sel = view.sel;
+            view.scroll_to_cursor = Some(Some(Align::Center));
+            view.store_sel(&ctx, id);
+            self.force_focus = true;
+            ctx.request_repaint();
+        }
+
+        // ---- 言語機能(波線・ホバー・候補) -------------------------------
+        let mut inner_clip = clip;
+        inner_clip.min.y += sticky_height;
+        let intel_frame = IntelFrame {
+            galley: &galley,
+            origin,
+            rows: &rows,
+            clip: inner_clip,
+            response: &response,
+            text: &doc.text,
+            sel,
+            theme,
+            diagnostics: opts.diagnostics,
+            focused,
+            changed: doc.undo.version != version_before,
+            enabled: opts.lsp,
+            composing: view.busy(&doc.undo),
+        };
+        let changed = intel_frame.changed;
+        let mut edit = view.intel.after_layout(ui, &intel_frame);
+        if !opts.lsp {
+            let at = |index: usize| caret_rect(&galley, origin, index);
+            let frame = suggest::Frame {
+                text: &doc.text,
+                sel,
+                key: &key,
+                theme,
+                changed,
+                composing: view.composing,
+                focused: focused || self.force_focus,
+                editor_id: id,
+                caret: &at,
+                clip: inner_clip,
+                font_size: opts.font_size,
+                indent,
+                contributions: opts.contributions,
+            };
+            edit = view.suggest.after_layout(ui, &frame).or(edit);
+        }
+        if let Some(edit) = edit {
+            view.apply(&ctx, id, doc, edit);
+            sel = view.sel;
+            ctx.request_repaint();
+        }
+        let intel = view.intel.take_requests();
+        let mut menu = None;
+        let mut command = None;
+        let items = opts.menus.items(
+            MenuLocation::EditorContext,
+            &MenuContext { path: doc.path.as_deref(), is_dir: false, has_selection: !sel.is_empty() },
+        );
+        let has_selection = !sel.is_empty();
+        response.context_menu(|ui| {
+            for (id, label, needs_selection) in [
+                ("edit.cut", t("Cut"), true),
+                ("edit.copy", t("Copy"), true),
+                ("edit.paste", t("Paste"), false),
+            ] {
+                if ui.add_enabled(has_selection || !needs_selection, egui::Button::new(label)).clicked() {
+                    command = Some(id);
+                    ui.close();
+                }
+            }
+            if ui.button(t("Select All")).clicked() {
+                command = Some("edit.selectAll");
+                ui.close();
+            }
+            if !items.is_empty() {
+                ui.separator();
+            }
+            for item in items {
+                if ui.button(&item.title).clicked() {
+                    menu = Some(item);
+                    ui.close();
+                }
+            }
+        });
+        if view.layout.highlight.as_ref().is_some_and(|h| !h.is_complete()) {
+            ctx.request_repaint();
+        }
+        // 画面が移動したら、色を付ける範囲も追従させる(次のフレームで反映)。
+        let window_start = top_line.saturating_sub(WINDOW_MARGIN) / 100 * 100;
+        if view.layout.window_start != window_start {
+            view.layout.window_start = window_start;
+            ctx.request_repaint();
+        }
+
+        // ---- ミニマップと右端の目印 ---------------------------------------
+        let analysis = view.analyze(doc);
+        let git_color = |kind| match kind {
+            MarkerKind::Added => theme.git_added,
+            MarkerKind::Modified => theme.git_modified,
+            MarkerKind::Deleted => theme.git_deleted,
+        };
+        let severity_color = |severity| match severity {
+            Severity::Error => theme.error,
+            Severity::Warning => theme.warning,
+            Severity::Info | Severity::Hint => theme.info,
+        };
+        let matches: &[(usize, usize)] = if self.find.open { &self.find.matches } else { &[] };
+        if minimap_width > 0.0 {
+            let mut bands = Vec::new();
+            let band = |from: usize, to: usize| rows.row_of(from)..rows.row_of(to) + 1;
+            for diagnostic in opts.diagnostics {
+                let line = analysis.line_start(diagnostic.span.start.line.saturating_sub(1));
+                bands.push((band(line, line), severity_color(diagnostic.severity).gamma_multiply(0.25)));
+            }
+            if !view.sel.is_empty() {
+                bands.push((band(view.sel.min(), view.sel.max()), theme.selection.gamma_multiply(0.7)));
+            }
+            bands.extend(matches.iter().take(3000).map(|&(a, b)| (band(a, b), theme.find_match)));
+            let scroll = paint::Scroll {
+                offset: scrolled.state.clamped_offset().y,
+                view: clip.height(),
+                content: scrolled.content_size.y,
+            };
+            if let Some(offset) = paint::minimap(
+                ui,
+                minimap_rect,
+                theme,
+                &galley,
+                scroll,
+                line_height,
+                char_width,
+                &mut view.minimap_grab,
+                &bands,
+            ) {
+                view.pending_scroll = Some(offset);
+                ctx.request_repaint();
+            }
+        }
+        if ruler_width > 0.0 {
+            let mut marks = Vec::new();
+            let line_range = |marker: &LineMarker| {
+                (analysis.line_start(marker.start.saturating_sub(1)), analysis.line_start(marker.end.saturating_sub(1)))
+            };
+            for marker in opts.line_markers {
+                let color = git_color(marker.kind);
+                marks_for(&rows, std::iter::once(line_range(marker)), decor::Lane::Left, color, &mut marks);
+            }
+            plugin_decor::ruler_marks(&analysis, &doc.text, theme, opts.decorations, |i| rows.row_of(i), &mut marks);
+            let found = theme.find_match_current.to_opaque();
+            marks_for(&rows, matches.iter().copied().take(20_000), decor::Lane::Center, found, &mut marks);
+            for diagnostic in opts.diagnostics {
+                let at = analysis.line_start(diagnostic.span.start.line.saturating_sub(1));
+                let color = severity_color(diagnostic.severity);
+                marks_for(&rows, std::iter::once((at, at)), decor::Lane::Right, color, &mut marks);
+            }
+            let cursor = std::iter::once((view.sel.head, view.sel.head));
+            marks_for(&rows, cursor, decor::Lane::Full, theme.text_dim, &mut marks);
+            let area = Rect::from_x_y_ranges(ruler_rect.x_range(), clip.y_range());
+            if let Some(row) = decor::overview_ruler(ui, area, theme, galley.rows.len(), &marks, salt) {
+                let y = galley.rows.get(row).map_or(0.0, |r| r.min_y());
+                view.pending_scroll = Some((y - clip.height() / 2.0).max(0.0));
+                ctx.request_repaint();
+            }
+        }
+
+        // ---- 浮いているウィジェット ---------------------------------------
+        // 狭いときは行番号の上も使う。隣のグループや右のミニマップにはかぶせない。
+        let overlay = if text_rect.width() < 376.0 { text_rect.with_min_x(full.left()) } else { text_rect };
+        if self.find.open && self.goto.is_none() {
+            self.update_matches(doc);
+            let current = self
+                .docs
+                .get(&doc.id)
+                .and_then(|v| self.find.matches.binary_search(&(v.sel.min(), v.sel.max())).ok());
+            let actions = find::find_widget(ui, overlay, theme, &mut self.find, current);
+            for action in actions {
+                self.handle_find(&ctx, doc, id, action);
+                ctx.request_repaint();
+            }
+        }
+        if let Some(goto) = &mut self.goto {
+            match find::goto_widget(ui, overlay, theme, goto, current_line, line_count) {
+                GotoResult::Open => {}
+                GotoResult::Cancel => {
+                    self.goto = None;
+                    self.want_focus = 2;
+                    ctx.request_repaint();
+                }
+                GotoResult::Jump { line, col } => {
+                    self.goto = None;
+                    self.request(doc.id, EditorRequest::GotoPosition { line, col });
+                }
+            }
+        }
+
+        // ---- フォーカス ---------------------------------------------------
+        // このフレームのキー入力を本文が拾わないよう、描画の最後に移す。
+        if modal_free {
+            let focus = ui.memory(|m| m.focused());
+            if self.force_focus {
+                ui.memory_mut(|m| m.request_focus(id));
+                self.force_focus = false;
+                self.want_focus = 0;
+                ctx.request_repaint();
+            } else if self.want_focus > 0 {
+                if focus.is_none() || focus == Some(id) || (focus.is_some() && focus == previous_editor) {
+                    ui.memory_mut(|m| m.request_focus(id));
+                    self.want_focus = 0;
+                } else {
+                    self.want_focus -= 1;
+                }
+                ctx.request_repaint();
+            }
+        }
+        ui.advance_cursor_after_rect(full);
+
+        // 置換などで変わっていることがあるので、最後の状態を返す。
+        let sel = self.docs.get(&doc.id).map_or(sel, |v| v.sel);
+        let (line, col) = ops::line_col(&doc.text, sel.head);
+        let cursor = CursorInfo {
+            line,
+            col,
+            selection: sel.min()..sel.max(),
+            language: syntax.name.clone(),
+            indent_size: indent.size,
+            insert_spaces: indent.spaces,
+        };
+        EditorResponse { cursor, intel, menu, command }
+    }
+}
+
+#[cfg(test)]
+mod tests;

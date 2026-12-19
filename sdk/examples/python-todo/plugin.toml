@@ -1,0 +1,35 @@
+# Python で書いた外部プロセス型の例。拡張機能の「フォルダーからインストール」で取り込みます。
+id = "python-todo"
+name = "TODO ボード(Python)"
+version = "1.0.0"
+description = "フォルダー全体の TODO / FIXME を木で表示し、押すとその行を開きます。"
+author = "RustCode"
+runtime = "process"
+command = ["python", "main.py"]
+permissions = ["process"]
+
+[[settings]]
+key = "keywords"
+type = "string"
+title = "集める言葉(カンマ区切り)"
+default = "TODO,FIXME,HACK"
+
+[[commands]]
+id = "scan"
+title = "TODO ボード: フォルダーを調べる"
+keybinding = "Ctrl+Alt+O"
+
+[[commands]]
+id = "scan-folder"
+title = "TODO ボード: このフォルダーを調べる"
+hidden = true
+
+[[contributes.views]]
+id = "todo"
+title = "TODO ボード"
+location = "sidebar"
+
+[[contributes.menus]]
+location = "explorer/context"
+command = "scan-folder"
+resource = "folder"

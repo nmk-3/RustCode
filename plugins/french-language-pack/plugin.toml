@@ -1,0 +1,12 @@
+id = "french-language-pack"
+name = "French Language Pack / Français"
+version = "1.0.0"
+description = "French display language for RustCode. / Affiche RustCode en français."
+author = "RustCode"
+
+# A translation-only plugin: it runs no code, so it needs no permissions or approval.
+# Plug-in de traduction uniquement : il n'exécute aucun code, donc aucune permission ni approbation n'est requise.
+[[contributes.translations]]
+language = "fr"
+name = "Français"
+file = "i18n/fr.json"

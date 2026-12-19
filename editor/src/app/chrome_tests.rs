@@ -1,0 +1,385 @@
+//! タイトルバー、メニュー、タブなどをポインターで操作するテスト。
+use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportCommand, ViewportId, pos2, vec2};
+
+use super::tests::Harness;
+
+/// 1 フレーム描いて、表示された文字(と中心の位置)とウィンドウへの命令を返す。
+fn frame(h: &mut Harness, events: Vec<Event>) -> (Vec<(String, Pos2)>, Vec<ViewportCommand>) {
+    fn texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+    h.time += 0.05;
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+        time: Some(h.time),
+        focused: true,
+        events,
+        ..Default::default()
+    };
+    let app = &mut h.app;
+    let mut output = h.ctx.run_ui(input, |ui| app.draw(ui));
+    output.textures_delta.clear();
+    let mut shown = Vec::new();
+    output.shapes.iter().for_each(|s| texts(&s.shape, &mut shown));
+    let commands = output.viewport_output.get(&ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default();
+    (shown, commands)
+}
+
+fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+    Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
+}
+
+/// 押して離し、その間に出たウィンドウへの命令を集める。
+fn click_with(h: &mut Harness, pos: Pos2, which: PointerButton) -> Vec<ViewportCommand> {
+    let mut commands = Vec::new();
+    for events in [
+        vec![Event::PointerMoved(pos)],
+        vec![button(pos, which, true)],
+        vec![button(pos, which, false)],
+        Vec::new(),
+    ] {
+        commands.extend(frame(h, events).1);
+    }
+    commands
+}
+
+fn click(h: &mut Harness, pos: Pos2) -> Vec<ViewportCommand> {
+    click_with(h, pos, PointerButton::Primary)
+}
+
+fn position(h: &mut Harness, text: &str) -> Pos2 {
+    let shown = frame(h, Vec::new()).0;
+    shown.iter().find(|(t, _)| t == text).map(|t| t.1).unwrap_or_else(|| panic!("{text} not found: {shown:?}"))
+}
+
+fn harness() -> Harness {
+    let mut h = Harness::new();
+    // 通知などで位置がずれないようにしてから始める。
+    h.idle();
+    h
+}
+
+#[test]
+fn title_bar_moves_maximizes_and_closes_the_window() {
+    let mut h = harness();
+    // コマンドセンターと右のボタンの間の、何もない所。
+    let empty = pos2(880.0, 8.0);
+    let mut commands = click(&mut h, empty);
+    commands.extend(click(&mut h, empty));
+    assert!(commands.contains(&ViewportCommand::Maximized(true)), "{commands:?}");
+
+    h.time += 1.0;
+    let mut dragged = Vec::new();
+    for events in [
+        vec![Event::PointerMoved(empty)],
+        vec![button(empty, PointerButton::Primary, true)],
+        vec![Event::PointerMoved(empty + vec2(40.0, 20.0))],
+        vec![button(empty + vec2(40.0, 20.0), PointerButton::Primary, false)],
+    ] {
+        dragged.extend(frame(&mut h, events).1);
+    }
+    assert!(dragged.contains(&ViewportCommand::StartDrag), "{dragged:?}");
+
+    // 右端から 閉じる・最大化・最小化。
+    assert!(click(&mut h, pos2(1200.0 - 23.0, 17.0)).contains(&ViewportCommand::Close));
+    let commands = click(&mut h, pos2(1200.0 - 69.0, 17.0));
+    assert!(commands.contains(&ViewportCommand::Maximized(true)), "maximize button: {commands:?}");
+    assert!(click(&mut h, pos2(1200.0 - 115.0, 17.0)).contains(&ViewportCommand::Minimized(true)));
+}
+
+#[test]
+fn window_edges_start_resizing() {
+    let mut h = harness();
+    for (pos, direction) in [
+        (pos2(1.0, 400.0), egui::viewport::ResizeDirection::West),
+        (pos2(600.0, 798.0), egui::viewport::ResizeDirection::South),
+        (pos2(1198.0, 798.0), egui::viewport::ResizeDirection::SouthEast),
+    ] {
+        let commands = click(&mut h, pos);
+        assert!(commands.contains(&ViewportCommand::BeginResize(direction)), "{pos:?}: {commands:?}");
+    }
+}
+
+#[test]
+fn menu_commands_run_and_return_focus_to_the_editor() {
+    let mut h = harness();
+    h.text("abc");
+    let file = position(&mut h, "File");
+    click(&mut h, file);
+    let new_file = position(&mut h, "New File");
+    click(&mut h, new_file);
+    h.idle();
+    assert_eq!(h.app.docs.len(), 2);
+    h.text("x");
+    h.idle();
+    assert_eq!(h.doc(1), "x");
+
+    // 編集メニューの操作は、本文にフォーカスを戻してから送る。
+    for (item, expected) in [("Undo", ""), ("Redo", "x")] {
+        let edit = position(&mut h, "Edit");
+        click(&mut h, edit);
+        let entry = position(&mut h, item);
+        click(&mut h, entry);
+        h.idle();
+        assert_eq!(h.doc(1), expected, "{item}");
+    }
+    let select = position(&mut h, "Selection");
+    click(&mut h, select);
+    let all = position(&mut h, "Select All");
+    click(&mut h, all);
+    h.idle();
+    h.text("置換");
+    h.idle();
+    assert_eq!(h.doc(1), "置換");
+}
+
+#[test]
+fn tabs_reorder_by_dragging_and_close_with_the_middle_button() {
+    let mut h = harness();
+    h.app.new_file();
+    h.app.new_file();
+    h.idle();
+    let order = |h: &Harness| h.tabs()[0].clone();
+    let ids: Vec<Option<u64>> = order(&h);
+    assert_eq!(ids.len(), 3);
+
+    let first = position(&mut h, "Untitled-1");
+    let last = position(&mut h, "Untitled-3");
+    // 先頭のタブを、最後のタブの右半分まで運ぶ。
+    let target = last + vec2(30.0, 0.0);
+    for events in [
+        vec![Event::PointerMoved(first)],
+        vec![button(first, PointerButton::Primary, true)],
+        vec![Event::PointerMoved(first + vec2(30.0, 0.0))],
+        vec![Event::PointerMoved(target)],
+        vec![button(target, PointerButton::Primary, false)],
+        Vec::new(),
+    ] {
+        frame(&mut h, events);
+    }
+    assert_eq!(order(&h), [ids[1], ids[2], ids[0]]);
+    assert!(h.app.chrome.dragged_tab.is_none());
+
+    h.time += 1.0;
+    let second = position(&mut h, "Untitled-2");
+    click_with(&mut h, second, PointerButton::Middle);
+    h.idle();
+    assert_eq!(order(&h), [ids[2], ids[0]]);
+}
+
+#[test]
+fn tabs_move_between_split_groups() {
+    let mut h = harness();
+    h.app.new_file();
+    h.idle();
+    h.app.split_editor();
+    h.idle();
+    let right = h.app.groups[1].tabs[0].key;
+    // 右の唯一のタブを左へ: 同じ内容があるので、右のグループが閉じるだけ。
+    h.app.move_tab(right, 0, 0);
+    h.idle();
+    assert_eq!(h.app.groups.len(), 1);
+    assert_eq!(h.app.groups[0].tabs.len(), 2);
+    assert_eq!(h.app.docs.len(), 2);
+
+    h.app.split_editor();
+    h.idle();
+    let left = h.app.groups[0].tabs[0].key;
+    let moved = h.app.groups[0].tabs[0].content.doc_id();
+    h.app.move_tab(left, 1, 1);
+    h.idle();
+    assert_eq!(h.app.groups.len(), 2);
+    assert_eq!(h.app.groups[0].tabs.len(), 1);
+    assert_eq!(h.app.groups[1].tabs[1].content.doc_id(), moved);
+    assert_eq!(h.app.focused, 1);
+}
+
+#[test]
+fn theme_preview_is_reverted_when_the_picker_is_cancelled() {
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.app.apply_theme(&ctx);
+    h.app.run_command("preferences.theme", Some(&ctx));
+    h.idle();
+    h.press(egui::Key::ArrowDown, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.app.theme.name, "Dark+");
+    assert_eq!(h.app.settings.theme, "Dark Modern", "確定するまで設定は変えない");
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.app.theme.name, "Dark Modern");
+
+    h.app.run_command("preferences.theme", Some(&ctx));
+    h.idle();
+    h.press(egui::Key::ArrowDown, Modifiers::NONE);
+    h.press(egui::Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!((h.app.theme.name.as_str(), h.app.settings.theme.as_str()), ("Dark+", "Dark+"));
+}
+
+#[test]
+fn status_bar_changes_the_indent_and_format_of_the_open_file() {
+    let mut h = harness();
+    h.idle();
+    let indent = position(&mut h, "Spaces: 4");
+    click(&mut h, indent);
+    let tabs = position(&mut h, "Tab character");
+    click(&mut h, tabs);
+    h.idle();
+    assert_eq!(h.app.docs[0].indent_override, Some((false, 4)));
+    assert!(!h.app.group().cursor.insert_spaces);
+    assert!(h.app.settings.insert_spaces, "既定の設定は変えない");
+    // 本文に戻って Tab を押すと、選んだとおりに入る。
+    h.app.groups[0].editor.grab_focus();
+    h.idle();
+    h.press(egui::Key::Tab, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.doc(0), "\t");
+
+    let crlf = h.app.docs[0].crlf;
+    let name = |crlf: bool| if crlf { "CRLF" } else { "LF" };
+    h.time += 1.0;
+    let eol = position(&mut h, name(crlf));
+    click(&mut h, eol);
+    let other = position(&mut h, name(!crlf));
+    click(&mut h, other);
+    h.idle();
+    assert_eq!(h.app.docs[0].crlf, !crlf);
+
+    h.time += 1.0;
+    let encoding = position(&mut h, "UTF-8");
+    click(&mut h, encoding);
+    let sjis = position(&mut h, "Shift_JIS");
+    click(&mut h, sjis);
+    h.idle();
+    assert_eq!(h.app.docs[0].encoding, crate::document::Encoding::ShiftJis);
+}
+
+#[test]
+fn every_screen_part_draws_at_narrow_and_wide_sizes() {
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.app.notify("Cannot save: test");
+    for size in [vec2(640.0, 400.0), vec2(1920.0, 1080.0)] {
+        for command in ["view.settings", "view.welcome", "view.extensions", "view.problems", "view.toggleMaximizedPanel",
+            "view.output", "help.shortcuts", "help.about"]
+        {
+            h.app.palette.close();
+            h.app.dialog = None;
+            h.app.run_command(command, Some(&ctx));
+            for _ in 0..3 {
+                h.time += 0.05;
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(h.time),
+                    ..Default::default()
+                };
+                let app = &mut h.app;
+                let mut output = h.ctx.run_ui(input, |ui| app.draw(ui));
+                output.textures_delta.clear();
+            }
+        }
+    }
+    h.app.chrome.zen = true;
+    h.idle();
+}
+
+#[test]
+fn command_center_opens_the_palette_and_panel_yields_to_new_tabs() {
+    let mut h = harness();
+    let center = position(&mut h, "Untitled-1 — RustCode");
+    click(&mut h, center);
+    h.idle();
+    assert!(h.app.palette.is_open(), "開いたクリックで閉じない");
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    h.idle();
+
+    let ctx = h.ctx.clone();
+    h.app.run_command("view.toggleMaximizedPanel", Some(&ctx));
+    h.idle();
+    assert!(h.app.panel_covers_editor());
+    h.app.run_command("file.new", Some(&ctx));
+    h.idle();
+    assert!(!h.app.panel_covers_editor());
+    h.text("y");
+    h.idle();
+    assert_eq!(h.doc(1), "y");
+}
+
+/// 1 フレーム描いて、egui が次の再描画をいつ求めたかを返す。
+fn repaint_delay(h: &mut Harness) -> std::time::Duration {
+    h.time += 0.5;
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+        time: Some(h.time),
+        focused: true,
+        ..Default::default()
+    };
+    let app = &mut h.app;
+    let output = h.ctx.run_ui(input, |ui| app.draw(ui));
+    output.viewport_output.get(&ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+}
+
+#[test]
+fn every_theme_draws_every_surface_and_hover_motion_settles() {
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    let names: Vec<String> = crate::theme::Theme::builtin().into_iter().map(|t| t.name).collect();
+    assert!(names.iter().any(|n| n == "Midnight") && names.iter().any(|n| n == "Paper"));
+    for name in names {
+        h.app.settings.theme = name.clone();
+        h.app.apply_theme(&ctx);
+        for command in ["view.welcome", "view.settings", "view.extensions", "workbench.commandPalette"] {
+            h.app.run_command(command, Some(&ctx));
+            h.idle();
+            // ポインターを動かして、ホバーの動きも描かせる。
+            for x in [30.0, 400.0, 700.0] {
+                frame(&mut h, vec![Event::PointerMoved(pos2(x, 120.0))]);
+            }
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.idle();
+        }
+        // 動きが終われば、再描画を求め続けない(止まっているときは電力を使わない)。
+        h.app.run_command("view.welcome", Some(&ctx));
+        h.idle();
+        for _ in 0..4 {
+            repaint_delay(&mut h);
+        }
+        let delay = repaint_delay(&mut h);
+        assert!(delay >= std::time::Duration::from_millis(500), "{name}: {delay:?}");
+    }
+}
+
+/// 低い画面でも、画面を切り替えるアイコンは下端の歯車の場所へはみ出さない。
+#[test]
+fn view_icons_never_overlap_the_gear_button() {
+    const HEIGHT: f32 = 220.0;
+    let mut h = Harness::new();
+    h.app.sidebar = Some(crate::ui::View::Extensions);
+    let ctx = egui::Context::default();
+    let mut shapes = Vec::new();
+    for _ in 0..30 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, HEIGHT))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| h.app.activity_bar(ui, &mut Vec::new()));
+        output.textures_delta.clear();
+        shapes = output.shapes;
+    }
+    // 選択中の下地(38×38 の塗り)の見えている部分。歯車は下端の 48px(余白 4px)。
+    let gear_top = HEIGHT - 4.0 - 48.0;
+    for clipped in &shapes {
+        let egui::Shape::Rect(rect) = &clipped.shape else { continue };
+        if (rect.rect.width() - 38.0).abs() > 0.1 || rect.fill == egui::Color32::TRANSPARENT {
+            continue;
+        }
+        let visible = rect.rect.intersect(clipped.clip_rect);
+        // 切り抜きには数ピクセルの余裕がある。
+        assert!(!visible.is_positive() || visible.bottom() <= gear_top + 4.0, "{visible:?}");
+    }
+}

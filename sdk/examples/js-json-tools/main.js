@@ -1,0 +1,90 @@
+// JSON の整形と検査をするプラグイン(JavaScript の例)。
+"use strict";
+
+const rustcode = require("./rustcode");
+
+// 大きな整数などが丸められないように、数値は元の書き方のまま残す。
+const parse = (text) =>
+  JSON.parse(text, (key, value, context) =>
+    typeof value === "number" && context && JSON.rawJSON ? JSON.rawJSON(context.source) : value,
+  );
+
+const sortKeys = (value) => {
+  if (Array.isArray(value)) return value.map(sortKeys);
+  if (value === null || typeof value !== "object" || JSON.isRawJSON?.(value)) return value;
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortKeys(value[key])]));
+};
+
+async function indent() {
+  const setting = await rustcode.config.get("indent");
+  return setting === "tab" ? "\t" : Number(setting);
+}
+
+// 選択中の文字列(なければ全体)を変換して書き戻す。
+async function convert(context, change) {
+  const selected = context.selection !== "";
+  const source = selected ? await rustcode.editor.getSelection() : await rustcode.editor.getText();
+  let value;
+  try {
+    value = parse(source);
+  } catch (error) {
+    await rustcode.window.notify(`JSON として読めません: ${error.message}`);
+    return;
+  }
+  let result = await change(value);
+  if (selected) {
+    await rustcode.editor.replaceSelection(result, context.path || undefined);
+  } else {
+    if (source.endsWith("\n")) result += "\n";
+    await rustcode.editor.setText(result, context.path || undefined);
+  }
+}
+
+const pretty = async (value) => JSON.stringify(value, null, await indent());
+
+rustcode.command("format", (context) => convert(context, pretty));
+
+rustcode.command("minify", (context) => convert(context, (value) => JSON.stringify(value)));
+
+rustcode.command("choose", async (context) => {
+  const choice = await rustcode.window.quickPick(
+    [
+      { label: "整形", value: "format" },
+      { label: "キーを並べ替えて整形", value: "sort" },
+      { label: "1 行に圧縮", value: "minify" },
+    ],
+    { title: "JSON の変換" },
+  );
+  if (choice === null) return;
+  const changes = {
+    format: pretty,
+    sort: (value) => pretty(sortKeys(value)),
+    minify: (value) => JSON.stringify(value),
+  };
+  await convert(context, changes[choice]);
+});
+
+// 開いたときと保存したときに、壊れた場所を知らせる。
+async function check(context) {
+  if (!context.path.toLowerCase().endsWith(".json")) return;
+  const text = await rustcode.editor.getText();
+  const found = [];
+  try {
+    if (text.trim()) JSON.parse(text);
+  } catch (error) {
+    const position = Number(/position (\d+)/.exec(error.message)?.[1] ?? text.length);
+    const lines = text.slice(0, position).split("\n");
+    found.push({
+      line: lines.length,
+      col: [...lines.at(-1)].length + 1,
+      severity: "error",
+      message: `JSON の書き方が正しくありません: ${error.message}`,
+    });
+  }
+  await rustcode.editor.setDiagnostics(found, context.path);
+}
+
+rustcode.on("open", check);
+rustcode.on("save", check);
+
+rustcode.run();

@@ -1,0 +1,365 @@
+//! ファイル内容の検索(UI に依存しない部分)。別スレッドで実行する。
+use std::borrow::Cow;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use encoding_rs::SHIFT_JIS;
+
+use crate::i18n::t;
+
+/// 表示する一致の上限。
+pub const MAX_MATCHES: usize = 2000;
+/// これより大きいファイルはエディターで開けないので検索しない。
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// プレビューに含める一致より前の文字数と、全体の最大文字数。
+const PREVIEW_BEFORE: usize = 24;
+const PREVIEW_CHARS: usize = 160;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match {
+    /// 1 始まり。
+    pub line: usize,
+    /// 1 始まりの文字数。
+    pub col: usize,
+    pub preview: String,
+    /// `preview` 内の一致部分(バイト範囲)。
+    pub highlight: Range<usize>,
+}
+
+#[derive(Debug)]
+pub struct FileHit {
+    pub path: PathBuf,
+    pub matches: Vec<Match>,
+}
+
+#[derive(Debug)]
+pub enum Msg {
+    File(FileHit),
+    Done { capped: bool },
+}
+
+pub struct Needle {
+    case_sensitive: bool,
+    text: String,
+    folded: Vec<char>,
+    /// 単語単位や正規表現の検索。Some のときはこちらで探す。
+    pattern: Option<regex::Regex>,
+}
+
+/// 文字数が変わらない簡易的な小文字化(列番号がずれないようにする)。
+fn fold(c: char) -> char {
+    if c.is_ascii() { c.to_ascii_lowercase() } else { c.to_lowercase().next().unwrap_or(c) }
+}
+
+impl Needle {
+    pub fn new(text: &str, case_sensitive: bool) -> Self {
+        Self { case_sensitive, text: text.to_owned(), folded: text.chars().map(fold).collect(), pattern: None }
+    }
+
+    /// 単語単位・正規表現の指定を反映する。正規表現が不正なら理由を返す。
+    pub fn with_options(text: &str, case_sensitive: bool, whole_word: bool, is_regex: bool) -> Result<Self, String> {
+        let mut needle = Self::new(text, case_sensitive);
+        if text.is_empty() || (!whole_word && !is_regex) {
+            return Ok(needle);
+        }
+        let mut source = if is_regex { text.to_owned() } else { regex::escape(text) };
+        if whole_word {
+            source = format!(r"\b(?:{source})\b");
+        }
+        let pattern = regex::RegexBuilder::new(&source)
+            .case_insensitive(!case_sensitive)
+            .build()
+            .map_err(|e| {
+                // 説明の最後の行が、原因を 1 文で表している。
+                let message = e.to_string();
+                message.lines().last().map(|l| l.trim_start_matches("error: ").to_owned()).unwrap_or_else(|| t("Invalid regular expression").into_owned())
+            })?;
+        needle.pattern = Some(pattern);
+        Ok(needle)
+    }
+
+    /// 行内の一致を (開始文字位置, 文字数) で返す。重なる一致は数えない。
+    fn find(&self, line: &str, limit: usize) -> Vec<(usize, usize)> {
+        let len = self.folded.len();
+        let mut found = Vec::new();
+        if len == 0 {
+            return found;
+        }
+        if let Some(pattern) = &self.pattern {
+            let (mut byte, mut chars) = (0, 0);
+            // 空の一致(`a*` など)は表示できないので数えない。
+            for m in pattern.find_iter(line).filter(|m| !m.is_empty()).take(limit) {
+                chars += line[byte..m.start()].chars().count();
+                byte = m.start();
+                found.push((chars, m.as_str().chars().count()));
+            }
+        } else if self.case_sensitive {
+            let (mut byte, mut chars) = (0, 0);
+            for (at, _) in line.match_indices(&self.text).take(limit) {
+                chars += line[byte..at].chars().count();
+                byte = at;
+                found.push((chars, len));
+            }
+        } else if line.is_ascii() {
+            if !self.text.is_ascii() {
+                return found;
+            }
+            let (hay, needle) = (line.as_bytes(), self.text.as_bytes());
+            let mut at = 0;
+            while at + needle.len() <= hay.len() && found.len() < limit {
+                if hay[at..at + needle.len()].eq_ignore_ascii_case(needle) {
+                    found.push((at, len));
+                    at += needle.len();
+                } else {
+                    at += 1;
+                }
+            }
+        } else {
+            let hay: Vec<char> = line.chars().map(fold).collect();
+            let mut at = 0;
+            while at + len <= hay.len() && found.len() < limit {
+                if hay[at..at + len] == self.folded[..] {
+                    found.push((at, len));
+                    at += len;
+                } else {
+                    at += 1;
+                }
+            }
+        }
+        found
+    }
+}
+
+/// 一致の周辺を切り出して、(プレビュー, 一致部分のバイト範囲) を返す。
+/// `start` 文字目は `start_byte` バイト目。長い行でも行頭から数え直さないように両方を受け取る。
+fn preview(line: &str, start_byte: usize, start: usize, len: usize) -> (String, Range<usize>) {
+    let indent = line.chars().take(start).take_while(|c| c.is_whitespace()).count();
+    let (from, from_byte) = if start - indent > PREVIEW_BEFORE {
+        let back = line[..start_byte].char_indices().rev().nth(PREVIEW_BEFORE - 1);
+        (start - PREVIEW_BEFORE, back.map_or(0, |(i, _)| i))
+    } else {
+        (indent, line.char_indices().nth(indent).map_or(line.len(), |(i, _)| i))
+    };
+    let mut text = if from > indent { String::from("…") } else { String::new() };
+    let (mut hl_start, mut hl_end) = (None, None);
+    let mut rest = line[from_byte..].chars();
+    for (i, c) in rest.by_ref().take(PREVIEW_CHARS).enumerate() {
+        if from + i == start {
+            hl_start = Some(text.len());
+        }
+        if from + i == start + len {
+            hl_end = Some(text.len());
+        }
+        text.push(if c.is_control() { ' ' } else { c });
+    }
+    let end = text.len();
+    if rest.next().is_some() {
+        text.push('…');
+    }
+    let hl_start = hl_start.unwrap_or(end);
+    (text, hl_start..hl_end.unwrap_or(end).max(hl_start))
+}
+
+/// テキスト全体を行ごとに検索する。改行はエディターと同じく "\n" で区切る。
+pub fn search_text(text: &str, needle: &Needle, limit: usize, cancel: &AtomicBool) -> Vec<Match> {
+    let mut matches = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        if matches.len() >= limit || (index % 512 == 0 && cancel.load(Ordering::Relaxed)) {
+            break;
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        // 一致は前から順に並ぶので、バイト位置は前の一致から進めていく。
+        let (mut byte, mut chars) = (0, 0);
+        for (start, len) in needle.find(line, limit - matches.len()) {
+            byte += line[byte..].char_indices().nth(start - chars).map_or(line.len() - byte, |(i, _)| i);
+            chars = start;
+            let (preview, highlight) = preview(line, byte, start, len);
+            matches.push(Match { line: index + 1, col: start + 1, preview, highlight });
+        }
+    }
+    matches
+}
+
+/// UTF-8(BOM 可)か Shift_JIS として読む。バイナリなら None。
+pub fn decode(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Some(Cow::Borrowed(text));
+    }
+    // エディターで開けないファイル(UTF-16 など)を BOM で読み替えない。
+    let (text, had_errors) = SHIFT_JIS.decode_without_bom_handling(bytes);
+    (!had_errors).then_some(text)
+}
+
+/// 検索やファイルの一覧に含めないフォルダー(.gitignore がなくても除く)。
+pub fn is_generated(path: &Path) -> bool {
+    let Some(name) = path.file_name() else { return false };
+    name == ".git"
+        || name == "node_modules"
+        // Rust のビルド出力。
+        || (name == "target" && path.parent().is_some_and(|p| p.join("Cargo.toml").is_file()))
+}
+
+/// `root` 以下を検索して、結果をファイルごとに `send` する。
+/// `send` が false を返すか `cancel` が立ったら中断する。
+pub fn run(root: &Path, needle: &Needle, cancel: &AtomicBool, mut send: impl FnMut(Msg) -> bool) {
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|e| !is_generated(e.path()))
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .build();
+    let mut total = 0;
+    for entry in walker {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|t| t.is_file())
+            || entry.metadata().map_or(true, |m| m.len() > MAX_FILE_BYTES)
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        let Some(text) = decode(&bytes) else { continue };
+        // 上限ちょうどと超過を区別するために、1 件多く探す。
+        let mut matches = search_text(&text, needle, MAX_MATCHES - total + 1, cancel);
+        let capped = total + matches.len() > MAX_MATCHES;
+        matches.truncate(MAX_MATCHES - total);
+        total += matches.len();
+        if !matches.is_empty() && !send(Msg::File(FileHit { path: entry.into_path(), matches })) {
+            return;
+        }
+        if capped {
+            send(Msg::Done { capped: true });
+            return;
+        }
+    }
+    if !cancel.load(Ordering::Relaxed) {
+        send(Msg::Done { capped: false });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find(text: &str, query: &str, case: bool) -> Vec<(usize, usize)> {
+        search_text(text, &Needle::new(query, case), 100, &AtomicBool::new(false))
+            .into_iter()
+            .map(|m| (m.line, m.col))
+            .collect()
+    }
+
+    #[test]
+    fn columns_count_characters_not_bytes() {
+        assert_eq!(find("abc\r\n日本語のFoo foo\n", "foo", false), [(2, 5), (2, 9)]);
+        assert_eq!(find("日本語のFoo foo", "foo", true), [(1, 9)]);
+        assert_eq!(find("あいうあい", "あい", false), [(1, 1), (1, 4)]);
+        assert_eq!(find("ÄÖ äö", "äö", false), [(1, 1), (1, 4)]);
+        assert_eq!(find("abc", "日本", false), []);
+        assert_eq!(find("abc", "", false), []);
+    }
+
+    #[test]
+    fn whole_word_and_regex_report_character_columns() {
+        let search = |text: &str, query: &str, case, word, regex| -> Vec<(usize, usize)> {
+            let needle = Needle::with_options(query, case, word, regex).unwrap();
+            search_text(text, &needle, 100, &AtomicBool::new(false)).into_iter().map(|m| (m.line, m.col)).collect()
+        };
+        assert_eq!(search("cat concat cat.", "cat", false, true, false), [(1, 1), (1, 12)]);
+        assert_eq!(search("あ Cat", "cat", true, true, false), []);
+        assert_eq!(search("日本語 a12 b345\nx9", r"[a-z]\d+", false, false, true), [(1, 5), (1, 9), (2, 1)]);
+        // 単語単位でも、記号は文字どおりに扱う。
+        assert_eq!(search("a.b axb", "a.b", false, true, false), [(1, 1)]);
+        assert_eq!(search("bbb", "a*", false, false, true), []);
+        assert!(Needle::with_options("(", false, false, true).is_err());
+        assert_eq!(search("x (y) z", "(y", false, false, false), [(1, 3)]);
+    }
+
+    #[test]
+    fn preview_highlights_the_match_in_long_lines() {
+        let line = format!("    {}目印{}", "あ".repeat(100), "い".repeat(300));
+        let m = &search_text(&line, &Needle::new("目印", true), 10, &AtomicBool::new(false))[0];
+        assert_eq!(&m.preview[m.highlight.clone()], "目印");
+        assert!(m.preview.starts_with('…') && m.preview.ends_with('…'));
+        assert!(m.preview.chars().count() <= PREVIEW_CHARS + 2);
+        assert_eq!(m.col, 105);
+        // 字下げは表示しない。
+        let (text, hl) = preview("\t  let x = 1;", 7, 7, 1);
+        assert_eq!((text.as_str(), &text[hl]), ("let x = 1;", "x"));
+    }
+
+    #[test]
+    fn matches_far_into_a_huge_line_do_not_rescan_it() {
+        let line = format!("{}{}", "い".repeat(1_000_000), "目印".repeat(MAX_MATCHES));
+        let start = std::time::Instant::now();
+        let matches = search_text(&line, &Needle::new("目印", true), MAX_MATCHES, &AtomicBool::new(false));
+        // 一致ごとに行頭から数え直すと、ここで何十秒もかかる。
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+        let last = matches.last().unwrap();
+        assert_eq!(last.col, 1_000_000 + 2 * (MAX_MATCHES - 1) + 1);
+        assert_eq!(&last.preview[last.highlight.clone()], "目印");
+        assert!(last.preview.starts_with('…'));
+    }
+
+    #[test]
+    fn walks_respecting_gitignore_and_reads_shift_jis() {
+        let dir = std::env::temp_dir().join(format!("rustcode-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(dir.join(".git").join("config"), "検索語").unwrap();
+        std::fs::write(dir.join("target").join("out.txt"), "検索語").unwrap();
+        std::fs::write(dir.join("binary.bin"), b"\0\xE6\xA4\x9C").unwrap();
+        std::fs::write(dir.join("sjis.txt"), SHIFT_JIS.encode("一行目\r\nこれは検索語です\r\n").0).unwrap();
+        std::fs::write(dir.join("utf8.txt"), "\u{feff}検索語").unwrap();
+
+        let mut hits = Vec::new();
+        let mut done = None;
+        run(&dir, &Needle::new("検索語", false), &AtomicBool::new(false), |msg| {
+            match msg {
+                Msg::File(f) => hits.push((
+                    f.path.file_name().unwrap().to_string_lossy().into_owned(),
+                    f.matches[0].line,
+                    f.matches[0].col,
+                )),
+                Msg::Done { capped } => done = Some(capped),
+            }
+            true
+        });
+        assert_eq!(hits, [("sjis.txt".into(), 2, 4), ("utf8.txt".into(), 1, 1)]);
+        assert_eq!(done, Some(false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn results_are_capped_and_cancel_stops() {
+        let dir = std::env::temp_dir().join(format!("rustcode-search-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x\n".repeat(MAX_MATCHES + 5)).unwrap();
+        let (mut count, mut capped) = (0, false);
+        run(&dir, &Needle::new("x", true), &AtomicBool::new(false), |msg| {
+            match msg {
+                Msg::File(f) => count += f.matches.len(),
+                Msg::Done { capped: c } => capped = c,
+            }
+            true
+        });
+        assert_eq!((count, capped), (MAX_MATCHES, true));
+
+        let mut messages = 0;
+        run(&dir, &Needle::new("x", true), &AtomicBool::new(true), |_| {
+            messages += 1;
+            true
+        });
+        assert_eq!(messages, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

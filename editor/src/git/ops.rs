@@ -1,0 +1,588 @@
+//! リポジトリを書き換える操作。専用のスレッドで 1 つずつ実行する。
+//!
+//! ネットワークを使う操作(取得・取り込み・送信)は、利用者が頼んだときだけ。強制の送信はしない。
+use std::ops::Range;
+use std::path::Path;
+
+use super::{exec, lines};
+use crate::i18n::{mark, t, tf};
+use crate::trust::Trust;
+
+/// 差分で見ていた (旧, 新) の行。
+pub type Seen = (String, String);
+
+/// ファイルをごみ箱へ移す。テストでは差し替える。
+pub type Trash = fn(&Path) -> Result<(), String>;
+
+pub fn system_trash(path: &Path) -> Result<(), String> {
+    // ごみ箱に入れられない場合は、削除せずに失敗する。
+    trash::delete(path).map_err(|e| e.to_string())
+}
+
+/// 変更を破棄するファイル。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub rel: String,
+    /// git に中身がないので、ファイルごとごみ箱へ移す。
+    pub untracked: bool,
+    /// `git add -N` で名前だけ登録されている。
+    pub intent: bool,
+    /// git からは削除されたように見える。
+    pub deleted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Op {
+    Stage(Vec<String>),
+    Unstage { paths: Vec<String>, unborn: bool },
+    Discard(Vec<Target>),
+    /// `stage` は先にステージするファイル。
+    Commit { message: String, amend: bool, stage: Vec<String> },
+    Init,
+    Switch { name: String, remote: bool },
+    StashAndSwitch { name: String, remote: bool },
+    CreateBranch { name: String, from: Option<String> },
+    DeleteBranch(String),
+    Stash,
+    StashPop,
+    /// 確認を出したときの直前のコミット。変わっていたら何もしない。
+    UndoCommit(String),
+    /// このリポジトリの作成者を設定してから、元の操作をやり直す。
+    Identity { name: String, email: String, then: Box<Op> },
+    /// ファイルの中の 1 か所だけをステージする(`stage` が false なら戻す)。
+    /// 範囲は差分の表示と同じ、0 始まりの行番号。
+    Hunk { rel: String, orig: Option<String>, old: Range<usize>, new: Range<usize>, seen: Seen, stage: bool },
+    Fetch,
+    /// `merge` は、履歴が分かれていても併合してよい。
+    Pull { merge: bool },
+    /// `publish` は、追跡先のないブランチを公開してよい。
+    Push { publish: bool },
+}
+
+impl Op {
+    /// 作業ツリーのファイルが書き換わる。
+    pub fn changes_disk(&self) -> bool {
+        match self {
+            Self::Discard(_)
+            | Self::Switch { .. }
+            | Self::StashAndSwitch { .. }
+            | Self::CreateBranch { .. }
+            | Self::Stash
+            | Self::StashPop
+            | Self::Pull { .. } => true,
+            Self::Identity { then, .. } => then.changes_disk(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Done {
+    /// 通知する文。空なら通知しない。
+    pub toast: String,
+    /// コミット欄に入れる文(コミットを取り消したとき)。
+    pub message: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum Failure {
+    /// 作成者の名前とメールアドレスが未設定。
+    Identity,
+    /// 切り替えると作業中の変更が失われるので、git が断った。
+    Blocked,
+    /// 信頼していないリポジトリで、中のプログラムが動く操作をしようとした。
+    Untrusted(Vec<String>),
+    /// こちらと送信先の両方にコミットがある。
+    Diverged,
+    /// 追跡先がないので、公開してよいか確かめる。
+    Publish { remote: String, branch: String },
+    Other(String),
+}
+
+impl From<String> for Failure {
+    fn from(stderr: String) -> Self {
+        Self::Other(exec::describe(&stderr))
+    }
+}
+
+fn said(toast: impl Into<String>) -> Result<Done, Failure> {
+    Ok(Done { toast: toast.into(), message: None })
+}
+
+fn fail(message: &str) -> Failure {
+    Failure::Other(message.to_owned())
+}
+
+/// `dir` は作業ツリーの先頭(`Init` は開いているフォルダー)。
+pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
+    match op {
+        Op::Stage(paths) => {
+            exec::write_paths(dir, &["add", "-A"], paths)?;
+            said("")
+        }
+        Op::Unstage { paths, unborn } => {
+            unstage(dir, paths, *unborn)?;
+            said("")
+        }
+        Op::Discard(targets) => {
+            discard(dir, targets, trash)?;
+            said(tf("Discarded {count} changes", &[("count", &targets.len())]))
+        }
+        Op::Commit { message, amend, stage } => {
+            exec::write_paths(dir, &["add", "-A"], stage)?;
+            let mut args = vec!["commit", "--quiet", "-F", "-"];
+            if *amend {
+                args.push("--amend");
+            }
+            exec::write(dir, &args, Some(message.as_bytes())).map_err(|stderr| {
+                let unknown = ["tell me who you are", "empty ident name", "unable to auto-detect email"];
+                if unknown.iter().any(|s| stderr.contains(s)) { Failure::Identity } else { stderr.into() }
+            })?;
+            said(tf("Committed: {message}", &[("message", &message.lines().next().unwrap_or_default())]))
+        }
+        Op::Init => {
+            exec::write(dir, &["init", "--quiet"], None)?;
+            said(t("Initialized the Git repository"))
+        }
+        Op::Switch { name, remote } => {
+            switch(dir, name, *remote)?;
+            said(tf("Switched branch: {name}", &[("name", &name)]))
+        }
+        Op::StashAndSwitch { name, remote } => {
+            let before = stash_top(dir);
+            let note = format!("RustCode: changes before switching to {name}");
+            exec::write(dir, &["stash", "push", "--quiet", "--include-untracked", "-m", &note], None)?;
+            // 何も退避していないのに、前の退避を戻してしまわないように。
+            let stashed = stash_top(dir) != before;
+            if let Err(e) = switch(dir, name, *remote) {
+                if stashed {
+                    stash_pop(dir)?;
+                }
+                return Err(e);
+            }
+            said(tf("Stashed your changes and switched to {name}", &[("name", &name)]))
+        }
+        Op::CreateBranch { name, from } => {
+            if name.starts_with('-') || exec::read(dir, &["check-ref-format", "--branch", name]).is_err() {
+                return Err(fail(&t("The branch name contains invalid characters")));
+            }
+            // 起点がオプションとして読まれないように。
+            if from.as_deref().is_some_and(|from| from.starts_with('-')) {
+                return Err(fail(&t("The branch name contains invalid characters")));
+            }
+            let mut args = vec!["switch", "--quiet", NO_CLOBBER, "-c", name.as_str()];
+            args.extend(from.as_deref());
+            exec::write(dir, &args, None).map_err(blocked)?;
+            said(tf("Created branch: {name}", &[("name", &name)]))
+        }
+        Op::DeleteBranch(name) => {
+            if name.starts_with('-') {
+                return Err(fail(&t("The branch name is not valid")));
+            }
+            exec::write(dir, &["branch", "--quiet", "-d", "--", name], None).map_err(|stderr| {
+                if stderr.contains("not fully merged") {
+                    fail(&t("Not deleted because it has commits that are not merged yet"))
+                } else {
+                    stderr.into()
+                }
+            })?;
+            said(tf("Deleted branch: {name}", &[("name", &name)]))
+        }
+        Op::Stash => {
+            exec::write(dir, &["stash", "push", "--quiet", "--include-untracked"], None)?;
+            said(t("Stashed your changes"))
+        }
+        Op::StashPop => {
+            stash_pop(dir)?;
+            said(t("Restored the stashed changes"))
+        }
+        Op::UndoCommit(expected) => {
+            let head = exec::read(dir, &["rev-parse", "HEAD"])?;
+            if String::from_utf8_lossy(&head).trim() != expected {
+                return Err(fail(&t("Cancelled because the last commit changed after you confirmed")));
+            }
+            let message = exec::read(dir, &["log", "-1", "--format=%B"])?;
+            if exec::read(dir, &["rev-parse", "-q", "--verify", "HEAD~1"]).is_ok() {
+                exec::write(dir, &["reset", "--quiet", "--soft", "HEAD~1"], None)?;
+            } else {
+                // 浅いクローンでは、親があっても取り出せない。ブランチを消してしまわないように調べる。
+                let commit = exec::read(dir, &["cat-file", "commit", "HEAD"])?;
+                let header = String::from_utf8_lossy(&commit);
+                if header.lines().take_while(|l| !l.is_empty()).any(|l| l.starts_with("parent ")) {
+                    return Err(fail(&t("Cannot undo because the previous commit is not in this clone")));
+                }
+                if exec::read(dir, &["symbolic-ref", "-q", "HEAD"]).is_err() {
+                    return Err(fail(&t("The first commit cannot be undone while not on a branch")));
+                }
+                // 最初のコミットは、ブランチを空の状態に戻す。
+                exec::write(dir, &["update-ref", "-d", "HEAD"], None)?;
+            }
+            Ok(Done {
+                toast: t("Undid the last commit (its changes remain staged)").into_owned(),
+                message: Some(String::from_utf8_lossy(&message).trim_end().to_owned()),
+            })
+        }
+        Op::Identity { name, email, then } => {
+            exec::write(dir, &["config", "user.name", name], None)?;
+            exec::write(dir, &["config", "user.email", email], None)?;
+            run(dir, then, trash)
+        }
+        Op::Fetch => {
+            network(dir, &["fetch", "--quiet", "--all"])?;
+            said(t("Fetched the latest state from the remote"))
+        }
+        Op::Pull { merge } => pull(dir, *merge),
+        Op::Push { publish } => push(dir, *publish),
+        Op::Hunk { rel, orig, old, new, seen, stage } => {
+            apply_hunk(dir, rel, orig.as_deref(), (old, new), seen, *stage)?;
+            said(if *stage { t("Staged part of the changes") } else { t("Unstaged part of the changes") })
+        }
+    }
+}
+
+/// 信頼されていないリポジトリで、中のプログラムが動く操作は、先に確認する。
+pub fn check_trust(dir: &Path, trust: &Trust) -> Result<(), Failure> {
+    if trust.trusted(dir) {
+        return Ok(());
+    }
+    let programs = exec::repo_programs(dir)?;
+    if programs.is_empty() { Ok(()) } else { Err(Failure::Untrusted(programs)) }
+}
+
+/// ネットワークを使うコマンド。よくある失敗は、直し方が分かる文にする。
+fn network(dir: &Path, args: &[&str]) -> Result<(), Failure> {
+    exec::write(dir, args, None).map(|_| ()).map_err(|stderr| {
+        let has = |words: &[&str]| words.iter().any(|w| stderr.contains(w));
+        if has(&["[rejected]", "non-fast-forward", "fetch first"]) {
+            fail(&t("The remote has new commits. Pull them before pushing"))
+        } else if has(&["Authentication failed", "could not read Username", "could not read Password", "Permission denied (publickey"]) {
+            fail(&t("Authentication failed. Run git fetch once in a terminal to register your credentials"))
+        } else {
+            stderr.into()
+        }
+    })
+}
+
+fn current_branch(dir: &Path) -> Result<String, Failure> {
+    // 短い形は、同じ名前のタグがあると "heads/x" になるので、完全な名前から取り出す。
+    let name = exec::read(dir, &["symbolic-ref", "--quiet", "HEAD"])
+        .map_err(|_| fail(&t("Cannot pull or push while not on a branch")))?;
+    let name = String::from_utf8_lossy(&name);
+    let name = name.trim().strip_prefix("refs/heads/").ok_or_else(|| fail(&t("Cannot pull or push while not on a branch")))?;
+    // HEAD を書き換えれば "-" 始まりの名前も作れる。オプションとして読ませない。
+    if name.starts_with('-') {
+        return Err(fail(&t("The branch name is not valid")));
+    }
+    Ok(name.to_owned())
+}
+
+fn has_upstream(dir: &Path) -> bool {
+    exec::read(dir, &["rev-parse", "-q", "--verify", "@{upstream}"]).is_ok()
+}
+
+/// 取得してから、取り込む。無視しているファイルは上書きしない。
+fn pull(dir: &Path, merge: bool) -> Result<Done, Failure> {
+    current_branch(dir)?;
+    if !has_upstream(dir) {
+        return Err(fail(&t("This branch has no upstream. Push (publish) it first")));
+    }
+    network(dir, &["fetch", "--quiet"])?;
+    let counts = exec::read(dir, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])?;
+    let counts = String::from_utf8_lossy(&counts);
+    let mut counts = counts.split_whitespace().map(|n| n.parse::<u32>().unwrap_or(0));
+    let (ahead, behind) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
+    if behind == 0 {
+        return said(t("There are no commits to pull"));
+    }
+    if ahead == 0 {
+        exec::write(dir, &["merge", "--quiet", "--ff-only", NO_CLOBBER, "@{upstream}"], None).map_err(blocked)?;
+        return said(tf("Pulled {count} commits", &[("count", &behind)]));
+    }
+    let rebase = exec::read(dir, &["config", "--get", "pull.rebase"])
+        .is_ok_and(|v| !matches!(String::from_utf8_lossy(&v).trim(), "" | "false"));
+    if rebase && !merge {
+        // ターミナルで始めたリベースは、中止すると作業が失われるので、触らない。
+        if rebasing(dir)? {
+            return Err(fail(&t("A rebase is already in progress. Finish or abort it in a terminal")));
+        }
+        if let Err(stderr) = exec::write(dir, &["rebase", "--quiet", "@{upstream}"], None) {
+            // 途中の状態は扱えないので、元に戻す。ここで残っていれば、今の操作が作ったもの。
+            // (`REBASE_HEAD` は終わった後にも残ることがあるので、見ない。)
+            let cancelled = stderr == exec::cancelled();
+            if rebasing(dir)? {
+                exec::write(dir, &["rebase", "--abort"], None)?;
+                if !cancelled {
+                    return Err(fail(&t("Rebase was aborted because of conflicts. Run it in a terminal")));
+                }
+            }
+            if cancelled {
+                return Err(Failure::Other(stderr));
+            }
+            return Err(blocked(stderr));
+        }
+        return said(tf("Rebased {ahead} commits onto {behind} new commits", &[("ahead", &ahead), ("behind", &behind)]));
+    }
+    if !merge {
+        return Err(Failure::Diverged);
+    }
+    match exec::write(dir, &["merge", "--quiet", "--no-edit", NO_CLOBBER, "@{upstream}"], None) {
+        Ok(_) => said(tf("Merged {count} commits", &[("count", &behind)])),
+        Err(_) if exec::read(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() => {
+            said(t("There are conflicts. Fix them, click \"Mark as Resolved\", then commit"))
+        }
+        Err(stderr) => Err(blocked(stderr)),
+    }
+}
+
+/// リベースの途中か。
+fn rebasing(dir: &Path) -> Result<bool, Failure> {
+    let args = ["rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply"];
+    let paths = exec::read(dir, &args)?;
+    Ok(String::from_utf8_lossy(&paths).lines().any(|p| dir.join(exec::native(p)).is_dir()))
+}
+
+fn push(dir: &Path, publish: bool) -> Result<Done, Failure> {
+    let branch = current_branch(dir)?;
+    if has_upstream(dir) {
+        network(dir, &["push", "--quiet"])?;
+        return said(t("Pushed"));
+    }
+    let remotes = exec::read(dir, &["remote"])?;
+    let remotes = String::from_utf8_lossy(&remotes);
+    let remote = remotes.lines().find(|r| *r == "origin").or_else(|| remotes.lines().next());
+    let Some(remote) = remote.filter(|r| !r.starts_with('-')) else {
+        return Err(fail(&t("No remote is configured. Run git remote add in a terminal")));
+    };
+    if !publish {
+        return Err(Failure::Publish { remote: remote.to_owned(), branch });
+    }
+    // 名前だけだと、"+" 始まりのブランチが強制の送信になる。
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    network(dir, &["push", "--quiet", "--set-upstream", "--", remote, &refspec])?;
+    said(tf("Published branch {branch} to {remote}", &[("branch", &branch), ("remote", &remote)]))
+}
+
+fn unstage(dir: &Path, paths: &[String], unborn: bool) -> Result<(), String> {
+    if unborn {
+        exec::write_paths(dir, &["rm", "--cached", "-r", "-f", "--quiet", "--ignore-unmatch"], paths)
+    } else {
+        exec::write_paths(dir, &["reset", "--quiet"], paths)
+    }
+}
+
+fn blocked(stderr: String) -> Failure {
+    if stderr.contains("would be overwritten") || stderr.contains("commit your changes or stash") {
+        Failure::Blocked
+    } else {
+        stderr.into()
+    }
+}
+
+/// git は標準では、無視しているファイル(`.env` など)を黙って上書きするので、止める。
+const NO_CLOBBER: &str = "--no-overwrite-ignore";
+
+fn switch(dir: &Path, name: &str, remote: bool) -> Result<(), Failure> {
+    if name.starts_with('-') {
+        return Err(fail(&t("The branch name is not valid")));
+    }
+    let mut args = vec!["switch", "--quiet", NO_CLOBBER];
+    if remote {
+        args.push("--track");
+    }
+    args.push(name);
+    exec::write(dir, &args, None).map(|_| ()).map_err(blocked)
+}
+
+fn stash_top(dir: &Path) -> Option<Vec<u8>> {
+    exec::read(dir, &["rev-parse", "-q", "--verify", "refs/stash"]).ok()
+}
+
+fn stash_pop(dir: &Path) -> Result<(), Failure> {
+    match exec::write(dir, &["stash", "pop", "--quiet", "--index"], None) {
+        Ok(_) => Ok(()),
+        // ステージの状態までは戻せないときは、変更の中身だけを戻す。
+        Err(e) if e.contains("without --index") => {
+            exec::write(dir, &["stash", "pop", "--quiet"], None)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+const MAX_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 変更を破棄する。消える内容は、先にごみ箱へ入れる。
+fn discard(dir: &Path, targets: &[Target], trash: Trash) -> Result<(), Failure> {
+    let mut backups = Vec::new();
+    let result = discard_files(dir, targets, trash, &mut backups);
+    if result.is_err() {
+        // 途中で失敗したら、戻せなかったファイルは元の内容を書き直す。
+        for (path, bytes) in backups {
+            if !path.exists() {
+                let _ = std::fs::write(path, bytes);
+            }
+        }
+    }
+    result
+}
+
+fn discard_files(
+    dir: &Path,
+    targets: &[Target],
+    trash: Trash,
+    backups: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
+) -> Result<(), Failure> {
+    let to_trash = |path: &Path| {
+        trash(path).map_err(|e| Failure::Other(tf("Cancelled because it could not be moved to the Recycle Bin: {error}", &[("error", &e)])))
+    };
+    let mut restore = Vec::new();
+    let mut forget = Vec::new();
+    for target in targets {
+        let rel = target.rel.trim_end_matches('/');
+        let path = dir.join(rel);
+        if target.untracked {
+            if std::fs::symlink_metadata(&path).is_ok() {
+                to_trash(&path)?;
+            }
+            if target.intent {
+                forget.push(target.rel.clone());
+            }
+            continue;
+        }
+        // 途中のフォルダーがファイルやリンクに置き換わっていると、戻すときに git がそれを消す。
+        // リンクの先にある外のファイルに触れないように、置き換わっているもの自体を先にごみ箱へ入れる。
+        if let Some(blocker) = blocker(dir, rel, target.deleted) {
+            to_trash(&blocker)?;
+        }
+        let meta = std::fs::symlink_metadata(&path);
+        // ファイルがフォルダーに置き換わっていると、git は中身ごと消すので、先にごみ箱へ入れる。
+        if meta.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
+            to_trash(&path)?;
+        } else if let Ok(meta) = meta
+            && meta.is_file()
+        {
+            // 戻せなかったときの書き直し用。とても大きいものは、ごみ箱にあれば足りる。
+            let bytes = (meta.len() <= MAX_BACKUP_BYTES)
+                .then(|| std::fs::read(&path))
+                .transpose()
+                .map_err(|e| Failure::Other(tf("Cannot read {path}: {error}", &[("path", &target.rel), ("error", &e)])))?;
+            to_trash(&path)?;
+            backups.extend(bytes.map(|bytes| (path, bytes)));
+        }
+        restore.push(target.rel.clone());
+    }
+    exec::write_paths(dir, &["restore", "--worktree"], &restore)?;
+    exec::write_paths(dir, &["rm", "--cached", "-f", "--quiet", "--ignore-unmatch"], &forget)?;
+    Ok(())
+}
+
+/// `rel` の途中で、フォルダーでなくなっている場所。`links` が false なら、リンクはたどる
+/// (git がリンクをたどって中身を見ている)。
+fn blocker(dir: &Path, rel: &str, links: bool) -> Option<std::path::PathBuf> {
+    let mut path = dir.to_path_buf();
+    let (parents, _) = rel.rsplit_once('/')?;
+    for part in parents.split('/') {
+        path.push(part);
+        let kind = std::fs::symlink_metadata(&path).ok()?.file_type();
+        if kind.is_file() || (links && kind.is_symlink()) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// インデックスの中身の一部だけを差し替える。作業ツリーのファイルには触れない。
+fn apply_hunk(
+    dir: &Path,
+    rel: &str,
+    orig: Option<&str>,
+    (old, new): (&Range<usize>, &Range<usize>),
+    seen: &Seen,
+    stage: bool,
+) -> Result<(), Failure> {
+    let listing = exec::read(dir, &["ls-files", "-s", "-z", "--", rel])?;
+    let listing = String::from_utf8_lossy(&listing);
+    let mode = listing.split(' ').next().filter(|m| !m.is_empty()).ok_or_else(|| fail(&t("The file is not staged")))?;
+    let index_spec = format!(":{rel}");
+    let changed = || fail(&t("The content has changed. Reopen the diff"));
+
+    // ステージするときの相手は、作業ツリーを git に入る形(改行コードなどを変換後)にしたもの。
+    let other = if stage {
+        let path_arg = format!("--path={rel}");
+        let bytes = std::fs::read(dir.join(rel)).map_err(|e| Failure::Other(tf("Cannot read {path}: {error}", &[("path", &rel), ("error", &e)])))?;
+        let id = exec::write(dir, &["hash-object", "-w", &path_arg, "--stdin"], Some(&bytes))?;
+        String::from_utf8_lossy(&id).trim().to_owned()
+    } else {
+        format!("HEAD:{}", orig.unwrap_or(rel))
+    };
+    let mut blobs = exec::blobs(dir, &[index_spec, other])?.into_iter();
+    let index = blobs.next().flatten().ok_or_else(changed)?;
+    let other = blobs.next().flatten().unwrap_or_default();
+
+    // 行はバイト列のまま継ぎ合わせるので、文字コードが違うと壊れる。
+    if !same_encoding(&index, &other) {
+        return Err(fail(&t(ENCODING_DIFFERS)));
+    }
+
+    // 差分の表示と同じく、旧 → 新の向きで区間を探し直す。
+    let (before, after) = if stage { (&index, &other) } else { (&other, &index) };
+    let text = |b: &[u8]| crate::document::decode(b).map(|(t, _)| t).map_err(|e| Failure::Other(e.to_string()));
+    let (before_text, after_text) = (text(before)?, text(after)?);
+    let (before_lines, after_lines) = (lines::display_lines(&before_text), lines::display_lines(&after_text));
+    let same = |all: &[&str], range: &Range<usize>, seen: &str| all.get(range.clone()).is_some_and(|l| l.join("\n") == seen);
+    // 行の位置だけでなく、中身も見ていたものと同じであること。
+    let found = lines::diff_lines(&before_lines, &after_lines).into_iter().any(|h| h.old == *old && h.new == *new)
+        && same(&before_lines, old, &seen.0)
+        && same(&after_lines, new, &seen.1);
+    if !found {
+        return Err(changed());
+    }
+    let result = if stage { splice(&index, old, &other, new) } else { splice(&index, new, &other, old) };
+    let id = exec::write(dir, &["hash-object", "-w", "--stdin", "--no-filters"], Some(&result))?;
+    let entry = format!("{mode} {}\t{rel}\0", String::from_utf8_lossy(&id).trim());
+    exec::write(dir, &["update-index", "-z", "--index-info"], Some(entry.as_bytes()))?;
+    Ok(())
+}
+
+pub const ENCODING_DIFFERS: &str = mark("The encoding differs, so only the whole file can be staged or unstaged.");
+
+/// 一方の行をもう一方へそのまま入れても、同じ文字コードとして読めるか。
+/// ASCII だけの側は、BOM の有無が同じなら、UTF-8 とも Shift_JIS とも混ぜられる。
+pub fn same_encoding(a: &[u8], b: &[u8]) -> bool {
+    use crate::document::{Encoding, decode};
+    let (Ok((_, x)), Ok((_, y))) = (decode(a), decode(b)) else { return false };
+    x == y || x != Encoding::Utf8Bom && y != Encoding::Utf8Bom && (a.is_ascii() || b.is_ascii())
+}
+
+/// `base` の `range` 行を、`from` の `source` 行に置き換える。改行コードなどのバイト列はそのまま。
+fn splice(base: &[u8], range: &Range<usize>, from: &[u8], source: &Range<usize>) -> Vec<u8> {
+    fn split(bytes: &[u8]) -> Vec<&[u8]> {
+        bytes.split_inclusive(|&c| c == b'\n').collect()
+    }
+    let mut lines = split(base);
+    let from = split(from);
+    let end = range.end.min(lines.len());
+    lines.splice(range.start.min(end)..end, from.get(source.clone()).unwrap_or_default().iter().copied());
+    let mut out = Vec::new();
+    for line in lines {
+        // 最後の行だった(改行のない)行の後ろに続くときは、改行を補う。
+        if out.last().is_some_and(|&c| c != b'\n') {
+            out.push(b'\n');
+        }
+        out.extend(line);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splice_keeps_bytes_and_line_breaks() {
+        assert_eq!(splice(b"a\r\nb\r\nc\r\n", &(1..2), b"x\nB\n", &(1..2)), b"a\r\nB\nc\r\n");
+        // 改行のない最後の行の後ろに足す。
+        assert_eq!(splice(b"a\nb", &(2..2), b"a\nb\nc", &(2..3)), b"a\nb\nc");
+        assert_eq!(splice(b"a\nb\n", &(0..1), b"", &(0..0)), b"b\n");
+    }
+}

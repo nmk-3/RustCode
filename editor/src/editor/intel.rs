@@ -1,0 +1,773 @@
+//! エディター内の言語機能: 入力候補、ホバー、定義ジャンプ、診断の波線(担当: lsp エージェント)。
+//!
+//! `editor/mod.rs` との約束(呼ばれる順):
+//! 1. `command`      … アプリからの依頼(`EditorRequest::Intel`)。
+//! 2. `before_keys`  … 本文にフォーカスがあるとき、ほかのキー処理より先。候補の一覧が出ている間の
+//!    ↑↓・Enter・Tab・Esc はここで `ui.input_mut` から取り除く。
+//! 3. `after_layout` … 本文を描いたあと。波線、Ctrl+クリック、ホバー、ポップアップを扱う。
+//! 4. `take_requests`… アプリへの依頼(言語サーバーへの問い合わせ)を渡す。
+//!
+//! 返した `Edit` は 1 つの undo 単位として本文に適用される。文字位置はすべて文字インデックス。
+mod completion;
+mod hover;
+mod markdown;
+mod marks;
+mod snippet;
+#[cfg(test)]
+mod tests;
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+
+use eframe::egui::{self, Event, Galley, ImeEvent, Key, Pos2, Rect, Stroke, pos2};
+
+use self::completion::Completion;
+use self::hover::{HoverPopup, Signature};
+use super::ops::{self, Edit, Sel};
+use super::paint::Rows;
+use crate::lsp::{CompletionItem, Diagnostic, Hover, Pos, SignatureHelp, TextChange};
+use crate::i18n::t;
+use crate::theme::Theme;
+
+/// マウスを止めてからホバーを出すまでの秒数。
+const HOVER_DELAY: f64 = 0.45;
+/// 候補の詳しい情報を待って確定するときの上限(秒)。
+const RESOLVE_WAIT: f64 = 0.4;
+
+/// 詳しい情報を聞いた候補: (一覧の番号, 候補の番号)。
+pub type ResolveToken = (u64, usize);
+
+/// エディターからアプリへの依頼。
+#[derive(Clone, Debug)]
+pub enum IntelRequest {
+    Completion { at: Pos, trigger: Option<char> },
+    Hover { at: Pos },
+    Definition { at: Pos },
+    SignatureHelp { at: Pos },
+    Resolve { at: Pos, token: ResolveToken, item: Box<CompletionItem> },
+    Format { at: Pos },
+}
+
+/// アプリからエディターへの依頼と、言語サーバーの返事。
+#[derive(Clone, Debug)]
+pub enum IntelCommand {
+    TriggerSuggest,
+    ShowHover,
+    GoToDefinition,
+    FormatDocument,
+    Completion { at: Pos, items: Vec<CompletionItem>, incomplete: bool },
+    Hover { at: Pos, hover: Option<Hover> },
+    SignatureHelp { at: Pos, help: Option<SignatureHelp> },
+    Resolved { token: ResolveToken, item: Option<Box<CompletionItem>> },
+    Formatted { edits: Vec<TextChange> },
+}
+
+/// `after_layout` に渡す、描いたばかりの本文の情報。
+pub struct IntelFrame<'a> {
+    pub galley: &'a Arc<Galley>,
+    /// ギャレーの左上の画面座標。
+    pub origin: Pos2,
+    pub rows: &'a Rows,
+    /// 本文の見えている範囲。
+    pub clip: Rect,
+    /// TextEdit の応答。
+    pub response: &'a egui::Response,
+    pub text: &'a str,
+    pub sel: Sel,
+    pub theme: &'a Theme,
+    pub diagnostics: &'a [Diagnostic],
+    pub focused: bool,
+    /// このフレームで本文が変わった。
+    pub changed: bool,
+    /// このファイルで言語サーバーが使える。
+    pub enabled: bool,
+    /// IME の変換中。届いた編集は、確定するまで当てない。
+    pub composing: bool,
+}
+
+/// ドキュメントの表示ごとの状態。
+#[derive(Default)]
+pub struct IntelState {
+    requests: Vec<IntelRequest>,
+    /// このフレームで打たれた文字。
+    typed: Option<char>,
+    completion: Option<Completion>,
+    /// Esc で閉じた単語の先頭。同じ単語では自動で出さない。
+    dismissed: Option<usize>,
+    signature: Option<Signature>,
+    hover: Option<HoverPopup>,
+    /// マウスが止まっている単語: (範囲, 止まり始めた時刻)。
+    probe: Option<((usize, usize), f64)>,
+    /// 整形を頼んだときの本文。
+    formatting: Option<u64>,
+    /// 次の描画で適用する編集(整形の返事)。
+    queued: Vec<TextChange>,
+    queued_for: u64,
+    last_sel: Sel,
+    last_origin: Pos2,
+    last_pass: u64,
+    tokens: u64,
+}
+
+fn position(text: &str, index: usize) -> Pos {
+    let (line, col) = ops::line_col(text, index);
+    Pos { line, col }
+}
+
+fn index_of(text: &str, pos: Pos) -> usize {
+    ops::index_of_line_col(text, pos.line, pos.col)
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `index` を含む(または直前の)単語の範囲。
+fn word_around(text: &str, index: usize) -> (usize, usize) {
+    let at = ops::byte_of(text, index);
+    let before = text[..at].chars().rev().take_while(|&c| is_word(c)).count();
+    let after = text[at..].chars().take_while(|&c| is_word(c)).count();
+    (index - before, index + after)
+}
+
+fn slice(text: &str, start: usize, end: usize) -> &str {
+    let a = ops::byte_of(text, start);
+    let rest = &text[a..];
+    &rest[..ops::byte_of(rest, end.saturating_sub(start))]
+}
+
+/// 打った文字で、単語がなくても候補を出すか。`caret` は打った文字の後ろ。
+fn is_trigger(text: &str, caret: usize, typed: char) -> bool {
+    let at = ops::byte_of(text, caret);
+    let mut before = text[..at].chars().rev().skip(1);
+    match typed {
+        '.' => {
+            // 小数点と、`..` では出さない。
+            let word: String = before.by_ref().take_while(|&c| is_word(c)).collect();
+            let number = word.chars().last().is_some_and(|c| c.is_ascii_digit());
+            !number && !text[..at].ends_with("..")
+        }
+        ':' => before.next() == Some(':'),
+        '>' => before.next() == Some('-'),
+        _ => false,
+    }
+}
+
+/// `anchor` 文字目より前の本文の目印。
+fn hash_before(text: &str, anchor: usize) -> u64 {
+    hash(&text[..ops::byte_of(text, anchor)])
+}
+
+fn hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 修飾キーなしで押されたキーを取り除いて返す。同じ回に文字が入力されていれば、その後のキーは
+/// 順序が入れ替わらないように残す。
+fn take_keys(ui: &mut egui::Ui, wanted: &[Key]) -> Vec<Key> {
+    let mut taken = Vec::new();
+    let mut typed = false;
+    ui.input_mut(|i| {
+        i.events.retain(|event| match event {
+            Event::Text(_) => {
+                typed = true;
+                true
+            }
+            Event::Key { key, pressed: true, modifiers, .. }
+                if !typed && modifiers.is_none() && wanted.contains(key) =>
+            {
+                taken.push(*key);
+                false
+            }
+            _ => true,
+        });
+    });
+    taken
+}
+
+impl IntelState {
+    /// 表示中の候補で選んでいる項目の名前。
+    #[cfg(test)]
+    pub(super) fn selected_label(&self) -> Option<&str> {
+        let state = self.completion.as_ref().filter(|c| c.visible())?;
+        Some(&state.items.get(state.current()?)?.label)
+    }
+
+    pub(super) fn command(&mut self, command: IntelCommand, text: &str, sel: Sel) {
+        let at = position(text, sel.head);
+        match command {
+            IntelCommand::TriggerSuggest => {
+                self.dismissed = None;
+                match &mut self.completion {
+                    Some(state) => state.explicit = true,
+                    None => {
+                        let start = word_around(text, sel.head).0;
+                        self.start_completion(text, start, sel.head, None, true);
+                    }
+                }
+            }
+            IntelCommand::ShowHover => {
+                let range = word_around(text, sel.head);
+                self.hover = Some(HoverPopup {
+                    range,
+                    at,
+                    contents: String::new(),
+                    diagnostics: Vec::new(),
+                    keyboard: true,
+                    waiting: true,
+                    rect: None,
+                });
+                self.requests.push(IntelRequest::Hover { at });
+            }
+            IntelCommand::GoToDefinition => self.requests.push(IntelRequest::Definition { at }),
+            IntelCommand::FormatDocument => {
+                self.formatting = Some(hash(text));
+                self.requests.push(IntelRequest::Format { at });
+            }
+            IntelCommand::Completion { at: asked, items, incomplete } => {
+                self.receive_completion(text, sel, asked, items, incomplete);
+            }
+            IntelCommand::Hover { at: asked, hover } => {
+                if let Some(popup) = self.hover.as_mut().filter(|p| p.at == asked) {
+                    popup.contents = hover.map(|h| h.contents).unwrap_or_default();
+                    popup.waiting = false;
+                    popup.rect = None;
+                }
+            }
+            IntelCommand::SignatureHelp { at: asked, help } => {
+                let Some(signature) = self.signature.as_mut().filter(|s| s.line == asked.line) else {
+                    return;
+                };
+                signature.waiting = false;
+                if signature.stale {
+                    signature.stale = false;
+                    signature.waiting = true;
+                    self.requests.push(IntelRequest::SignatureHelp { at });
+                }
+                match help {
+                    Some(help) => signature.help = Some(help),
+                    None if !signature.waiting => self.signature = None,
+                    None => {}
+                }
+            }
+            IntelCommand::Resolved { token, item } => {
+                if let Some(state) = self.completion.as_mut().filter(|c| c.token == token.0) {
+                    state.merge(token.1, item.map(|i| *i));
+                }
+            }
+            IntelCommand::Formatted { edits } => {
+                // 待つ間に本文が変わっていたら、位置が合わないので捨てる。
+                if self.formatting.take() == Some(hash(text)) {
+                    self.queued = edits;
+                    self.queued_for = hash(text);
+                }
+            }
+        }
+    }
+
+    fn start_completion(
+        &mut self,
+        text: &str,
+        anchor: usize,
+        caret: usize,
+        trigger: Option<char>,
+        explicit: bool,
+    ) {
+        self.tokens += 1;
+        let line = position(text, caret).line;
+        let mut completion = Completion::new(self.tokens, anchor, line, explicit, trigger.is_some());
+        completion.before = hash_before(text, anchor);
+        self.completion = Some(completion);
+        self.hover = None;
+        self.requests.push(IntelRequest::Completion { at: position(text, caret), trigger });
+    }
+
+    fn receive_completion(
+        &mut self,
+        text: &str,
+        sel: Sel,
+        asked: Pos,
+        items: Vec<CompletionItem>,
+        incomplete: bool,
+    ) {
+        let Some(state) = &mut self.completion else { return };
+        let anchor = position(text, state.anchor);
+        // 確定を待っている間は、選んだ候補がある一覧を入れ替えない(Enter が失われないように)。
+        if state.accepting.is_some() {
+            state.waiting = false;
+            return;
+        }
+        // 閉じた一覧への遅れた返事は使わない。
+        if asked.line != state.line || asked.col < anchor.col || !sel.is_empty() || sel.head < state.anchor {
+            return;
+        }
+        self.tokens += 1;
+        state.receive(self.tokens, items, incomplete, slice(text, state.anchor, sel.head));
+        if state.stale {
+            state.stale = false;
+            state.waiting = true;
+            self.requests.push(IntelRequest::Completion { at: position(text, sel.head), trigger: None });
+        } else if state.filtered.is_empty() && !state.explicit {
+            self.completion = None;
+        }
+    }
+
+    /// 本文が変わったときに、一覧と引数のヒントを更新する。
+    fn text_changed(&mut self, text: &str, sel: Sel, typed: Option<char>) {
+        self.hover = None;
+        self.probe = None;
+        if !sel.is_empty() {
+            self.completion = None;
+            self.signature = None;
+            return;
+        }
+        let caret = sel.head;
+        let byte = ops::byte_of(text, caret);
+        // 本当にキャレットの直前に入った文字だけを、打った文字とみなす。
+        let typed = typed.filter(|&c| text[..byte].ends_with(c));
+        let line = position(text, caret).line;
+
+        if let Some(state) = &mut self.completion {
+            state.accepting = None;
+            let keep = line == state.line
+                && caret >= state.anchor
+                && slice(text, state.anchor, caret).chars().all(is_word)
+                && (caret > state.anchor || state.triggered || state.explicit);
+            if keep {
+                state.filter(slice(text, state.anchor, caret));
+                if state.waiting {
+                    state.stale = true;
+                } else if state.incomplete {
+                    state.waiting = true;
+                    let at = position(text, caret);
+                    self.requests.push(IntelRequest::Completion { at, trigger: None });
+                } else if state.filtered.is_empty() && !state.explicit {
+                    self.completion = None;
+                }
+            } else {
+                self.completion = None;
+            }
+        }
+        if self.completion.is_none()
+            && let Some(c) = typed
+        {
+            if is_word(c) {
+                let start = word_around(text, caret).0;
+                let number = slice(text, start, caret).starts_with(|c: char| c.is_ascii_digit());
+                if !number && self.dismissed != Some(start) {
+                    self.start_completion(text, start, caret, None, false);
+                }
+            } else if is_trigger(text, caret, c) {
+                self.start_completion(text, caret, caret, Some(c), false);
+            }
+        }
+
+        match (&mut self.signature, typed) {
+            (None, Some('(' | ',')) => self.start_signature(text, caret),
+            (Some(signature), _) if signature.line != line => self.signature = None,
+            (Some(signature), _) => {
+                if signature.waiting {
+                    signature.stale = true;
+                } else {
+                    signature.waiting = true;
+                    self.requests.push(IntelRequest::SignatureHelp { at: position(text, caret) });
+                }
+            }
+            (None, _) => {}
+        }
+    }
+
+    fn start_signature(&mut self, text: &str, caret: usize) {
+        let at = position(text, caret);
+        self.signature =
+            Some(Signature { line: at.line, help: None, waiting: true, stale: false, rect: None });
+        self.requests.push(IntelRequest::SignatureHelp { at });
+    }
+
+    fn caret_moved(&mut self, text: &str, sel: Sel) {
+        let line = position(text, sel.head).line;
+        if let Some(state) = &mut self.completion {
+            let inside = sel.is_empty()
+                && line == state.line
+                && sel.head >= state.anchor
+                && (sel.head > state.anchor || state.triggered || state.explicit)
+                && slice(text, state.anchor, sel.head).chars().all(is_word);
+            if inside {
+                state.filter(slice(text, state.anchor, sel.head));
+            } else {
+                self.completion = None;
+            }
+        }
+        if self.hover.as_ref().is_some_and(|h| h.keyboard) {
+            self.hover = None;
+        }
+        if self.signature.as_ref().is_some_and(|s| s.line != line) {
+            self.signature = None;
+        }
+    }
+
+    fn dismiss(&mut self) {
+        self.completion = None;
+        self.signature = None;
+        self.hover = None;
+        self.probe = None;
+    }
+
+    /// 選択中の候補を確定する。詳しい情報がまだなら、届くのを待つ。
+    fn accept(&mut self, text: &str, caret: usize, index: usize, time: f64) -> Option<Edit> {
+        let state = self.completion.as_mut()?;
+        if state.needs_resolve(index) {
+            state.accepting = Some((index, time));
+            self.request_resolve(text, caret, index);
+            return None;
+        }
+        self.finish_accept(text, caret, index)
+    }
+
+    fn finish_accept(&mut self, text: &str, caret: usize, index: usize) -> Option<Edit> {
+        let state = self.completion.take()?;
+        let item = state.items.get(index)?;
+        // ほかの表示やプラグインが前の行を変えていたら、位置がずれて別の場所を壊すので、確定しない。
+        if state.before != hash_before(text, state.anchor) {
+            return None;
+        }
+        let edit = completion::accept(text, caret, state.anchor, item);
+        // 関数を選んで `()` の中に入ったら、引数のヒントを出す。
+        if edit.sel.is_empty() && item.snippet && slice(&edit.text, 0, edit.sel.head).ends_with('(') {
+            self.start_signature(&edit.text, edit.sel.head);
+        }
+        self.last_sel = edit.sel;
+        Some(edit)
+    }
+
+    fn request_resolve(&mut self, text: &str, caret: usize, index: usize) {
+        let Some(state) = &mut self.completion else { return };
+        if !state.needs_resolve(index) || !state.resolving.insert(index) {
+            return;
+        }
+        let item = Box::new(state.items[index].clone());
+        let at = position(text, caret);
+        self.requests.push(IntelRequest::Resolve { at, token: (state.token, index), item });
+    }
+
+    pub(super) fn before_keys(&mut self, ui: &mut egui::Ui, text: &str, sel: Sel) -> Option<Edit> {
+        self.typed = ui.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                Event::Text(t) => t.chars().last(),
+                _ => None,
+            })
+        });
+        // 行ジャンプなどでキャレットが単語の外へ移っていたら閉じる。そのまま確定すると間の本文が消える。
+        let left = self.completion.as_ref().is_some_and(|c| {
+            !sel.is_empty() || sel.head < c.anchor || !slice(text, c.anchor, sel.head).chars().all(is_word)
+        });
+        if left {
+            self.completion = None;
+        }
+        if self.completion.as_ref().is_some_and(Completion::visible) {
+            let keys = [
+                Key::ArrowUp,
+                Key::ArrowDown,
+                Key::PageUp,
+                Key::PageDown,
+                Key::Enter,
+                Key::Tab,
+                Key::Escape,
+            ];
+            let time = ui.input(|i| i.time);
+            for key in take_keys(ui, &keys) {
+                let Some(state) = &mut self.completion else { break };
+                match key {
+                    Key::ArrowUp => state.move_by(-1, true),
+                    Key::ArrowDown => state.move_by(1, true),
+                    Key::PageUp => state.move_by(-10, false),
+                    Key::PageDown => state.move_by(10, false),
+                    Key::Escape => {
+                        self.dismissed = Some(state.anchor);
+                        self.completion = None;
+                    }
+                    _ => {
+                        let index = state.current()?;
+                        // 確定したら、同じ回の残りのキーは使わない。
+                        return self.accept(text, sel.head, index, time);
+                    }
+                }
+            }
+        } else if (self.hover.is_some() || self.signature.is_some() || self.completion.is_some())
+            && !take_keys(ui, &[Key::Escape]).is_empty()
+        {
+            self.dismiss();
+        }
+        None
+    }
+
+    pub(super) fn after_layout(&mut self, ui: &mut egui::Ui, frame: &IntelFrame) -> Option<Edit> {
+        let ctx = ui.ctx().clone();
+        // 別のタブを表示していた間の吹き出しは閉じる。
+        let pass = ctx.cumulative_pass_nr();
+        if pass > self.last_pass + 1 {
+            self.dismiss();
+            self.last_sel = frame.sel;
+        }
+        self.last_pass = pass;
+        let typed = self.typed.take();
+
+        // 変換の確定を待つ間に本文が変わった編集は、位置が合わないので捨てる。
+        if !self.queued.is_empty() && !frame.composing && self.queued_for != hash(frame.text) {
+            self.queued.clear();
+        }
+        if !self.queued.is_empty() && !frame.composing {
+            let edits = std::mem::take(&mut self.queued);
+            let changes = completion::char_changes(frame.text, &edits);
+            let (text, applied) = completion::apply_changes(frame.text, changes);
+            let caret = completion::map_position(frame.sel.head, &applied);
+            self.dismiss();
+            let edit = Edit { text, sel: Sel::caret(caret) };
+            self.last_sel = edit.sel;
+            return Some(edit);
+        }
+
+        let caret = frame.sel.head;
+        if !frame.diagnostics.is_empty() {
+            let lines = marks::Lines::new(frame.text);
+            marks::squiggles(ui.painter(), frame, &lines);
+            if frame.sel.is_empty() {
+                marks::inline_message(ui.painter(), frame, &lines, position(frame.text, caret).line);
+            }
+        }
+
+        // IME の変換中は、変換候補の邪魔をしない。
+        let composing = ui.input(|i| {
+            i.events.iter().any(|e| matches!(e, Event::Ime(ImeEvent::Preedit { text, .. }) if !text.is_empty()))
+        });
+        if composing {
+            self.dismiss();
+        }
+        if !frame.enabled {
+            self.completion = None;
+            self.signature = None;
+        } else if frame.changed && !composing {
+            self.text_changed(frame.text, frame.sel, typed);
+        } else if frame.sel != self.last_sel {
+            self.caret_moved(frame.text, frame.sel);
+        }
+        self.last_sel = frame.sel;
+
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        let over_popup = pointer.is_some_and(|p| {
+            self.completion.as_ref().is_some_and(|c| c.rects.iter().any(|r| r.contains(p)))
+        });
+        if !frame.focused && !over_popup {
+            if frame.response.has_focus() {
+                // このフレームでフォーカスを得た。
+            } else {
+                self.completion = None;
+                self.signature = None;
+                if self.hover.as_ref().is_some_and(|h| h.keyboard) {
+                    self.hover = None;
+                }
+            }
+        }
+
+        self.pointer(ui, frame);
+        let edit = self.popups(ui, frame);
+        if edit.is_some() {
+            ctx.memory_mut(|m| m.request_focus(frame.response.id));
+        }
+        edit
+    }
+
+    /// Ctrl+クリックでの定義ジャンプと、マウスを止めたときのホバー。
+    fn pointer(&mut self, ui: &mut egui::Ui, frame: &IntelFrame) {
+        let (pointer, command, down, time) = ui.input(|i| {
+            (i.pointer.latest_pos(), i.modifiers.command, i.pointer.any_down(), i.time)
+        });
+        let scrolled = self.last_origin != frame.origin;
+        self.last_origin = frame.origin;
+        if scrolled && self.hover.as_ref().is_some_and(|h| !h.keyboard) {
+            self.hover = None;
+        }
+
+        let on_popup = pointer.is_some_and(|p| {
+            self.hover.as_ref().and_then(|h| h.rect).is_some_and(|r| r.expand(6.0).contains(p))
+        });
+        let index = pointer
+            .filter(|_| frame.response.hovered())
+            .and_then(|p| marks::char_at(frame, p));
+        let word = index.map(|i| word_around(frame.text, i)).filter(|w| w.0 < w.1);
+
+        if command && frame.enabled && let Some((start, end)) = word {
+            let mut rects = Vec::new();
+            let visible = Rows::visible(frame.galley, frame.origin, frame.clip);
+            frame.rows.range_rects(frame.galley, frame.origin, &visible, start..end, &mut rects);
+            let painter = ui.painter().with_clip_rect(frame.clip);
+            for rect in rects {
+                let line = [pos2(rect.left(), rect.bottom() - 2.0), pos2(rect.right(), rect.bottom() - 2.0)];
+                painter.line_segment(line, Stroke::new(1.0, frame.theme.info));
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            if frame.response.clicked() {
+                self.hover = None;
+                self.completion = None;
+                if let Some(index) = index {
+                    self.requests.push(IntelRequest::Definition { at: position(frame.text, index) });
+                }
+            }
+            return;
+        }
+
+        if self.completion.is_some() || down {
+            self.probe = None;
+            if !on_popup && self.hover.as_ref().is_some_and(|h| !h.keyboard) {
+                self.hover = None;
+            }
+            return;
+        }
+        if on_popup {
+            return;
+        }
+        // 診断の上なら、単語でなくても出す。
+        let lines = (!frame.diagnostics.is_empty() && index.is_some()).then(|| marks::Lines::new(frame.text));
+        let diagnostic = lines.as_ref().zip(index).and_then(|(lines, i)| {
+            frame.diagnostics.iter().map(|d| lines.range(d)).find(|r| (r.0..r.1).contains(&i))
+        });
+        let target = word.or(diagnostic);
+        let Some(target) = target else {
+            self.probe = None;
+            if self.hover.as_ref().is_some_and(|h| !h.keyboard) {
+                self.hover = None;
+            }
+            return;
+        };
+        if self.hover.as_ref().is_some_and(|h| !h.keyboard && h.range != target) {
+            self.hover = None;
+        }
+        let since = match self.probe {
+            Some((range, since)) if range == target => since,
+            _ => {
+                self.probe = Some((target, time));
+                time
+            }
+        };
+        if self.hover.as_ref().is_some_and(|h| h.range == target) {
+            return;
+        }
+        let wait = HOVER_DELAY - (time - since);
+        if wait > 0.0 {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            return;
+        }
+        let at = position(frame.text, index.unwrap_or(target.0));
+        let ask = frame.enabled && word.is_some();
+        self.hover = Some(HoverPopup {
+            range: target,
+            at,
+            contents: String::new(),
+            diagnostics: Vec::new(),
+            keyboard: false,
+            waiting: ask,
+            rect: None,
+        });
+        if ask {
+            self.requests.push(IntelRequest::Hover { at });
+        }
+    }
+
+    fn popups(&mut self, ui: &mut egui::Ui, frame: &IntelFrame) -> Option<Edit> {
+        let id = frame.response.id.with("intel");
+        let caret = frame.sel.head;
+        let time = ui.input(|i| i.time);
+        // 行の高さは文字の大きさの 1.4 倍。
+        let font_size = (marks::cursor_rect(frame, caret).height() / 1.4).clamp(9.0, 30.0);
+        let on_screen = |rect: Rect| rect.bottom() > frame.clip.top() && rect.top() < frame.clip.bottom();
+        let mut edit = None;
+
+        // 詳しい情報を待っていた確定。
+        if let Some((index, since)) = self.completion.as_ref().and_then(|c| c.accepting) {
+            let ready = self.completion.as_ref().is_some_and(|c| !c.needs_resolve(index));
+            if ready || time - since >= RESOLVE_WAIT {
+                return self.finish_accept(frame.text, caret, index);
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(RESOLVE_WAIT));
+        }
+
+        let mut clicked = None;
+        let mut select = None;
+        if let Some(state) = &mut self.completion {
+            let anchor = marks::cursor_rect(frame, state.anchor);
+            if state.visible() && on_screen(anchor) {
+                clicked = completion::show(ui, id.with("list"), frame.theme, state, anchor, font_size);
+                select = state.current();
+            } else {
+                state.rects.clear();
+                if state.explicit && state.filtered.is_empty() {
+                    let message = if state.waiting { t("Loading…") } else { t("No suggestions") };
+                    notice(ui, id.with("notice"), frame.theme, anchor, &message);
+                }
+            }
+        }
+        if let Some(index) = select {
+            self.request_resolve(frame.text, caret, index);
+        }
+        if let Some(index) = clicked {
+            edit = self.accept(frame.text, caret, index, time);
+            // 詳しい情報を待つ間も、本文に入力できるようにする。
+            ui.ctx().memory_mut(|m| m.request_focus(frame.response.id));
+        }
+
+        if let Some(signature) = &mut self.signature {
+            let anchor = marks::cursor_rect(frame, caret);
+            if on_screen(anchor) {
+                hover::show_signature(ui, id.with("signature"), frame.theme, signature, anchor, font_size);
+            }
+        }
+
+        let keep = self.hover.as_mut().is_some_and(|popup| {
+            popup.diagnostics.clear();
+            if !frame.diagnostics.is_empty() {
+                let lines = marks::Lines::new(frame.text);
+                let at = lines.index(popup.at);
+                popup.diagnostics = frame
+                    .diagnostics
+                    .iter()
+                    .filter(|d| {
+                        let (a, b) = lines.range(d);
+                        (a < popup.range.1.max(popup.range.0 + 1) && b > popup.range.0) || (a..=b).contains(&at)
+                    })
+                    .cloned()
+                    .collect();
+            }
+            if popup.empty() {
+                // 返事を待っている間は残す。
+                return popup.waiting;
+            }
+            let anchor = marks::cursor_rect(frame, popup.range.0);
+            if on_screen(anchor) {
+                hover::show_hover(ui, id.with("hover"), frame.theme, popup, anchor, font_size);
+            }
+            true
+        });
+        if !keep {
+            self.hover = None;
+        }
+        edit
+    }
+
+    pub(super) fn take_requests(&mut self) -> Vec<IntelRequest> {
+        std::mem::take(&mut self.requests)
+    }
+}
+
+/// 短いお知らせだけの吹き出し。
+fn notice(ui: &mut egui::Ui, id: egui::Id, theme: &Theme, anchor: Rect, message: &str) {
+    let screen = ui.ctx().content_rect();
+    let position = completion::place(anchor, egui::vec2(180.0, 28.0), screen);
+    let shadow = ui.visuals().popup_shadow;
+    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(position).show(ui.ctx(), |ui| {
+        completion::popup_frame(theme, shadow).inner_margin(6).show(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(message).color(theme.text_dim)).extend());
+        });
+    });
+}

@@ -1,0 +1,41 @@
+# Python で書いた外部プロセス型の例(通信・クリップボード・外部プログラム)。
+# 拡張機能の「フォルダーからインストール」で取り込みます。許可の確認が出ます。
+id = "python-web-tools"
+name = "Web とクリップボードのツール(Python)"
+version = "1.0.0"
+description = "URL の内容を挿入、ファイルのパスをコピー、git の状態を表示します。"
+author = "RustCode"
+runtime = "process"
+command = ["python", "main.py"]
+# process: Python を動かすのに必要(利用者ができることは何でもできます)
+# network / clipboard: プラグインがこの機能を使うという宣言
+permissions = ["process", "network", "clipboard"]
+
+[[settings]]
+key = "timeout"
+type = "number"
+title = "通信の待ち時間(秒)"
+default = 15
+min = 1
+max = 120
+
+[[commands]]
+id = "fetch"
+title = "Web: URL の内容を挿入"
+
+[[commands]]
+id = "copy-path"
+title = "クリップボード: 開いているファイルのパスをコピー"
+
+[[commands]]
+id = "git-status"
+title = "git: 変更のあるファイルを選んで開く"
+
+[[contributes.menus]]
+location = "editor/context"
+command = "copy-path"
+
+[[contributes.menus]]
+location = "editor/context"
+command = "fetch"
+selection = true

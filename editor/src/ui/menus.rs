@@ -1,0 +1,322 @@
+//! メニューの中身と、1 行の描画。どの項目もコマンドを実行する。
+use eframe::egui::{self, FontId, Sense, Stroke, pos2, vec2};
+
+use crate::commands::{AppAction, shortcut_label};
+use crate::i18n::{mark, t_dyn};
+use super::widgets;
+use crate::theme::{Layer, Theme, tokens};
+
+/// メニューの 1 項目。
+#[derive(Clone, Copy)]
+pub(crate) enum Entry {
+    /// コマンドと、メニューに出す名前。
+    Item(&'static str, &'static str),
+    Separator,
+}
+
+use Entry::{Item, Separator};
+
+/// メニューの幅。長い訳の項目があれば、この上限まで広げる(画面より広くはしない)。
+const MIN_WIDTH: f32 = 300.0;
+const MAX_WIDTH: f32 = 480.0;
+/// 名前の左の余白(チェックの場所)、キーの右の余白、名前とキーの間。
+const LABEL_LEFT: f32 = 30.0;
+const KEY_RIGHT: f32 = 14.0;
+const GAP: f32 = 16.0;
+const KEY_SIZE: f32 = 11.5;
+const ROW: f32 = 28.0;
+
+pub(crate) const MENUS: &[(&str, &[Entry])] = &[
+    (
+        mark("File"),
+        &[
+            Item("file.new", mark("New File")),
+            Item("file.open", mark("Open File…")),
+            Item("file.openFolder", mark("Open Folder…")),
+            Item("file.openRecent", mark("Open Recent Folder…")),
+            Separator,
+            Item("file.save", mark("Save")),
+            Item("file.saveAs", mark("Save As…")),
+            Item("file.saveAll", mark("Save All")),
+            Item("preferences.toggleAutoSave", mark("Auto Save")),
+            Separator,
+            Item("view.settings", mark("Settings")),
+            Item("preferences.theme", mark("Color Theme…")),
+            Separator,
+            Item("file.close", mark("Close Editor")),
+            Item("file.closeAll", mark("Close All Editors")),
+            Item("file.closeFolder", mark("Close Folder")),
+            Item("workspace.manageTrust", mark("Trusted Folders…")),
+            Item("workbench.quit", mark("Exit")),
+        ],
+    ),
+    (
+        mark("Edit"),
+        &[
+            Item("edit.undo", mark("Undo")),
+            Item("edit.redo", mark("Redo")),
+            Separator,
+            Item("edit.cut", mark("Cut")),
+            Item("edit.copy", mark("Copy")),
+            Item("edit.paste", mark("Paste")),
+            Separator,
+            Item("edit.find", mark("Find")),
+            Item("edit.replace", mark("Replace")),
+            Item("view.search", mark("Search in Folder")),
+            Separator,
+            Item("edit.toggleComment", mark("Toggle Line Comment")),
+            Item("edit.indentLines", mark("Indent Lines")),
+            Item("edit.outdentLines", mark("Outdent Lines")),
+            Item("editor.triggerSuggest", mark("Trigger Suggestions")),
+            Item("editor.formatDocument", mark("Format Document")),
+            Separator,
+            Item("edit.toUpperCase", mark("Transform to Uppercase")),
+            Item("edit.toLowerCase", mark("Transform to Lowercase")),
+            Item("edit.sortLines", mark("Sort Lines Ascending")),
+            Item("edit.joinLines", mark("Join Lines")),
+            Item("edit.trimTrailingWhitespace", mark("Trim Trailing Whitespace")),
+        ],
+    ),
+    (
+        mark("Selection"),
+        &[
+            Item("edit.selectAll", mark("Select All")),
+            Item("edit.selectLine", mark("Select Line")),
+            Item("edit.selectNextOccurrence", mark("Select Next Occurrence")),
+            Separator,
+            Item("edit.copyLineUp", mark("Copy Line Up")),
+            Item("edit.copyLineDown", mark("Copy Line Down")),
+            Item("edit.moveLineUp", mark("Move Line Up")),
+            Item("edit.moveLineDown", mark("Move Line Down")),
+            Item("edit.deleteLine", mark("Delete Line")),
+        ],
+    ),
+    (
+        mark("View"),
+        &[
+            Item("workbench.commandPalette", mark("Command Palette…")),
+            Separator,
+            Item("view.explorer", mark("Explorer")),
+            Item("view.search", mark("Find")),
+            Item("view.scm", mark("Source Control")),
+            Item("view.extensions", mark("Extensions")),
+            Item("view.problems", mark("Problems")),
+            Item("view.output", mark("Output")),
+            Separator,
+            Item("view.toggleSidebar", mark("Sidebar")),
+            Item("view.togglePanel", mark("Panel")),
+            Item("view.toggleActivityBar", mark("Activity Bar")),
+            Item("view.toggleStatusBar", mark("Status Bar")),
+            Item("view.toggleBreadcrumbs", mark("Breadcrumbs")),
+            Item("view.toggleZenMode", mark("Zen Mode")),
+            Separator,
+            Item("view.toggleWordWrap", mark("Word Wrap")),
+            Item("view.toggleMinimap", mark("Minimap")),
+            Item("view.toggleRenderWhitespace", mark("Render Whitespace")),
+            Item("view.toggleIndentGuides", mark("Indent Guides")),
+            Separator,
+            Item("view.splitEditor", mark("Split Editor")),
+            Item("markdown.preview", mark("Open Markdown Preview to the Side")),
+            Item("view.zoomIn", mark("Zoom In")),
+            Item("view.zoomOut", mark("Zoom Out")),
+            Item("view.zoomReset", mark("Reset Zoom")),
+        ],
+    ),
+    (
+        mark("Go"),
+        &[
+            Item("workbench.quickOpen", mark("Go to File…")),
+            Item("edit.gotoLine", mark("Go to Line…")),
+            Item("editor.goToDefinition", mark("Go to Definition")),
+            Item("edit.jumpToBracket", mark("Go to Matching Bracket")),
+            Separator,
+            Item("editor.nextProblem", mark("Next Problem")),
+            Item("editor.previousProblem", mark("Previous Problem")),
+            Item("git.nextChange", mark("Next Change")),
+            Item("git.previousChange", mark("Previous Change")),
+            Separator,
+            Item("view.nextTab", mark("Next Editor")),
+            Item("view.previousTab", mark("Previous Editor")),
+            Item("file.reopenClosed", mark("Reopen Closed Editor")),
+        ],
+    ),
+    (
+        mark("Run"),
+        &[
+            Item("run.start", mark("Run Current File")),
+            Item("run.build", mark("Build")),
+            Item("run.test", mark("Test")),
+            Separator,
+            Item("preferences.toggleLsp", mark("Use Language Server")),
+            Item("lsp.restart", mark("Restart Language Server")),
+        ],
+    ),
+    (
+        mark("Terminal"),
+        &[
+            Item("terminal.new", mark("New Terminal")),
+            Item("terminal.kill", mark("Kill Current Terminal")),
+            Separator,
+            Item("view.toggleTerminal", mark("Toggle Terminal")),
+        ],
+    ),
+    (
+        mark("Help"),
+        &[
+            Item("view.welcome", mark("Welcome")),
+            Item("workbench.commandPalette", mark("All Commands…")),
+            Item("help.shortcuts", mark("Keyboard Shortcuts")),
+            Item("help.plugins", mark("How to Write Plugins")),
+            Separator,
+            Item("help.about", mark("About RustCode")),
+        ],
+    ),
+];
+
+/// アクティビティバーの歯車のメニュー。
+pub(crate) const MANAGE: &[Entry] = &[
+    Item("workbench.commandPalette", mark("Command Palette…")),
+    Separator,
+    Item("view.settings", mark("Settings")),
+    Item("preferences.theme", mark("Color Theme…")),
+    Item("view.extensions", mark("Extensions")),
+    Item("help.shortcuts", mark("Keyboard Shortcuts")),
+    Separator,
+    Item("help.about", mark("About RustCode")),
+];
+
+/// チェックや無効の表示が要らないメニュー。
+pub(crate) fn items(ui: &mut egui::Ui, theme: &Theme, entries: &[Entry], actions: &mut Vec<AppAction>) {
+    items_with(ui, theme, entries, &|_| None, &|_| true, actions);
+}
+
+/// `checked` が Some を返す項目は切り替え。`enabled` が false の項目は押せない。
+pub(crate) fn items_with(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    entries: &[Entry],
+    checked: &dyn Fn(&str) -> Option<bool>,
+    enabled: &dyn Fn(&str) -> bool,
+    actions: &mut Vec<AppAction>,
+) {
+    let width = menu_width(ui, entries);
+    ui.set_width(width);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    // 画面が低いときは、メニューの中をスクロールする。
+    let height = (ui.ctx().content_rect().height() - 60.0).max(120.0);
+    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+        for entry in entries {
+            match *entry {
+                Separator => {
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, 11.0), Sense::hover());
+                    ui.painter().hline(rect.shrink2(vec2(10.0, 0.0)).x_range(), rect.center().y, Stroke::new(1.0, theme.border_soft()));
+                }
+                Item(id, label) => {
+                    if row(ui, theme, width, &t_dyn(label), shortcut_label(id), checked(id), enabled(id)) {
+                        actions.push(AppAction::RunCommand(id.into()));
+                        ui.close();
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// いちばん長い項目が入る幅。
+fn menu_width(ui: &egui::Ui, entries: &[Entry]) -> f32 {
+    let measure = |text: &str, size: f32| {
+        ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(size), egui::Color32::WHITE).size().x
+    };
+    let needed = entries.iter().fold(MIN_WIDTH, |widest, entry| match *entry {
+        Item(id, label) => widest.max(
+            LABEL_LEFT + measure(&t_dyn(label), tokens::text_size::BODY) + GAP + measure(shortcut_label(id), KEY_SIZE) + KEY_RIGHT,
+        ),
+        Separator => widest,
+    });
+    needed.ceil().min(MAX_WIDTH).min((ui.ctx().content_rect().width() - 24.0).max(160.0))
+}
+
+fn row(ui: &mut egui::Ui, theme: &Theme, width: f32, label: &str, key: &str, checked: Option<bool>, enabled: bool) -> bool {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, ROW), sense);
+    let hover = widgets::ease(ui.ctx(), response.id.with("hover"), enabled && (response.hovered() || response.has_focus()));
+    // 行の背景は左右に余白を取った角丸。
+    let item = rect.shrink2(vec2(4.0, 1.0));
+    if hover > 0.0 {
+        ui.painter().rect_filled(item, tokens::radius::SM, theme.selected_row_on(theme.layer(Layer::Overlay)).gamma_multiply(hover));
+    }
+    let (color, dim) = if enabled {
+        (theme.text, theme.text_dim)
+    } else {
+        (theme.text_dim.gamma_multiply(0.6), theme.text_dim.gamma_multiply(0.6))
+    };
+    let y = rect.center().y;
+    let painter = ui.painter();
+    if checked == Some(true) {
+        let at = |x: f32, dy: f32| pos2(rect.left() + x, y + dy);
+        let tick = if enabled { theme.accent_text(theme.popup_bg) } else { dim };
+        painter.add(egui::Shape::line(vec![at(12.0, 0.0), at(15.0, 3.5), at(20.5, -3.5)], Stroke::new(1.6, tick)));
+    }
+    let key = painter.layout_no_wrap(key.to_owned(), FontId::proportional(KEY_SIZE), dim);
+    let key_width = key.size().x;
+    let key_at = pos2(rect.right() - KEY_RIGHT - key_width, y - key.size().y / 2.0);
+    painter.galley(key_at, key, dim);
+    // 上限の幅でも入らない名前は、キーの手前で「…」にする。
+    let room = rect.width() - LABEL_LEFT - KEY_RIGHT - if key_width > 0.0 { key_width + GAP } else { 0.0 };
+    let name = widgets::fit(painter, label, FontId::proportional(tokens::text_size::BODY), color, room);
+    let elided = name.elided;
+    painter.galley(pos2(rect.left() + LABEL_LEFT, y - name.size().y / 2.0), name, color);
+    let response = if elided { response.on_hover_text(label) } else { response };
+    enabled && response.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::BUILTIN_COMMANDS;
+
+    #[test]
+    fn long_translations_never_run_into_the_shortcut() {
+        use crate::i18n::{Pack, set_language, set_packs};
+        let long = "Закомментировать/раскомментировать строку и ещё немного слов".to_owned();
+        let longer = long.repeat(3);
+        for label in [long, longer] {
+            let table = [("Toggle Line Comment".to_owned(), label)].into_iter().collect();
+            set_packs(vec![Pack { language: "xx".into(), name: "X".into(), table }]);
+            set_language("xx");
+            let ctx = egui::Context::default();
+            let theme = Theme::builtin().remove(0);
+            let entries = [Item("edit.toggleComment", "Toggle Line Comment")];
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| items(ui, &theme, &entries, &mut Vec::new()));
+            output.textures_delta.clear();
+            let texts: Vec<egui::Rect> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.visual_bounding_rect()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts.len(), 2, "{texts:?}");
+            assert!(!texts[0].intersects(texts[1]), "{texts:?}");
+            assert!(texts.iter().all(|r| r.right() <= 640.0), "{texts:?}");
+        }
+        set_language("en");
+        set_packs(vec![]);
+    }
+
+    #[test]
+    fn every_menu_item_runs_an_existing_command() {
+        let entries = MENUS.iter().flat_map(|m| m.1).chain(MANAGE);
+        for entry in entries {
+            if let Item(id, label) = entry {
+                assert!(BUILTIN_COMMANDS.iter().any(|c| c.0 == *id), "{id} ({label})");
+            }
+        }
+        assert_eq!(MENUS.len(), 8);
+    }
+}

@@ -1,0 +1,12 @@
+id = "chinese-simplified-language-pack"
+name = "Chinese (Simplified) Language Pack / 简体中文 语言包"
+version = "1.0.0"
+description = "Simplified Chinese display language for RustCode. / 将 RustCode 的显示语言设为简体中文。"
+author = "RustCode"
+
+# 仅含翻译的插件。不运行任何代码，因此不需要权限或批准。
+# A translation-only plugin: it runs no code, so it needs no permissions or approval.
+[[contributes.translations]]
+language = "zh-CN"
+name = "简体中文"
+file = "i18n/zh-CN.json"

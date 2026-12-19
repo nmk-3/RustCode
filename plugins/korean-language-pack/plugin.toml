@@ -1,0 +1,12 @@
+id = "korean-language-pack"
+name = "Korean Language Pack / 한국어 언어 팩"
+version = "1.0.0"
+description = "Korean display language for RustCode. / RustCode의 표시 언어를 한국어로 바꿉니다."
+author = "RustCode"
+
+# 번역만 담은 플러그인입니다. 코드를 실행하지 않으므로 권한도 승인도 필요 없습니다.
+# A translation-only plugin: it runs no code, so it needs no permissions or approval.
+[[contributes.translations]]
+language = "ko"
+name = "한국어"
+file = "i18n/ko.json"

@@ -1,0 +1,12 @@
+id = "german-language-pack"
+name = "German Language Pack / Deutsch"
+version = "1.0.0"
+description = "German display language for RustCode. / Deutsche Anzeigesprache für RustCode."
+author = "RustCode"
+
+# Ein reines Übersetzungs-Plugin. Es führt keinen Code aus und braucht daher keine Berechtigungen oder Genehmigung.
+# A translation-only plugin: it runs no code, so it needs no permissions or approval.
+[[contributes.translations]]
+language = "de"
+name = "Deutsch"
+file = "i18n/de.json"

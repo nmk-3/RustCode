@@ -1,0 +1,12 @@
+id = "portuguese-brazil-language-pack"
+name = "Portuguese (Brazil) Language Pack / Português (Brasil)"
+version = "1.0.0"
+description = "Brazilian Portuguese display language for RustCode. / Exibe o RustCode em português do Brasil."
+author = "RustCode"
+
+# Um plugin só de traduções. Não executa código, então não precisa de permissões nem de aprovação.
+# A translation-only plugin: it runs no code, so it needs no permissions or approval.
+[[contributes.translations]]
+language = "pt-BR"
+name = "Português (Brasil)"
+file = "i18n/pt-BR.json"

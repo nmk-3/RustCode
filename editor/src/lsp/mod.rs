@@ -1,0 +1,1031 @@
+//! 言語サーバー(rust-analyzer など)との連携(担当: lsp エージェント)。
+//!
+//! アプリとの約束:
+//! - `App` が `LanguageService` を持ち、毎フレーム `configure` と `poll` を呼ぶ。
+//! - `handles` が true のファイルは、開く・変更・保存・閉じるを `did_*` で通知する(`app/lsp_glue.rs`)。
+//!   `version` は変更のたびに大きくなる。本文の改行は "\n"。
+//! - 位置はすべて `Pos`(行も列も 1 始まり、列は文字数)。LSP の UTF-16 との変換はこのモジュールの中で行う。
+//! - 通信もプロセスの起動も別スレッドで行い、結果が来たら `ctx.request_repaint()` する。
+//!
+//! サーバーは、扱うファイルを最初に開いたときに起動する。フォルダーを開いていなければ起動しない。
+//! サーバーはプロジェクトのプログラムを実行するので、信頼されていないフォルダーでも起動しない(`trust`)。
+mod discover;
+mod problems;
+mod process;
+mod protocol;
+#[cfg(test)]
+mod tests;
+mod text;
+mod types;
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use serde_json::{Value, json};
+
+use self::discover::{ServerKind, ServerSpec, language_of};
+use self::process::{Incoming, Link};
+use self::text::{LineIndex, LineShift};
+
+pub use problems::{problems_ui, severity_color, severity_icon};
+pub use types::*;
+pub(crate) use text::key as path_key;
+pub(crate) use text::normalize as normalize_path;
+
+use crate::trust::{self, Trust};
+
+/// 入力が止まってから本文を送るまでの時間と、入力が続くときに待つ上限。
+const DEBOUNCE: Duration = Duration::from_millis(200);
+const MAX_DEBOUNCE: Duration = Duration::from_millis(800);
+/// この時間内に何度も終了したら、自動の再起動をやめる。
+const CRASH_WINDOW: Duration = Duration::from_secs(180);
+const MAX_CRASHES: usize = 4;
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// 本文が変わったと言われた依頼を送り直す回数。
+const MAX_RETRIES: u8 = 3;
+
+/// 言語サーバーの実行ファイル探し。
+#[derive(Default)]
+struct Specs {
+    found: HashMap<ServerKind, ServerSpec>,
+    searching: Option<Receiver<Vec<ServerSpec>>>,
+    /// 次の `configure` で探し始める。
+    wanted: bool,
+}
+
+struct Doc {
+    path: PathBuf,
+    kind: ServerKind,
+    language: &'static str,
+    text: Arc<String>,
+    /// サーバーに送った本文。
+    sent: Arc<String>,
+    /// その 1 つ前に送った本文(古い版に対する診断が届くことがある)。
+    previous: Arc<String>,
+    version: i32,
+    /// didOpen を送ったサーバーの世代。
+    opened: Option<u64>,
+    /// まだ送っていない変更の (最初, 最後) の時刻。
+    changed: Option<(Instant, Instant)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Request {
+    Completion,
+    Resolve,
+    Hover,
+    Definition,
+    SignatureHelp,
+    Formatting,
+}
+
+impl Request {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Completion => "textDocument/completion",
+            Self::Resolve => "completionItem/resolve",
+            Self::Hover => "textDocument/hover",
+            Self::Definition => "textDocument/definition",
+            Self::SignatureHelp => "textDocument/signatureHelp",
+            Self::Formatting => "textDocument/formatting",
+        }
+    }
+
+    /// 失敗したときに返す空の返事。
+    fn empty(self, id: RequestId) -> LspEvent {
+        match self {
+            Self::Completion => LspEvent::Completion { id, items: Vec::new(), incomplete: false },
+            Self::Resolve => LspEvent::Resolved { id, item: None },
+            Self::Hover => LspEvent::Hover { id, hover: None },
+            Self::Definition => LspEvent::Definition { id, locations: Vec::new() },
+            Self::SignatureHelp => LspEvent::SignatureHelp { id, help: None },
+            Self::Formatting => LspEvent::Formatting { id, edits: Vec::new() },
+        }
+    }
+}
+
+struct Pending {
+    request: Request,
+    params: Value,
+    /// 依頼した時点の本文(返事の位置の変換に使う)。
+    text: Arc<String>,
+    retries: u8,
+}
+
+#[derive(Default)]
+struct Capabilities {
+    completion: bool,
+    resolve: bool,
+    triggers: Vec<String>,
+    hover: bool,
+    definition: bool,
+    signature: bool,
+    formatting: bool,
+}
+
+impl Capabilities {
+    fn read(value: &Value) -> Self {
+        let provides = |name: &str| !matches!(value[name], Value::Null | Value::Bool(false));
+        Self {
+            completion: provides("completionProvider"),
+            resolve: value["completionProvider"]["resolveProvider"] == true,
+            triggers: value["completionProvider"]["triggerCharacters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.as_str().map(str::to_owned))
+                .collect(),
+            hover: provides("hoverProvider"),
+            definition: provides("definitionProvider"),
+            signature: provides("signatureHelpProvider"),
+            formatting: provides("documentFormattingProvider"),
+        }
+    }
+}
+
+struct Progress {
+    title: String,
+    message: String,
+    percentage: Option<u64>,
+}
+
+struct Server {
+    name: &'static str,
+    generation: u64,
+    link: Link,
+    ready: bool,
+    started: Instant,
+    capabilities: Capabilities,
+    pending: HashMap<RequestId, Pending>,
+    progress: BTreeMap<String, Progress>,
+    /// serverStatus: (準備が終わった, 問題がある)。
+    quiescent: bool,
+    unhealthy: bool,
+}
+
+/// 再起動の管理。
+#[derive(Default)]
+struct Slot {
+    name: &'static str,
+    crashes: Vec<Instant>,
+    restart_at: Option<Instant>,
+    failed: bool,
+}
+
+struct FileDiagnostics {
+    path: PathBuf,
+    kind: ServerKind,
+    list: Vec<Diagnostic>,
+}
+
+pub struct LanguageService {
+    enabled: bool,
+    root: Option<PathBuf>,
+    ctx: Option<egui::Context>,
+    specs: Specs,
+    servers: BTreeMap<ServerKind, Server>,
+    slots: BTreeMap<ServerKind, Slot>,
+    /// 鍵は `text::key`。
+    docs: BTreeMap<String, Doc>,
+    diagnostics: BTreeMap<String, FileDiagnostics>,
+    counts: (usize, usize),
+    events: Vec<LspEvent>,
+    sender: Sender<(u64, Incoming)>,
+    inbox: Receiver<(u64, Incoming)>,
+    generation: u64,
+    next_id: RequestId,
+    status: Option<String>,
+    /// 同じ通知を繰り返さないための記録。
+    told: BTreeSet<String>,
+    trust: Trust,
+    /// 「今はしない」が選ばれた。
+    trust_dismissed: bool,
+    /// 信頼されていないために扱わなかったファイルがある(次の `poll` で確認を出す)。
+    asked: Cell<Option<ServerKind>>,
+    /// 直前の `poll` で、確認を待っていたサーバー。
+    blocked: Option<ServerKind>,
+}
+
+impl Default for LanguageService {
+    fn default() -> Self {
+        let (sender, inbox) = channel();
+        Self {
+            enabled: false,
+            root: None,
+            ctx: None,
+            // テストでは、明示しない限りサーバーを探さない(起動もしない)。
+            specs: Specs { wanted: !cfg!(test), ..Specs::default() },
+            servers: BTreeMap::new(),
+            slots: BTreeMap::new(),
+            docs: BTreeMap::new(),
+            diagnostics: BTreeMap::new(),
+            counts: (0, 0),
+            events: Vec::new(),
+            sender,
+            inbox,
+            generation: 0,
+            next_id: 1,
+            status: None,
+            told: BTreeSet::new(),
+            trust: Trust::default(),
+            trust_dismissed: false,
+            asked: Cell::new(None),
+            blocked: None,
+        }
+    }
+}
+
+impl LanguageService {
+    /// 有効かどうかとワークスペースを反映する。毎フレーム呼ばれるので、変化がなければ何もしない。
+    pub fn configure(&mut self, enabled: bool, root: Option<&Path>, ctx: &egui::Context) {
+        if self.ctx.is_none() {
+            self.ctx = Some(ctx.clone());
+        }
+        if self.enabled != enabled || self.root.as_deref() != root {
+            if self.root.as_deref() != root {
+                self.trust_dismissed = false;
+                self.asked.set(None);
+                self.blocked = None;
+            }
+            self.enabled = enabled;
+            self.root = root.map(Path::to_path_buf);
+            self.stop_all();
+        }
+        if self.specs.wanted && self.enabled && self.root.is_some() {
+            self.specs.wanted = false;
+            let (tx, rx) = channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(discover::discover());
+                ctx.request_repaint();
+            });
+            self.specs.searching = Some(rx);
+        }
+        self.receive_specs();
+    }
+
+    fn receive_specs(&mut self) {
+        if let Some(rx) = &self.specs.searching
+            && let Ok(found) = rx.try_recv()
+        {
+            self.specs.found = found.into_iter().map(|s| (s.kind, s)).collect();
+            self.specs.searching = None;
+        }
+    }
+
+    /// 信頼の一覧を、ほかの機能(git)と共有する。
+    pub fn set_trust(&mut self, trust: Trust) {
+        self.trust = trust;
+    }
+
+    /// このファイルを言語サーバーで扱うか。
+    pub fn handles(&self, path: &Path) -> bool {
+        if !self.enabled || self.root.is_none() {
+            return false;
+        }
+        let Some((kind, _)) = language_of(path) else { return false };
+        if !self.specs.found.contains_key(&kind) {
+            return false;
+        }
+        let trusted = self.trusted();
+        if !trusted {
+            self.asked.set(Some(kind));
+        }
+        trusted
+    }
+
+    fn trusted(&self) -> bool {
+        self.root.as_deref().is_some_and(|root| self.trust.trusted(root))
+    }
+
+    /// 扱うファイルが開かれていて、フォルダーがまだ信頼されていなければ、確認を出す。
+    fn ask_for_trust(&mut self) {
+        self.blocked = self.asked.take().filter(|_| !self.trusted());
+        let (Some(kind), Some(root), Some(ctx)) = (self.blocked, &self.root, &self.ctx) else { return };
+        let Some(spec) = self.specs.found.get(&kind).filter(|_| !self.trust_dismissed) else { return };
+        match trust::prompt(ctx, spec.name, root) {
+            Some(trust::Answer::Trust) => {
+                if let Err(e) = self.trust.grant(root) {
+                    self.events.push(LspEvent::Message(e));
+                }
+                self.blocked = None;
+                ctx.request_repaint();
+            }
+            Some(trust::Answer::NotNow) => {
+                self.trust_dismissed = true;
+                self.events.push(LspEvent::Message(
+                    crate::i18n::t("The language server will not start. Use \"Language Server: Restart\" to ask again.").into_owned(),
+                ));
+                ctx.request_repaint();
+            }
+            None => {}
+        }
+    }
+
+    pub fn did_open(&mut self, path: &Path, _version: i32, text: &str) {
+        let Some((kind, language)) = language_of(path) else { return };
+        let key = text::key(path);
+        if self.docs.contains_key(&key) {
+            self.did_change(path, _version, text);
+        } else {
+            let text = Arc::new(text.to_owned());
+            let doc = Doc {
+                path: path.to_path_buf(),
+                kind,
+                language,
+                sent: text.clone(),
+                previous: text.clone(),
+                text,
+                version: 0,
+                opened: None,
+                changed: None,
+            };
+            self.docs.insert(key.clone(), doc);
+        }
+        self.send_open(&key);
+    }
+
+    fn send_open(&mut self, key: &str) {
+        let Some(doc) = self.docs.get_mut(key) else { return };
+        let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready) else { return };
+        if doc.opened == Some(server.generation) {
+            return;
+        }
+        doc.opened = Some(server.generation);
+        doc.changed = None;
+        doc.sent = doc.text.clone();
+        doc.previous = doc.text.clone();
+        doc.version += 1;
+        server.link.notify(
+            "textDocument/didOpen",
+            json!({"textDocument": {
+                "uri": text::path_to_uri(&doc.path),
+                "languageId": doc.language,
+                "version": doc.version,
+                "text": doc.sent.as_str(),
+            }}),
+        );
+    }
+
+    pub fn did_change(&mut self, path: &Path, _version: i32, text: &str) {
+        let key = text::key(path);
+        let Some(doc) = self.docs.get_mut(&key) else { return };
+        if doc.text.as_str() == text {
+            return;
+        }
+        // 新しい診断が届くまで、行の増減に合わせて位置をずらす。
+        if let Some(file) = self.diagnostics.get_mut(&key) {
+            let shift = LineShift::between(&doc.text, text);
+            for diagnostic in &mut file.list {
+                diagnostic.span.start = shift.apply(diagnostic.span.start);
+                diagnostic.span.end = shift.apply(diagnostic.span.end).max(diagnostic.span.start);
+            }
+        }
+        doc.text = Arc::new(text.to_owned());
+        let now = Instant::now();
+        doc.changed = Some((doc.changed.map_or(now, |c| c.0), now));
+    }
+
+    /// 待たせている変更を今すぐ送る。
+    fn flush(&mut self, key: &str) {
+        let Some(doc) = self.docs.get_mut(key) else { return };
+        if doc.changed.take().is_none() {
+            return;
+        }
+        let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready) else { return };
+        if doc.opened != Some(server.generation) || doc.sent == doc.text {
+            return;
+        }
+        doc.previous = std::mem::replace(&mut doc.sent, doc.text.clone());
+        doc.version += 1;
+        server.link.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": text::path_to_uri(&doc.path), "version": doc.version},
+                "contentChanges": [{"text": doc.sent.as_str()}],
+            }),
+        );
+    }
+
+    fn flush_due(&mut self) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        let mut wait: Option<Duration> = None;
+        for (key, doc) in &self.docs {
+            let Some((first, last)) = doc.changed else { continue };
+            let at = (last + DEBOUNCE).min(first + MAX_DEBOUNCE);
+            if at <= now {
+                due.push(key.clone());
+            } else {
+                wait = Some(wait.map_or(at - now, |w| w.min(at - now)));
+            }
+        }
+        for key in due {
+            self.flush(&key);
+        }
+        if let Some(wait) = wait {
+            self.repaint_after(wait);
+        }
+    }
+
+    fn repaint_after(&self, wait: Duration) {
+        if let Some(ctx) = &self.ctx {
+            // egui は少し早めに起こすので、余裕を足して空回りを防ぐ。
+            ctx.request_repaint_after(wait + Duration::from_millis(30));
+        }
+    }
+
+    pub fn did_save(&mut self, path: &Path, text: &str) {
+        self.did_change(path, 0, text);
+        let key = text::key(path);
+        self.flush(&key);
+        let Some(doc) = self.docs.get(&key) else { return };
+        let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready) else { return };
+        if doc.opened == Some(server.generation) {
+            server.link.notify(
+                "textDocument/didSave",
+                json!({"textDocument": {"uri": text::path_to_uri(&doc.path)}}),
+            );
+        }
+    }
+
+    pub fn did_close(&mut self, path: &Path) {
+        let Some(doc) = self.docs.remove(&text::key(path)) else { return };
+        if let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready)
+            && doc.opened == Some(server.generation)
+        {
+            server.link.notify(
+                "textDocument/didClose",
+                json!({"textDocument": {"uri": text::path_to_uri(&doc.path)}}),
+            );
+        }
+    }
+
+    /// 開いているファイルに対応するサーバーを、まだなければ起動する。
+    fn ensure_servers(&mut self) {
+        if !self.enabled || !self.trusted() {
+            return;
+        }
+        let kinds: BTreeSet<ServerKind> = self.docs.values().map(|d| d.kind).collect();
+        for kind in kinds {
+            if self.servers.contains_key(&kind) || !self.specs.found.contains_key(&kind) {
+                continue;
+            }
+            let slot = self.slots.entry(kind).or_default();
+            if slot.failed {
+                continue;
+            }
+            if let Some(at) = slot.restart_at {
+                let now = Instant::now();
+                if now < at {
+                    self.repaint_after(at - now);
+                    continue;
+                }
+                slot.restart_at = None;
+            }
+            self.start(kind);
+        }
+    }
+
+    fn start(&mut self, kind: ServerKind) {
+        let (Some(spec), Some(root), Some(ctx)) =
+            (self.specs.found.get(&kind), self.root.clone(), self.ctx.clone())
+        else {
+            return;
+        };
+        let name = spec.name;
+        let mut program = spec.program.clone();
+        let mut options = Value::Null;
+        if kind == ServerKind::Rust {
+            let target = discover::cargo_target_dir(&root).into_os_string();
+            program.env.push(("CARGO_TARGET_DIR".into(), target));
+            let linked = self
+                .docs
+                .values()
+                .find(|d| d.kind == kind)
+                .and_then(|d| discover::detached_cargo_project(&root, &d.path));
+            options = protocol::rust_settings(linked.as_deref());
+        }
+        self.generation += 1;
+        let initialize = protocol::initialize_params(&root, options.clone());
+        let link = process::launch(
+            program,
+            root,
+            initialize,
+            options,
+            self.generation,
+            self.sender.clone(),
+            ctx,
+        );
+        self.slots.entry(kind).or_default().name = name;
+        let server = Server {
+            name,
+            generation: self.generation,
+            link,
+            ready: false,
+            started: Instant::now(),
+            capabilities: Capabilities::default(),
+            pending: HashMap::new(),
+            progress: BTreeMap::new(),
+            quiescent: true,
+            unhealthy: false,
+        };
+        self.servers.insert(kind, server);
+        self.repaint_after(START_TIMEOUT);
+    }
+
+    /// すべてのサーバーを止める。待つのは別スレッドで行う。
+    fn stop_all(&mut self) {
+        for (_, server) in std::mem::take(&mut self.servers) {
+            for (id, pending) in server.pending {
+                self.events.push(pending.request.empty(id));
+            }
+            if server.ready {
+                let id = self.next_id;
+                self.next_id += 1;
+                server.link.send_shutdown(id);
+                let link = server.link;
+                std::thread::spawn(move || link.wait_or_kill(Instant::now() + Duration::from_secs(3)));
+            } else {
+                server.link.kill();
+            }
+        }
+        self.slots.clear();
+        self.diagnostics.clear();
+        self.counts = (0, 0);
+        self.status = None;
+        self.told.clear();
+    }
+
+    pub fn restart(&mut self) {
+        self.stop_all();
+        self.trust_dismissed = false;
+        // 後から入れたサーバーも見つかるように、探し直す。
+        if !cfg!(test) {
+            self.specs.wanted = true;
+        }
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    /// 届いた結果を取り出す。
+    pub fn poll(&mut self) -> Vec<LspEvent> {
+        self.receive_specs();
+        while let Ok((generation, incoming)) = self.inbox.try_recv() {
+            // 止めたサーバーからの遅れた知らせは捨てる。
+            let Some(kind) =
+                self.servers.iter().find(|(_, s)| s.generation == generation).map(|(k, _)| *k)
+            else {
+                continue;
+            };
+            self.receive(kind, incoming);
+        }
+        for server in self.servers.values() {
+            if !server.ready && server.started.elapsed() > START_TIMEOUT {
+                // 読み取り側が終了を知らせてくる。
+                server.link.kill();
+            }
+        }
+        self.ask_for_trust();
+        self.ensure_servers();
+        self.flush_due();
+        self.update_status();
+        std::mem::take(&mut self.events)
+    }
+
+    fn receive(&mut self, kind: ServerKind, incoming: Incoming) {
+        match incoming {
+            Incoming::Ready(capabilities) => {
+                if let Some(server) = self.servers.get_mut(&kind) {
+                    server.ready = true;
+                    server.capabilities = Capabilities::read(&capabilities);
+                }
+                let keys: Vec<String> =
+                    self.docs.iter().filter(|(_, d)| d.kind == kind).map(|(k, _)| k.clone()).collect();
+                for key in keys {
+                    self.send_open(&key);
+                }
+            }
+            Incoming::Message(message) => match message["method"].as_str() {
+                Some(method) => self.notification(kind, method, &message["params"]),
+                None => self.response(kind, message),
+            },
+            Incoming::Diagnostics { params, disk } => self.publish(kind, &params, disk),
+            Incoming::Exited { reason, started } => self.exited(kind, &reason, started),
+        }
+    }
+
+    fn tell(&mut self, message: String) {
+        let message: String = message.chars().take(240).collect();
+        if self.told.insert(message.clone()) {
+            self.events.push(LspEvent::Message(message));
+        }
+    }
+
+    fn notification(&mut self, kind: ServerKind, method: &str, params: &Value) {
+        let Some(server) = self.servers.get_mut(&kind) else { return };
+        let name = server.name;
+        let line = |v: &Value| v.as_str().unwrap_or("").lines().next().unwrap_or("").to_owned();
+        match method {
+            "$/progress" => {
+                let token = params["token"].to_string();
+                let value = &params["value"];
+                match value["kind"].as_str() {
+                    Some("begin") => {
+                        let progress = Progress {
+                            title: line(&value["title"]),
+                            message: line(&value["message"]),
+                            percentage: value["percentage"].as_u64(),
+                        };
+                        server.progress.insert(token, progress);
+                    }
+                    Some("report") => {
+                        if let Some(progress) = server.progress.get_mut(&token) {
+                            if value["message"].is_string() {
+                                progress.message = line(&value["message"]);
+                            }
+                            progress.percentage = value["percentage"].as_u64().or(progress.percentage);
+                        }
+                    }
+                    _ => {
+                        server.progress.remove(&token);
+                    }
+                }
+            }
+            "experimental/serverStatus" => {
+                server.quiescent = params["quiescent"] != false;
+                server.unhealthy = params["health"] == "error";
+                if server.unhealthy {
+                    let detail = line(&params["message"]);
+                    if !detail.is_empty() {
+                        self.tell(format!("{name}: {detail}"));
+                    }
+                }
+            }
+            "window/showMessage" if params["type"].as_u64().is_some_and(|t| t <= 1) => {
+                let detail = line(&params["message"]);
+                self.tell(format!("{name}: {detail}"));
+            }
+            _ => {}
+        }
+    }
+
+    fn response(&mut self, kind: ServerKind, mut message: Value) {
+        let Some(id) = message["id"].as_u64() else { return };
+        let Some(server) = self.servers.get_mut(&kind) else { return };
+        let Some(mut pending) = server.pending.remove(&id) else { return };
+        if let Some(error) = message.get("error") {
+            let unchanged = self.docs.values().any(|d| Arc::ptr_eq(&d.text, &pending.text));
+            if error["code"] == protocol::CONTENT_MODIFIED && pending.retries < MAX_RETRIES && unchanged {
+                pending.retries += 1;
+                server.link.request(id, pending.request.method(), pending.params.clone());
+                server.pending.insert(id, pending);
+            } else {
+                self.events.push(pending.request.empty(id));
+            }
+            return;
+        }
+        let resolvable = server.capabilities.resolve;
+        let result = message["result"].take();
+        let lines = LineIndex::new(&pending.text);
+        let event = match pending.request {
+            Request::Completion => {
+                let (items, incomplete) = protocol::completion(result, &lines, resolvable);
+                LspEvent::Completion { id, items, incomplete }
+            }
+            Request::Resolve => {
+                LspEvent::Resolved { id, item: protocol::completion_item(result, &lines, true) }
+            }
+            Request::Hover => LspEvent::Hover { id, hover: protocol::hover(&result, &lines) },
+            Request::Definition => {
+                let locations = protocol::locations(&result)
+                    .into_iter()
+                    .filter_map(|(uri, range)| self.location(&uri, &range))
+                    .collect();
+                LspEvent::Definition { id, locations }
+            }
+            Request::SignatureHelp => {
+                LspEvent::SignatureHelp { id, help: protocol::signature_help(&result) }
+            }
+            Request::Formatting => {
+                LspEvent::Formatting { id, edits: protocol::text_changes(&result, &lines) }
+            }
+        };
+        self.events.push(event);
+    }
+
+    /// 定義の場所を直す。開いていないファイルは、ここで 1 つだけ読む。
+    fn location(&self, uri: &str, range: &Value) -> Option<Location> {
+        let path = text::uri_to_path(uri)?;
+        match self.docs.get(&text::key(&path)) {
+            Some(doc) => Some(Location {
+                path: doc.path.clone(),
+                span: protocol::span(range, &LineIndex::new(&doc.sent))?,
+            }),
+            None => {
+                let content = process::read_text(&path);
+                let lines = content.as_deref().map_or_else(LineIndex::unknown, LineIndex::new);
+                let span = protocol::span(range, &lines)?;
+                Some(Location { path, span })
+            }
+        }
+    }
+
+    fn publish(&mut self, kind: ServerKind, params: &Value, disk: Option<String>) {
+        let Some(path) = params["uri"].as_str().and_then(text::uri_to_path) else { return };
+        let key = text::key(&path);
+        let doc = self.docs.get(&key);
+        // 1 つ前の版に対する診断は、その本文で位置を変換する。
+        let base = doc.map(|doc| {
+            let old = params["version"].as_i64() == Some(i64::from(doc.version) - 1);
+            if old { &doc.previous } else { &doc.sent }
+        });
+        let lines = match (base, &disk) {
+            (Some(base), _) => LineIndex::new(base),
+            (None, Some(disk)) => LineIndex::new(disk),
+            (None, None) => LineIndex::unknown(),
+        };
+        let mut list = protocol::diagnostics(&params["diagnostics"], &lines);
+        let path = doc.map_or(path, |d| d.path.clone());
+        // 変換に使った本文より後の変更は、その分をずらす。
+        if let Some((doc, base)) = doc.zip(base).filter(|(d, base)| d.text != **base) {
+            let shift = LineShift::between(base, &doc.text);
+            for diagnostic in &mut list {
+                diagnostic.span.start = shift.apply(diagnostic.span.start);
+                diagnostic.span.end = shift.apply(diagnostic.span.end).max(diagnostic.span.start);
+            }
+        }
+        if list.is_empty() {
+            self.diagnostics.remove(&key);
+        } else {
+            self.diagnostics.insert(key, FileDiagnostics { path: path.clone(), kind, list });
+        }
+        self.recount();
+        self.events.push(LspEvent::Diagnostics);
+    }
+
+    fn recount(&mut self) {
+        self.counts = (0, 0);
+        for diagnostic in self.diagnostics.values().flat_map(|f| &f.list) {
+            match diagnostic.severity {
+                Severity::Error => self.counts.0 += 1,
+                Severity::Warning => self.counts.1 += 1,
+                Severity::Info | Severity::Hint => {}
+            }
+        }
+    }
+
+    fn exited(&mut self, kind: ServerKind, reason: &str, started: bool) {
+        let Some(server) = self.servers.remove(&kind) else { return };
+        server.link.kill();
+        for (id, pending) in server.pending {
+            self.events.push(pending.request.empty(id));
+        }
+        self.diagnostics.retain(|_, f| f.kind != kind);
+        self.recount();
+        let name = server.name;
+        let slot = self.slots.entry(kind).or_default();
+        let now = Instant::now();
+        slot.crashes.retain(|t| now.duration_since(*t) < CRASH_WINDOW);
+        slot.crashes.push(now);
+        if !started {
+            slot.failed = true;
+            self.events.push(LspEvent::Message(format!("{name}: {reason}")));
+        } else if slot.crashes.len() >= MAX_CRASHES {
+            slot.failed = true;
+            self.events.push(LspEvent::Message(crate::i18n::tf(
+                "{name} stopped because it kept exiting. Use \"Language Server: Restart\" to try again ({reason})",
+                &[("name", &name), ("reason", &reason)],
+            )));
+        } else {
+            // 1, 2, 4 秒と間隔を空ける。
+            let wait = Duration::from_secs(1 << (slot.crashes.len() - 1));
+            slot.restart_at = Some(now + wait);
+            self.repaint_after(wait);
+        }
+    }
+
+    fn update_status(&mut self) {
+        let busy = self.servers.values().find_map(|server| {
+            let name = server.name;
+            if !server.ready {
+                return Some(crate::i18n::tf("{name}: Starting…", &[("name", &name)]));
+            }
+            let progress =
+                server.progress.values().find(|p| p.percentage.is_some()).or(server.progress.values().next());
+            match progress {
+                Some(p) => Some(format!("{name}: {}", progress_label(p))),
+                None => (!server.quiescent).then(|| crate::i18n::tf("{name}: Loading…", &[("name", &name)])),
+            }
+        });
+        let untrusted = self
+            .blocked
+            .and_then(|kind| self.specs.found.get(&kind))
+            .map(|spec| crate::i18n::tf("{name}: Untrusted folder", &[("name", &spec.name)]));
+        self.status = busy
+            .or(untrusted)
+            .or_else(|| {
+                self.slots.iter().find_map(|(kind, slot)| {
+                    if slot.failed {
+                        Some(crate::i18n::tf("{name}: Stopped", &[("name", &slot.name)]))
+                    } else {
+                        (!self.servers.contains_key(kind) && slot.restart_at.is_some())
+                            .then(|| crate::i18n::tf("{name}: Waiting to restart", &[("name", &slot.name)]))
+                    }
+                })
+            })
+            .or_else(|| {
+                let server = self.servers.values().find(|s| s.unhealthy).or(self.servers.values().next())?;
+                let state = if server.unhealthy { crate::i18n::t("Has problems") } else { crate::i18n::t("Ready") };
+                Some(format!("{}: {state}", server.name))
+            });
+    }
+
+    /// 依頼を送る。扱えないとき(未起動・非対応)は None。
+    fn send(
+        &mut self,
+        path: &Path,
+        request: Request,
+        params: impl FnOnce(&Capabilities, String, &LineIndex) -> Value,
+    ) -> Option<RequestId> {
+        let key = text::key(path);
+        self.flush(&key);
+        let doc = self.docs.get(&key)?;
+        let server = self.servers.get_mut(&doc.kind).filter(|s| s.ready)?;
+        let caps = &server.capabilities;
+        let supported = match request {
+            Request::Completion => caps.completion,
+            Request::Resolve => caps.resolve,
+            Request::Hover => caps.hover,
+            Request::Definition => caps.definition,
+            Request::SignatureHelp => caps.signature,
+            Request::Formatting => caps.formatting,
+        };
+        if !supported || doc.opened != Some(server.generation) {
+            return None;
+        }
+        let params = params(caps, text::path_to_uri(&doc.path), &LineIndex::new(&doc.sent));
+        // 古い整形の返事が、後で頼んだ整形として使われないようにする。
+        if request == Request::Formatting {
+            server.pending.retain(|_, p| p.request != Request::Formatting);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        server.link.request(id, request.method(), params.clone());
+        let pending = Pending { request, params, text: doc.sent.clone(), retries: 0 };
+        server.pending.insert(id, pending);
+        Some(id)
+    }
+
+    fn send_at(&mut self, path: &Path, request: Request, pos: Pos, context: Option<Value>) -> Option<RequestId> {
+        self.send(path, request, |_, uri, lines| {
+            let (line, character) = lines.lsp(pos);
+            let mut params = json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": line, "character": character},
+            });
+            if let Some(context) = context {
+                params["context"] = context;
+            }
+            params
+        })
+    }
+
+    /// 補完・ホバー・定義ジャンプの依頼。扱えないときは None。結果は `poll` で同じ ID で返る。
+    pub fn completion(&mut self, path: &Path, pos: Pos, trigger: Option<char>) -> Option<RequestId> {
+        self.send(path, Request::Completion, |caps, uri, lines| {
+            let (line, character) = lines.lsp(pos);
+            let trigger = trigger.map(String::from).filter(|t| caps.triggers.contains(t));
+            let context = match trigger {
+                Some(c) => json!({"triggerKind": 2, "triggerCharacter": c}),
+                None => json!({"triggerKind": 1}),
+            };
+            json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": line, "character": character},
+                "context": context,
+            })
+        })
+    }
+
+    pub fn hover(&mut self, path: &Path, pos: Pos) -> Option<RequestId> {
+        self.send_at(path, Request::Hover, pos, None)
+    }
+
+    pub fn definition(&mut self, path: &Path, pos: Pos) -> Option<RequestId> {
+        self.send_at(path, Request::Definition, pos, None)
+    }
+
+    pub fn signature_help(&mut self, path: &Path, pos: Pos) -> Option<RequestId> {
+        self.send_at(path, Request::SignatureHelp, pos, Some(json!({"triggerKind": 1, "isRetrigger": false})))
+    }
+
+    /// 補完候補の詳しい情報(説明や use の追加)。
+    pub fn resolve(&mut self, path: &Path, item: &CompletionItem) -> Option<RequestId> {
+        let data = item.data.clone()?;
+        self.send(path, Request::Resolve, |_, _, _| (*data).clone())
+    }
+
+    pub fn format(&mut self, path: &Path, tab_size: usize, insert_spaces: bool) -> Option<RequestId> {
+        self.send(path, Request::Formatting, |_, uri, _| {
+            json!({
+                "textDocument": {"uri": uri},
+                "options": {"tabSize": tab_size, "insertSpaces": insert_spaces},
+            })
+        })
+    }
+
+    pub fn diagnostics(&self, path: &Path) -> &[Diagnostic] {
+        if self.diagnostics.is_empty() {
+            return &[];
+        }
+        self.diagnostics.get(&text::key(path)).map_or(&[], |f| &f.list)
+    }
+
+    /// 診断のあるファイルの一覧。
+    pub fn all_diagnostics(&self) -> impl Iterator<Item = (&Path, &[Diagnostic])> {
+        self.diagnostics.values().map(|f| (f.path.as_path(), f.list.as_slice()))
+    }
+
+    /// (エラー数, 警告数)。
+    pub fn counts(&self) -> (usize, usize) {
+        self.counts
+    }
+
+    /// ステータスバーに出す状態(索引作成中など)。
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    /// テスト用: 信頼の確認が必要な状態にする(保存はしない)。
+    #[cfg(test)]
+    pub(crate) fn require_trust(&mut self) {
+        self.trust = Trust::load(None);
+    }
+
+    /// テスト用: 実際のサーバーを探して使えるようにする。
+    #[cfg(test)]
+    pub(crate) fn enable_discovery(&mut self) {
+        self.specs.wanted = true;
+    }
+
+    /// テスト用: このフォルダーのビルド先(後片付けに使う)。
+    #[cfg(test)]
+    pub(crate) fn build_dir(root: &Path) -> PathBuf {
+        discover::cargo_target_dir(root)
+    }
+
+    /// テスト用: このファイルのサーバーが準備できているか。
+    #[cfg(test)]
+    pub(crate) fn is_ready(&self, path: &Path) -> bool {
+        language_of(path).and_then(|(k, _)| self.servers.get(&k)).is_some_and(|s| s.ready && s.quiescent)
+    }
+}
+
+impl Drop for LanguageService {
+    fn drop(&mut self) {
+        // アプリの終了時。先に全部へ終了を頼んでから、まとめて少しだけ待つ。
+        let mut links = Vec::new();
+        for (_, server) in std::mem::take(&mut self.servers) {
+            if server.ready {
+                server.link.send_shutdown(self.next_id);
+                self.next_id += 1;
+                links.push(server.link);
+            } else {
+                server.link.kill();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for link in links {
+            link.wait_or_kill(deadline);
+        }
+    }
+}
+
+/// 進み具合の表示。rust-analyzer の見出しは日本語にする。
+fn progress_label(progress: &Progress) -> String {
+    let title = progress.title.as_str();
+    let label = match title {
+        "Fetching" => crate::i18n::t("Fetching dependencies"),
+        "Roots Scanned" => crate::i18n::t("Scanning files"),
+        "Indexing" => crate::i18n::t("Indexing"),
+        "Loading proc-macros" => crate::i18n::t("Loading proc-macros"),
+        "Building compile-time-deps" | "Building" | "Building build-artifacts" => crate::i18n::t("Running build scripts"),
+        t if t.starts_with("cargo check") || t.starts_with("cargo clippy") => crate::i18n::t("Checking code"),
+        "" => crate::i18n::t("Working"),
+        other => std::borrow::Cow::Borrowed(other),
+    };
+    match progress.percentage {
+        Some(p) => format!("{label} {p}%"),
+        None if !progress.message.is_empty() => {
+            format!("{label} {}", progress.message.chars().take(40).collect::<String>())
+        }
+        None => format!("{label}…"),
+    }
+}

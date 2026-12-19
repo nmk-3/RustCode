@@ -1,0 +1,592 @@
+//! 下部パネルの統合ターミナル(担当: workbench エージェント)。
+mod colors;
+mod keys;
+mod session;
+mod view;
+
+use std::path::Path;
+
+use eframe::egui::{self, Event, EventFilter, Id, ImeEvent, Key, PointerButton, Rect, Sense, ViewportCommand, vec2};
+
+use crate::i18n::{t, tf};
+use crate::theme::Theme;
+use crate::ui::icons::{self, Icon};
+use crate::ui::widgets;
+use session::Session;
+use view::{Metrics, PaintOptions, Point, Selection};
+
+const FONT_SIZE: f32 = 14.0;
+/// 画面の左の余白。
+const PADDING: f32 = 6.0;
+
+#[derive(Default)]
+pub struct TerminalPanel {
+    tabs: Vec<Tab>,
+    active: usize,
+    created: usize,
+    /// 最初のシェルを起動したか。
+    started: bool,
+    focus_requested: bool,
+    ctx: Option<egui::Context>,
+    /// IME で変換中の文字列。
+    preedit: String,
+    selection: Option<Selection>,
+    /// 1 行に満たないホイール量の持ち越し。
+    scroll_rest: f32,
+    /// 次の描画で処理するタブの操作(大きさが分かってから起動するため)。
+    command: Option<TabCommand>,
+    /// 次の描画で「実行」用のシェルに送るコマンド。
+    run: Option<String>,
+}
+
+struct Tab {
+    number: usize,
+    /// 「実行」で使い回すシェル。
+    runner: bool,
+    session: Result<Session, String>,
+}
+
+impl Tab {
+    fn alive(&self) -> bool {
+        self.session.as_ref().is_ok_and(|s| s.exit_code().is_none())
+    }
+}
+
+/// タブの列で押されたボタン。
+#[derive(Clone, Copy)]
+enum TabCommand {
+    New,
+    Close(usize),
+    Select(usize),
+    Restart,
+}
+
+pub fn view_id() -> Id {
+    Id::unique("rustcode_terminal_view")
+}
+
+fn spawn(cwd: Option<&Path>, size: (u16, u16), ctx: &egui::Context) -> Result<Session, String> {
+    let ctx = ctx.clone();
+    Session::spawn(session::shell_command(cwd), size.0, size.1, move || ctx.request_repaint())
+}
+
+impl TerminalPanel {
+    /// 次の描画でターミナルにキーボードフォーカスを移す。
+    pub fn focus(&mut self) {
+        self.focus_requested = true;
+    }
+
+    /// ターミナルがキー入力を受け取っている間は true。
+    /// アプリは Ctrl+W などのショートカットを横取りしない。
+    pub fn has_focus(&self) -> bool {
+        self.ctx.as_ref().is_some_and(|ctx| ctx.memory(|m| m.has_focus(view_id())))
+    }
+
+    /// 次の描画で新しいシェルを開く。
+    pub fn new_terminal(&mut self) {
+        // まだ 1 つも開いていなければ、最初の表示で開くので足さない。
+        if self.started {
+            self.command = Some(TabCommand::New);
+        }
+        self.focus_requested = true;
+    }
+
+    /// 次の描画で、表示中のシェルを終了する。
+    pub fn kill_active(&mut self) {
+        if self.active < self.tabs.len() {
+            self.command = Some(TabCommand::Close(self.active));
+        }
+    }
+
+    /// 次の描画で、「実行」用のシェルに 1 行のコマンドを入力する。
+    pub fn run_line(&mut self, line: String) {
+        self.run = Some(line);
+        self.focus_requested = true;
+    }
+
+    /// `cwd` は新しく起動するシェルの作業フォルダー。
+    pub fn ui(&mut self, ui: &mut egui::Ui, theme: &Theme, cwd: Option<&Path>) {
+        let ctx = ui.ctx().clone();
+        self.ctx = Some(ctx.clone());
+
+        self.status_line(ui, theme);
+        let command = self.command.take();
+
+        let size = ui.available_size().max(vec2(1.0, 1.0));
+        let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+        let metrics = Metrics::new(ui, FONT_SIZE);
+        let grid = Rect::from_min_max(area.min + vec2(PADDING, 0.0), area.max);
+        let cells = (
+            ((grid.height() / metrics.cell.y) as u16).clamp(2, 300),
+            ((grid.width() / metrics.cell.x) as u16).clamp(10, 500),
+        );
+
+        if !self.started {
+            self.started = true;
+            if self.run.is_none() {
+                self.open_tab(cwd, cells, &ctx);
+            }
+        }
+        match command {
+            Some(TabCommand::New) => {
+                self.open_tab(cwd, cells, &ctx);
+                self.focus_requested = true;
+            }
+            Some(TabCommand::Close(index)) if index < self.tabs.len() => {
+                self.tabs.remove(index);
+                if self.active > index || self.active >= self.tabs.len() {
+                    self.active = self.active.saturating_sub(1);
+                }
+                self.reset_view();
+                self.focus_requested = !self.tabs.is_empty();
+            }
+            Some(TabCommand::Select(index)) => {
+                self.active = index;
+                self.reset_view();
+                self.focus_requested = true;
+            }
+            Some(TabCommand::Restart) => self.restart(cwd, cells, &ctx),
+            _ => {}
+        }
+        if let Some(line) = self.run.take() {
+            self.send_to_runner(line, cwd, cells, &ctx);
+        }
+
+        self.terminal_view(ui, theme, cwd, area, grid, cells, &metrics);
+    }
+
+    fn send_to_runner(&mut self, line: String, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
+        match self.tabs.iter().position(|t| t.runner && t.alive()) {
+            Some(index) => {
+                self.active = index;
+                self.reset_view();
+            }
+            None => {
+                self.open_tab(cwd, cells, ctx);
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.runner = true;
+                }
+            }
+        }
+        if let Some(Ok(session)) = self.tabs.get(self.active).map(|t| &t.session) {
+            session.send(format!("{line}\r").into_bytes());
+        }
+    }
+
+    fn open_tab(&mut self, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
+        self.created += 1;
+        self.tabs.push(Tab { number: self.created, runner: false, session: spawn(cwd, cells, ctx) });
+        self.active = self.tabs.len() - 1;
+        self.reset_view();
+    }
+
+    fn restart(&mut self, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.session = spawn(cwd, cells, ctx);
+            self.reset_view();
+            self.focus_requested = true;
+        }
+    }
+
+    fn reset_view(&mut self) {
+        self.selection = None;
+        self.preedit.clear();
+        self.scroll_rest = 0.0;
+    }
+
+    /// パネルの見出しの右側に出す、シェルの切り替えと追加・終了のボタン。右から順に並べる。
+    pub fn header_ui(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+        if widgets::icon_button(ui, theme, Icon::Trash, &t("Kill Current Terminal")).clicked() {
+            self.kill_active();
+        }
+        if widgets::icon_button(ui, theme, Icon::Plus, &t("New Terminal")).clicked() {
+            self.new_terminal();
+        }
+        // 終了表示や翻訳を含めて測る。端末が多い場合もパネルの切り替えボタンを覆わない。
+        let short = self.tabs.len() > 3;
+        let mut width = 0.0;
+        let mut labels = Vec::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let kind = if tab.runner { t("Run") } else { std::borrow::Cow::Borrowed("PowerShell") };
+            let alive = tab.alive();
+            let state = |base: String| if alive { base } else { tf("{label} (ended)", &[("label", &base)]) };
+            let label = state(format!("{}: {kind}", tab.number));
+            let text = if short { state(tab.number.to_string()) } else { label.clone() };
+            let color = if index == self.active { theme.text } else { theme.text_dim };
+            let galley = ui.painter().layout_no_wrap(text, egui::FontId::proportional(12.0), color);
+            width += galley.size().x + 34.0 + ui.spacing().item_spacing.x;
+            labels.push((label, kind, galley));
+        }
+        if width > ui.available_width() && !labels.is_empty() {
+            let active = self.active.min(labels.len() - 1);
+            let list = |ui: &mut egui::Ui| {
+                for (index, (label, _, _)) in labels.iter().enumerate() {
+                    let item = ui.selectable_label(index == active, label);
+                    if item.clicked() {
+                        self.command = Some(TabCommand::Select(index));
+                        ui.close();
+                    } else if item.middle_clicked() {
+                        self.command = Some(TabCommand::Close(index));
+                        ui.close();
+                    }
+                }
+            };
+            if ui.available_width() < 62.0 {
+                let button = widgets::icon_button(ui, theme, Icon::Terminal, &labels[active].0);
+                egui::Popup::menu(&button).show(list);
+            } else {
+                let selected = self.tabs[active].number.to_string();
+                egui::ComboBox::from_id_salt("terminal-tabs")
+                    .selected_text(selected)
+                    .width(62.0)
+                    .truncate()
+                    .show_ui(ui, list)
+                    .response.on_hover_text(&labels[active].0);
+            }
+            return;
+        }
+        for (index, (_, kind, galley)) in labels.into_iter().enumerate().rev() {
+            let tab = &self.tabs[index];
+            let selected = index == self.active;
+            let color = if selected { theme.text } else { theme.text_dim };
+            // 端末の絵つきの、丸いタブ。
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 34.0, 24.0), egui::Sense::click());
+            let on = widgets::ease(ui.ctx(), response.id.with("on"), selected);
+            let hover = widgets::ease(ui.ctx(), response.id.with("hover"), response.hovered() && !selected);
+            let pill = rect.shrink2(egui::vec2(0.0, 1.0));
+            ui.painter().rect_filled(pill, 8.0, theme.hover.gamma_multiply(hover));
+            ui.painter().rect_filled(pill, 8.0, theme.selected_row_on(theme.panel_bg).gamma_multiply(on));
+            let tint = widgets::blend(theme.text_dim, theme.accent_text(theme.panel_bg), on);
+            crate::ui::icons::paint(ui.painter(), Icon::Terminal, egui::pos2(rect.left() + 14.0, rect.center().y), tint, 0.85);
+            ui.painter().galley(egui::pos2(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0), galley, color);
+            if response.clicked() {
+                self.command = Some(TabCommand::Select(index));
+            } else if response.middle_clicked() {
+                self.command = Some(TabCommand::Close(index));
+            }
+            response.on_hover_text(tf("{number}: {kind} (middle-click to close)", &[("number", &tab.number), ("kind", &kind)]));
+        }
+    }
+
+    /// 終了したシェルの説明と、再起動のボタン。
+    fn status_line(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+        let status = self.tabs.get(self.active).and_then(|tab| match &tab.session {
+            Ok(s) => s.exit_code().map(|code| tf("The shell exited (exit code {code})", &[("code", &code)])),
+            Err(_) => Some(t("Could not start the shell").into_owned()),
+        });
+        let Some(status) = status else { return };
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(8.0);
+            icons::paint(
+                ui.painter(),
+                Icon::Info,
+                ui.cursor().left_center() + vec2(7.0, 11.0),
+                theme.text_dim,
+                0.9,
+            );
+            ui.add_space(20.0);
+            ui.label(egui::RichText::new(status).color(theme.text_dim));
+            if widgets::button(ui, theme, &t("Restart"), false).clicked() {
+                self.command = Some(TabCommand::Restart);
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn terminal_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        cwd: Option<&Path>,
+        area: Rect,
+        grid: Rect,
+        cells: (u16, u16),
+        metrics: &Metrics,
+    ) {
+        let ctx = ui.ctx().clone();
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            self.focus_requested = false;
+            ui.painter().text(
+                area.center(),
+                egui::Align2::CENTER_CENTER,
+                t("Click + to open a new terminal"),
+                egui::FontId::proportional(13.0),
+                theme.text_dim,
+            );
+            return;
+        };
+        let session = match &mut tab.session {
+            Ok(session) => session,
+            Err(error) => {
+                self.focus_requested = false;
+                ui.painter().text(
+                    grid.min,
+                    egui::Align2::LEFT_TOP,
+                    tf("Cannot start the shell: {error}", &[("error", &error)]),
+                    egui::FontId::proportional(13.0),
+                    theme.text,
+                );
+                return;
+            }
+        };
+        if session.size() != cells {
+            session.resize(cells.0, cells.1);
+            self.selection = None;
+        }
+
+        let response = ui.interact(area, view_id(), Sense::click_and_drag());
+        if std::mem::take(&mut self.focus_requested)
+            || response.clicked()
+            || response.secondary_clicked()
+            || response.drag_started()
+        {
+            response.request_focus();
+        } else if response.has_focus() && response.clicked_elsewhere() {
+            response.surrender_focus();
+        }
+        let focused = response.has_focus();
+
+        let mut restart = false;
+        if focused {
+            // Tab・矢印・Esc で egui がフォーカスを移さないようにする。
+            let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+            ui.memory_mut(|m| m.set_focus_lock_filter(view_id(), filter));
+            if session.exit_code().is_none() {
+                keyboard(&ctx, session, &mut self.selection, &mut self.preedit);
+            } else {
+                restart = ui.input(|i| i.key_pressed(Key::Enter));
+            }
+        } else {
+            self.preedit.clear();
+        }
+        if response.hovered() {
+            wheel(ui, session, metrics, &mut self.scroll_rest);
+        }
+        mouse(ui, &response, session, &mut self.selection, grid, metrics);
+
+        let snapshot = view::snapshot(session.parser().screen_mut());
+        let options = PaintOptions {
+            theme,
+            metrics,
+            selection: self.selection,
+            focused,
+            preedit: &self.preedit,
+        };
+        let cursor = view::paint(&ui.painter_at(area), grid, &snapshot, &options);
+        if response.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::Text);
+        }
+
+        // IME を有効にして、候補ウィンドウをカーソル位置に出す。
+        if focused {
+            let to_global = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+            ctx.output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Terminal,
+                    rect: to_global * area,
+                    cursor_rect: to_global * cursor,
+                    should_interrupt_composition: false,
+                });
+            });
+        }
+
+        if restart {
+            self.restart(cwd, cells, &ctx);
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn copy_selection(ctx: &egui::Context, session: &Session, selection: &mut Option<Selection>) -> bool {
+    let Some(current) = selection.filter(|s| !s.is_empty()) else { return false };
+    let text = view::selection_text(session.parser().screen_mut(), current);
+    ctx.copy_text(text);
+    *selection = None;
+    true
+}
+
+/// フォーカス中のキー入力をシェルへ送る。
+fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selection>, preedit: &mut String) {
+    let (events, modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
+    let (app_cursor, bracketed, rows) = {
+        let parser = session.parser();
+        let screen = parser.screen();
+        (screen.application_cursor(), screen.bracketed_paste(), screen.size().0)
+    };
+    let mut output = Vec::new();
+    for event in events {
+        match event {
+            Event::Text(text) => {
+                if modifiers.alt && !modifiers.ctrl {
+                    output.push(0x1b);
+                }
+                output.extend_from_slice(text.as_bytes());
+            }
+            Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                *preedit = if text == "\r" || text == "\n" { String::new() } else { text };
+            }
+            Event::Ime(ImeEvent::Commit(text)) => {
+                preedit.clear();
+                if text != "\r" && text != "\n" {
+                    output.extend_from_slice(text.as_bytes());
+                }
+            }
+            Event::Copy => {
+                if !copy_selection(ctx, session, selection) {
+                    output.push(0x03);
+                }
+            }
+            // Windows では Shift+Delete も Cut として届く(Ctrl+X ではない)。
+            Event::Cut if modifiers.shift && !modifiers.ctrl => {
+                output.extend(keys::encode_key(Key::Delete, modifiers, app_cursor).unwrap_or_default());
+            }
+            Event::Cut => output.push(0x18),
+            Event::Paste(text) => output.extend(keys::encode_paste(&text, bracketed)),
+            Event::Key { key, pressed: true, modifiers, .. } if preedit.is_empty() => {
+                let shifted = modifiers.ctrl && modifiers.shift;
+                if shifted && key == Key::C {
+                    copy_selection(ctx, session, selection);
+                } else if shifted && key == Key::V {
+                    ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+                } else if modifiers.shift_only() && matches!(key, Key::PageUp | Key::PageDown) {
+                    let page = isize::from(rows.saturating_sub(1) as i16);
+                    scroll(session, if key == Key::PageUp { page } else { -page });
+                } else if let Some(bytes) = keys::encode_key(key, modifiers, app_cursor) {
+                    output.extend(bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !output.is_empty() {
+        // 入力したら最新の行に戻る。
+        session.parser().screen_mut().set_scrollback(0);
+        *selection = None;
+        session.send(output);
+    }
+}
+
+/// 正の値で過去の出力へさかのぼる。
+fn scroll(session: &Session, lines: isize) {
+    let mut parser = session.parser();
+    let screen = parser.screen_mut();
+    screen.set_scrollback(screen.scrollback().saturating_add_signed(lines));
+}
+
+fn wheel(ui: &egui::Ui, session: &Session, metrics: &Metrics, rest: &mut f32) {
+    let delta = ui.input(|i| i.smooth_scroll_delta().y);
+    if delta == 0.0 {
+        return;
+    }
+    *rest += delta / metrics.cell.y;
+    let lines = rest.trunc();
+    *rest -= lines;
+    if lines == 0.0 {
+        return;
+    }
+    let (alternate, app_cursor) = {
+        let parser = session.parser();
+        (parser.screen().alternate_screen(), parser.screen().application_cursor())
+    };
+    if alternate {
+        // 全画面のアプリ(less など)にはスクロールバックがないので、矢印キーを送る。
+        let key = if lines > 0.0 { Key::ArrowUp } else { Key::ArrowDown };
+        if let Some(bytes) = keys::encode_key(key, egui::Modifiers::NONE, app_cursor) {
+            session.send(bytes.repeat((lines.abs() as usize).min(20)));
+        }
+    } else {
+        scroll(session, lines as isize);
+    }
+}
+
+/// ドラッグで選択、ダブルクリックで単語、右クリックでコピーか貼り付け。
+fn mouse(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    session: &Session,
+    selection: &mut Option<Selection>,
+    grid: Rect,
+    metrics: &Metrics,
+) {
+    let ctx = ui.ctx();
+    if response.secondary_clicked() {
+        if !copy_selection(ctx, session, selection) {
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+        }
+        return;
+    }
+    let Some(pointer) = response.interact_pointer_pos() else { return };
+
+    let (rows, cols) = session.size();
+    // 画面内の行と、文字の境目の列。
+    let row_at = |y: f32| (((y - grid.top()) / metrics.cell.y).max(0.0) as u16).min(rows - 1);
+    let col_at = |x: f32| (((x - grid.left()) / metrics.cell.x).round().max(0.0) as u16).min(cols);
+    let point_at = |pos: egui::Pos2| {
+        let mut parser = session.parser();
+        let screen = parser.screen_mut();
+        let line = view::history_len(screen) - screen.scrollback() + usize::from(row_at(pos.y));
+        Point { line, col: col_at(pos.x) }
+    };
+
+    if response.drag_started_by(PointerButton::Primary) {
+        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+        let anchor = point_at(origin);
+        *selection = Some(Selection { anchor, head: point_at(pointer) });
+    } else if response.dragged_by(PointerButton::Primary) {
+        // 画面の外へドラッグしたら、そちらへスクロールする。
+        if pointer.y < grid.top() {
+            scroll(session, 1);
+            ctx.request_repaint();
+        } else if pointer.y > grid.bottom() {
+            scroll(session, -1);
+            ctx.request_repaint();
+        }
+        let head = point_at(pointer);
+        if let Some(selection) = selection {
+            selection.head = head;
+        }
+    } else if response.triple_clicked() {
+        let line = point_at(pointer).line;
+        *selection = Some(Selection { anchor: Point { line, col: 0 }, head: Point { line, col: cols } });
+    } else if response.double_clicked() {
+        let row = row_at(pointer.y);
+        let col = (((pointer.x - grid.left()) / metrics.cell.x).max(0.0) as u16).min(cols - 1);
+        let snapshot = view::snapshot(session.parser().screen_mut());
+        let (start, end) = view::word_at(&snapshot, row, col);
+        let line = snapshot.top_line + usize::from(row);
+        *selection =
+            Some(Selection { anchor: Point { line, col: start }, head: Point { line, col: end } });
+    } else if response.clicked_by(PointerButton::Primary) {
+        *selection = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_terminal_header_respects_the_space_left_by_panel_tabs() {
+        // シェルを起動せず、終了済みの長いラベルでもメニューが枠内に入ることを確かめる。
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        for count in [1, 3, 12] {
+            let mut panel = TerminalPanel::default();
+            for number in 1..=count {
+                panel.tabs.push(Tab { number, runner: false, session: Err(String::new()) });
+            }
+            for width in [96.0, 120.0, 260.0, 900.0] {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    let rect = Rect::from_min_size(ui.max_rect().min, vec2(width, 34.0));
+                    let layout = egui::Layout::right_to_left(egui::Align::Center);
+                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+                    row.spacing_mut().item_spacing.x = 2.0;
+                    panel.header_ui(&mut row, &theme);
+                    assert!(rect.expand(0.5).contains_rect(row.min_rect()), "{count}: {width} {:?}", row.min_rect());
+                });
+                output.textures_delta.clear();
+            }
+        }
+    }
+}
