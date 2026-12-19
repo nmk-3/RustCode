@@ -15,6 +15,14 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - name: cargo test
+        shell: bash
         env:
           RUSTCODE_I18N_STRICT: "1"
+        # 失敗したら、テスト名と理由を注釈にも出す(ログはサインインしないと読めないため)。
+        run: |
+          set -o pipefail
+          cargo test --locked 2>&1 | tee test.log && exit 0
+          summary=$(grep -E -A4 "panicked at|^error|\.\.\. FAILED$" test.log | head -n 60 | sed 's/%/%25/g' | tr -d '\r' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=cargo test failed::${summary}"
+          exit 1
