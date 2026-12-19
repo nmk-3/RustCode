@@ -8,7 +8,7 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item "$PSScriptRoot\dist\rustcode.exe" $stage
 foreach ($dir in 'plugins', 'sdk', 'docs') { Copy-Item -Recurse "$PSScriptRoot\$dir" $stage }
-foreach ($file in 'README.md', 'PLUGINS.md', 'CHANGELOG.md', 'LICENSE') {
+foreach ($file in 'README.md', 'README.ja.md', 'PLUGINS.md', 'CHANGELOG.md', 'LICENSE') {
     if (Test-Path "$PSScriptRoot\$file") { Copy-Item "$PSScriptRoot\$file" $stage }
 }
 $zip = "$PSScriptRoot\dist\$name.zip"
