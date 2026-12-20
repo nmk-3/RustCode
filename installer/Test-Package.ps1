@@ -28,6 +28,19 @@ function Invoke-SilentSetup([string] $File, [string[]] $Options) {
     if ($result.ExitCode -ne 0) { throw "$File failed (exit $($result.ExitCode))." }
 }
 
+function Test-Shortcuts {
+    if (!(Test-Path -LiteralPath $shortcut -PathType Leaf)) { throw "Missing Start menu shortcut: $shortcut" }
+    if (Test-Path -LiteralPath $desktop) { throw "Unexpected desktop shortcut: $desktop" }
+    # WScript.Shell の TargetPath は、PC のコードページにない文字を ? に置き換える。
+    # シェルのプロパティから Unicode のままリンク先を取得する。
+    $shell = New-Object -ComObject Shell.Application
+    $folder = $shell.NameSpace((Split-Path -Parent $shortcut))
+    $item = $folder.ParseName((Split-Path -Leaf $shortcut))
+    $target = $item.ExtendedProperty('System.Link.TargetParsingPath')
+    $expected = Join-Path $install 'rustcode.exe'
+    if ($target -ne $expected) { throw "Start menu target mismatch. Expected '$expected', got '$target'." }
+}
+
 function Test-AppLaunch([string] $Folder) {
     $app = Start-Process -FilePath "$Folder\rustcode.exe" -WorkingDirectory $Folder -WindowStyle Hidden -PassThru
     try {
@@ -53,7 +66,7 @@ function Test-AppLaunch([string] $Folder) {
 }
 
 $temp = (New-Item -ItemType Directory -Path (Join-Path $dist ("verify-" + [guid]::NewGuid()))).FullName
-$install = "$temp\RustCode テスト"
+$install = "$temp\RustCode テスト 한글"
 $portable = "$temp\$name"
 $uninstaller = "$install\unins000.exe"
 $options = @(('/DIR="' + $install + '"'), '/MERGETASKS="!desktopicon"')
@@ -117,10 +130,7 @@ try {
     if ($registration.DisplayVersion -ne $version -or $registration.InstallLocation.TrimEnd('\') -ne $install) {
         throw 'Incorrect Installed apps registration.'
     }
-    $shell = New-Object -ComObject WScript.Shell
-    if ($shell.CreateShortcut($shortcut).TargetPath -ne "$install\rustcode.exe" -or (Test-Path -LiteralPath $desktop)) {
-        throw 'Incorrect Start menu or desktop shortcut.'
-    }
+    Test-Shortcuts
     foreach ($file in $files) {
         $relative = $file.FullName.Substring($portable.Length + 1)
         if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath "$install\$relative").Hash) {
@@ -137,8 +147,9 @@ try {
     if ((Get-FileHash -LiteralPath "$install\README.md").Hash -ne (Get-FileHash -LiteralPath "$portable\README.md").Hash) {
         throw 'Reinstall did not restore the bundled files.'
     }
+    Test-Shortcuts
     Test-UserData
-    Write-Host 'In-place reinstall and user data OK'
+    Write-Host 'In-place reinstall, shortcuts and user data OK'
     Invoke-SilentSetup $uninstaller @()
     foreach ($path in $key, $shortcut, $desktop, $uninstaller) {
         if (Test-Path -LiteralPath $path) { throw "Uninstall left $path" }
