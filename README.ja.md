@@ -1,19 +1,34 @@
 <div align="center">
 
-<img src="docs/images/screenshot-ja.png" alt="RustCode のようこそ画面" width="800">
-
 # RustCode
 
-**Rust だけで作った、Windows 向けの軽量な VS Code 風コードエディターです。**<br>
-Rhai、Python、JavaScript など、好きな言語のプラグインで機能を足せます。
+**Rust で作った Windows 向けの軽量なコードエディターです。**<br>
+ファイルを並べて編集し、PowerShell で実行して、Git の変更を同じ画面で確認できます。
 
 [![CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml/badge.svg)](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey)
 
-[English](README.md) | 日本語
+**[Windows x64 版をダウンロード](https://github.com/nmk-3/RustCode/releases)** · [インストール](#インストール) · [プラグイン](#プラグイン) · [English](README.md)
+
+<img src="docs/images/screenshot-ja.png" alt="RustCode のようこそ画面" width="900">
 
 </div>
+
+## インストール
+
+Windows 10 / 11（x64）向けです。[Releases](https://github.com/nmk-3/RustCode/releases) の **Assets** から、どちらか一方をダウンロードします。
+
+| 配布ファイル | 起動方法 |
+| --- | --- |
+| **インストーラー（推奨）** · `RustCode-v…-windows-x64-setup.exe` | セットアップを実行し、スタートメニューの **RustCode** を開きます。管理者権限は不要です。デスクトップのショートカットは任意で作成できます。 |
+| **ポータブル版** · `RustCode-v…-windows-x64.zip` | 書き込み可能なフォルダーにすべて展開し、`rustcode.exe` を実行します。`plugins` は exe の隣に置いてください。 |
+
+インストーラーと本体にはコード署名がないため、Windows の SmartScreen が警告を表示することがあります。ダウンロードしたファイルの SHA-256 は、PowerShell の `Get-FileHash .\ファイル名.exe -Algorithm SHA256` で確認し、同名の `.sha256` と照合できます。**Source code** は[自分でビルドする方向け](#ソースからビルドする)です。
+
+**最初の操作**　`Ctrl+Shift+O` でフォルダーを開き、`Ctrl+P` でファイルを検索します。コマンドの一覧は `Ctrl+Shift+P` で開けます。内容がわかるフォルダーだけを信頼してください。
+
+**更新・アンインストール**　更新時は RustCode を閉じて新しいインストーラーを実行します。削除するときは Windows の「設定 → アプリ」を開きます。`data` 内の設定と `plugins` に自分で追加したプラグインは、インストール先（既定は `%LOCALAPPDATA%\Programs\RustCode`）に残ります。ポータブル版の設定は展開先の `data` に保存されます。
 
 ## 特徴
 
@@ -26,20 +41,12 @@ Rhai、Python、JavaScript など、好きな言語のプラグインで機能�
 - **英語以外に 9 言語**の表示
 - **安全が既定** — 信頼していないフォルダーは「制限モード」で開きます
 
-## はじめかた
-
-1. [Releases](https://github.com/nmk-3/RustCode/releases) から `RustCode-v*-windows-x64.zip` を入手します。
-2. 好きな場所に展開します。`plugins` フォルダーは `rustcode.exe` と同じ場所に置いたままにします。
-3. `rustcode.exe` を実行します。
-
-exe にはコード署名がないため、初回に Windows の SmartScreen の警告が出ることがあります。設定は exe の隣の `data` フォルダーに保存します。
-
-### あると使える機能
+## あると使える機能
 
 | 使いたいもの | 入れるもの |
 |---|---|
 | ソース管理 | PATH 上の `git` |
-| Rust | `rustup component add rust-analyzer` |
+| Rust | `rustup component add rust-analyzer rust-src` |
 | Python | `pylsp` または `pyright` |
 | JavaScript / TypeScript | `typescript-language-server` |
 | C / C++ | `clangd` |
@@ -98,11 +105,11 @@ cd RustCode
 
 ```powershell
 cd editor
-cargo test
-cargo clippy --all-targets
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-`.\package.ps1` で配布用の zip を作ります。
+リポジトリの先頭で `.\package.ps1` を実行すると、インストーラー、ポータブル ZIP、それぞれの SHA-256 を作ります。指定バージョンの [Inno Setup](https://jrsoftware.org/inno-setup/downloads) を一時フォルダーにダウンロードします。手元のコンパイラーを使う方法や検証・公開の手順は[リリース手順](docs/releasing.md)を参照してください。
 
 ## フォルダー構成
 
@@ -112,7 +119,14 @@ cargo clippy --all-targets
 | `plugins/` | 同梱の言語パック |
 | `sdk/` | 外部プロセス型プラグインの SDK と例 |
 | `docs/` | プラグインの資料、翻訳キー、画像 |
+| `installer/` | Windows 用インストーラーの定義と動作試験 |
+
+## フィードバック
+
+[不具合の報告](https://github.com/nmk-3/RustCode/issues/new?template=bug.yml) と[機能の提案](https://github.com/nmk-3/RustCode/issues/new?template=feature.yml) は日本語・英語のどちらでも書けます。
 
 ## ライセンス
 
 [MIT](LICENSE) © 2026 nmk-3
+
+配布物には依存ライブラリ、フォント、構文定義などのライセンス情報をまとめた `THIRD-PARTY-NOTICES.txt` が入っています。

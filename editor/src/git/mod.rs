@@ -858,10 +858,9 @@ fn targets_of(entry: &Entry) -> Vec<Target> {
     let renamed = entry.work == Some(FileStatus::Renamed);
     let intent = renamed || entry.work == Some(FileStatus::Added);
     let untracked = intent || entry.work == Some(FileStatus::Untracked);
-    let deleted = entry.work == Some(FileStatus::Deleted);
-    let mut found = vec![Target { rel: entry.rel.clone(), untracked, intent, deleted }];
+    let mut found = vec![Target { rel: entry.rel.clone(), untracked, intent }];
     if renamed && let Some(orig) = &entry.orig {
-        found.push(Target { rel: orig.clone(), untracked: false, intent: false, deleted: true });
+        found.push(Target { rel: orig.clone(), untracked: false, intent: false });
     }
     found
 }

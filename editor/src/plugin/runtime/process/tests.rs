@@ -1,5 +1,6 @@
 //! 外部プロセス型と、ひな形・例のテスト。Python や Node がない PC では、その分を飛ばす。
 use std::collections::BTreeSet;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -397,38 +398,45 @@ fn an_oversized_line_stops_the_plugin() {
     assert!(logged(&host, "too large"), "{:?}", host.log_lines());
 }
 
-fn alive(pid: u32) -> bool {
+// 並列テストで別のプログラムに PID が再利用されても、起動した親子だけを待てるようにする。
+fn observe(pid: u32) -> OwnedHandle {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
     }
     const SYNCHRONIZE: u32 = 0x0010_0000;
-    const TIMEOUT: u32 = 258;
-    // SAFETY: 開けたハンドルは、この場で使って閉じる。
+    // SAFETY: OpenProcess が成功したときだけ、所有権を一度だけ渡す。
     unsafe {
         let handle = OpenProcess(SYNCHRONIZE, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let running = WaitForSingleObject(handle, 0) == TIMEOUT;
-        CloseHandle(handle);
-        running
+        assert!(!handle.is_null(), "PID {pid}: {}", std::io::Error::last_os_error());
+        OwnedHandle::from_raw_handle(handle)
     }
 }
 
-fn wait_for_exit(pids: &[u32]) {
-    let started = Instant::now();
-    while pids.iter().any(|&pid| alive(pid)) {
-        assert!(started.elapsed() < Duration::from_secs(10), "プロセスが残っています: {pids:?}");
-        std::thread::sleep(Duration::from_millis(20));
+fn exited(handle: &OwnedHandle, milliseconds: u32) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+    }
+    // SAFETY: 待っている間は SYNCHRONIZE 権限のあるハンドルを保持する。
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), milliseconds) } {
+        0 => true,
+        258 => false,
+        _ => panic!("{}", std::io::Error::last_os_error()),
     }
 }
 
-/// 孫プロセスを作り、終了の依頼を無視するプラグインを起動して、両方の番号を返す。
-fn start_with_grandchild(temp: &Temp, last: &str) -> (PluginHost, Vec<u32>) {
+fn wait_for_exit(processes: &[(u32, OwnedHandle)]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (pid, handle) in processes {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(exited(handle, remaining.as_millis() as u32), "プロセスが残っています: {pid}");
+    }
+}
+
+/// 孫プロセスを作るプラグインを起動して、両方の番号とハンドルを返す。
+fn start_with_grandchild(temp: &Temp, last: &str) -> (PluginHost, Vec<(u32, OwnedHandle)>) {
     temp.python(
         "",
         &format!(
@@ -446,7 +454,7 @@ send({{"method": "window.notify", "params": {{"message": f"pids {{os.getpid()}} 
     let mut host = temp.host();
     let mut effects = approve(&mut host, "p", &ctx());
     pump_until(&mut host, &ctx(), &mut effects, |_, e| notified(e, "pids "));
-    let pids = effects
+    let processes: Vec<_> = effects
         .iter()
         .find_map(|e| match e {
             PluginEffect::Notify(m) => m.strip_prefix("pids "),
@@ -454,9 +462,14 @@ send({{"method": "window.notify", "params": {{"message": f"pids {{os.getpid()}} 
         })
         .unwrap()
         .split(' ')
-        .map(|p| p.parse().unwrap())
+        .map(|p| {
+            let pid = p.parse().unwrap();
+            (pid, observe(pid))
+        })
         .collect();
-    (host, pids)
+    assert_eq!(processes.len(), 2);
+    assert!(processes.iter().all(|(_, handle)| !exited(handle, 0)));
+    (host, processes)
 }
 
 #[test]
@@ -467,25 +480,24 @@ fn no_process_is_left_after_disable_drop_or_exit() {
     let stubborn = "time.sleep(60)";
     // 無効化(再読み込み)。
     let temp = Temp::new();
-    let (mut host, pids) = start_with_grandchild(&temp, stubborn);
-    assert!(pids.iter().all(|&pid| alive(pid)));
+    let (mut host, processes) = start_with_grandchild(&temp, stubborn);
     let started = Instant::now();
     host.load(&temp.plugins(), &["p".to_owned()].into());
     assert!(started.elapsed() < Duration::from_millis(400), "止めるのを待たない");
-    wait_for_exit(&pids);
+    wait_for_exit(&processes);
 
     // アプリの終了。
     let temp = Temp::new();
-    let (host, pids) = start_with_grandchild(&temp, stubborn);
+    let (host, processes) = start_with_grandchild(&temp, stubborn);
     drop(host);
-    wait_for_exit(&pids);
+    wait_for_exit(&processes);
 
     // プラグインが自分で終わったときは、残した孫も止める。
     let temp = Temp::new();
-    let (mut host, pids) = start_with_grandchild(&temp, "time.sleep(0.5)");
+    let (mut host, processes) = start_with_grandchild(&temp, "time.sleep(0.5)");
     let mut effects = Vec::new();
     pump_until(&mut host, &ctx(), &mut effects, |h, _| h.plugins[0].runtime.is_none());
-    wait_for_exit(&pids);
+    wait_for_exit(&processes);
 }
 
 fn example(name: &str) -> PathBuf {
@@ -662,9 +674,9 @@ def on_output(result):
 
 @rustcode.command("act")
 def act(context, arg):
-    done = rustcode.process.exec([sys.executable, "-c", "print('一括')"])
+    done = rustcode.process.exec([sys.executable, "-X", "utf8", "-c", "print('一括')"])
     rustcode.window.notify("exec " + done["stdout"].strip())
-    rustcode.process.spawn([sys.executable, "-c", "print('逐次')"], on_output)
+    rustcode.process.spawn([sys.executable, "-X", "utf8", "-c", "print('逐次')"], on_output)
     ticks = []
     def on_tick(result):
         ticks.append(1)
@@ -885,7 +897,8 @@ import rustcode
 @rustcode.command("act")
 def act(context, arg):
     names = [os.environ.get(f"GIT_CONFIG_KEY_{i}") for i in range(int(os.environ.get("GIT_CONFIG_COUNT", "0")))]
-    rustcode.window.notify(f"env {os.environ.get('NoDefaultCurrentDirectoryInExePath')} {names}")
+    required = [key for key in names if key in ('core.fsmonitor', 'core.hooksPath')]
+    rustcode.window.notify(f"env {os.environ.get('NoDefaultCurrentDirectoryInExePath')} {required}")
 
 rustcode.run()
 "#,

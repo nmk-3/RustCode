@@ -9,6 +9,32 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 const MAX_PATH_CHARS: usize = 4_096;
 
+/// WindowsApps の Python 起動用アプリを通すと、実行中の Python がジョブの外に残ることがある。
+/// 同じ PATH に Python 管理ツールの通常の起動ファイルがある場合に限り、そちらを使う。
+/// 明示したパスや先に見つかった仮想環境は変えない。
+pub(super) fn python_launcher(program: PathBuf, search: &std::ffi::OsStr, plugin: &Path) -> PathBuf {
+    if !program.file_name().is_some_and(|f| f.eq_ignore_ascii_case("python.exe")) {
+        return program;
+    }
+    let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return program };
+    let alias = local.join("Microsoft/WindowsApps/python.exe");
+    if folded(&program) != folded(&alias) {
+        return program;
+    }
+    let bin = local.join("Python/bin");
+    let launcher = bin.join("python.exe");
+    if bin.is_absolute()
+        && !inside(&bin, plugin)
+        && std::env::split_paths(search).any(|entry| folded(&entry) == folded(&bin))
+        && probe_is_safe(&bin, None)
+        && bin.join("python.exe.__target__").is_file()
+        && launcher.is_file()
+    {
+        return launcher;
+    }
+    program
+}
+
 /// UNC の場所では、この名前のファイルがあるフォルダーの中は変更しない。
 const MARKERS: [&str; 3] = ["plugin-permissions.json", "trusted-folders.json", "plugin-settings.json"];
 

@@ -634,13 +634,42 @@ fn discarding_does_not_reach_through_a_junction() {
     let made = std::process::Command::new("cmd").raw_arg(line).output().unwrap();
     assert!(made.status.success(), "{made:?}");
     f.open(&f.dir.clone());
-    assert_eq!(f.entry("資料/表.txt"), pair("-", "D"));
+    // Git for Windows は変更、MSYS 版は削除と報告する。どちらでもリンク自体だけを退避する。
+    let status = f.git(&["status", "--porcelain", "--", "資料/表.txt"]);
+    let letter = match status.get(..2) {
+        Some(" M") => "M",
+        Some(" D") => "D",
+        _ => panic!("{status:?}"),
+    };
+    assert_eq!(f.entry("資料/表.txt"), pair("-", letter));
 
     f.run(GitAction::Discard(vec![f.path("資料/表.txt")]));
     f.accept();
+    assert_eq!(f.trashed(), ["資料"], "{:?}", f.notices);
     assert_eq!(std::fs::read_to_string(outside.join("表.txt")).unwrap(), "外の大事な内容\n");
     assert_eq!(f.read("資料/表.txt"), "元\n");
     assert!(!std::fs::symlink_metadata(f.path("資料")).unwrap().file_type().is_symlink());
+}
+
+#[cfg(windows)]
+#[test]
+fn discarding_an_untracked_child_does_not_follow_a_replaced_parent() {
+    use std::os::windows::process::CommandExt;
+    let mut f = Fixture::new("junction-untracked");
+    f.write("資料/表.txt", "未追跡\n");
+    f.open(&f.dir.clone());
+    f.run(GitAction::Discard(vec![f.path("資料/表.txt")]));
+
+    // 確認画面を開いた後で、親フォルダーがジャンクションに入れ替わる。
+    let outside = f.base.join("外");
+    std::fs::rename(f.path("資料"), &outside).unwrap();
+    let line = format!("/c mklink /J \"{}\" \"{}\"", f.path("資料").display(), outside.display());
+    let made = std::process::Command::new("cmd").raw_arg(line).output().unwrap();
+    assert!(made.status.success(), "{made:?}");
+    f.accept();
+    assert!(f.trashed().is_empty());
+    assert!(std::fs::symlink_metadata(f.path("資料")).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(outside.join("表.txt")).unwrap(), "未追跡\n");
 }
 
 #[test]

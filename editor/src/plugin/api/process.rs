@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{CallCx, HostCall, HostError, Outcome};
 use crate::job::Job;
-use crate::plugin::guard::probe_is_safe;
+use crate::plugin::guard::{probe_is_safe, python_launcher};
 use crate::plugin::tasks::{RELOAD_DOCUMENTS, TaskSink};
 
 const MAX_ARGS: usize = 256;
@@ -53,10 +53,12 @@ fn find_program(name: &str, plugin_dir: &Path, path: Option<std::ffi::OsString>)
         return None;
     }
     let extensions: &[&str] = if Path::new(name).extension().is_some() { &[""] } else { &[".exe", ".cmd", ".bat"] };
-    std::env::split_paths(&path?)
+    let path = path?;
+    std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute() && probe_is_safe(dir, None))
         .flat_map(|dir| extensions.iter().map(move |ext| dir.join(format!("{name}{ext}"))))
         .find(|candidate| candidate.is_file())
+        .map(|program| python_launcher(program, &path, plugin_dir))
 }
 
 fn missing_folder(cwd: &Path) -> HostError {

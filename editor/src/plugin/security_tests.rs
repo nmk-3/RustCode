@@ -162,13 +162,15 @@ fn a_repository_cannot_run_its_own_programs_through_a_plugins_git() {
 #[test]
 fn started_programs_do_not_search_the_working_folder_for_executables_and_git_is_hardened() {
     let temp = Temp::new();
+    // 利用者がすでに設定した値は調べず、その後ろに追加した設定だけを見る。
+    let next = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     temp.plugin(
         "e",
         &format!("permissions=['process']\n{ACT}"),
-        r#"fn act() {
-            process_exec(["cmd", "/C", "echo [%NoDefaultCurrentDirectoryInExePath%][%GIT_CONFIG_VALUE_0%]"], "done");
+        &r#"fn act() {
+            process_exec(["cmd", "/D", "/C", "echo [%NoDefaultCurrentDirectoryInExePath%][%GIT_CONFIG_KEY_N%][%GIT_CONFIG_VALUE_N%]"], "done");
         }
-        fn done(r) { notify(r.value.stdout); }"#,
+        fn done(r) { notify(r.value.stdout); }"#.replace("_N%", &format!("_{next}%")),
     );
     let mut host = temp.host();
     approve(&mut host, "e");
@@ -176,8 +178,8 @@ fn started_programs_do_not_search_the_working_folder_for_executables_and_git_is_
     let started = host.run_command("plugin.e.act", &context);
     let effects = pump(&mut host, &context, started, |e| e.iter().any(|e| matches!(e, PluginEffect::Notify(_))));
     let text = effects.iter().find_map(|e| if let PluginEffect::Notify(m) = e { Some(m.clone()) } else { None });
-    // 信頼していないフォルダーでは、git の設定も固められている(GIT_CONFIG_VALUE_0 = core.fsmonitor の値)。
-    assert!(text.is_some_and(|t| t.contains("[1][false]")), "{effects:?}");
+    // 信頼していないフォルダーでは、git の設定も固められている。
+    assert!(text.is_some_and(|t| t.contains("[1][core.fsmonitor][false]")), "{effects:?}");
 
     // 信頼したフォルダーでは、git の設定には触れない。
     let trusted = EditorContext { workspace_trusted: true, ..context.clone() };

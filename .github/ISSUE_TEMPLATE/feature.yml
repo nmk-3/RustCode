@@ -1,0 +1,17 @@
+name: Feature request / 機能の提案
+description: Suggest an improvement to RustCode / RustCode を使いやすくするアイデア
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: What are you trying to do? / どんな作業をしたいですか？
+      description: Describe your current workflow and what gets in the way. / 現在の手順と、困っている点を教えてください。
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could RustCode help? / どのような動作を希望しますか？
+      description: A concrete example helps. Please leave out private information. / 具体例があると助かります。個人情報は記載しないでください。
+    validations:
+      required: true

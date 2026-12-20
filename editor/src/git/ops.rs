@@ -27,8 +27,6 @@ pub struct Target {
     pub untracked: bool,
     /// `git add -N` で名前だけ登録されている。
     pub intent: bool,
-    /// git からは削除されたように見える。
-    pub deleted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -440,7 +438,14 @@ fn discard_files(
     for target in targets {
         let rel = target.rel.trim_end_matches('/');
         let path = dir.join(rel);
+        // Git for Windows はジャンクションの先を「変更」、MSYS 版は「削除」と報告することがある。
+        // 表示時の状態に頼らず、破棄の直前に親を調べる。リンクの先のファイルはごみ箱へ移さない。
+        let obstacle = blocker(dir, rel)?;
         if target.untracked {
+            // 未追跡の子を消す依頼で、別のものに入れ替わった親まで消してはいけない。
+            if obstacle.is_some() {
+                return Err(fail(&t("Links and junctions cannot be deleted or renamed")));
+            }
             if std::fs::symlink_metadata(&path).is_ok() {
                 to_trash(&path)?;
             }
@@ -451,7 +456,7 @@ fn discard_files(
         }
         // 途中のフォルダーがファイルやリンクに置き換わっていると、戻すときに git がそれを消す。
         // リンクの先にある外のファイルに触れないように、置き換わっているもの自体を先にごみ箱へ入れる。
-        if let Some(blocker) = blocker(dir, rel, target.deleted) {
+        if let Some(blocker) = obstacle {
             to_trash(&blocker)?;
         }
         let meta = std::fs::symlink_metadata(&path);
@@ -476,19 +481,20 @@ fn discard_files(
     Ok(())
 }
 
-/// `rel` の途中で、フォルダーでなくなっている場所。`links` が false なら、リンクはたどる
-/// (git がリンクをたどって中身を見ている)。
-fn blocker(dir: &Path, rel: &str, links: bool) -> Option<std::path::PathBuf> {
+/// 親がファイルやリンクに置き換わった場合は、最初の一つを返す。その先は調べない。
+fn blocker(dir: &Path, rel: &str) -> Result<Option<std::path::PathBuf>, Failure> {
     let mut path = dir.to_path_buf();
-    let (parents, _) = rel.rsplit_once('/')?;
+    let Some((parents, _)) = rel.rsplit_once('/') else { return Ok(None) };
     for part in parents.split('/') {
         path.push(part);
-        let kind = std::fs::symlink_metadata(&path).ok()?.file_type();
-        if kind.is_file() || (links && kind.is_symlink()) {
-            return Some(path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => return Ok(Some(path)),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(Failure::Other(tf("Cannot read {path}: {error}", &[("path", &rel), ("error", &e)]))),
         }
     }
-    None
+    Ok(None)
 }
 
 /// インデックスの中身の一部だけを差し替える。作業ツリーのファイルには触れない。

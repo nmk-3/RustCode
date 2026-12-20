@@ -1,19 +1,34 @@
 <div align="center">
 
-<img src="docs/images/screenshot-en.png" alt="RustCode welcome screen" width="800">
-
 # RustCode
 
-**A lightweight, VS Code-style code editor for Windows, written entirely in Rust.**<br>
-Extend it with plugins in Rhai, Python, JavaScript or any language.
+**A lightweight code editor for Windows, built with Rust.**<br>
+Edit side by side, run commands in PowerShell and review Git changes in one window.
 
 [![CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml/badge.svg)](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey)
 
-English | [日本語](README.ja.md)
+**[Download for Windows x64](https://github.com/nmk-3/RustCode/releases)** · [Install](#install) · [Keyboard shortcuts](#keyboard-shortcuts) · [Plugins](#plugins) · [日本語](README.ja.md)
+
+<img src="docs/images/screenshot-en.png" alt="RustCode welcome screen" width="900">
 
 </div>
+
+## Install
+
+Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose one download under **Assets** for Windows 10 or 11 (x64).
+
+| Download | First launch |
+| --- | --- |
+| **Installer** · `RustCode-v…-windows-x64-setup.exe` | Run Setup and open **RustCode** from Start. Installs for your account without administrator access. The desktop shortcut is optional. |
+| **Portable** · `RustCode-v…-windows-x64.zip` | Extract the entire ZIP to a writable folder and run `rustcode.exe`. Keep `plugins` next to the executable. |
+
+The installer and editor are unsigned. Windows SmartScreen may show a warning. Use `Get-FileHash .\filename.exe -Algorithm SHA256` in PowerShell to compare a download with its `.sha256` file. GitHub’s **Source code** archives require [building from source](#building-from-source).
+
+**First project** · Press `Ctrl+Shift+O` to open a folder. Use `Ctrl+P` to find a file or `Ctrl+Shift+P` to browse commands. Only trust folders whose contents you know.
+
+**Updates and removal** · Close RustCode and run the new installer over the existing installation. Uninstall from **Settings → Apps**. Settings in `data` and your own plugin folders in `plugins` stay in the installation folder, normally `%LOCALAPPDATA%\Programs\RustCode`. A portable copy keeps its own settings alongside its executable.
 
 ## Features
 
@@ -26,20 +41,12 @@ English | [日本語](README.ja.md)
 - **9 display languages** besides English.
 - **Safe by default** — folders you have not trusted open in Restricted Mode.
 
-## Getting started
-
-1. Download `RustCode-v*-windows-x64.zip` from [Releases](https://github.com/nmk-3/RustCode/releases).
-2. Extract it anywhere. Keep the `plugins` folder next to `rustcode.exe`.
-3. Run `rustcode.exe`.
-
-The exe is not code-signed, so Windows SmartScreen may warn on first start. Settings are saved in a `data` folder next to the exe.
-
-### Optional tools
+## Optional tools
 
 | For | Install |
 |---|---|
 | Source control | `git` on PATH |
-| Rust | `rustup component add rust-analyzer` |
+| Rust | `rustup component add rust-analyzer rust-src` |
 | Python | `pylsp` or `pyright` |
 | JavaScript / TypeScript | `typescript-language-server` |
 | C / C++ | `clangd` |
@@ -98,11 +105,11 @@ cd RustCode
 
 ```powershell
 cd editor
-cargo test
-cargo clippy --all-targets
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-`.\package.ps1` creates the release zip. Source comments are written in Japanese.
+From the repository root, `.\package.ps1` builds Setup, the portable ZIP and SHA-256 files. It downloads a pinned [Inno Setup](https://jrsoftware.org/inno-setup/downloads) compiler to a temporary folder. See the [release guide](docs/releasing.md) for offline compiler selection, testing and publishing. Source comments are written in Japanese.
 
 ## Project layout
 
@@ -112,7 +119,14 @@ cargo clippy --all-targets
 | `plugins/` | Bundled language packs |
 | `sdk/` | SDKs and examples for process plugins |
 | `docs/` | Plugin documentation, translation keys, images |
+| `installer/` | Windows setup definition and installation tests |
+
+## Feedback
+
+[Report a bug](https://github.com/nmk-3/RustCode/issues/new?template=bug.yml) or [suggest a feature](https://github.com/nmk-3/RustCode/issues/new?template=feature.yml). English and Japanese reports are welcome.
 
 ## License
 
 [MIT](LICENSE) © 2026 nmk-3
+
+Binary distributions include `THIRD-PARTY-NOTICES.txt` for dependencies, fonts and syntax definitions.

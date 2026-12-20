@@ -866,7 +866,7 @@ fn workspace_functions_refuse_paths_outside_and_protected_places() {
 fn scripts_run_programs_without_blocking_and_get_their_output() {
     let script = r#"
         fn act() {
-            let t = process_exec(["cmd", "/C", "echo 出力&exit 2"], "done");
+            let t = process_exec(["cmd", "/D", "/C", "type output.txt&exit 2"], "done");
             notify("started");
             let s = process_spawn(["findstr", "^"], "chunk");
             process_write(s, "a\r\nb\r\n");
@@ -876,6 +876,7 @@ fn scripts_run_programs_without_blocking_and_get_their_output() {
         fn chunk(r) { if r.value.type == "exit" { notify(`exit:${r.value.code}:${r.done}`); } else { notify(`out:${r.value.data.len}`); } }
     "#;
     let mut rig = Rig::new(&["process"], script);
+    std::fs::write(rig.workspace().join("output.txt"), "出力\r\n").unwrap();
     let began = Instant::now();
     let notes = Rig::notes(&rig.act());
     assert_eq!(notes[0], "started");

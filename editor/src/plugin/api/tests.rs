@@ -425,8 +425,10 @@ fn fs_needs_an_absolute_local_path_and_still_protects_rustcode() {
 #[test]
 fn process_exec_returns_the_output_without_blocking() {
     let mut h = Harness::new(&[Permission::Process]);
+    // echo は日本語を表せないコードページで「?」に変換する。UTF-8 をそのままパイプに流す。
+    std::fs::write(h.path("ws/output.txt"), "こんにちは\r\n").unwrap();
     let started = Instant::now();
-    let task = match h.call("process.exec", json!({ "command": ["cmd", "/C", "echo こんにちは& echo err 1>&2& exit 3"] })) {
+    let task = match h.call("process.exec", json!({ "command": ["cmd", "/D", "/C", "type output.txt& echo err 1>&2& exit 3"] })) {
         Ok(Outcome::Pending(task)) => task,
         other => panic!("{other:?}"),
     };

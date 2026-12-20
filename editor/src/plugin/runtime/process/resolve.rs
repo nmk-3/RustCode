@@ -2,7 +2,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use crate::plugin::guard::probe_is_safe;
+use crate::plugin::guard::{probe_is_safe, python_launcher};
 
 /// 拡張子を省略したときに、順に試すもの。
 const EXTENSIONS: [&str; 4] = ["exe", "com", "cmd", "bat"];
@@ -46,9 +46,11 @@ pub(super) fn program(name: &str, dir: &Path, search: Option<&OsStr>) -> Result<
     if name.contains(':') {
         return Err(missing());
     }
-    std::env::split_paths(search.unwrap_or_default())
+    let search = search.unwrap_or_default();
+    std::env::split_paths(search)
         // 相対の項目は、今のフォルダーしだいで別の場所になる。ネットワークの項目は、調べると待たされる。
         .filter(|entry| entry.is_absolute() && !entry.starts_with(&dir) && probe_is_safe(entry, None))
         .find_map(|entry| existing_file(&entry.join(name)))
+        .map(|program| python_launcher(program, search, &dir))
         .ok_or_else(missing)
 }

@@ -1,0 +1,41 @@
+name: Bug report / 不具合の報告
+description: Something in RustCode went wrong / RustCode で問題が起きたとき
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English or Japanese is fine. Issues are public. Remove tokens, names, private paths and project contents from examples and screenshots.
+
+        日本語・英語のどちらでも書けます。内容は公開されます。画面写真や再現例からトークン、個人名、プライベートなパスやコードを取り除いてください。
+  - type: input
+    id: environment
+    attributes:
+      label: RustCode and Windows versions / バージョン
+      placeholder: RustCode v0.1.0, Windows 11 x64
+    validations:
+      required: true
+  - type: dropdown
+    id: distribution
+    attributes:
+      label: Installation method / 入手方法
+      options:
+        - Installer / インストーラー
+        - Portable ZIP / ポータブル版
+        - Built from source / ソースからビルド
+        - Unknown / 不明
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce / 再現手順
+      description: Include any relevant file type, display language, plugin or external tool. / 関連するファイルの種類、表示言語、プラグインや外部ツールもお知らせください。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect, and what happened? / 期待した動作と実際の結果
+      description: Include the exact error message if there was one. / エラーが出たときはその文面も貼ってください。
+    validations:
+      required: true
