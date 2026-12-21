@@ -2,7 +2,7 @@
 
 ## English
 
-RustCode shows English by default. This plugin adds a Russian translation of the whole UI (menus, commands, settings, dialogs, messages). It runs no code and needs no permissions.
+RustCode selects the display language automatically by default. Permission prompts remain in English. This plugin adds a Russian translation of the UI (menus, commands, settings, dialogs, messages). It runs no code and needs no permissions.
 
 ### Install
 
@@ -13,7 +13,7 @@ RustCode shows English by default. This plugin adds a Russian translation of the
 
 - Command Palette (`Ctrl+Shift+P`) → `Preferences: Configure Display Language` → `Русский`.
 - Or open Settings → `Display Language`.
-- Choose `English` to go back. The choice is saved as `"language": "ru"` in `settings.json`.
+- Choose `English` to go back. The choice is saved as `"display_language": "en"` in `settings.json`.
 - With `Automatic`, RustCode uses an installed language pack that matches your system language.
 
 ### How it was made
@@ -26,7 +26,7 @@ To improve the translation, edit `i18n/ru.json` and run `Plugins: Reload`.
 
 ## Русский
 
-По умолчанию RustCode показывает интерфейс на английском. Этот плагин переводит на русский весь интерфейс: меню, команды, параметры, диалоги и сообщения. Он не выполняет код и не требует разрешений.
+По умолчанию RustCode выбирает язык интерфейса автоматически. Этот плагин переводит интерфейс на русский; запросы разрешений остаются на английском. Он не выполняет код и не требует разрешений.
 
 ### Установка
 
@@ -37,7 +37,7 @@ To improve the translation, edit `i18n/ru.json` and run `Plugins: Reload`.
 
 - Палитра команд (`Ctrl+Shift+P`) → `Preferences: Configure Display Language` → `Русский`.
 - Либо откройте «Параметры» → `Display Language`.
-- Чтобы вернуться к английскому, выберите `English`. Выбор сохраняется в `settings.json` как `"language": "ru"`.
+- Чтобы вернуться к английскому, выберите `English`. Выбор сохраняется в `settings.json` как `"display_language": "en"`.
 - В режиме `Automatic` RustCode использует установленный языковой пакет, соответствующий языку системы.
 
 ### Как это сделано

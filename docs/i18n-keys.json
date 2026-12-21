@@ -105,6 +105,7 @@
   "Cannot resolve the plugin folder",
   "Cannot resolve the plugin folder: {error}",
   "Cannot run git: {error}",
+  "Cannot save over {path}: another open tab has unsaved changes",
   "Cannot save settings: {error}",
   "Cannot save the permission approval: {error}",
   "Cannot save the plugin settings: {error}",

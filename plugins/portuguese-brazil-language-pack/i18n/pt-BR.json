@@ -90,6 +90,7 @@
   "Cannot resolve the plugin folder": "Não é possível resolver a pasta do plugin",
   "Cannot resolve the plugin folder: {error}": "Não é possível resolver a pasta do plugin: {error}",
   "Cannot run git: {error}": "Não é possível executar o git: {error}",
+  "Cannot save over {path}: another open tab has unsaved changes": "Não é possível sobrescrever {path}: outra aba aberta tem alterações não salvas.",
   "Cannot save settings: {error}": "Não é possível salvar as configurações: {error}",
   "Cannot save the permission approval: {error}": "Não é possível salvar a aprovação de permissões: {error}",
   "Cannot save the plugin settings: {error}": "Não é possível salvar as configurações do plugin: {error}",

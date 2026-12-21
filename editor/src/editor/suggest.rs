@@ -10,10 +10,12 @@ use eframe::egui::{
     vec2,
 };
 
+use super::line_ops::is_word;
 use super::ops::{self, Edit, Indent, Sel};
 use super::plugin_lang;
 use crate::plugin::contrib::EditorContributions;
 use crate::i18n::t;
+use crate::search::fold;
 use crate::theme::Theme;
 
 const VISIBLE_ROWS: usize = 10;
@@ -85,10 +87,6 @@ pub struct Frame<'a> {
     pub indent: Indent,
     /// プラグインのスニペット・キーワード・候補・コメントの記号。
     pub contributions: &'a EditorContributions,
-}
-
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
 }
 
 /// 文章のファイルでは、打つだけでは候補を出さない。
@@ -262,16 +260,18 @@ fn candidates(text: &str, key: &str, anchor_byte: usize, contributions: &EditorC
 
 /// 小さいほど良い。一致しなければ None。返す位置は一致した文字の番号。
 fn score(pattern: &str, candidate: &str) -> Option<(u32, Vec<usize>)> {
-    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
     let prefix = pattern.chars().count();
     if candidate.starts_with(pattern) {
         return Some((0, (0..prefix).collect()));
     }
-    let mut at = Vec::with_capacity(prefix);
-    let mut wanted = pattern.chars().map(lower).peekable();
-    for (i, c) in candidate.chars().map(lower).enumerate() {
+    let mut at = Vec::new();
+    let mut wanted = pattern.chars().map(fold).peekable();
+    for (i, c) in candidate.chars().map(fold).enumerate() {
         if wanted.next_if_eq(&c).is_some() {
             at.push(i);
+            if at.len() == prefix {
+                break;
+            }
         } else if i == 0 {
             // 1 文字目は一致が必要。
             return None;
@@ -290,7 +290,7 @@ fn filter(items: &[Item], pattern: &str) -> Vec<(usize, Vec<usize>)> {
         .enumerate()
         .filter_map(|(i, item)| score(pattern, &item.label).map(|(s, at)| (s, i, at)))
         .collect();
-    found.sort_by_key(|&(s, i, _)| (s, items[i].kind, items[i].label.len(), i));
+    found.sort_unstable_by_key(|&(s, i, _)| (s, items[i].kind, items[i].label.len(), i));
     found.truncate(100);
     found.into_iter().map(|(_, i, at)| (i, at)).collect()
 }

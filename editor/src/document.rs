@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -26,7 +28,8 @@ impl Encoding {
     }
 }
 
-const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// 開けないサイズのファイルはワークスペース検索からも除く。
+pub(crate) const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 本文の版。アプリ全体で一意なので、同じ番号なら同じ内容。
 fn next_revision() -> u64 {
@@ -41,7 +44,7 @@ pub struct Document {
     pub untitled_name: String,
     /// 改行は常に "\n"。保存時に `crlf` に従って戻す。
     pub text: String,
-    saved_text: String,
+    saved_text: Arc<String>,
     pub encoding: Encoding,
     pub crlf: bool,
     /// 保存されている文字コードと改行。削除されたファイルは None。
@@ -52,13 +55,26 @@ pub struct Document {
     pub language: Option<String>,
     /// 最後に読み書きした時点のディスク上の更新時刻。
     disk_stamp: Option<(SystemTime, u64)>,
+    // Exact on-disk bytes before decoding or normalizing line endings. Compared only before a save.
+    disk_digest: Option<ring::digest::Digest>,
     pub undo: UndoState,
     /// 本文が変わるたびに大きくなる(`sync_revision` で更新)。言語サーバーや git の版として使う。
     pub revision: u64,
     /// `revision` を数えたときの本文。
-    seen_text: String,
+    seen_text: Arc<String>,
     /// Shift_JIS で、書き直すとバイトが変わる行だけを `saved_text` の行番号で持つ。
     original_lines: HashMap<usize, Vec<u8>>,
+}
+
+/// 保存時と版の更新時の本文が一致する間は共有する。連続した入力では前回の領域を再利用する。
+fn update_snapshot(snapshot: &mut Arc<String>, text: &String, other: &Arc<String>) {
+    if text == other.as_ref() {
+        snapshot.clone_from(other);
+    } else if let Some(buffer) = Arc::get_mut(snapshot) {
+        buffer.clone_from(text);
+    } else {
+        *snapshot = Arc::new(text.clone());
+    }
 }
 
 impl Document {
@@ -68,17 +84,18 @@ impl Document {
             path: None,
             untitled_name: format!("Untitled-{number}"),
             text: String::new(),
-            saved_text: String::new(),
+            saved_text: Arc::default(),
             encoding: Encoding::Utf8,
             crlf: cfg!(windows),
             saved_format: Some((Encoding::Utf8, cfg!(windows))),
             indent_override: None,
             language: None,
             disk_stamp: None,
+            disk_digest: None,
             original_lines: HashMap::new(),
             undo: UndoState::default(),
             revision: next_revision(),
-            seen_text: String::new(),
+            seen_text: Arc::default(),
         }
     }
 
@@ -87,10 +104,11 @@ impl Document {
             return Err(io::Error::other(t("Files larger than 8 MB cannot be opened").into_owned()));
         }
         let bytes = std::fs::read(path)?;
-        let (raw, encoding) = decode(&bytes)?;
-        // 混在している場合は多いほうに合わせる(1 行の CRLF で全行を書き換えない)。
-        let crlf = raw.matches("\r\n").count() * 2 > raw.matches('\n').count();
-        let text = raw.replace("\r\n", "\n");
+        let (raw, encoding) = decode(&bytes)
+            .ok_or_else(|| io::Error::other(t("Binary files cannot be opened").into_owned()))?;
+        let crlf = uses_crlf(&raw);
+        let text = normalize_lf(raw);
+        let snapshot = Arc::new(text.clone());
         let original_lines = match encoding {
             Encoding::ShiftJis => irregular_lines(&bytes),
             _ => HashMap::new(),
@@ -100,8 +118,8 @@ impl Document {
             id,
             path: Some(path.to_path_buf()),
             untitled_name: String::new(),
-            saved_text: text.clone(),
-            seen_text: text.clone(),
+            saved_text: snapshot.clone(),
+            seen_text: snapshot,
             undo: UndoState::default(),
             revision: next_revision(),
             text,
@@ -111,11 +129,12 @@ impl Document {
             indent_override: None,
             language: None,
             disk_stamp: disk_stamp(path),
+            disk_digest: Some(ring::digest::digest(&ring::digest::SHA256, &bytes)),
         })
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.text != self.saved_text || Some((self.encoding, self.crlf)) != self.saved_format
+        self.text != *self.saved_text || Some((self.encoding, self.crlf)) != self.saved_format
     }
 
     /// 保存に使う改行を変える。ファイルへの反映は次の保存のとき。
@@ -148,13 +167,14 @@ impl Document {
         // 保存に失敗したときは元の対応を残す。別の文字コードに変えたら引き継がない。
         if self.encoding != Encoding::ShiftJis {
             self.original_lines.clear();
-        } else if !self.original_lines.is_empty() && self.text != self.saved_text {
+        } else if !self.original_lines.is_empty() && self.text != *self.saved_text {
             self.original_lines = irregular_lines(&bytes);
         }
         self.path = Some(path.to_path_buf());
-        self.saved_text = self.text.clone();
+        update_snapshot(&mut self.saved_text, &self.text, &self.seen_text);
         self.saved_format = Some((self.encoding, self.crlf));
         self.disk_stamp = disk_stamp(path);
+        self.disk_digest = Some(ring::digest::digest(&ring::digest::SHA256, &bytes));
         Ok(())
     }
 
@@ -162,7 +182,11 @@ impl Document {
         let eol = if self.crlf { "\r\n" } else { "\n" };
         // 元のバイト列は Shift_JIS のもの。文字コードを変えたら使わない。
         if self.original_lines.is_empty() || self.encoding != Encoding::ShiftJis {
-            return encode(&self.text.replace('\n', eol), self.encoding);
+            return if self.crlf {
+                encode(&self.text.replace('\n', eol), self.encoding)
+            } else {
+                encode(&self.text, self.encoding)
+            };
         }
         let preserved = self.preserved_lines();
         let mut bytes = Vec::with_capacity(self.text.len());
@@ -236,6 +260,35 @@ impl Document {
         }
     }
 
+    /// Leave ordinary redraw/refresh metadata-only. Before overwriting, check raw bytes even if
+    /// a copy or sync tool preserved the timestamp and length. Treat unreadable content as a conflict.
+    pub fn conflict_before_save(&self) -> bool {
+        let Some(path) = self.path.as_deref() else { return false };
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => return error.kind() != io::ErrorKind::NotFound,
+        };
+        if metadata.modified().ok().map(|time| (time, metadata.len())) != self.disk_stamp {
+            return true;
+        }
+        let Some(expected) = self.disk_digest.as_ref() else { return true };
+        let compare = || -> io::Result<bool> {
+            let mut file = std::fs::File::open(path)?.take(metadata.len().saturating_add(1));
+            let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut buffer = [0u8; 16 * 1024];
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => digest.update(&buffer[..n]),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(digest.finish().as_ref() != expected.as_ref())
+        };
+        compare().unwrap_or(true)
+    }
+
     /// 未編集のドキュメントをディスクの内容に更新する。読み直したら true。
     pub fn reload_if_clean(&mut self) -> bool {
         // 読めない(消えた、書き込み中など)場合は、今の内容を残す。
@@ -251,16 +304,18 @@ impl Document {
         new.indent_override = self.indent_override;
         new.language = self.language.take();
         new.revision = self.revision;
-        new.seen_text = std::mem::take(&mut self.seen_text);
+        if *new.saved_text != *self.seen_text {
+            new.seen_text = std::mem::take(&mut self.seen_text);
+        }
         *self = new;
         Ok(())
     }
 
     /// 本文が前に数えたときから変わっていれば `revision` を進めて true。1 フレームに 1 回呼ぶ。
     pub fn sync_revision(&mut self) -> bool {
-        let changed = self.text != self.seen_text;
+        let changed = self.text != *self.seen_text;
         if changed {
-            self.seen_text.clone_from(&self.text);
+            update_snapshot(&mut self.seen_text, &self.text, &self.saved_text);
             self.revision = next_revision();
         }
         changed
@@ -270,6 +325,7 @@ impl Document {
     pub fn mark_unsaved(&mut self) {
         self.saved_format = None;
         self.disk_stamp = None;
+        self.disk_digest = None;
     }
 }
 
@@ -292,92 +348,138 @@ fn irregular_lines(bytes: &[u8]) -> HashMap<usize, Vec<u8>> {
 /// 書き込みの途中で失敗(ディスク不足など)しても元の内容が残るように、
 /// 同じフォルダーの別ファイルに書いてから入れ替える。
 pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    // 新しいファイルは失うものがないので直接書く。リンクはリンク先を書き換える。
-    let Ok(target) = path.canonicalize() else { return std::fs::write(path, bytes) };
-    // フォルダーに書けない場合などは、直接書くしかない。
-    let Some((temp, mut file)) = create_temp(&target) else { return std::fs::write(path, bytes) };
+    write_file_with(path, bytes, create_temp, replace_file)
+}
+
+fn write_file_with(
+    requested: &Path,
+    bytes: &[u8],
+    create: impl FnOnce(&Path) -> io::Result<(PathBuf, std::fs::File)>,
+    replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // Resolve an existing symlink to its target. Merely failing to resolve a path does not
+    // establish that it is safe to open that path with truncate(true).
+    let existing = match requested.canonicalize() {
+        Ok(path) => Some(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let path = existing.as_deref().unwrap_or(requested);
+    if existing.is_some() && std::fs::metadata(path)?.permissions().readonly() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let (temp, mut file) = create(path)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    if let Err(e) = written {
+    if let Err(error) = written {
         let _ = std::fs::remove_file(&temp);
-        return Err(e);
+        return Err(error);
     }
-    if replace_file(&target, &temp).is_ok() {
-        return Ok(());
+
+    if existing.is_none() {
+        // If another writer created the destination meanwhile, it must win.
+        return tempfile::TempPath::try_from_path(temp)?.persist_noclobber(path).map_err(|e| e.error);
     }
-    // ほかのプロセスが開いているなどで入れ替えられないときは、直接書く。
-    write_directly(&target, &temp, bytes, |file, bytes| file.write_all(bytes).and_then(|()| file.sync_all()))
+    // Do not fall back to truncating the original, even if replacement fails because another
+    // program has the file open. Keep the complete pending copy if the OS did not consume it.
+    replace(path, &temp).map_err(|error| {
+        if temp.is_file() {
+            io::Error::new(error.kind(), format!("{error} → {}", temp.display()))
+        } else {
+            error
+        }
+    })
 }
 
-/// 保存用の一時ファイルを作る。前の失敗で残ったものがあれば、別の名前にする。
-fn create_temp(target: &Path) -> Option<(std::path::PathBuf, std::fs::File)> {
+fn create_temp(target: &Path) -> io::Result<(PathBuf, std::fs::File)> {
     for n in 0..100 {
-        let temp = target.with_file_name(format!(".rustcode-save-{}-{n}.tmp", std::process::id()));
+        let temp = target.with_file_name(format!(".rustcode-recovery-{}-{n}", std::process::id()));
+        if temp == target {
+            continue;
+        }
         match std::fs::File::create_new(&temp) {
-            Ok(file) => return Some((temp, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(_) => break,
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
         }
     }
-    None
-}
-
-/// 入れ替えに失敗したあとの直接の書き込み。元のファイルを壊したかもしれないときは、
-/// 書き終えてある `temp` を別の名前で残し、その場所をエラーに添える。
-fn write_directly(
-    target: &Path,
-    temp: &Path,
-    bytes: &[u8],
-    write: impl FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    let existed = target.exists();
-    let error = match std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(target) {
-        // 開けなければ、元のファイルはそのまま。
-        Err(e) if existed && target.exists() => {
-            let _ = std::fs::remove_file(temp);
-            return Err(e);
-        }
-        Err(e) => e,
-        Ok(mut file) => match write(&mut file, bytes) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(temp);
-                return Ok(());
-            }
-            Err(e) => e,
-        },
-    };
-    // 同じ名前のままだと、次の保存が一時ファイルを作れず、直接の書き込みになってしまう。
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let kept = (1..1000)
-        .map(|n| target.with_file_name(format!("{name}.rustcode-recovery-{n}")))
-        .find(|p| !p.exists())
-        .filter(|p| std::fs::rename(temp, p).is_ok())
-        .unwrap_or_else(|| temp.to_path_buf());
-    Err(io::Error::new(error.kind(), format!("{error} → {}", kept.display())))
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 /// 属性やアクセス権を引き継いで、`target` の中身を `temp` に入れ替える。
 #[cfg(windows)]
 fn replace_file(target: &Path, temp: &Path) -> io::Result<()> {
-    use std::ffi::c_void;
+    replace_with_backup(target, temp, |target, temp, backup| {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ReplaceFileW(
+                replaced: *const u16,
+                replacement: *const u16,
+                backup: *const u16,
+                flags: u32,
+                exclude: *mut c_void,
+                reserved: *mut c_void,
+            ) -> i32;
+        }
+        let (target, temp, backup) = (wide_path(target), wide_path(temp), wide_path(backup));
+        let none = std::ptr::null_mut();
+        // SAFETY: All three paths are live NUL-terminated UTF-16, reserved parameters are NULL.
+        let ok = unsafe { ReplaceFileW(target.as_ptr(), temp.as_ptr(), backup.as_ptr(), 0, none, none) };
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    })
+}
+
+#[cfg(windows)]
+fn wide_path(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+#[cfg(windows)]
+fn restore_without_replacing(backup: &Path, target: &Path) -> io::Result<()> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn ReplaceFileW(
-            replaced: *const u16,
-            replacement: *const u16,
-            backup: *const u16,
-            flags: u32,
-            exclude: *mut c_void,
-            reserved: *mut c_void,
-        ) -> i32;
+        fn MoveFileW(from: *const u16, to: *const u16) -> i32;
     }
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
-    let (target, temp) = (wide(target), wide(temp));
-    let (backup, none) = (std::ptr::null(), std::ptr::null_mut());
-    // SAFETY: 2 つのパスは NUL で終わる UTF-16 で、呼び出しの間は生きている。残りは省略できる引数。
-    let ok = unsafe { ReplaceFileW(target.as_ptr(), temp.as_ptr(), backup, 0, none, none) };
+    let (from, to) = (wide_path(backup), wide_path(target));
+    // SAFETY: Both pointers remain valid. MoveFileW never replaces an existing destination.
+    let ok = unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) };
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(windows)]
+fn replace_with_backup(
+    target: &Path,
+    temp: &Path,
+    replace: impl FnOnce(&Path, &Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // ReplaceFileW may move the original before reporting an error (1176/1177).
+    // Reserve an empty sibling directory atomically, never a guessed backup filename.
+    let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = tempfile::Builder::new().prefix(".rustcode-recovery-").tempdir_in(parent)?.keep();
+    let backup = dir.join("original");
+    // Do not use recursive TempDir cleanup: an original that could not be restored must survive.
+    match replace(target, temp, &backup) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&backup);
+            let _ = std::fs::remove_dir(&dir);
+            Ok(())
+        }
+        Err(error) => {
+            let missing = |p: &Path| {
+                std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            };
+            if missing(&backup) || (missing(target) && restore_without_replacing(&backup, target).is_ok()) {
+                let _ = std::fs::remove_dir(&dir);
+                Err(error)
+            } else {
+                // Another writer may have created target, or the volume may refuse the restore.
+                // Both the original backup here and the new pending copy in write_file_with survive.
+                Err(io::Error::new(error.kind(), format!("{error}; original: {}", backup.display())))
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -420,30 +522,49 @@ pub(crate) fn encode(text: &str, encoding: Encoding) -> io::Result<Vec<u8>> {
     })
 }
 
-/// ファイルの中身を文字列にする(UTF-8 / BOM 付き / Shift_JIS)。バイナリはエラー。改行はそのまま。
-pub fn decode(bytes: &[u8]) -> io::Result<(String, Encoding)> {
-    let binary = || io::Error::other(t("Binary files cannot be opened").into_owned());
+/// 改行を保って読み、UTF-8 の場合は元のバイト列を借りる。バイナリは対象外。
+pub fn decode(bytes: &[u8]) -> Option<(Cow<'_, str>, Encoding)> {
     if bytes.contains(&0) {
-        return Err(binary());
+        return None;
     }
+    // UTF-8 の BOM があれば、壊れた UTF-8 を Shift_JIS として読み直さない。
     if let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
-        let s = std::str::from_utf8(rest).map_err(|_| binary())?;
-        return Ok((s.to_owned(), Encoding::Utf8Bom));
+        return Some((Cow::Borrowed(std::str::from_utf8(rest).ok()?), Encoding::Utf8Bom));
     }
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return Ok((s.to_owned(), Encoding::Utf8));
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Some((Cow::Borrowed(text), Encoding::Utf8));
     }
-    // BOM を見て UTF-16 に切り替えられると、保存で中身が化けるので、BOM は扱わせない。
-    let (s, had_errors) = SHIFT_JIS.decode_without_bom_handling(bytes);
-    if had_errors {
-        return Err(binary());
-    }
-    Ok((s.into_owned(), Encoding::ShiftJis))
+    // UTF-16 の BOM による自動切り替えも防ぐ。
+    let (text, had_errors) = SHIFT_JIS.decode_without_bom_handling(bytes);
+    (!had_errors).then_some((text, Encoding::ShiftJis))
+}
+
+/// 改行が混在する場合は過半数のときだけ CRLF にそろえる。
+pub fn uses_crlf(text: &str) -> bool {
+    text.matches("\r\n").count() * 2 > text.matches('\n').count()
+}
+
+fn normalize_lf(text: Cow<'_, str>) -> String {
+    if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text.into_owned() }
+}
+
+pub fn decode_lf(bytes: &[u8]) -> Option<String> {
+    decode(bytes).map(|(text, _)| normalize_lf(text))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::TempDir;
+
+    #[test]
+    fn utf8_is_borrowed_and_only_crlf_is_normalized() {
+        let bytes = "\u{feff}あ\r\nb\rc\n".as_bytes();
+        assert!(matches!(decode(bytes), Some((Cow::Borrowed("あ\r\nb\rc\n"), Encoding::Utf8Bom))));
+        assert!(matches!(decode(b"abc"), Some((Cow::Borrowed("abc"), Encoding::Utf8))));
+        assert_eq!(decode_lf(bytes).as_deref(), Some("あ\nb\rc\n"));
+        assert!(decode_lf(b"a\0b").is_none());
+    }
 
     #[test]
     fn shift_jis_user_defined_characters_can_be_saved() {
@@ -463,28 +584,51 @@ mod tests {
     }
 
     #[test]
+    fn saving_and_tracking_edits_can_share_text_in_either_order() {
+        let dir = TempDir::new("snapshot");
+        let path = dir.file("memo.txt", "初期");
+        let mut doc = Document::open(1, &path).unwrap();
+        assert!(Arc::ptr_eq(&doc.saved_text, &doc.seen_text));
+        doc.text.push('A');
+        assert!(doc.sync_revision() && doc.is_dirty());
+        doc.text.push('B');
+        assert!(doc.sync_revision() && doc.is_dirty());
+        doc.save_to(&path).unwrap();
+        assert!(!doc.sync_revision() && !doc.is_dirty());
+        assert!(Arc::ptr_eq(&doc.saved_text, &doc.seen_text));
+
+        // 同じフレームで先に保存しても、変更の通知は 1 回だけ必要。
+        doc.text.pop();
+        doc.save_to(&path).unwrap();
+        assert!(doc.sync_revision() && !doc.is_dirty());
+        assert!(!doc.sync_revision());
+        assert!(Arc::ptr_eq(&doc.saved_text, &doc.seen_text));
+        std::fs::write(&path, "外部変更").unwrap();
+        doc.reload().unwrap();
+        assert!(doc.sync_revision() && !doc.is_dirty());
+        assert_eq!(doc.text, "外部変更");
+    }
+
+    #[test]
     fn one_stray_crlf_does_not_convert_the_whole_file() {
-        let dir = std::env::temp_dir().join(format!("rustcode-doc-eol-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("eol.txt");
+        let dir = TempDir::new("doc-eol");
+        let path = dir.0.join("eol.txt");
         for (content, crlf) in [("a\nb\nc\r\nd\n", false), ("a\r\nb\r\nc\n", true), ("a\r\n", true), ("a", false)] {
             std::fs::write(&path, content).unwrap();
             assert_eq!(Document::open(1, &path).unwrap().crlf, crlf, "{content:?}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn utf16_without_nul_bytes_is_not_silently_converted() {
         // BOM を見て UTF-16 として読むと、保存で Shift_JIS に化ける。
-        assert!(decode(b"\xFF\xFE\x42\x30\x44\x30").is_err());
+        assert!(decode(b"\xFF\xFE\x42\x30\x44\x30").is_none());
     }
 
     #[test]
     fn shift_jis_duplicate_codes_are_kept_on_save() {
-        let dir = std::env::temp_dir().join(format!("rustcode-doc-dup-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("dup.txt");
+        let dir = TempDir::new("doc-dup");
+        let path = dir.0.join("dup.txt");
         // 0xED40 は NEC 選定の IBM 拡張文字。そのまま書き直すと 0xFA5C になる。
         let bytes = b"a\xED\x40\r\nplain\r\n\xED\x40\r\n";
         std::fs::write(&path, bytes).unwrap();
@@ -495,15 +639,13 @@ mod tests {
         doc.text = doc.text.replacen('a', "b", 1);
         doc.save_to(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"b\xFA\x5C\r\nplain\r\n\xED\x40\r\n");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn saving_replaces_the_file_and_keeps_it_on_failure() {
-        let dir = std::env::temp_dir().join(format!("rustcode-doc-save-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a.txt");
-        let entries = || std::fs::read_dir(&dir).unwrap().count();
+        let dir = TempDir::new("doc-save");
+        let path = dir.0.join("a.txt");
+        let entries = || std::fs::read_dir(&dir.0).unwrap().count();
         std::fs::write(&path, "old").unwrap();
         let mut doc = Document::open(1, &path).unwrap();
         doc.text = "new".into();
@@ -522,31 +664,101 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         std::fs::set_permissions(&path, permissions).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn a_failed_direct_write_keeps_a_complete_copy() {
-        let dir = std::env::temp_dir().join(format!("rustcode-doc-recovery-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (path, temp) = (dir.join("a.txt"), dir.join(".rustcode-save.tmp"));
-        std::fs::write(&path, "old").unwrap();
-        std::fs::write(&temp, "new content").unwrap();
-        // 途中まで書いたところで、ディスクがいっぱいになる。
-        let error = write_directly(&path, &temp, b"new content", |file, bytes| {
-            file.write_all(&bytes[..2])?;
-            Err(io::Error::other("disk full"))
-        })
-        .unwrap_err();
-        let kept = dir.join("a.txt.rustcode-recovery-1");
-        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "new content");
-        assert!(error.to_string().contains("disk full") && error.to_string().contains("recovery-1"), "{error}");
-        assert!(!temp.exists());
-        // 成功すれば、何も残さない。
-        std::fs::write(&temp, "x").unwrap();
-        write_directly(&path, &temp, b"x", |file, bytes| file.write_all(bytes)).unwrap();
-        assert_eq!((std::fs::read_to_string(&path).unwrap().as_str(), temp.exists()), ("x", false));
-        std::fs::remove_dir_all(dir).unwrap();
+    fn failed_temp_creation_never_touches_the_existing_file() {
+        let dir = TempDir::new("doc-temp-denied");
+        let path = dir.file("a.txt", "original");
+        let error = write_file_with(&path, b"new", |_| Err(io::ErrorKind::PermissionDenied.into()), |_, _| {
+            panic!("without a temporary file, replacement must not run")
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn failed_replacement_keeps_both_original_and_complete_recovery() {
+        let dir = TempDir::new("doc-recovery");
+        let path = dir.file("a.txt", "original");
+        let mut recovery = PathBuf::new();
+        let error = write_file_with(&path, b"new content", create_temp, |_, temp| {
+            recovery = temp.to_owned();
+            Err(io::Error::other("replacement failed"))
+        }).unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&recovery).unwrap(), b"new content");
+        assert!(error.to_string().contains(recovery.display().to_string().as_str()));
+    }
+
+    #[test]
+    fn new_file_save_never_clobbers_a_destination_created_during_save() {
+        let dir = TempDir::new("doc-race");
+        let path = dir.0.join("new.txt");
+        let error = write_file_with(&path, b"mine", |requested| {
+            let temp = create_temp(requested)?;
+            std::fs::write(requested, "theirs")?;
+            Ok(temp)
+        }, |_, _| panic!("new files must not replace an existing entry")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn partial_windows_replace_restores_original_without_clobbering_other_writers() {
+        for another_writer in [false, true] {
+            let dir = TempDir::new("doc-partial-replace");
+            let target = dir.file("a.txt", "original");
+            let temp = dir.file("pending", "new contents");
+            let unrelated = dir.file(".rustcode-recovery-unrelated", "leave me alone");
+            let mut backup_path = PathBuf::new();
+            let error = replace_with_backup(&target, &temp, |target, _temp, backup| {
+                backup_path = backup.to_owned();
+                // Model the documented 1177 result: old file lives at lpBackupFileName.
+                std::fs::rename(target, backup)?;
+                if another_writer {
+                    std::fs::write(target, "concurrent writer")?;
+                }
+                Err(io::Error::from_raw_os_error(1177))
+            }).unwrap_err();
+            assert_eq!(std::fs::read(&temp).unwrap(), b"new contents");
+            assert_eq!(std::fs::read(&unrelated).unwrap(), b"leave me alone");
+            if another_writer {
+                assert_eq!(std::fs::read(&target).unwrap(), b"concurrent writer");
+                assert_eq!(std::fs::read(&backup_path).unwrap(), b"original");
+                assert!(error.to_string().contains(backup_path.display().to_string().as_str()));
+                assert!(restore_without_replacing(&backup_path, &target).is_err());
+                assert_eq!(std::fs::read(&target).unwrap(), b"concurrent writer");
+                assert_eq!(std::fs::read(&backup_path).unwrap(), b"original");
+            } else {
+                assert_eq!(std::fs::read(&target).unwrap(), b"original");
+                assert!(!backup_path.parent().unwrap().exists());
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_timestamp_and_size_do_not_hide_a_conflict_before_save() {
+        let dir = TempDir::new("doc-same-stamp");
+        let path = dir.file("a.txt", "old");
+        let mut doc = Document::open(1, &path).unwrap();
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        doc.text = "mine".into();
+        assert!(!doc.conflict_before_save());
+        std::fs::write(&path, "new").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+        assert!(!doc.changed_on_disk());
+        assert!(doc.conflict_before_save());
+        doc.reload().unwrap();
+        assert!(!doc.conflict_before_save());
+        let rev = doc.revision;
+        doc.sync_revision();
+        assert_ne!(doc.revision, rev);
+        doc.reload().unwrap();
+        assert!(Arc::ptr_eq(&doc.saved_text, &doc.seen_text));
+        assert!(!doc.sync_revision());
     }
 
     /// 隠しファイルは `fs::write` では開けないので、入れ替えで保存できていることも分かる。
@@ -555,23 +767,20 @@ mod tests {
     fn saving_keeps_file_attributes() {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         const HIDDEN: u32 = 2;
-        let dir = std::env::temp_dir().join(format!("rustcode-doc-attr-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("hidden.txt");
+        let dir = TempDir::new("doc-attr");
+        let path = dir.0.join("hidden.txt");
         std::fs::OpenOptions::new().write(true).create_new(true).attributes(HIDDEN).open(&path).unwrap();
         let mut doc = Document::open(1, &path).unwrap();
         doc.text = "内容".into();
         doc.save_to(&path).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "内容");
         assert_ne!(std::fs::metadata(&path).unwrap().file_attributes() & HIDDEN, 0);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn changing_the_format_marks_unsaved_and_converts_on_save() {
-        let dir = std::env::temp_dir().join(format!("rustcode-doc-format-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("f.txt");
+        let dir = TempDir::new("doc-format");
+        let path = dir.0.join("f.txt");
         // 書き直すとバイトが変わる行(NEC 選定の IBM 拡張文字)を含む Shift_JIS。
         std::fs::write(&path, b"a\xED\x40\nb\n").unwrap();
         let mut doc = Document::open(1, &path).unwrap();
@@ -589,14 +798,12 @@ mod tests {
         assert!(!doc.is_dirty());
         let expected = [b"\xEF\xBB\xBF".as_slice(), doc.text.replace('\n', "\r\n").as_bytes()].concat();
         assert_eq!(std::fs::read(&path).unwrap(), expected);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn roundtrip_keeps_encoding_and_line_endings() {
-        let dir = std::env::temp_dir().join(format!("rustcode-doc-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("sjis.txt");
+        let dir = TempDir::new("doc");
+        let path = dir.0.join("sjis.txt");
         let (bytes, _, _) = SHIFT_JIS.encode("日本語\r\nテスト\r\n");
         std::fs::write(&path, &bytes).unwrap();
         let mut doc = Document::open(1, &path).unwrap();
@@ -605,24 +812,18 @@ mod tests {
         assert!(!doc.is_dirty());
         doc.save_to(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes.into_owned());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
 #[cfg(test)]
 mod regression_tests {
     use super::*;
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rustcode-doc-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::paths::TempDir;
 
     #[test]
     fn saving_unedited_shift_jis_keeps_both_codes_of_one_character() {
-        let dir = temp_dir("sjis");
-        let path = dir.join("a.txt");
+        let dir = TempDir::new("sjis");
+        let path = dir.0.join("a.txt");
         // 同じ文字の標準のコードと重複コード、末尾の単独の CR。
         let bytes = b"\xFA\x5C\n\xED\x40\n\xFA\x5C\n\xED\x40\r";
         std::fs::write(&path, bytes).unwrap();
@@ -630,13 +831,12 @@ mod regression_tests {
         assert_eq!(doc.encoding, Encoding::ShiftJis);
         doc.save_to(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn editing_one_of_two_equal_lines_keeps_the_other_shift_jis_code() {
-        let dir = temp_dir("sjis-edit");
-        let path = dir.join("a.txt");
+        let dir = TempDir::new("sjis-edit");
+        let path = dir.0.join("a.txt");
         for (first, second) in [([0xFA, 0x5C], [0xED, 0x40]), ([0xED, 0x40], [0xFA, 0x5C])] {
             let input = [first.as_slice(), b"\n", &second, b"\n"].concat();
             for edit_first in [true, false] {
@@ -655,13 +855,12 @@ mod regression_tests {
                 assert_eq!(std::fs::read(&path).unwrap(), expected);
             }
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn shifted_lines_keep_their_codes_across_saves() {
-        let dir = temp_dir("sjis-shift");
-        let path = dir.join("shift.txt");
+        let dir = TempDir::new("sjis-shift");
+        let path = dir.0.join("shift.txt");
         std::fs::write(&path, b"top\r\n\xED\x40\r\nbottom\r\n").unwrap();
         let mut doc = Document::open(1, &path).unwrap();
         doc.text.insert_str(0, "extra\n");
@@ -674,7 +873,6 @@ mod regression_tests {
         doc.save_to(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"top\n\xED\x40\nend\n");
         assert!(!doc.is_dirty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -687,8 +885,8 @@ mod regression_tests {
 
     #[test]
     fn a_lossy_minus_does_not_overwrite_the_file_or_mark_it_saved() {
-        let dir = temp_dir("sjis-minus");
-        let path = dir.join("minus.txt");
+        let dir = TempDir::new("sjis-minus");
+        let path = dir.0.join("minus.txt");
         let original = b"\xED\x40\n1";
         std::fs::write(&path, original).unwrap();
         let mut doc = Document::open(1, &path).unwrap();
@@ -699,31 +897,28 @@ mod regression_tests {
         doc.text = doc.text.replace('\u{2212}', "-");
         doc.save_to(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"\xED\x40\n-1");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_left_over_temporary_file_does_not_stop_safe_saving() {
-        let dir = temp_dir("temp");
-        let target = dir.join("a.txt");
-        let left = dir.join(format!(".rustcode-save-{}-0.tmp", std::process::id()));
+        let dir = TempDir::new("temp");
+        let target = dir.0.join("a.txt");
+        let left = dir.0.join(format!(".rustcode-recovery-{}-0", std::process::id()));
         std::fs::write(&left, "old").unwrap();
         let (temp, file) = create_temp(&target).unwrap();
         assert_ne!(temp, left);
         drop(file);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_change_of_size_is_noticed_even_with_the_same_time() {
-        let dir = temp_dir("stamp");
-        let path = dir.join("a.txt");
+        let dir = TempDir::new("stamp");
+        let path = dir.0.join("a.txt");
         std::fs::write(&path, "a").unwrap();
         let doc = Document::open(1, &path).unwrap();
         let time = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::fs::write(&path, "ab").unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
         assert!(doc.changed_on_disk());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

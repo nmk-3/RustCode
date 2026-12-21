@@ -1,6 +1,7 @@
 //! 入力候補: 絞り込み、確定、一覧の描画。
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
@@ -8,9 +9,11 @@ use eframe::egui::{
     vec2,
 };
 
+use super::super::line_ops::is_word;
 use super::super::ops::{self, Edit, Sel};
 use super::{index_of, markdown, position, snippet};
-use crate::lsp::{CompletionItem, TextChange};
+use crate::lsp::{CompletionItem, Pos, TextChange};
+use crate::search::fold;
 use crate::theme::Theme;
 
 const VISIBLE_ROWS: usize = 12;
@@ -42,6 +45,8 @@ pub(super) struct Completion {
     moved: bool,
     reveal: bool,
     pub resolving: HashSet<usize>,
+    pub source: Option<(Arc<String>, Pos)>,
+    pub extra_sources: HashMap<usize, (Arc<String>, Pos)>,
     pub resolved: HashSet<usize>,
     /// 詳しい情報を待ってから確定する: (候補の番号, 待ち始めた時刻)。
     pub accepting: Option<(usize, f64)>,
@@ -71,6 +76,8 @@ impl Completion {
             moved: false,
             reveal: false,
             resolving: HashSet::new(),
+            source: None,
+            extra_sources: HashMap::new(),
             resolved: HashSet::new(),
             accepting: None,
             rects: Vec::new(),
@@ -99,6 +106,7 @@ impl Completion {
         self.incomplete = incomplete;
         self.waiting = false;
         self.resolving.clear();
+        self.extra_sources.clear();
         self.resolved.clear();
         self.accepting = None;
         self.filter(prefix);
@@ -109,20 +117,36 @@ impl Completion {
         }
     }
 
+    /// 入力とカーソル移動で同じ範囲を使う。候補の単語から外れたら一覧を閉じる。
+    pub fn filter_at(&mut self, text: &str, caret: usize, line: usize) -> bool {
+        self.accepting = None;
+        if line != self.line || caret < self.anchor || (caret == self.anchor && !self.triggered && !self.explicit) {
+            return false;
+        }
+        let prefix = ops::slice(text, self.anchor, caret);
+        if !prefix.chars().all(is_word) {
+            return false;
+        }
+        self.filter(prefix);
+        true
+    }
+
     pub fn filter(&mut self, prefix: &str) {
+        let mut positions = Vec::new();
         let mut found: Vec<(u32, usize)> = self
             .items
             .iter()
             .enumerate()
-            .filter_map(|(i, item)| Some((score(prefix, &item.filter_text)?.0, i)))
+            .filter_map(|(i, item)| Some((rank(prefix, &item.filter_text, &mut positions)?, i)))
             .collect();
         let items = &self.items;
-        found.sort_by_cached_key(|&(tier, i)| {
+        // 同点はサーバーから受け取った順。並べ替えには候補の文字列を借りる。
+        found.sort_unstable_by_key(|&(tier, i)| {
             let item = &items[i];
-            (Reverse(tier), item.sort_text.clone(), item.label.len(), item.label.clone())
+            (Reverse(tier), &item.sort_text, item.label.len(), &item.label, i)
         });
         self.filtered = found.into_iter().map(|(_, i)| i).collect();
-        self.prefix = prefix.to_owned();
+        prefix.clone_into(&mut self.prefix);
         self.selected = 0;
         self.scroll = 0;
         self.moved = false;
@@ -162,7 +186,7 @@ impl Completion {
     }
 
     /// 詳しい情報を取り込む。
-    pub fn merge(&mut self, index: usize, detail: Option<CompletionItem>) {
+    pub fn merge(&mut self, index: usize, detail: Option<CompletionItem>, source: Option<(Arc<String>, Pos)>) {
         self.resolved.insert(index);
         let (Some(item), Some(found)) = (self.items.get_mut(index), detail) else { return };
         if !found.documentation.is_empty() {
@@ -173,52 +197,52 @@ impl Completion {
         }
         if !found.extra_edits.is_empty() {
             item.extra_edits = found.extra_edits;
+            if let Some(source) = source {
+                self.extra_sources.insert(index, source);
+            }
         }
     }
 }
 
-/// (ランク, 一致した文字の位置)。大きいランクほど上に出す。
-pub(super) fn score(pattern: &str, candidate: &str) -> Option<(u32, Vec<usize>)> {
-    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let pattern: Vec<char> = pattern.chars().collect();
+/// ランクが大きいほど上位。候補を絞る間、一致位置の領域を使い回す。
+fn rank(pattern: &str, candidate: &str, positions: &mut Vec<usize>) -> Option<u32> {
+    positions.clear();
     if pattern.is_empty() {
-        return Some((0, Vec::new()));
+        return Some(0);
     }
-    let chars: Vec<char> = candidate.chars().collect();
-    if pattern.len() > chars.len() {
-        return None;
+    if candidate.starts_with(pattern) {
+        positions.extend(0..pattern.chars().count());
+        return Some(4);
     }
-    if pattern.iter().zip(&chars).all(|(p, c)| lower(*p) == lower(*c)) {
-        let exact = pattern.iter().zip(&chars).all(|(p, c)| p == c);
-        return Some((if exact { 4 } else { 3 }, (0..pattern.len()).collect()));
-    }
-    // 単語の区切り(先頭、`_` の後、大文字)。
-    let boundary = |i: usize| {
-        i == 0
-            || !chars[i - 1].is_alphanumeric()
-            || (chars[i].is_uppercase() && chars[i - 1].is_lowercase())
-    };
-    let find = |from: usize, p: char, any: bool| {
-        (from..chars.len()).find(|&i| lower(chars[i]) == lower(p) && (any || boundary(i)))
-    };
-    // 続けて一致するか、区切りへ飛ぶ一致を優先する。
-    let humps = || {
-        let mut at = vec![find(0, pattern[0], false)?];
-        for &p in &pattern[1..] {
-            let next = at.last()? + 1;
-            let follows = chars.get(next).is_some_and(|&c| lower(c) == lower(p));
-            at.push(if follows { next } else { find(next, p, false)? });
+    // 先頭の 1 文字は単語の区切りで一致すること。続きは連続か区切りを優先し、
+    // 最後まで一致しなければ飛び飛びの一致も試す。
+    for tier in [2, 1] {
+        let mut wanted = pattern.chars().map(fold).peekable();
+        let mut previous = None;
+        for (i, c) in candidate.chars().enumerate() {
+            let boundary = previous.is_none_or(|p: char| !p.is_alphanumeric() || p.is_lowercase() && c.is_uppercase());
+            previous = Some(c);
+            let follows = positions.last().is_some_and(|&last| tier == 1 || i == last + 1);
+            if (boundary || follows) && wanted.next_if_eq(&fold(c)).is_some() {
+                positions.push(i);
+                if wanted.peek().is_none() {
+                    // 先頭から連続なら大文字小文字だけが異なる前方一致。
+                    return Some(if positions.len() == i + 1 { 3 } else { tier });
+                }
+            }
         }
-        Some(at)
-    };
-    if let Some(at) = humps() {
-        return Some((2, at));
+        if positions.is_empty() {
+            return None;
+        }
+        positions.clear();
     }
-    let mut at = vec![find(0, pattern[0], false)?];
-    for &p in &pattern[1..] {
-        at.push(find(at.last()? + 1, p, true)?);
-    }
-    Some((1, at))
+    None
+}
+
+pub(super) fn score(pattern: &str, candidate: &str) -> Option<(u32, Vec<usize>)> {
+    let mut positions = Vec::new();
+    let tier = rank(pattern, candidate, &mut positions)?;
+    Some((tier, positions))
 }
 
 /// 重ならない置き換えをまとめて適用する: (新しい本文, 適用したもの)。位置は文字数。
@@ -272,15 +296,59 @@ pub(super) fn char_changes(text: &str, edits: &[TextChange]) -> Vec<(usize, usiz
         .collect()
 }
 
-/// 候補を確定する。
+type Origin = (Arc<String>, Pos);
+
+// Coordinates in a reply belong to the immutable document sent to the server. Allow
+// typing/backspace in the completion prefix; never replay offsets after unrelated edits.
+struct Coordinates<'a> {
+    text: &'a str,
+    delta: Option<(usize, usize, usize)>, // unchanged prefix length, old caret, new caret
+}
+
+impl<'a> Coordinates<'a> {
+    fn new(current: &'a str, caret: usize, anchor: usize, origin: Option<&'a Origin>) -> Option<Self> {
+        let Some((old, asked)) = origin else { return Some(Self { text: current, delta: None }) };
+        if current == old.as_str() {
+            return Some(Self { text: current, delta: None });
+        }
+        let old_caret = index_of(old, *asked);
+        let old_byte = ops::byte_of(old, old_caret);
+        let new_byte = ops::byte_of(current, caret);
+        if old[old_byte..] != current[new_byte..] { return None; }
+        let a = &old[..old_byte];
+        let b = &current[..new_byte];
+        let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+        if same < anchor || !a.chars().skip(same).chain(b.chars().skip(same)).all(is_word) { return None; }
+        Some(Self { text: old.as_str(), delta: Some((same, old_caret, caret)) })
+    }
+
+    fn index(&self, pos: Pos, right: bool) -> Option<usize> {
+        let n = index_of(self.text, pos);
+        let Some((same, old, new)) = self.delta else { return Some(n) };
+        if n >= old && (right || n > same) { return Some(new + (n - old)); }
+        (n <= same).then_some(n)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn accept(text: &str, caret: usize, anchor: usize, item: &CompletionItem) -> Edit {
+    accept_in(text, caret, anchor, item, None, None).unwrap()
+}
+
+pub(super) fn accept_in(
+    text: &str, caret: usize, anchor: usize, item: &CompletionItem,
+    origin: Option<&Origin>, extra_origin: Option<&Origin>,
+) -> Option<Edit> {
     let line = position(text, caret).line;
-    let start = item
-        .replace
-        .filter(|span| span.start.line == line)
-        .map(|span| index_of(text, span.start))
-        .filter(|&start| start <= caret)
-        .unwrap_or_else(|| anchor.min(caret));
+    let map = Coordinates::new(text, caret, anchor, origin)?;
+    let (start, end) = match item.replace {
+        // The decoder already chose the insert range for InsertReplaceEdit.
+        Some(span) if span.start.line == line && span.end.line == line && span.start <= span.end => {
+            (map.index(span.start, false)?, map.index(span.end, true)?)
+        }
+        _ => (anchor.min(caret), caret),
+    };
+    if start > caret || end < caret { return None; }
     let (insert, select) = if item.snippet {
         let before = &text[..ops::byte_of(text, start)];
         let current = before.rsplit('\n').next().unwrap_or("");
@@ -291,17 +359,22 @@ pub(super) fn accept(text: &str, caret: usize, anchor: usize, item: &CompletionI
         let end = item.insert_text.chars().count();
         (item.insert_text.clone(), (end, end))
     };
-    let mut changes: Vec<(usize, usize, String)> = char_changes(text, &item.extra_edits)
-        .into_iter()
-        .filter(|c| c.1 <= start || c.0 >= caret)
-        .collect();
-    // 重なる編集は適用されないので、実際に適用されるものだけで位置を数える。
-    let (_, before) = apply_changes(text, changes.iter().filter(|c| c.1 <= start).cloned().collect());
-    changes.push((start, caret, insert));
-    let (new_text, _) = apply_changes(text, changes);
-    // 手前の編集(use の追加など)でずれた後の、挿入位置。
-    let base = map_position(start, &before);
-    Edit { text: new_text, sel: Sel::new(base + select.0, base + select.1) }
+    let mut changes = Vec::with_capacity(item.extra_edits.len() + 1);
+    let resolved = extra_origin.map(|source| Coordinates::new(text, caret, anchor, Some(source)));
+    let extra_map = match resolved { Some(Some(ref m)) => m, Some(None) => return None, None => &map };
+    for edit in &item.extra_edits {
+        let from = extra_map.index(edit.span.start, false)?;
+        let to = extra_map.index(edit.span.end, true)?;
+        if to <= start || from >= end {
+            changes.push((from, to, edit.new_text.clone()));
+        }
+    }
+    let inserted_here = if start == end { insert.chars().count() } else { 0 };
+    changes.push((start, end, insert));
+    let (new_text, applied) = apply_changes(text, changes);
+    // Account only for edits actually applied; do not build a throwaway document.
+    let base = map_position(start, &applied) - inserted_here;
+    Some(Edit { text: new_text, sel: Sel::new(base + select.0, base + select.1) })
 }
 
 /// 種類の印の (文字, 色)。

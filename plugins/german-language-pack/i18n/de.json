@@ -90,6 +90,7 @@
   "Cannot resolve the plugin folder": "Der Plugin-Ordner kann nicht aufgelöst werden",
   "Cannot resolve the plugin folder: {error}": "Der Plugin-Ordner kann nicht aufgelöst werden: {error}",
   "Cannot run git: {error}": "Git kann nicht ausgeführt werden: {error}",
+  "Cannot save over {path}: another open tab has unsaved changes": "{path} kann nicht überschrieben werden: Ein anderer geöffneter Tab enthält ungespeicherte Änderungen.",
   "Cannot save settings: {error}": "Die Einstellungen können nicht gespeichert werden: {error}",
   "Cannot save the permission approval: {error}": "Die Berechtigungsgenehmigung kann nicht gespeichert werden: {error}",
   "Cannot save the plugin settings: {error}": "Die Plugin-Einstellungen können nicht gespeichert werden: {error}",

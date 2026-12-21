@@ -1,6 +1,7 @@
 //! リポジトリを書き換える操作。専用のスレッドで 1 つずつ実行する。
 //!
 //! ネットワークを使う操作(取得・取り込み・送信)は、利用者が頼んだときだけ。強制の送信はしない。
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
@@ -592,16 +593,10 @@ fn apply_hunk(
     let index = blobs.next().flatten().ok_or_else(changed)?;
     let other = blobs.next().flatten().unwrap_or_default();
 
-    // 行はバイト列のまま継ぎ合わせるので、文字コードが違うと壊れる。
-    if !same_encoding(&index, &other) {
-        return Err(fail(&t(ENCODING_DIFFERS)));
-    }
-
-    // 差分の表示と同じく、旧 → 新の向きで区間を探し直す。
+    // 表示と同じ向きで比較する。行をバイト列のまま継ぎ合わせられる場合に限る。
     let (before, after) = if stage { (&index, &other) } else { (&other, &index) };
-    let text = |b: &[u8]| crate::document::decode(b).map(|(t, _)| t).map_err(|e| Failure::Other(e.to_string()));
-    let (before_text, after_text) = (text(before)?, text(after)?);
-    let (before_lines, after_lines) = (lines::display_lines(&before_text), lines::display_lines(&after_text));
+    let pair = decode_diff(before, after).filter(|p| p.compatible).ok_or_else(|| fail(&t(ENCODING_DIFFERS)))?;
+    let (before_lines, after_lines) = (lines::display_lines(&pair.before), lines::display_lines(&pair.after));
     let same = |all: &[&str], range: &Range<usize>, seen: &str| all.get(range.clone()).is_some_and(|l| l.join("\n") == seen);
     // 行の位置だけでなく、中身も見ていたものと同じであること。
     let found = lines::diff_lines(&before_lines, &after_lines).into_iter().any(|h| h.old == *old && h.new == *new)
@@ -619,12 +614,20 @@ fn apply_hunk(
 
 pub const ENCODING_DIFFERS: &str = mark("The encoding differs, so only the whole file can be staged or unstaged.");
 
-/// 一方の行をもう一方へそのまま入れても、同じ文字コードとして読めるか。
-/// ASCII だけの側は、BOM の有無が同じなら、UTF-8 とも Shift_JIS とも混ぜられる。
-pub fn same_encoding(a: &[u8], b: &[u8]) -> bool {
+pub(super) struct DiffText<'a> {
+    pub before: Cow<'a, str>,
+    pub after: Cow<'a, str>,
+    pub compatible: bool,
+}
+
+/// 表示と部分ステージで同じ判定を使い、文字コードの確認のために読み直さない。
+pub(super) fn decode_diff<'a>(a: &'a [u8], b: &'a [u8]) -> Option<DiffText<'a>> {
     use crate::document::{Encoding, decode};
-    let (Ok((_, x)), Ok((_, y))) = (decode(a), decode(b)) else { return false };
-    x == y || x != Encoding::Utf8Bom && y != Encoding::Utf8Bom && (a.is_ascii() || b.is_ascii())
+    let (before, x) = decode(a)?;
+    let (after, y) = decode(b)?;
+    // ASCII だけの側は、BOM がなければ UTF-8 とも Shift_JIS とも混ぜられる。
+    let compatible = x == y || x != Encoding::Utf8Bom && y != Encoding::Utf8Bom && (a.is_ascii() || b.is_ascii());
+    Some(DiffText { before, after, compatible })
 }
 
 /// `base` の `range` 行を、`from` の `source` 行に置き換える。改行コードなどのバイト列はそのまま。
@@ -633,16 +636,22 @@ fn splice(base: &[u8], range: &Range<usize>, from: &[u8], source: &Range<usize>)
         bytes.split_inclusive(|&c| c == b'\n').collect()
     }
     // 改行を補うときは、元の改行コードに合わせる。
+    // Diff ranges are for decoded text. Keep the shared UTF-8 signature outside of the line list.
+    let bom = b"\xef\xbb\xbf";
+    let (base, from, prefix): (&[u8], &[u8], &[u8]) = match (base.strip_prefix(bom), from.strip_prefix(bom)) {
+        (Some(base), Some(from)) => (base, from, bom),
+        _ => (base, from, &[]),
+    };
     let styled = if base.contains(&b'\n') { base } else { from };
     let eol: &[u8] = if styled.windows(2).any(|w| w == b"\r\n") { b"\r\n" } else { b"\n" };
     let mut lines = split(base);
     let from = split(from);
     let end = range.end.min(lines.len());
     lines.splice(range.start.min(end)..end, from.get(source.clone()).unwrap_or_default().iter().copied());
-    let mut out = Vec::new();
+    let mut out = prefix.to_vec();
     for line in lines {
         // 最後の行だった(改行のない)行の後ろに続くときは、改行を補う。
-        if out.last().is_some_and(|&c| c != b'\n') {
+        if out.len() > prefix.len() && out.last() != Some(&b'\n') {
             out.extend_from_slice(eol);
         }
         out.extend(line);

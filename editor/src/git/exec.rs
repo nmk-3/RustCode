@@ -578,6 +578,54 @@ pub fn blobs(dir: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>, Strin
     Ok(specs.iter().map(|_| next_blob(&mut rest)).collect())
 }
 
+pub(super) enum BlobBatch {
+    Ready(Vec<Option<Vec<u8>>>),
+    TooLarge,
+}
+
+/// Check sizes before fetching contents and fetch by the immutable object IDs we checked.
+/// A concurrent change to HEAD or the index must not invalidate the size check.
+pub(super) fn bounded_blobs(dir: &Path, specs: &[String], max: usize) -> Result<BlobBatch, String> {
+    if specs.is_empty() {
+        return Ok(BlobBatch::Ready(Vec::new()));
+    }
+    let input: Vec<u8> = specs.iter().flat_map(|s| s.bytes().chain(*b"\n")).collect();
+    let out = run(dir, &["cat-file", "--batch-check"], Some(&input), false)?;
+    if !out.ok {
+        return Err(out.stderr);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut headers = text.lines();
+    let mut ids = Vec::new();
+    let mut present = Vec::with_capacity(specs.len());
+    let invalid = || "Unexpected git cat-file response".to_owned();
+    for _ in specs {
+        let line = headers.next().ok_or_else(invalid)?;
+        if line.ends_with(" missing") || line.ends_with(" ambiguous") {
+            present.push(false);
+            continue;
+        }
+        let mut fields = line.split(' ');
+        let (Some(id), Some(kind), Some(size), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+            return Err(invalid());
+        };
+        let size: u64 = size.parse().map_err(|_| invalid())?;
+        let blob = kind == "blob";
+        if blob {
+            if size > max as u64 {
+                return Ok(BlobBatch::TooLarge);
+            }
+            ids.push(id.to_owned());
+        }
+        present.push(blob);
+    }
+    if headers.next().is_some() {
+        return Err(invalid());
+    }
+    let mut data = if ids.is_empty() { Vec::new() } else { blobs(dir, &ids)? }.into_iter();
+    Ok(BlobBatch::Ready(present.into_iter().map(|p| if p { data.next().flatten() } else { None }).collect()))
+}
+
 /// `cat-file --batch` の 1 件分: "<id> blob <大きさ>\n<中身>\n"、または "<指定> missing\n"。
 fn next_blob(rest: &mut &[u8]) -> Option<Vec<u8>> {
     let end = rest.iter().position(|&b| b == b'\n')?;

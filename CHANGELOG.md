@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.1.2
+
+**RustCode 0.1.2 makes file saving, Git diffs and language-server handling safer, while speeding up Quick Open, shortcuts and code completions.**
+
+### What's changed
+
+- **Safer file saving**: Saving never truncates an existing file if atomic replacement fails (preserving the original and keeping a complete recovery copy), checks raw on-disk SHA-256 before overwriting so same-timestamp edits are detected, refuses **Save As** over another open tab with unsaved changes, and writes `settings.json` atomically.
+- **Faster Quick Open & shortcuts**: Quick Open prepares the search text once and sorts only the top 300 results (recent files still break ties). Keyboard shortcuts are parsed on load and skipped on frames without key events.
+- **Documents, Git & fonts**: Open documents share their saved text with the change tracker until contents differ. Git diffs check blob and file sizes before loading, decode each side once (including partial-stage checks), and preserve UTF-8 BOMs when splicing hunks. Shared font files are loaded once across faces and weights.
+- **Language server, completion & editing**: Code completion reuses memory when filtering, keeps the server's tie order, and checks the originating document snapshot before applying edits. Stale diagnostics and superseded Go-to-Definition replies are ignored, Rust nested block comments match brackets properly, and standalone `.rs` runs use a unique temporary executable that is removed on exit.
+- **Search, UI & plugin SDK**: Fixed workspace search case-folding and multibyte indentation previews, improved mid-tone icon contrast and wide plugin tables, and fixed SDK `tasks.cancel`, Python `process.write(close=True)`, and older-Node JSON number preservation.
+
+### Install or update on Windows 10 or 11 (x64)
+
+If you installed v0.1.1 with automatic updates enabled, close all RustCode windows after the update downloads. You can also use **Help → Check for Updates**.
+
+For a manual install, close RustCode and run **`RustCode-v0.1.2-windows-x64-setup.exe`** from **Assets**. Choose your existing installation folder to keep your settings and plugins. For the portable version, extract **`RustCode-v0.1.2-windows-x64.zip`** to a writable folder and run `rustcode.exe`.
+
+The installer and editor are unsigned, so Windows may show a SmartScreen warning. Each download has a matching `.sha256` file.
+
+### 日本語での更新方法
+
+v0.1.1 のインストーラー版で自動更新がオンの場合、ダウンロード後にすべてのウィンドウを閉じると更新されます。手動で更新する場合は RustCode を閉じ、**Assets** の **`RustCode-v0.1.2-windows-x64-setup.exe`** を今のインストール先に入れてください。ポータブル版は ZIP をすべて展開して使えます。
+
+[Full changelog](https://github.com/nmk-3/RustCode/compare/v0.1.1...v0.1.2) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v0.1.2/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
+
 ## v0.1.1
 
 **RustCode 0.1.1 adds automatic updates for the Windows installer, and improves file saving and Git workflows.** You can also select and copy text directly from Markdown previews.

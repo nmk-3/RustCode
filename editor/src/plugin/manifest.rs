@@ -1,16 +1,15 @@
 //! plugin.toml の読み込みと検証。
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use std::collections::BTreeSet;
-
-use eframe::egui::{Color32, Key};
+use eframe::egui::{Color32, Key, KeyboardShortcut, Modifiers};
 use serde::{Deserialize, Serialize};
 
 use super::contrib::{
     KeybindingSpec, LanguageSpec, MenuSpec, SettingKind, SettingSpec, SnippetSpec, TranslationSpec, ViewSpec,
 };
 use super::permission::Permission;
-use crate::commands::BUILTIN_COMMANDS;
+use crate::commands::{BUILTIN_SHORTCUTS, parse_shortcut};
 use crate::theme::Theme;
 
 pub(super) const MANIFEST_FILE: &str = "plugin.toml";
@@ -96,23 +95,15 @@ pub(super) struct Manifest {
 
 /// `[contributes]`。`commands` と `themes` は読み込み後に上の一覧へ移す。
 #[derive(Deserialize, Debug, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct Contributes {
-    #[serde(default)]
     pub commands: Vec<CommandSpec>,
-    #[serde(default)]
     pub themes: Vec<ThemeSpec>,
-    #[serde(default)]
     pub views: Vec<ViewSpec>,
-    #[serde(default)]
     pub menus: Vec<MenuSpec>,
-    #[serde(default)]
     pub snippets: Vec<SnippetSpec>,
-    #[serde(default)]
     pub languages: Vec<LanguageSpec>,
-    #[serde(default)]
     pub keybindings: Vec<KeybindingSpec>,
-    #[serde(default)]
     pub translations: Vec<TranslationSpec>,
 }
 
@@ -637,45 +628,25 @@ impl Manifest {
     }
 }
 
-/// 比較用のショートカット表現: (Ctrl, Shift, Alt, キー)。アプリが受け付けない形式は None。
-pub(super) fn parse_keybinding(text: &str) -> Option<(bool, bool, bool, Key)> {
-    let (mut ctrl, mut shift, mut alt, mut key) = (false, false, false, None);
-    for part in text.split('+').map(str::trim).filter(|p| !p.is_empty()) {
-        match part.to_ascii_lowercase().as_str() {
-            "ctrl" => ctrl = true,
-            "shift" => shift = true,
-            "alt" => alt = true,
-            _ => {
-                key = Some(Key::from_name(part).or_else(|| Key::from_name(&part.to_ascii_uppercase()))?);
-            }
-        }
-    }
-    let key = key?;
-    let name = key.name();
-    let function_key = name.len() > 1 && name.starts_with('F') && name[1..].parse::<u8>().is_ok();
-    (ctrl || alt || function_key).then_some((ctrl, shift, alt, key))
-}
-
 /// 組み込みコマンド、テキスト編集、ターミナル、ウィンドウ操作で使うキー。
 /// プラグインのショートカットはエディターより先に処理されるので、ここに無いキーは奪われる。
-pub(super) fn reserved_keybindings() -> Vec<(bool, bool, bool, Key)> {
-    // Ctrl、Ctrl+Shift と組み合わせてカーソル移動・選択・単語削除に使う。
-    let editing = [
-        "Left", "Right", "Up", "Down", "Home", "End", "PageUp", "PageDown", "Backspace", "Delete", "Enter",
-        "Tab",
+pub(super) fn reserved_keybindings() -> HashSet<KeyboardShortcut> {
+    let mut keys: HashSet<_> = BUILTIN_SHORTCUTS.iter().map(|&(key, _)| key).collect();
+    // 標準の編集操作、ターミナル、ウィンドウ、検索と置換。
+    let extra = [
+        "Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl+A", "Ctrl+Z", "Ctrl+Y", "Ctrl+Shift+Z",
+        "Ctrl+Shift+C", "Ctrl+Shift+V", "Alt+F4", "F3", "Shift+F3", "Alt+C", "Alt+W", "Alt+R", "Ctrl+Alt+Enter",
     ];
-    BUILTIN_COMMANDS
-        .iter()
-        .map(|c| c.2)
-        .chain(["Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl+A", "Ctrl+Z", "Ctrl+Y", "Ctrl+Shift+Z"])
-        // ターミナルのコピーと貼り付け、ウィンドウを閉じる。
-        .chain(["Ctrl+Shift+C", "Ctrl+Shift+V", "Alt+F4"])
-        // エディターの中の検索と置換。
-        .chain(["F3", "Shift+F3", "Alt+C", "Alt+W", "Alt+R", "Ctrl+Alt+Enter"])
-        .map(str::to_owned)
-        .chain(editing.iter().flat_map(|key| [format!("Ctrl+{key}"), format!("Ctrl+Shift+{key}")]))
-        .filter_map(|text| parse_keybinding(&text))
-        .collect()
+    keys.extend(extra.into_iter().filter_map(parse_shortcut));
+    // Ctrl と Ctrl+Shift でカーソル移動・選択・単語削除に使う。
+    for key in [
+        Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Home, Key::End,
+        Key::PageUp, Key::PageDown, Key::Backspace, Key::Delete, Key::Enter, Key::Tab,
+    ] {
+        keys.insert(KeyboardShortcut::new(Modifiers::COMMAND, key));
+        keys.insert(KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, key));
+    }
+    keys
 }
 
 #[cfg(test)]
@@ -718,9 +689,10 @@ mod tests {
 
     #[test]
     fn keybindings_follow_app_rules() {
-        assert_eq!(parse_keybinding("ctrl+alt+d"), parse_keybinding("Alt+Ctrl+D"));
-        assert!(parse_keybinding("D").is_none());
-        assert!(parse_keybinding("Ctrl+なし").is_none());
-        assert!(reserved_keybindings().contains(&parse_keybinding("Ctrl+S").unwrap()));
+        assert_eq!(parse_shortcut("ctrl+alt+d"), parse_shortcut("Alt+Ctrl+D"));
+        assert!(parse_shortcut("D").is_none());
+        assert!(parse_shortcut("Ctrl+なし").is_none());
+        assert!(parse_shortcut("Ctrl+unknown+K").is_none());
+        assert!(reserved_keybindings().contains(&parse_shortcut("Ctrl+S").unwrap()));
     }
 }

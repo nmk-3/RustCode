@@ -3,7 +3,7 @@ use crate::i18n::{t, tf};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 
 use super::{App, Dialog, RunKind, TabContent};
-use crate::commands::{AppAction, BUILTIN_COMMANDS, EDITOR_KEY_COMMANDS, shortcut_label};
+use crate::commands::{AppAction, BUILTIN_COMMANDS, BUILTIN_SHORTCUTS, EDITOR_KEY_COMMANDS, shortcut_label};
 use crate::editor::EditorRequest;
 use crate::git::Source;
 use crate::palette::{Item, Mode, PaletteEvent, workspace_files};
@@ -53,7 +53,7 @@ impl App {
 
     /// パレットを描いて、選ばれた項目を実行する。
     pub(crate) fn palette_frame(&mut self, ctx: &egui::Context) {
-        let themes = if self.palette.is_open() { self.themes() } else { Vec::new() };
+        let themes = if self.palette.choosing_theme() { self.themes() } else { Vec::new() };
         let event = self.palette.ui(ctx, &self.theme, &themes);
         match event {
             Some(PaletteEvent::Chosen(Mode::Commands, id)) => {
@@ -311,26 +311,11 @@ impl App {
                     self.notify(t("Zen Mode is on. Use the button at the top left to exit."));
                 }
             }
-            "view.toggleActivityBar" => {
-                self.settings.show_activity_bar = !self.settings.show_activity_bar;
-                self.save_settings();
-            }
-            "view.toggleStatusBar" => {
-                self.settings.show_status_bar = !self.settings.show_status_bar;
-                self.save_settings();
-            }
-            "view.toggleBreadcrumbs" => {
-                self.settings.breadcrumbs = !self.settings.breadcrumbs;
-                self.save_settings();
-            }
-            "view.toggleWordWrap" => {
-                self.settings.word_wrap = !self.settings.word_wrap;
-                self.save_settings();
-            }
-            "view.toggleMinimap" => {
-                self.settings.minimap = !self.settings.minimap;
-                self.save_settings();
-            }
+            "view.toggleActivityBar" => self.toggle_setting(|s| &mut s.show_activity_bar),
+            "view.toggleStatusBar" => self.toggle_setting(|s| &mut s.show_status_bar),
+            "view.toggleBreadcrumbs" => self.toggle_setting(|s| &mut s.breadcrumbs),
+            "view.toggleWordWrap" => self.toggle_setting(|s| &mut s.word_wrap),
+            "view.toggleMinimap" => self.toggle_setting(|s| &mut s.minimap),
             "view.zoomIn" | "view.zoomOut" | "view.zoomReset" => {
                 self.settings.font_size = match id {
                     "view.zoomIn" => self.settings.font_size + 1.0,
@@ -484,7 +469,8 @@ impl App {
     }
 
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() {
+        let key_down = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
+        if !key_down || self.dialog.is_some() {
             return;
         }
         // エクスプローラーの削除確認のような、ほかのモーダルの下でも効かせない。
@@ -492,35 +478,23 @@ impl App {
         if ctx.memory(|m| m.top_modal_layer().is_some()) || self.plugins.has_dialog() {
             return;
         }
-        let mut bindings: Vec<(KeyboardShortcut, String)> = BUILTIN_COMMANDS
-            .iter()
-            .map(|&(id, _, key)| (id, key))
-            .chain(self.plugins.keybindings().iter().map(|(key, id)| (id.as_str(), key.as_str())))
-            .filter_map(|(id, key)| Some((parse_shortcut(key)?, id.to_owned())))
-            .collect();
-        // 修飾キーの多いものから判定する(Ctrl+S が Ctrl+Shift+S を奪わないように)。
-        bindings.sort_by_key(|(s, _)| std::cmp::Reverse(s.modifiers.shift as u8 + s.modifiers.alt as u8));
-        // 別の入力欄にいるときは、本文を編集するキーを渡さない。
         let in_other_field =
             ctx.memory(|m| m.focused()).is_some() && !self.groups.iter().any(|g| g.editor.has_focus(ctx));
-        if in_other_field {
-            bindings.retain(|(_, id)| !EDITOR_KEY_COMMANDS.contains(&id.as_str()));
-        }
-        if self.terminal.has_focus() {
-            // ターミナル操作中はシェルのキーを奪わない(Ctrl+Shift+V は貼り付け)。
-            bindings.retain(|(s, id)| {
-                // 本文へ移るコマンドのキー(Shift+F1 など)もシェルに渡す。
-                const TO_EDITOR: &[&str] =
-                    &["markdown.preview", "editor.showHover", "editor.previousProblem", "git.previousChange"];
-                id == "view.toggleTerminal" || (s.modifiers.shift && !TO_EDITOR.contains(&id.as_str()))
-            });
-        }
-        let typed = ctx.input(|i| i.events.iter().position(is_typing));
-        let hit = ctx.input_mut(|i| take_shortcut(i, bindings));
-        let Some((id, at)) = hit else { return };
+        let in_terminal = self.terminal.has_focus();
+        let plugins = self.plugins.keybindings().iter().map(|(key, id)| (*key, id.as_str()));
+        let bindings = BUILTIN_SHORTCUTS.iter().copied().chain(plugins).filter(|(key, id)| {
+            if in_other_field && EDITOR_KEY_COMMANDS.contains(id) {
+                return false;
+            }
+            // ターミナルでは通常のキーと、本文へ移る Shift+F1 などをシェルに渡す。
+            const TO_EDITOR: &[&str] =
+                &["markdown.preview", "editor.showHover", "editor.previousProblem", "git.previousChange"];
+            !in_terminal || *id == "view.toggleTerminal" || (key.modifiers.shift && !TO_EDITOR.contains(id))
+        });
+        let Some((id, defer)) = ctx.input_mut(|i| take_shortcut(i, bindings)) else { return };
         // 同じフレームでショートカットより前に打った文字は、まだ本文に入っていない。先に入れてから
         // 実行する(Ctrl+W で、打ったばかりの文字を確認なしに失わないように)。
-        if typed.is_some_and(|typed| typed < at) {
+        if defer {
             self.deferred_command = Some(id);
             ctx.request_repaint();
         } else {
@@ -542,44 +516,50 @@ fn is_typing(event: &egui::Event) -> bool {
     }
 }
 
-/// 押されたショートカットをイベントから取り除いて、そのコマンド ID と、何番目のイベントだったかを返す。
-fn take_shortcut(input: &mut egui::InputState, bindings: Vec<(KeyboardShortcut, String)>) -> Option<(String, usize)> {
-    for (shortcut, id) in bindings {
-        let pressed = |event: &egui::Event| {
-            matches!(event, egui::Event::Key { key, pressed: true, modifiers, .. }
-                if *key == shortcut.logical_key && modifiers.matches_logically(shortcut.modifiers))
-        };
-        if shortcut.modifiers.alt {
-            // Windows では Alt+文字で文字入力も届くので、本文に入らないように取り除く。
-            let mut after_key = false;
-            input.events.retain(|event| {
-                let typed = after_key && matches!(event, egui::Event::Text(_));
-                after_key = pressed(event);
-                !typed
-            });
-        }
-        let at = input.events.iter().position(pressed);
-        if input.consume_shortcut(&shortcut) {
-            return Some((id, at.unwrap_or(0)));
-        }
+/// 修飾キーが多い割り当てを優先し、同数なら登録順。押されていないキーの並べ替えは不要。
+fn take_shortcut<'a>(
+    input: &mut egui::InputState,
+    bindings: impl Iterator<Item = (KeyboardShortcut, &'a str)>,
+) -> Option<(String, bool)> {
+    let pressed = |shortcut: KeyboardShortcut, event: &egui::Event| {
+        matches!(event, egui::Event::Key { key, pressed: true, modifiers, .. }
+            if *key == shortcut.logical_key && modifiers.matches_logically(shortcut.modifiers))
+    };
+    let (shortcut, id, at) = bindings
+        .filter_map(|(key, id)| {
+            let at = input.events.iter().position(|e| pressed(key, e))?;
+            Some((key, id, at))
+        })
+        .min_by_key(|(key, _, _)| std::cmp::Reverse(key.modifiers.shift as u8 + key.modifiers.alt as u8))?;
+    let defer = input.events[..at].iter().any(is_typing);
+    if shortcut.modifiers.alt {
+        // Windows は Alt+文字の直後に文字入力も送る。本文には入れない。
+        let mut after_key = false;
+        input.events.retain(|event| {
+            let typed = after_key && matches!(event, egui::Event::Text(_));
+            after_key = pressed(shortcut, event);
+            !typed
+        });
     }
-    None
+    input.consume_shortcut(&shortcut);
+    Some((id.to_owned(), defer))
 }
 
-pub(crate) fn parse_shortcut(text: &str) -> Option<KeyboardShortcut> {
-    let mut modifiers = Modifiers::NONE;
-    let mut key = None;
-    for part in text.split('+').map(str::trim).filter(|p| !p.is_empty()) {
-        match part.to_ascii_lowercase().as_str() {
-            "ctrl" => modifiers |= Modifiers::COMMAND,
-            "shift" => modifiers |= Modifiers::SHIFT,
-            "alt" => modifiers |= Modifiers::ALT,
-            _ => key = Key::from_name(part).or_else(|| Key::from_name(&part.to_ascii_uppercase())),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::parse_shortcut;
+    use crate::app::tests::{CTRL, key_event};
+
+    #[test]
+    fn more_specific_shortcuts_win_and_ties_keep_registration_order() {
+        let bindings = ["Ctrl+S", "Ctrl+Shift+S", "Ctrl+Alt+S"].map(|s| (parse_shortcut(s).unwrap(), s));
+        let mut input = egui::InputState::default();
+        for extra in [Modifiers::SHIFT, Modifiers::ALT, Modifiers::SHIFT | Modifiers::ALT] {
+            input.events = vec![key_event(Key::S, CTRL | extra)];
+            let (id, defer) = take_shortcut(&mut input, bindings.into_iter()).unwrap();
+            assert_eq!(id, if extra.shift { "Ctrl+Shift+S" } else { "Ctrl+Alt+S" });
+            assert!(!defer && input.events.is_empty());
         }
     }
-    let key = key?;
-    let name = key.name();
-    let is_function_key = name.len() > 1 && name.starts_with('F') && name[1..].parse::<u8>().is_ok();
-    // 修飾キーなしの 1 文字は入力を妨げるので認めない。
-    (modifiers.command || modifiers.alt || is_function_key).then(|| KeyboardShortcut::new(modifiers, key))
 }

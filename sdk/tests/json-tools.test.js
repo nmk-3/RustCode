@@ -1,0 +1,49 @@
+// Run with: node --test sdk/tests/json-tools.test.js
+"use strict";
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const source = readFileSync(path.join(__dirname, "../examples/js-json-tools/main.js"), "utf8");
+
+function formatter(legacy) {
+  const commands = new Map();
+  let original, result, notices;
+  const host = {
+    command: (id, fn) => commands.set(id, fn), on() {}, run() {},
+    editor: { getText: async () => original, setText: async (value) => { result = value; } },
+    window: { notify: async (message) => notices.push(message) },
+  };
+  const ctx = vm.createContext({ require: () => host });
+  if (legacy) vm.runInContext("JSON.rawJSON = undefined; JSON.isRawJSON = undefined", ctx);
+  vm.runInContext(source, ctx);
+  return async (text) => {
+    original = text;
+    result = undefined;
+    notices = [];
+    await commands.get("minify")({ path: "sample.json", selection: "" });
+    return [result, notices.length];
+  };
+}
+
+test("older engines preserve roundtrippable numbers and ignore digits in strings", async () => {
+  const format = formatter(true);
+  assert.deepEqual(await format('{"x":"9007199254740993 \\"42\\"", "y":3}'),
+    ['{"x":"9007199254740993 \\"42\\"","y":3}', 0]);
+});
+
+test("older engines leave the document untouched if number spellings would change", async () => {
+  const format = formatter(true);
+  for (const text of ["[9007199254740993]", "[1.200]", "[-0]", "[1e999]", "not-json"]) {
+    assert.deepEqual(await format(text), [undefined, 1], text);
+  }
+});
+
+test("raw-number support preserves number spellings, otherwise conversion is refused", async () => {
+  const input = "[9007199254740993,1e+300,-0,0.000]";
+  const supported = typeof JSON.rawJSON === "function" && typeof JSON.isRawJSON === "function"
+    && JSON.parse("1", (_key, _value, ctx) => ctx?.source) === "1";
+  assert.deepEqual(await formatter(false)(input), supported ? [input, 0] : [undefined, 1]);
+});

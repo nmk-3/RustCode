@@ -253,6 +253,12 @@ impl App {
         }
     }
 
+    fn toggle_setting(&mut self, setting: fn(&mut Settings) -> &mut bool) {
+        let value = setting(&mut self.settings);
+        *value = !*value;
+        self.save_settings();
+    }
+
     pub(crate) fn save_settings(&mut self) {
         // テストは利用者の設定ファイルを書き換えない。誤りのあるファイルは、直している途中なので残す。
         if cfg!(test) || self.settings_broken {

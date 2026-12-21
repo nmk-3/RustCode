@@ -22,7 +22,7 @@ mod tests;
 mod watch;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -543,11 +543,14 @@ impl GitState {
         if let Some((top, spec)) = load {
             let key = key.clone();
             self.spawn(ctx, move || {
-                let text = exec::blobs(&top, &[spec])
+                let text = exec::bounded_blobs(&top, &[spec], MAX_MARKER_BYTES)
                     .ok()
-                    .and_then(|blobs| blobs.into_iter().next().flatten())
-                    .and_then(|bytes| crate::document::decode(&bytes).ok())
-                    .map(|(text, _)| Arc::from(text.replace("\r\n", "\n")));
+                    .and_then(|batch| match batch {
+                        exec::BlobBatch::Ready(blobs) => blobs.into_iter().next().flatten(),
+                        exec::BlobBatch::TooLarge => None,
+                    })
+                    .and_then(|bytes| crate::document::decode_lf(&bytes))
+                    .map(Arc::from);
                 Msg::Base { generation, key, text }
             });
         }
@@ -630,22 +633,9 @@ impl GitState {
         let unborn = snapshot.head.unborn;
         // 対象の変更。`None` は「すべて」。
         let chosen = |paths: Option<&[PathBuf]>, pick: fn(&Entry) -> bool| -> Vec<&Entry> {
-            let wanted: Option<Vec<String>> =
-                paths.map(|p| p.iter().filter_map(|p| relative(&snapshot.top, p)).collect());
-            snapshot
-                .entries
-                .iter()
-                .filter(|e| pick(e))
-                .filter(|e| {
-                    wanted.as_ref().is_none_or(|w| {
-                        w.iter().any(|w| {
-                            // 大文字と小文字だけが違う別のファイルを、巻き込まない。
-                            let exact = snapshot.entries.iter().any(|o| o.rel.trim_end_matches('/') == w);
-                            if exact { e.rel.trim_end_matches('/') == w } else { same_rel(w, &e.rel) }
-                        })
-                    })
-                })
-                .collect()
+            let Some(paths) = paths else { return snapshot.entries.iter().filter(|e| pick(e)).collect() };
+            let wanted = paths.iter().filter_map(|p| relative(&snapshot.top, p)).collect();
+            chosen_entries(&snapshot.entries, &wanted, pick)
         };
         let conflicted = |e: &Entry| e.work == Some(FileStatus::Conflicted);
         match action {
@@ -857,7 +847,30 @@ fn same_rel(a: &str, b: &str) -> bool {
 }
 
 fn entry_of<'a>(snapshot: &'a Snapshot, rel: &str) -> Option<&'a Entry> {
-    snapshot.entries.iter().find(|e| same_rel(rel, &e.rel))
+    snapshot.entries.iter().find(|e| e.rel.trim_end_matches('/') == rel)
+        .or_else(|| if cfg!(windows) { snapshot.entries.iter().find(|e| same_rel(rel, &e.rel)) } else { None })
+}
+
+/// An exact spelling in the snapshot wins even if its entry is not eligible for this operation.
+fn chosen_entries<'a>(entries: &'a [Entry], wanted: &HashSet<String>, pick: fn(&Entry) -> bool) -> Vec<&'a Entry> {
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut fallback = HashSet::new();
+    if cfg!(windows) {
+        let mut unmatched: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+        for entry in entries {
+            unmatched.remove(entry.rel.trim_end_matches('/'));
+            if unmatched.is_empty() {
+                break;
+            }
+        }
+        fallback.extend(unmatched.into_iter().map(str::to_ascii_lowercase));
+    }
+    entries.iter().filter(|e| {
+        let rel = e.rel.trim_end_matches('/');
+        pick(e) && (wanted.contains(rel) || !fallback.is_empty() && fallback.contains(&rel.to_ascii_lowercase()))
+    }).collect()
 }
 
 /// ステージの解除は、名前を変えた場合は元の名前も必要。

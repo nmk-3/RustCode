@@ -125,6 +125,13 @@ fn completion_results_are_converted() {
     assert!(items[1].deprecated);
     assert_eq!(items[1].documentation, "doc");
     assert_eq!(items[1].extra_edits[0].new_text, "use a;\n");
+    let unicode = LineIndex::new("😀 print");
+    let ordinary = protocol::completion_item(json!({"label":"println",
+        "textEdit":{"newText":"println","range":range(3,8)}}), &unicode, false).unwrap();
+    let insert = protocol::completion_item(json!({"label":"println",
+        "textEdit":{"newText":"println","insert":range(3,6),"replace":range(3,8)}}), &unicode, false).unwrap();
+    assert_eq!(ordinary.replace.unwrap().end.col, 8);
+    assert_eq!(insert.replace.unwrap().end.col, 6);
     let (items, incomplete) = protocol::completion(json!([{"label": "x"}]), &lines, false);
     assert!(!incomplete && items[0].data.is_none() && items[0].insert_text == "x");
     assert!(protocol::completion(serde_json::Value::Null, &lines, false).0.is_empty());
@@ -473,6 +480,31 @@ fn diagnostics_for_the_previous_version_use_the_previous_text() {
         "diagnostics": [{"range": range, "severity": 1, "message": "m"}]});
     service.publish(ServerKind::Rust, &params, None);
     assert_eq!(service.diagnostics(&file)[0].span.start, Pos { line: 2, col: 4 });
+}
+
+#[test]
+fn diagnostics_ignore_unmappable_and_out_of_order_versions_even_after_clear() {
+    let temp = TempDir::new("stale-publish");
+    let path = temp.0.join("main.rs");
+    let mut service = LanguageService::default();
+    service.configure(true, Some(&temp.0), &egui::Context::default());
+    service.did_open(&path, 1, "abc");
+    service.docs.get_mut(&key(&path)).unwrap().version = 3;
+    let diagnostic = json!([{"range": {"start": {"line": 0, "character": 0},
+        "end": {"line": 0, "character": 1}}, "message": "active"}]);
+    let publish = |svc: &mut LanguageService, version: Value, diagnostics: Value| {
+        svc.publish(ServerKind::Rust, &json!({"uri": path_to_uri(&path), "version": version,
+            "diagnostics": diagnostics}), None);
+    };
+    publish(&mut service, json!(3), diagnostic.clone());
+    publish(&mut service, json!(1), json!([]));
+    assert_eq!(service.diagnostics(&path).len(), 1);
+    publish(&mut service, json!(3), json!([]));
+    publish(&mut service, json!(2), diagnostic.clone());
+    publish(&mut service, json!(4), diagnostic.clone());
+    assert!(service.diagnostics(&path).is_empty());
+    publish(&mut service, Value::Null, diagnostic);
+    assert_eq!(service.diagnostics(&path).len(), 1);
 }
 
 /// 起動が終わる前に止めても、終了は必ず知らされる(知らせがないと「起動中」のまま残る)。

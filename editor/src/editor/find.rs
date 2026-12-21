@@ -32,6 +32,10 @@ pub struct FindState {
 }
 
 impl FindState {
+    pub fn set_literal_query(&mut self, text: &str) {
+        self.query = if self.options.regex { regex::escape(text) } else { text.to_owned() };
+    }
+
     pub fn query_id(&self) -> Id {
         Id::unique(("rustcode-find-query", self.salt))
     }

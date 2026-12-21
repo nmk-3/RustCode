@@ -27,6 +27,8 @@ mod state;
 pub(crate) mod tasks;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod test_support;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
@@ -42,13 +44,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use eframe::egui::KeyboardShortcut;
 use serde_json::Value;
 
+use crate::commands::parse_shortcut;
 use crate::theme::Theme;
 use api::{PluginInfo, PluginState, Services, SharedServices, SharedState};
 use contrib::{EditorContributions, Menus, ViewInfo};
 use log::push_log;
-use manifest::{Manifest, RuntimeKind, parse_keybinding, read_text, reserved_keybindings};
+use manifest::{Manifest, RuntimeKind, read_text, reserved_keybindings};
 use permission::{Approval, Grant, PermissionStore};
 use runtime::Runtime;
 use runtime::process::ProcessRuntime;
@@ -238,7 +242,7 @@ fn prepare(plugin: &mut Plugin, manifest: &Manifest) -> Result<(), String> {
 pub struct PluginHost {
     commands: Vec<PluginCommand>,
     /// (キー割り当て, コマンドの完全な ID)。
-    bindings: Vec<(String, String)>,
+    bindings: Vec<(KeyboardShortcut, String)>,
     plugins: Vec<Plugin>,
     log: Vec<String>,
     services: SharedServices,
@@ -568,34 +572,24 @@ impl PluginHost {
                 continue;
             }
             let id = plugin.id.clone();
-            let first = self.bindings.len();
-            let mut claim = |key: &str| -> bool {
-                let problem = match parse_keybinding(key) {
-                    None => 0,
-                    Some(parsed) if used.contains(&parsed) => 1,
-                    Some(parsed) => {
-                        used.push(parsed);
-                        return true;
-                    }
+            // コマンド自身の指定を先に登録。複数のキーがあれば最初の表記をパレットに出す。
+            let direct = plugin.commands.iter().filter(|c| !c.keybinding.is_empty()).map(|c| (c, c.keybinding.as_str()));
+            let additional = manifest.contributes.keybindings.iter().filter_map(|binding| {
+                let command = plugin.commands.iter().find(|c| c.name == binding.command)?;
+                Some((command, binding.key.trim()))
+            });
+            let mut labels = BTreeMap::new();
+            for (command, key) in direct.chain(additional) {
+                let Some(shortcut) = parse_shortcut(key) else {
+                    messages.push(crate::tr!("[{id}] The key binding {key} has an invalid format", id = id, key = key));
+                    continue;
                 };
-                messages.push(if problem == 0 {
-                    crate::tr!("[{id}] The key binding {key} has an invalid format", id = id, key = key)
-                } else {
-                    crate::tr!("[{id}] The key binding {key} conflicts with another action", id = id, key = key)
-                });
-                false
-            };
-            for command in &plugin.commands {
-                if !command.keybinding.is_empty() && claim(&command.keybinding) {
-                    self.bindings.push((command.keybinding.clone(), command.id.clone()));
+                if !used.insert(shortcut) {
+                    messages.push(crate::tr!("[{id}] The key binding {key} conflicts with another action", id = id, key = key));
+                    continue;
                 }
-            }
-            for binding in &manifest.contributes.keybindings {
-                let key = binding.key.trim();
-                let Some(command) = plugin.commands.iter().find(|c| c.name == binding.command) else { continue };
-                if claim(key) {
-                    self.bindings.push((key.to_owned(), command.id.clone()));
-                }
+                self.bindings.push((shortcut, command.id.clone()));
+                labels.entry(&command.id).or_insert(key);
             }
             plugin.themes.retain(|theme| {
                 let fresh = theme_names.insert(theme.name.clone());
@@ -607,11 +601,10 @@ impl PluginHost {
             for command in &plugin.commands {
                 owners.insert(command.id.clone(), manifest.permissions.clone());
                 if !command.hidden {
-                    let bound = self.bindings[first..].iter().find(|b| b.1 == command.id);
                     self.commands.push(PluginCommand {
                         id: command.id.clone(),
                         title: command.title.clone(),
-                        keybinding: bound.map(|b| b.0.clone()).unwrap_or_default(),
+                        keybinding: labels.get(&command.id).copied().unwrap_or_default().to_owned(),
                     });
                 }
             }
@@ -646,7 +639,7 @@ impl PluginHost {
     }
 
     /// (キー割り当て, コマンド ID)。
-    pub fn keybindings(&self) -> &[(String, String)] {
+    pub fn keybindings(&self) -> &[(KeyboardShortcut, String)] {
         &self.bindings
     }
 

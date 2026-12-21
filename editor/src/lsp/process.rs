@@ -358,8 +358,7 @@ pub fn read_text(path: &Path) -> Option<String> {
     if bytes.len() as u64 > MAX_DISK_BYTES {
         return None;
     }
-    let (text, _) = crate::document::decode(&bytes).ok()?;
-    Some(text.replace("\r\n", "\n"))
+    crate::document::decode_lf(&bytes)
 }
 
 fn write_loop(mut stdin: ChildStdin, rx: Receiver<Value>) {

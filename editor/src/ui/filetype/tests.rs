@@ -340,6 +340,14 @@ fn colors_keep_enough_contrast_on_dark_and_light_backgrounds() {
 }
 
 #[test]
+fn icon_lines_remain_visible_on_mid_tone_backgrounds() {
+    for gray in 0..=255 {
+        let bg = Color32::from_gray(gray);
+        assert!(contrast(canvas::tone_on(bg, bg), bg) >= MIN_CONTRAST, "gray={gray}");
+    }
+}
+
+#[test]
 fn tone_only_changes_colors_that_need_it() {
     // 十分なコントラストがあれば、そのまま。
     let blue = Color32::from_rgb(0x3b, 0x9a, 0xe1);

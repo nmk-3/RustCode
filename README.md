@@ -62,7 +62,7 @@ Only `rust-analyzer` has been tested so far.
 | `Ctrl+Shift+O` | Open folder |
 | `Ctrl+S` | Save |
 | `Ctrl+F` / `Ctrl+H` | Find / replace |
-| `Ctrl+B` / `Ctrl+J` | Toggle sidebar / panel |
+| `Ctrl+B` / `Ctrl+J` | Toggle sidebar / terminal |
 | `Ctrl+\` | Split editor |
 | `F12` | Go to definition |
 | `F5` / `Ctrl+Shift+B` | Run / build |

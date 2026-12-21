@@ -22,6 +22,33 @@ pub fn data_dir() -> PathBuf {
     app_root().join("data")
 }
 
+/// テストごとに新しい場所を確保し、失敗で途中から抜けた場合も後片付けする。
+#[cfg(test)]
+pub struct TempDir(pub PathBuf);
+
+#[cfg(test)]
+impl TempDir {
+    pub fn new(tag: &str) -> Self {
+        let dir = tempfile::Builder::new().prefix(&format!("rustcode-{tag}-")).tempdir().unwrap();
+        // Windows では一時的にロックされることがあるので、下の Drop で削除を再試行する。
+        Self(dir.keep())
+    }
+
+    pub fn file(&self, relative: &str, text: &str) -> PathBuf {
+        let path = self.0.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        remove_dir_retrying(&self.0);
+    }
+}
+
 /// テストの一時フォルダーを消す。ウイルス対策ソフトなどが一瞬つかんでいて消せないことがあるので、
 /// 少し待って何度かやり直す(消し残しが %TEMP% に増えないように)。
 #[cfg(test)]

@@ -2,13 +2,13 @@
 
 ## English
 
-RustCode shows English by default. This plugin adds a Traditional Chinese (Taiwan) translation of the whole UI (menus, commands, settings, dialogs, messages), using the terminology of VS Code zh-TW. It runs no code and needs no permissions.
+RustCode selects the display language automatically by default. Permission prompts remain in English. This plugin adds a Traditional Chinese (Taiwan) translation of the UI (menus, commands, settings, dialogs, messages), using the terminology of VS Code zh-TW. It runs no code and needs no permissions.
 
 ### Enable
 
 1. Put this folder (`chinese-traditional-language-pack`) in RustCode's `plugins` folder, or use `Plugins: Install from Folder…` in the Command Palette and pick this folder.
 2. Run `Plugins: Reload` (or restart RustCode).
-3. Command Palette (`Ctrl+Shift+P`) -> `Preferences: Configure Display Language` -> `繁體中文`. Or open Settings -> `Display Language`. Choose `English` to go back. The choice is saved as `"language": "zh-TW"` in `settings.json`.
+3. Command Palette (`Ctrl+Shift+P`) -> `Preferences: Configure Display Language` -> `繁體中文`. Or open Settings -> `Display Language`. Choose `English` to go back. The choice is saved as `"display_language": "en"` in `settings.json`.
 
 ### How it was made
 
@@ -16,13 +16,13 @@ RustCode shows English by default. This plugin adds a Traditional Chinese (Taiwa
 
 ## 繁體中文
 
-RustCode 預設顯示英文。安裝此外掛程式後，整個介面 (功能表、命令、設定、對話方塊、訊息) 會以繁體中文 (台灣) 顯示，用詞依循 VS Code zh-TW。此外掛程式不會執行程式碼，也不需要權限。
+RustCode 預設會自動選擇顯示語言。此外掛程式提供繁體中文 (台灣) 介面，用詞依循 VS Code zh-TW；權限提示仍以英文顯示。此外掛程式不會執行程式碼，也不需要權限。
 
 ### 啟用方式
 
 1. 將此資料夾 (`chinese-traditional-language-pack`) 放進 RustCode 的 `plugins` 資料夾，或在命令選擇區執行 `Plugins: Install from Folder…` 並選取此資料夾。
 2. 執行 `Plugins: Reload`，或重新啟動 RustCode。
-3. 命令選擇區 (`Ctrl+Shift+P`) -> `Preferences: Configure Display Language` -> `繁體中文`。也可以從「設定」的「顯示語言」選擇。要切回英文請選 `English`。選擇會以 `"language": "zh-TW"` 儲存在 `settings.json`。
+3. 命令選擇區 (`Ctrl+Shift+P`) -> `Preferences: Configure Display Language` -> `繁體中文`。也可以從「設定」的「顯示語言」選擇。要切回英文請選 `English`。選擇會以 `"display_language": "en"` 儲存在 `settings.json`。
 
 ### 製作方式
 

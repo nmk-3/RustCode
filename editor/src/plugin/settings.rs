@@ -96,11 +96,17 @@ impl PluginSettings {
 
     pub fn set(&mut self, plugin: &str, spec: &SettingSpec, value: Value) -> Result<(), String> {
         accepts(spec, &value)?;
-        let previous = self.values.clone();
-        self.values.entry(plugin.to_owned()).or_default().insert(spec.key.clone(), value);
+        let new_section = !self.values.contains_key(plugin);
+        let previous = self.values.entry(plugin.to_owned()).or_default().insert(spec.key.clone(), value);
         self.write().map_err(|e| {
-            // 保存できなかった値は、使わない。
-            self.values = previous;
+            if new_section {
+                self.values.remove(plugin);
+            } else if let Some(values) = self.values.get_mut(plugin) {
+                match previous {
+                    Some(old) => { values.insert(spec.key.clone(), old); }
+                    None => { values.remove(&spec.key); }
+                }
+            }
             crate::tr!("Cannot save the plugin settings: {error}", error = e)
         })
     }
@@ -117,4 +123,24 @@ pub fn accepts(spec: &SettingSpec, value: &Value) -> Result<(), String> {
         SettingKind::Select => value.as_str().is_some_and(|s| spec.options.iter().any(|o| o == s)),
     };
     if ok { Ok(()) } else { Err(crate::tr!("The value of the setting \"{key}\" is invalid: {value}", key = spec.key, value = value)) }
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn write_failure_restores_exact_prior_sections() {
+        let dir = crate::paths::TempDir::new("plugin-settings");
+        let file_as_parent = dir.file("block", "not a directory");
+        let spec: SettingSpec = toml::from_str("key='key'\ntype='boolean'\ntitle='Key'").unwrap();
+        let mut settings = PluginSettings::load(file_as_parent.join("settings.json"));
+        settings.values.insert("empty".into(), Map::new());
+        settings.values.entry("old".into()).or_default().insert("key".into(), Value::Bool(true));
+        let before = settings.values.clone();
+        for section in ["new", "empty", "old"] {
+            assert!(settings.set(section, &spec, Value::Bool(false)).is_err());
+            assert_eq!(settings.values, before);
+        }
+    }
 }

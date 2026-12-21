@@ -59,6 +59,7 @@
   "Cannot resolve the plugin folder": "Не удалось определить папку плагина",
   "Cannot resolve the plugin folder: {error}": "Не удалось определить папку плагина: {error}",
   "Cannot run git: {error}": "Не удалось запустить git: {error}",
+  "Cannot save over {path}: another open tab has unsaved changes": "Не удалось перезаписать {path}: в другой открытой вкладке есть несохранённые изменения.",
   "Cannot save settings: {error}": "Не удалось сохранить параметры: {error}",
   "Cannot save the plugin settings: {error}": "Не удалось сохранить параметры плагина: {error}",
   "Cannot save trust settings: {error}": "Не удалось сохранить параметры доверия: {error}",

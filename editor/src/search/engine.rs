@@ -1,17 +1,13 @@
 //! ファイル内容の検索(UI に依存しない部分)。別スレッドで実行する。
-use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use encoding_rs::SHIFT_JIS;
-
+use crate::document::{MAX_FILE_BYTES, decode};
 use crate::i18n::t;
 
 /// 表示する一致の上限。
 pub const MAX_MATCHES: usize = 2000;
-/// これより大きいファイルはエディターで開けないので検索しない。
-const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// プレビューに含める一致より前の文字数と、全体の最大文字数。
 const PREVIEW_BEFORE: usize = 24;
 const PREVIEW_CHARS: usize = 160;
@@ -48,13 +44,20 @@ pub struct Needle {
 }
 
 /// 文字数が変わらない簡易的な小文字化(列番号がずれないようにする)。
-fn fold(c: char) -> char {
+pub(crate) fn fold(c: char) -> char {
     if c.is_ascii() { c.to_ascii_lowercase() } else { c.to_lowercase().next().unwrap_or(c) }
 }
 
 impl Needle {
     pub fn new(text: &str, case_sensitive: bool) -> Self {
-        Self { case_sensitive, text: text.to_owned(), folded: text.chars().map(fold).collect(), pattern: None }
+        let folded: Vec<_> = text.chars().map(fold).collect();
+        // The ASCII fast path must use the same fold as mixed lines (e.g. Kelvin sign -> k).
+        let text = if !case_sensitive && !text.is_ascii() && folded.iter().all(char::is_ascii) {
+            folded.iter().collect()
+        } else {
+            text.to_owned()
+        };
+        Self { case_sensitive, text, folded, pattern: None }
     }
 
     /// 単語単位・正規表現の指定を反映する。正規表現が不正なら理由を返す。
@@ -82,7 +85,7 @@ impl Needle {
     }
 
     /// 行内の一致を (開始文字位置, 文字数) で返す。重なる一致は数えない。
-    fn find(&self, line: &str, limit: usize) -> Vec<(usize, usize)> {
+    fn find(&self, line: &str, limit: usize, scratch: &mut Vec<char>) -> Vec<(usize, usize)> {
         let len = self.folded.len();
         let mut found = Vec::new();
         if len == 0 {
@@ -118,7 +121,9 @@ impl Needle {
                 }
             }
         } else {
-            let hay: Vec<char> = line.chars().map(fold).collect();
+            scratch.clear();
+            scratch.extend(line.chars().map(fold));
+            let hay = scratch.as_slice();
             let mut at = 0;
             while at + len <= hay.len() && found.len() < limit {
                 if hay[at..at + len] == self.folded[..] {
@@ -133,15 +138,21 @@ impl Needle {
     }
 }
 
+/// Compute the indentation once per matching line, never beyond its last match.
+fn leading_indent(line: &str, until: usize) -> (usize, usize) {
+    line.chars().take(until).take_while(|c| c.is_whitespace())
+        .fold((0, 0), |(chars, bytes), c| (chars + 1, bytes + c.len_utf8()))
+}
+
 /// 一致の周辺を切り出して、(プレビュー, 一致部分のバイト範囲) を返す。
 /// `start` 文字目は `start_byte` バイト目。長い行でも行頭から数え直さないように両方を受け取る。
-fn preview(line: &str, start_byte: usize, start: usize, len: usize) -> (String, Range<usize>) {
-    let indent = line.chars().take(start).take_while(|c| c.is_whitespace()).count();
+fn preview(line: &str, start_byte: usize, start: usize, len: usize, (indent, indent_byte): (usize, usize)) -> (String, Range<usize>) {
+    let indent = indent.min(start);
     let (from, from_byte) = if start - indent > PREVIEW_BEFORE {
         let back = line[..start_byte].char_indices().rev().nth(PREVIEW_BEFORE - 1);
         (start - PREVIEW_BEFORE, back.map_or(0, |(i, _)| i))
     } else {
-        (indent, line.char_indices().nth(indent).map_or(line.len(), |(i, _)| i))
+        (indent, indent_byte.min(start_byte))
     };
     let mut text = if from > indent { String::from("…") } else { String::new() };
     let (mut hl_start, mut hl_end) = (None, None);
@@ -166,6 +177,7 @@ fn preview(line: &str, start_byte: usize, start: usize, len: usize) -> (String, 
 /// テキスト全体を行ごとに検索する。改行はエディターと同じく "\n" で区切る。
 pub fn search_text(text: &str, needle: &Needle, limit: usize, cancel: &AtomicBool) -> Vec<Match> {
     let mut matches = Vec::new();
+    let mut scratch = Vec::new(); // Reused within this file only.
     for (index, line) in text.split('\n').enumerate() {
         if matches.len() >= limit || (index % 512 == 0 && cancel.load(Ordering::Relaxed)) {
             break;
@@ -173,31 +185,17 @@ pub fn search_text(text: &str, needle: &Needle, limit: usize, cancel: &AtomicBoo
         let line = line.strip_suffix('\r').unwrap_or(line);
         // 一致は前から順に並ぶので、バイト位置は前の一致から進めていく。
         let (mut byte, mut chars) = (0, 0);
-        for (start, len) in needle.find(line, limit - matches.len()) {
+        let hits = needle.find(line, limit - matches.len(), &mut scratch);
+        let Some(&(last_start, _)) = hits.last() else { continue };
+        let indent = leading_indent(line, last_start);
+        for (start, len) in hits {
             byte += line[byte..].char_indices().nth(start - chars).map_or(line.len() - byte, |(i, _)| i);
             chars = start;
-            let (preview, highlight) = preview(line, byte, start, len);
+            let (preview, highlight) = preview(line, byte, start, len, indent);
             matches.push(Match { line: index + 1, col: start + 1, preview, highlight });
         }
     }
     matches
-}
-
-/// UTF-8(BOM 可)か Shift_JIS として読む。バイナリなら None。
-pub fn decode(bytes: &[u8]) -> Option<Cow<'_, str>> {
-    if bytes.contains(&0) {
-        return None;
-    }
-    // UTF-8 の BOM が付いたファイルは、エディターと同じく UTF-8 としてだけ読む。
-    if let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
-        return std::str::from_utf8(rest).ok().map(Cow::Borrowed);
-    }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return Some(Cow::Borrowed(text));
-    }
-    // エディターで開けないファイル(UTF-16 など)を BOM で読み替えない。
-    let (text, had_errors) = SHIFT_JIS.decode_without_bom_handling(bytes);
-    (!had_errors).then_some(text)
 }
 
 /// 検索やファイルの一覧に含めないフォルダー(.gitignore がなくても除く)。
@@ -231,7 +229,7 @@ pub fn run(root: &Path, needle: &Needle, cancel: &AtomicBool, mut send: impl FnM
             continue;
         }
         let Ok(bytes) = std::fs::read(entry.path()) else { continue };
-        let Some(text) = decode(&bytes) else { continue };
+        let Some((text, _)) = decode(&bytes) else { continue };
         // 上限ちょうどと超過を区別するために、1 件多く探す。
         let mut matches = search_text(&text, needle, MAX_MATCHES - total + 1, cancel);
         let capped = total + matches.len() > MAX_MATCHES;
@@ -253,6 +251,7 @@ pub fn run(root: &Path, needle: &Needle, cancel: &AtomicBool, mut send: impl FnM
 #[cfg(test)]
 mod tests {
     use super::*;
+    use encoding_rs::SHIFT_JIS;
 
     fn find(text: &str, query: &str, case: bool) -> Vec<(usize, usize)> {
         search_text(text, &Needle::new(query, case), 100, &AtomicBool::new(false))
@@ -269,6 +268,24 @@ mod tests {
         assert_eq!(find("ÄÖ äö", "äö", false), [(1, 1), (1, 4)]);
         assert_eq!(find("abc", "日本", false), []);
         assert_eq!(find("abc", "", false), []);
+    }
+
+    #[test]
+    fn folded_ascii_queries_match_both_ascii_and_mixed_lines() {
+        let text = "xKk\nxKk日\nKK";
+        assert_eq!(find(text, "K", false), [(1, 2), (1, 3), (2, 2), (2, 3), (3, 1), (3, 2)]);
+        assert_eq!(find(text, "K", true), [(3, 1)]);
+        assert_eq!(find("kK\nKk日", "Kk", false), [(1, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn a_match_in_multibyte_indentation_is_not_trimmed() {
+        let text = "　　x　x";
+        let hits = search_text(text, &Needle::new("　", true), 10, &AtomicBool::new(false));
+        assert_eq!(hits.iter().map(|m| m.col).collect::<Vec<_>>(), [1, 2, 4]);
+        for hit in hits {
+            assert_eq!(&hit.preview[hit.highlight], "　");
+        }
     }
 
     #[test]
@@ -296,7 +313,7 @@ mod tests {
         assert!(m.preview.chars().count() <= PREVIEW_CHARS + 2);
         assert_eq!(m.col, 105);
         // 字下げは表示しない。
-        let (text, hl) = preview("\t  let x = 1;", 7, 7, 1);
+        let (text, hl) = preview("\t  let x = 1;", 7, 7, 1, (3, 3));
         assert_eq!((text.as_str(), &text[hl]), ("let x = 1;", "x"));
     }
 

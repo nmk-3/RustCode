@@ -23,6 +23,12 @@ jobs:
           rustup update stable --no-self-update && rustup default stable && rustup component add clippy rust-analyzer rust-src
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rust-analyzer --version && python --version && node --version && git --version
+      - name: SDK regression tests
+        working-directory: .
+        run: |
+          node --test sdk/tests/json-tools.test.js
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B sdk/tests/test_python_protocol.py
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: cargo test
         shell: bash

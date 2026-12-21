@@ -194,7 +194,7 @@ pub(crate) fn openable(url: &str) -> bool {
 
 fn parsed(ui: &egui::Ui, theme: &Theme, id: egui::Id, text: &str) -> Arc<Parsed> {
     let mut hasher = DefaultHasher::new();
-    (text, &theme.syntax).hash(&mut hasher);
+    (text, &theme.syntax, theme.text).hash(&mut hasher);
     let hash = hasher.finish();
     if let Some(cached) = ui.data(|d| d.get_temp::<Arc<Parsed>>(id))
         && cached.hash == hash

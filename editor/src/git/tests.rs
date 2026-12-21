@@ -1079,6 +1079,58 @@ fn pulling_does_not_abort_a_rebase_started_elsewhere() {
 }
 
 #[test]
+fn selected_git_entries_prefer_exact_spelling_even_when_filtered() {
+    let entry = |rel: &str, work| Entry { rel: rel.into(), orig: None, index: None, work, submodule: false };
+    let entries = [entry("File.rs", None), entry("file.rs", Some(FileStatus::Modified)), entry("folder/", Some(FileStatus::Added))];
+    let select = |names: &[&str]| {
+        let wanted = names.iter().map(|p| p.to_string()).collect();
+        chosen_entries(&entries, &wanted, |e| e.work.is_some()).into_iter().map(|e| e.rel.as_str()).collect::<Vec<_>>()
+    };
+    assert_eq!(select(&["File.rs", "folder"]), vec!["folder/"]);
+    assert_eq!(select(&["file.rs", "file.rs"]), vec!["file.rs"]);
+    if cfg!(windows) {
+        assert_eq!(select(&["FILE.RS"]), vec!["file.rs"]);
+    }
+}
+
+#[test]
+fn diff_blob_budget_preserves_missing_empty_and_exact_limit() {
+    let f = Fixture::new("diff-blob-budget");
+    f.write("full.txt", b"12345");
+    f.write("empty.txt", b"");
+    f.commit_all("sizes");
+    let specs = [":missing.txt", ":empty.txt", "HEAD:full.txt", "HEAD^{tree}"].map(str::to_owned);
+    assert!(matches!(exec::bounded_blobs(&f.dir, &specs, 4).unwrap(), exec::BlobBatch::TooLarge));
+    let exec::BlobBatch::Ready(blobs) = exec::bounded_blobs(&f.dir, &specs, 5).unwrap() else { panic!("exact limit refused") };
+    assert_eq!(blobs, vec![None, Some(vec![]), Some(b"12345".to_vec()), None]);
+}
+
+#[test]
+fn partial_stage_and_unstage_preserve_the_bom_on_leading_hunks() {
+    let f = Fixture::new("hunk-bom");
+    for (before, after, old, new, seen) in [
+        ("one\r\ntwo\r\n", "zero\r\none\r\ntwo\r\n", 0..0, 0..1, ("", "zero")),
+        ("zero\r\none\r\ntwo\r\n", "one\r\ntwo\r\n", 0..1, 0..0, ("zero", "")),
+        ("", "zero", 0..0, 0..1, ("", "zero")),
+        ("zero", "", 0..1, 0..0, ("zero", "")),
+    ] {
+        let (before, after) = (format!("\u{feff}{before}"), format!("\u{feff}{after}"));
+        f.write("bom.txt", &before);
+        f.commit_all("before");
+        f.write("bom.txt", &after);
+        for (stage, expected) in [(true, &after), (false, &before)] {
+            let op = Op::Hunk {
+                rel: "bom.txt".into(), orig: None, old: old.clone(), new: new.clone(),
+                seen: (seen.0.into(), seen.1.into()), stage,
+            };
+            ops::run(&f.dir, &op, fake_trash).unwrap();
+            assert_eq!(exec::read(&f.dir, &["show", ":bom.txt"]).unwrap(), expected.as_bytes());
+            assert_eq!(std::fs::read(f.path("bom.txt")).unwrap(), after.as_bytes());
+        }
+    }
+}
+
+#[test]
 fn hunks_are_not_spliced_across_encodings() {
     let f = Fixture::new("hunk-encoding");
     let text = "一\n二\n三\n四\n五\n六\n七\n八\n";
@@ -1098,9 +1150,11 @@ fn hunks_are_not_spliced_across_encodings() {
     assert!(matches!(&result, Err(Failure::Other(e)) if e.contains("encoding differs")), "{result:?}");
     assert!(f.git(&["diff", "--cached", "--name-only"]).is_empty());
 
-    assert!(ops::same_encoding(b"a\n", "あ\n".as_bytes()));
-    assert!(ops::same_encoding(b"a\n", &sjis));
-    assert!(!ops::same_encoding(b"a\n", "\u{feff}a\n".as_bytes()));
+    let compatible = |a: &[u8], b: &[u8]| ops::decode_diff(a, b).is_some_and(|pair| pair.compatible);
+    assert!(compatible(b"a\n", "あ\n".as_bytes()));
+    assert!(compatible(b"a\n", &sjis));
+    assert!(!compatible(b"a\n", "\u{feff}a\n".as_bytes()));
+    assert!(!compatible(b"a\0", b"a\n"));
 }
 
 #[test]

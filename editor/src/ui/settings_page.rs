@@ -58,7 +58,7 @@ enum Control {
     Theme,
     /// 表示言語(英語と、言語パックが足した言語)。
     DisplayLanguage,
-    Switch(fn(&mut Settings) -> &mut bool),
+    Switch(fn(&Settings) -> bool, fn(&mut Settings) -> &mut bool),
     FontSize,
     TabSize,
 }
@@ -82,6 +82,10 @@ const fn row(
     Row { category, title, description, key, control }
 }
 
+macro_rules! switch {
+    ($field:ident) => { Control::Switch(|s| s.$field, |s| &mut s.$field) };
+}
+
 const ROWS: &[Row] = &[
     row(
         Category::Appearance,
@@ -96,21 +100,21 @@ const ROWS: &[Row] = &[
         mark("Activity Bar"),
         mark("Show the view-switching icons on the far left."),
         "show_activity_bar",
-        Control::Switch(|s| &mut s.show_activity_bar),
+        switch!(show_activity_bar),
     ),
     row(
         Category::Appearance,
         mark("Status Bar"),
         mark("Show line number, encoding and other details at the bottom."),
         "show_status_bar",
-        Control::Switch(|s| &mut s.show_status_bar),
+        switch!(show_status_bar),
     ),
     row(
         Category::Appearance,
         mark("Breadcrumbs"),
         mark("Show the file location below the tabs."),
         "breadcrumbs",
-        Control::Switch(|s| &mut s.breadcrumbs),
+        switch!(breadcrumbs),
     ),
     row(Category::Editor, mark("Font Size"), mark("Size of the text in the editor (Ctrl+= / Ctrl+-)."), "font_size", Control::FontSize),
     row(Category::Editor, mark("Tab Size"), mark("Width of one indent step, in characters."), "tab_size", Control::TabSize),
@@ -119,56 +123,56 @@ const ROWS: &[Row] = &[
         mark("Insert Spaces on Tab"),
         mark("When off, a tab character is inserted."),
         "insert_spaces",
-        Control::Switch(|s| &mut s.insert_spaces),
+        switch!(insert_spaces),
     ),
     row(
         Category::Editor,
         mark("Word Wrap"),
         mark("Wrap long lines at the width of the window (Alt+Z)."),
         "word_wrap",
-        Control::Switch(|s| &mut s.word_wrap),
+        switch!(word_wrap),
     ),
     row(
         Category::Editor,
         mark("Minimap"),
         mark("Show a small overview of the whole file on the right."),
         "minimap",
-        Control::Switch(|s| &mut s.minimap),
+        switch!(minimap),
     ),
     row(
         Category::Editor,
         mark("Render Whitespace"),
         mark("Show spaces and tabs as symbols."),
         "render_whitespace",
-        Control::Switch(|s| &mut s.render_whitespace),
+        switch!(render_whitespace),
     ),
     row(
         Category::Editor,
         mark("Indent Guides"),
         mark("Show vertical lines at each indent level."),
         "indent_guides",
-        Control::Switch(|s| &mut s.indent_guides),
+        switch!(indent_guides),
     ),
     row(
         Category::Files,
         mark("Auto Save"),
         mark("Save automatically when you stop typing."),
         "auto_save",
-        Control::Switch(|s| &mut s.auto_save),
+        switch!(auto_save),
     ),
     row(
         Category::Language,
         mark("Use rust-analyzer"),
         mark("Use completions, diagnostics and go to definition in Rust files."),
         "lsp_enabled",
-        Control::Switch(|s| &mut s.lsp_enabled),
+        switch!(lsp_enabled),
     ),
     row(
         Category::Updates,
         mark("Automatic Updates"),
         mark("Installer only. Download stable releases from GitHub and install them when you close the last RustCode window."),
         "auto_update",
-        Control::Switch(|s| &mut s.auto_update),
+        switch!(auto_update),
     ),
 ];
 
@@ -184,28 +188,25 @@ impl Row {
 
     /// 既定値から変えてあるか。
     fn modified(&self, settings: &Settings) -> bool {
-        let default = Settings::default();
+        static DEFAULT: std::sync::LazyLock<Settings> = std::sync::LazyLock::new(Settings::default);
+        let default = &*DEFAULT;
         match self.control {
             Control::Theme => settings.theme != default.theme,
             Control::DisplayLanguage => settings.language != default.language,
             Control::FontSize => settings.font_size != default.font_size,
             Control::TabSize => settings.tab_size != default.tab_size,
-            Control::Switch(field) => {
-                let mut current = settings.clone();
-                let mut default = default;
-                *field(&mut current) != *field(&mut default)
-            }
+            Control::Switch(get, _) => get(settings) != get(default),
         }
     }
 
     fn reset(&self, settings: &mut Settings) {
-        let mut default = Settings::default();
+        let default = Settings::default();
         match self.control {
             Control::Theme => settings.theme = default.theme,
             Control::DisplayLanguage => settings.language = default.language,
             Control::FontSize => settings.font_size = default.font_size,
             Control::TabSize => settings.tab_size = default.tab_size,
-            Control::Switch(field) => *field(settings) = *field(&mut default),
+            Control::Switch(get, set) => *set(settings) = get(&default),
         }
     }
 }
@@ -378,7 +379,7 @@ fn setting(ui: &mut egui::Ui, theme: &Theme, row: &Row, settings: &mut Settings,
             ui.add(egui::Label::new(RichText::new(t_dyn(row.description)).color(theme.text_dim)).wrap());
             ui.add_space(4.0);
             match row.control {
-                Control::Switch(field) => {
+                Control::Switch(_, field) => {
                     ui.horizontal(|ui| {
                         let value = field(settings);
                         changed |= widgets::toggle(ui, theme, value).changed();
@@ -680,7 +681,7 @@ mod tests {
                 Control::DisplayLanguage => settings.language = "ja".into(),
                 Control::FontSize => settings.font_size = 20.0,
                 Control::TabSize => settings.tab_size = 2,
-                Control::Switch(field) => {
+                Control::Switch(_, field) => {
                     let value = field(&mut settings);
                     *value = !*value;
                 }

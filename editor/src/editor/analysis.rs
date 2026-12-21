@@ -269,7 +269,11 @@ fn scan_brackets(text: &str, lang: Lang) -> Vec<Entry> {
         let skip_to = if lang.line.iter().any(|t| rest.starts_with(t.as_bytes())) {
             Some(rest.iter().position(|&b| b == b'\n').map_or(bytes.len(), |p| i + p))
         } else if let Some((open, close)) = lang.block.filter(|b| rest.starts_with(b.0.as_bytes())) {
-            Some(find(i + open.len(), close.as_bytes()).unwrap_or(bytes.len()))
+            Some(if lang.rust {
+                rust_comment_end(bytes, i + open.len())
+            } else {
+                find(i + open.len(), close.as_bytes()).unwrap_or(bytes.len())
+            })
         } else if lang.rust && c == b'r' && starts_raw_string(bytes, i) {
             let hashes = rest[1..].iter().take_while(|&&b| b == b'#').count();
             let mut end = vec![b'"'];
@@ -319,6 +323,23 @@ fn scan_brackets(text: &str, lang: Lang) -> Vec<Entry> {
     }
     out.retain(|e| e.partner != NONE);
     out
+}
+
+/// Rust block comments can nest. Other languages retain their own termination rules.
+fn rust_comment_end(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 1usize;
+    while i + 1 < bytes.len() {
+        match (bytes[i], bytes[i + 1]) {
+            (b'/', b'*') => { depth += 1; i += 2; }
+            (b'*', b'/') => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 { return i; }
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
 }
 
 fn starts_raw_string(bytes: &[u8], i: usize) -> bool {
@@ -434,6 +455,16 @@ mod tests {
         assert_eq!(analyze("rs", "( ] ) }").bracket_at(0), Some((0, 4)));
         let python = "x = \"\"\"(\n\"\"\" + (1) # )";
         assert_eq!(analyze("py", python).bracket_at(at(python, "(1)")), Some((at(python, "(1)"), at(python, ") #"))));
+    }
+
+    #[test]
+    fn nested_rust_comments_do_not_close_the_outer_bracket() {
+        let text = "( /* outer /* inner */ ) 日本 */ )";
+        let first_close = at(text, ") 日本");
+        let last_close = text.chars().count() - 1;
+        assert_eq!(analyze("rs", text).bracket_at(0), Some((0, last_close)));
+        assert_eq!(analyze("c", text).bracket_at(0), Some((0, first_close)));
+        assert!(analyze("rs", "( /* /* */ )").bracket_at(0).is_none());
     }
 
     #[test]

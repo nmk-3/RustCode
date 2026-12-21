@@ -101,12 +101,12 @@ pub(crate) fn sync_plugin_languages(contributions: &EditorContributions) {
 
 /// プラグインの言語のファイルなら、その絵。ファイル名での指定が、拡張子での指定より先。
 pub(super) fn lookup_file(name: &str) -> Option<Emblem> {
-    let lower = name.trim().to_lowercase();
     REGISTRY.with(|registry| {
         let registry = registry.borrow();
         if registry.languages.is_empty() {
             return None;
         }
+        let lower = name.trim().to_lowercase();
         let extension = lower.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty());
         let by_name = registry.languages.iter().find(|l| l.filenames.contains(&lower));
         by_name

@@ -84,7 +84,9 @@ pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Pat
                     "html" | "htm" => Some(format!("Start-Process {path}")),
                     // プロジェクトに属さない Rust のファイルは、一時フォルダーにコンパイルする。
                     "rs" if cargo.is_none() => Some(format!(
-                        "rustc {path} -o \"$env:TEMP\\rustcode-run.exe\"; if ($?) {{ & \"$env:TEMP\\rustcode-run.exe\" }}"
+                        "& {{ $exe = Join-Path ([IO.Path]::GetTempPath()) ('rustcode-run-' + [Guid]::NewGuid().ToString('N') + '.exe'); \
+                         try {{ rustc {path} -o $exe; if ($?) {{ & $exe }} }} \
+                         finally {{ Remove-Item -LiteralPath $exe -ErrorAction SilentlyContinue }} }}"
                     )),
                     _ => None,
                 };
@@ -157,7 +159,10 @@ mod tests {
         let line = command_line(RunKind::Active, Some(&script), Some(&dir)).unwrap();
         assert!(line.contains("python '") && line.contains("テスト.py'"), "{line}");
         let single = dir.join("one.rs");
-        assert!(command_line(RunKind::Active, Some(&single), Some(&dir)).unwrap().contains("rustc "));
+        let line = command_line(RunKind::Active, Some(&single), Some(&dir)).unwrap();
+        assert!(line.contains("rustc ") && line.contains("[Guid]::NewGuid()"), "{line}");
+        assert!(line.contains("-o $exe; if ($?) { & $exe }"), "{line}");
+        assert!(line.contains("finally { Remove-Item -LiteralPath $exe"), "{line}");
         assert!(command_line(RunKind::Active, Some(&dir.join("memo.txt")), Some(&dir)).is_err());
         assert!(command_line(RunKind::Active, None, None).is_err());
         // 実行ボタンを出す拡張子は、どれも実行できる。

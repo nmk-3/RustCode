@@ -23,6 +23,10 @@ const MAX_COLUMN_WIDTH: f32 = 280.0;
 /// 列の幅を決めるために調べる行数。
 const MEASURED_ROWS: usize = 100;
 
+fn table_columns(headers: &[String], rows: &[Vec<String>]) -> usize {
+    headers.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).min(MAX_COLUMNS)
+}
+
 /// "#RRGGBB" "#RRGGBBAA" か、テーマの色の名前。
 pub(crate) fn color(theme: &Theme, name: &str) -> Option<Color32> {
     if let Some(hex) = name.strip_prefix('#') {
@@ -362,8 +366,7 @@ impl Cx<'_> {
     ) {
         let theme = self.theme;
         let id = self.id(widget);
-        let count = columns.len().max(rows.iter().take(MEASURED_ROWS).map(Vec::len).max().unwrap_or(0));
-        let count = count.min(MAX_COLUMNS);
+        let count = table_columns(columns, rows);
         if count == 0 {
             return;
         }
@@ -640,6 +643,16 @@ mod tests {
             self.frame(Vec::new());
             events
         }
+    }
+
+    #[test]
+    fn table_includes_columns_first_used_after_the_width_sample() {
+        let mut rows = vec![vec![String::new()]; MEASURED_ROWS];
+        rows.push(vec![String::new(); 3]);
+        assert_eq!(table_columns(&[], &rows), 3);
+        rows.push(vec![String::new(); MAX_COLUMNS + 1]);
+        assert_eq!(table_columns(&[], &rows), MAX_COLUMNS);
+        assert_eq!(table_columns(&[String::new()], &[]), 1);
     }
 
     #[test]

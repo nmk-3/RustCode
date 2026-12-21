@@ -1,7 +1,6 @@
 ﻿//! 定義(v2)、権限の承認、書き込み先の制限、依頼の権限確認のテスト。
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -12,49 +11,7 @@ use super::manifest::{Manifest, RuntimeKind};
 use super::permission::{Approval, Grant, Permission, PermissionStore};
 use super::state::CallState;
 use super::*;
-
-struct Temp(PathBuf);
-
-impl Temp {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("rustcode-found-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("plugins")).unwrap();
-        std::fs::create_dir_all(dir.join("data")).unwrap();
-        Self(dir)
-    }
-
-    fn plugins(&self) -> PathBuf {
-        self.0.join("plugins")
-    }
-
-    fn data(&self) -> PathBuf {
-        self.0.join("data")
-    }
-
-    fn plugin(&self, id: &str, extra: &str, script: &str) -> PathBuf {
-        let dir = self.plugins().join(id);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("plugin.toml"), format!("id='{id}'\nname='{id}'\n{extra}")).unwrap();
-        std::fs::write(dir.join("main.rhai"), script).unwrap();
-        dir
-    }
-
-    fn host(&self) -> PluginHost {
-        let mut host = PluginHost::default();
-        host.set_data_dir(&self.data());
-        host.load(&self.plugins(), &BTreeSet::new());
-        host
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        crate::paths::remove_dir_retrying(&self.0);
-    }
-}
+use crate::paths::TempDir;
 
 fn ctx() -> EditorContext {
     EditorContext { line: 1, col: 1, ..Default::default() }
@@ -144,7 +101,7 @@ fn manifest_v2_is_parsed_and_old_fields_still_work() {
 
 #[test]
 fn approvals_are_asked_again_when_anything_changes() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let file = temp.data().join("p.json");
     let grant = Grant {
         folder: "f".into(),
@@ -176,7 +133,7 @@ fn approvals_are_asked_again_when_anything_changes() {
 
 #[test]
 fn a_plugin_with_permissions_runs_only_after_approval() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "p",
         &format!("permissions=['network']\n{ACT}"),
@@ -218,7 +175,7 @@ fn a_plugin_with_permissions_runs_only_after_approval() {
 
 #[test]
 fn approval_is_refused_when_the_manifest_changed_after_it_was_shown() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin("p", &format!("permissions=['network']\n{ACT}"), "fn act() {}");
     let mut host = temp.host();
     host.request_review("p");
@@ -259,7 +216,7 @@ fn minimal_calls() -> Vec<(&'static str, Value)> {
 
 #[test]
 fn every_privileged_call_is_refused_without_its_permission() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin("p", "", "");
     let mut host = temp.host();
     for (method, params) in minimal_calls() {
@@ -276,7 +233,7 @@ fn every_privileged_call_is_refused_without_its_permission() {
 
 #[test]
 fn a_plugin_cannot_use_a_more_privileged_plugin() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin("low", ACT, "fn act() { run_command(\"plugin.high.act\") }");
     temp.plugin("high", &format!("permissions=['process']\n{ACT}"), "fn act() {}");
     let mut host = temp.host();
@@ -286,7 +243,7 @@ fn a_plugin_cannot_use_a_more_privileged_plugin() {
 
 #[test]
 fn plugins_cannot_edit_or_save_rustcode_data_and_other_plugins() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin("p", ACT, "fn act() { set_text(\"x\") }");
     temp.plugin("s", ACT, "fn act() { run_command(\"file.save\") }");
     temp.plugin("other", "", "");
@@ -318,7 +275,7 @@ fn junction(link: &Path, target: &Path) -> bool {
 
 #[test]
 fn the_path_guard_resolves_links_and_spellings() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let own = temp.plugin("own", "", "");
     let other = temp.plugin("other", "", "");
     let work = temp.0.join("work");
@@ -371,7 +328,7 @@ fn the_path_guard_resolves_links_and_spellings() {
 
 #[test]
 fn dialog_answers_reach_the_callback_and_stop_with_the_plugin() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "p",
         ACT,
@@ -401,7 +358,7 @@ fn dialog_answers_reach_the_callback_and_stop_with_the_plugin() {
 
 #[test]
 fn views_menus_keybindings_and_widget_events() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "p",
         r#"
@@ -432,7 +389,7 @@ fn views_menus_keybindings_and_widget_events() {
     assert_eq!(host.views().len(), 1);
     let key = host.views()[0].key;
     assert!(host.commands().iter().any(|c| c.id == format!("pluginview.{key}")));
-    assert_eq!(host.keybindings(), [("Ctrl+Alt+9".to_owned(), "plugin.p.act".to_owned())]);
+    assert_eq!(host.keybindings(), [(crate::commands::parse_shortcut("Ctrl+Alt+9").unwrap(), "plugin.p.act".to_owned())]);
     assert_eq!(host.commands()[0].keybinding, "Ctrl+Alt+9");
 
     let menus = host.menus();
@@ -466,7 +423,7 @@ fn views_menus_keybindings_and_widget_events() {
 
 #[test]
 fn status_items_views_and_decorations_disappear_with_the_plugin() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin("p", ACT, "fn act() { set_status(\"s\"); set_panel([#{ type: \"label\", text: 5 }]); }");
     let mut host = temp.host();
     host.run_command("plugin.p.act", &ctx());
@@ -479,7 +436,7 @@ fn status_items_views_and_decorations_disappear_with_the_plugin() {
 
 #[test]
 fn settings_are_validated_and_persisted() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "p",
         "[[settings]]\nkey='n'\ntype='number'\ntitle='n'\ndefault=2\nmax=9\n",
@@ -495,7 +452,7 @@ fn settings_are_validated_and_persisted() {
 
 #[test]
 fn an_approved_process_plugin_reports_its_start_result() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "p",
         "runtime='process'\ncommand=['rustcode-no-such-program']\npermissions=['process']\n",

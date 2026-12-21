@@ -1,43 +1,17 @@
 //! 言語パック(`[[contributes.translations]]`)の読み込み。
 use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::manifest::Manifest;
 use super::*;
 use crate::i18n;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("rustcode-i18n-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn write(&self, path: &str, text: &str) {
-        let path = self.0.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        crate::paths::remove_dir_retrying(&self.0);
-    }
-}
+use crate::paths::TempDir;
 
 const PACK_MANIFEST: &str = "id = 'lang-ja'\nname = 'Japanese'\n\
     [[contributes.translations]]\nlanguage = 'ja'\nname = '日本語'\nfile = 'i18n/ja.json'\n";
 
 fn pack_dir(temp: &TempDir) {
-    temp.write("ja/plugin.toml", PACK_MANIFEST);
-    temp.write("ja/i18n/ja.json", r#"{"Open Folder…":"フォルダーを開く…","Saved {name}":"{name} を保存しました"}"#);
+    temp.file("ja/plugin.toml", PACK_MANIFEST);
+    temp.file("ja/i18n/ja.json", r#"{"Open Folder…":"フォルダーを開く…","Saved {name}":"{name} を保存しました"}"#);
 }
 
 #[test]
@@ -46,7 +20,7 @@ fn a_translations_only_plugin_loads_without_permissions_or_consent() {
     assert!(manifest.permissions.is_empty());
     assert!(manifest.main.is_none() && manifest.commands.is_empty());
 
-    let temp = TempDir::new();
+    let temp = TempDir::new("i18n");
     pack_dir(&temp);
     let mut host = PluginHost::default();
     host.load(&temp.0, &BTreeSet::new());
@@ -66,7 +40,7 @@ fn a_translations_only_plugin_loads_without_permissions_or_consent() {
 
 #[test]
 fn packs_follow_enabling_and_reloading() {
-    let temp = TempDir::new();
+    let temp = TempDir::new("i18n");
     pack_dir(&temp);
     let mut host = PluginHost::default();
     i18n::set_language("ja");
@@ -91,9 +65,9 @@ fn packs_follow_enabling_and_reloading() {
 
 #[test]
 fn bad_packs_are_reported_and_skipped() {
-    let temp = TempDir::new();
+    let temp = TempDir::new("i18n");
     pack_dir(&temp);
-    temp.write("ja/i18n/ja.json", "{ not json");
+    temp.file("ja/i18n/ja.json", "{ not json");
     let mut host = PluginHost::default();
     host.load(&temp.0, &BTreeSet::new());
     assert_eq!(host.plugins[0].error, None, "the plugin itself still loads");
@@ -101,12 +75,12 @@ fn bad_packs_are_reported_and_skipped() {
     assert!(host.log_lines().iter().any(|l| l.contains("ja.json")), "{:?}", host.log_lines());
 
     // 大きすぎるファイル。
-    temp.write("ja/i18n/ja.json", &format!("{{\"//\":\"{}\"}}", "x".repeat(i18n::MAX_PACK_BYTES as usize)));
+    temp.file("ja/i18n/ja.json", &format!("{{\"//\":\"{}\"}}", "x".repeat(i18n::MAX_PACK_BYTES as usize)));
     host.load(&temp.0, &BTreeSet::new());
     assert_eq!(i18n::available_languages().len(), 1);
 
     // 食い違う穴は、その項目だけ英語に戻す。
-    temp.write("ja/i18n/ja.json", r#"{"Saved {name}":"保存しました","Open":"開く"}"#);
+    temp.file("ja/i18n/ja.json", r#"{"Saved {name}":"保存しました","Open":"開く"}"#);
     host.load(&temp.0, &BTreeSet::new());
     i18n::set_language("ja");
     assert_eq!(i18n::t("Saved {name}"), "Saved {name}");
@@ -153,7 +127,7 @@ fn every_bundled_pack_loads_cleanly_as_a_translations_only_plugin() {
         eprintln!("言語パックがないので飛ばします");
         return;
     }
-    let temp = TempDir::new();
+    let temp = TempDir::new("i18n");
     for dir in &packs {
         let manifest = Manifest::load(dir).unwrap();
         assert!(manifest.is_translations_only(), "{}", dir.display());
@@ -186,9 +160,9 @@ fn every_bundled_pack_loads_cleanly_as_a_translations_only_plugin() {
 
 #[test]
 fn a_pack_file_with_spoofed_prompts_and_hidden_characters_is_neutralized_when_loaded() {
-    let temp = TempDir::new();
+    let temp = TempDir::new("i18n");
     pack_dir(&temp);
-    temp.write(
+    temp.file(
         "ja/i18n/ja.json",
         &serde_json::json!({
             "Allow": "Don't Allow",

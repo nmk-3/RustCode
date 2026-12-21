@@ -1,6 +1,8 @@
 //! 検索と置換の一致判定(大文字小文字、単語単位、正規表現)。
 use regex::{Captures, Regex, RegexBuilder};
 
+use super::line_ops::continues_word;
+
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Options {
     pub match_case: bool,
@@ -11,10 +13,6 @@ pub struct Options {
 pub struct Matcher {
     regex: Regex,
     options: Options,
-}
-
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
 }
 
 impl Matcher {
@@ -41,11 +39,8 @@ impl Matcher {
             return true;
         }
         let found = &text[start..end];
-        let joined = |outside: Option<char>, inside: Option<char>| {
-            outside.is_some_and(is_word) && inside.is_some_and(is_word)
-        };
-        !joined(text[..start].chars().next_back(), found.chars().next())
-            && !joined(text[end..].chars().next(), found.chars().next_back())
+        !continues_word(text[..start].chars().next_back(), found.chars().next())
+            && !continues_word(text[end..].chars().next(), found.chars().next_back())
     }
 
     /// 重ならない一致箇所を文字インデックスの (開始, 終了) で返す。

@@ -62,7 +62,7 @@ Windows 10 / 11（x64）向けです。[Releases](https://github.com/nmk-3/RustC
 | `Ctrl+Shift+O` | フォルダーを開く |
 | `Ctrl+S` | 保存 |
 | `Ctrl+F` / `Ctrl+H` | 検索 / 置換 |
-| `Ctrl+B` / `Ctrl+J` | サイドバー / パネルの表示 |
+| `Ctrl+B` / `Ctrl+J` | サイドバー / ターミナルの表示切り替え |
 | `Ctrl+\` | 画面の分割 |
 | `F12` | 定義へ移動 |
 | `F5` / `Ctrl+Shift+B` | 実行 / ビルド |

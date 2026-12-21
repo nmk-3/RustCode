@@ -90,6 +90,7 @@
   "Cannot resolve the plugin folder": "無法解析外掛程式資料夾",
   "Cannot resolve the plugin folder: {error}": "無法解析外掛程式資料夾: {error}",
   "Cannot run git: {error}": "無法執行 git: {error}",
+  "Cannot save over {path}: another open tab has unsaved changes": "無法覆寫 {path}：另一個開啟的分頁有未儲存的變更。",
   "Cannot save settings: {error}": "無法儲存設定: {error}",
   "Cannot save the permission approval: {error}": "無法儲存權限核准: {error}",
   "Cannot save the plugin settings: {error}": "無法儲存外掛程式設定: {error}",

@@ -129,15 +129,8 @@ impl App {
     /// 保存する。ユーザーがキャンセルした場合や失敗した場合は false。
     pub(crate) fn save(&mut self, index: usize, save_as: bool, force: bool) -> bool {
         let Some(doc) = self.docs.get(index) else { return false };
-        let id = doc.id;
         let path = match (&doc.path, save_as) {
-            (Some(p), false) => {
-                if !force && doc.changed_on_disk() {
-                    self.dialog = Some(Dialog::Overwrite { id, close: false });
-                    return false;
-                }
-                p.clone()
-            }
+            (Some(p), false) => p.clone(),
             _ => {
                 let mut dialog = rfd::FileDialog::new().set_file_name(doc.name());
                 if let Some(root) = self.explorer.root() {
@@ -149,6 +142,24 @@ impl App {
                 }
             }
         };
+        self.save_at(index, path, force)
+    }
+
+    fn save_at(&mut self, index: usize, path: PathBuf, force: bool) -> bool {
+        let doc = &self.docs[index];
+        let id = doc.id;
+        // "Overwrite" only confirms an external edit. It cannot authorize replacing an
+        // independently edited open tab, including a not-yet-applied edit in a split view.
+        if self.doc_of_file(&path, Some(id)).and_then(|other| self.index_of(other))
+            .is_some_and(|i| self.changed_after_save(i))
+        {
+            self.notify(crate::tr!("Cannot save over {path}: another open tab has unsaved changes", path = path.display()));
+            return false;
+        }
+        if !force && doc.path.as_deref().is_some_and(|p| same_file(p, &path)) && doc.conflict_before_save() {
+            self.dialog = Some(Dialog::Overwrite { id, close: false });
+            return false;
+        }
         match self.docs[index].save_to(&path) {
             Ok(()) => {
                 self.close_replaced(id);
@@ -314,7 +325,7 @@ impl App {
             // 削除や外での変更があったファイルは、自動では書かない(手で保存するときに確認する)。
             let doc = &self.docs[i];
             let deleted = !doc.path.as_deref().is_some_and(Path::is_file);
-            if deleted || doc.changed_on_disk() {
+            if deleted || doc.conflict_before_save() {
                 let name = self.docs[i].name();
                 self.notify(if deleted {
                     tf("Did not auto save {name} because it was deleted", &[("name", &name)])
@@ -323,7 +334,8 @@ impl App {
                 });
                 continue;
             }
-            if self.save(i, false, false)
+            // The overwrite check just ran on this same UI thread; avoid rereading the bytes.
+            if self.save(i, false, true)
                 && self.index_of(id).is_some_and(|i| self.changed_after_save(i))
                 && let Some(entry) = self.files.auto_save.get_mut(&id)
             {
@@ -336,6 +348,29 @@ impl App {
 #[cfg(all(test, windows))]
 mod case_tests {
     use super::super::tests::Harness;
+
+    #[test]
+    fn save_as_refuses_another_open_dirty_tab_even_if_forced() {
+        let dir = crate::paths::TempDir::new("dirty-save-as");
+        let original = dir.file("source.txt", "source");
+        let target = dir.file("destination.txt", "disk");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&target));
+        let destination = h.app.active_text_doc().unwrap();
+        h.app.docs[destination].text = "other unsaved changes".to_owned();
+        assert!(h.app.open_file(&original));
+        let source = h.app.active_text_doc().unwrap();
+        h.app.docs[source].text = "my unsaved changes".to_owned();
+
+        assert!(!h.app.save_at(source, target.clone(), true));
+        assert_eq!(h.app.docs[source].path.as_deref(), Some(original.as_path()));
+        assert_eq!(h.app.docs[source].text, "my unsaved changes");
+        assert_eq!(h.app.docs[destination].text, "other unsaved changes");
+        assert!(h.app.docs[destination].is_dirty() && h.app.docs[source].is_dirty());
+        assert_eq!(std::fs::read(&original).unwrap(), b"source");
+        assert_eq!(std::fs::read(&target).unwrap(), b"disk");
+        assert!(h.app.toasts.iter().any(|(text, _)| text.contains("destination.txt")));
+    }
 
     #[test]
     fn renaming_and_deleting_ignore_the_case_of_paths() {

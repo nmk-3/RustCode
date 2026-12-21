@@ -90,6 +90,7 @@
   "Cannot resolve the plugin folder": "Impossible de résoudre le dossier du plug-in",
   "Cannot resolve the plugin folder: {error}": "Impossible de résoudre le dossier du plug-in : {error}",
   "Cannot run git: {error}": "Impossible d'exécuter git : {error}",
+  "Cannot save over {path}: another open tab has unsaved changes": "Impossible de remplacer {path} : un autre onglet ouvert contient des modifications non enregistrées.",
   "Cannot save settings: {error}": "Impossible d'enregistrer les paramètres : {error}",
   "Cannot save the permission approval: {error}": "Impossible d'enregistrer l'approbation des permissions : {error}",
   "Cannot save the plugin settings: {error}": "Impossible d'enregistrer les paramètres du plug-in : {error}",

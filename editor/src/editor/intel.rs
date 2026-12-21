@@ -23,7 +23,8 @@ use eframe::egui::{self, Event, Galley, ImeEvent, Key, Pos2, Rect, Stroke, pos2}
 
 use self::completion::Completion;
 use self::hover::{HoverPopup, Signature};
-use super::ops::{self, Edit, Sel};
+use super::line_ops::{is_word, word_around};
+use super::ops::{self, Edit, Sel, slice};
 use super::paint::Rows;
 use crate::lsp::{CompletionItem, Diagnostic, Hover, Pos, SignatureHelp, TextChange};
 use crate::i18n::t;
@@ -55,10 +56,10 @@ pub enum IntelCommand {
     ShowHover,
     GoToDefinition,
     FormatDocument,
-    Completion { at: Pos, items: Vec<CompletionItem>, incomplete: bool },
+    Completion { at: Pos, items: Vec<CompletionItem>, incomplete: bool, source: Option<Arc<String>> },
     Hover { at: Pos, hover: Option<Hover> },
     SignatureHelp { at: Pos, help: Option<SignatureHelp> },
-    Resolved { token: ResolveToken, item: Option<Box<CompletionItem>> },
+    Resolved { token: ResolveToken, item: Option<Box<CompletionItem>>, at: Pos, source: Option<Arc<String>> },
     Formatted { edits: Vec<TextChange> },
 }
 
@@ -120,24 +121,6 @@ fn position(text: &str, index: usize) -> Pos {
 
 fn index_of(text: &str, pos: Pos) -> usize {
     ops::index_of_line_col(text, pos.line, pos.col)
-}
-
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// `index` を含む(または直前の)単語の範囲。
-fn word_around(text: &str, index: usize) -> (usize, usize) {
-    let at = ops::byte_of(text, index);
-    let before = text[..at].chars().rev().take_while(|&c| is_word(c)).count();
-    let after = text[at..].chars().take_while(|&c| is_word(c)).count();
-    (index - before, index + after)
-}
-
-fn slice(text: &str, start: usize, end: usize) -> &str {
-    let a = ops::byte_of(text, start);
-    let rest = &text[a..];
-    &rest[..ops::byte_of(rest, end.saturating_sub(start))]
 }
 
 /// 打った文字で、単語がなくても候補を出すか。`caret` は打った文字の後ろ。
@@ -208,7 +191,7 @@ impl IntelState {
                     Some(state) => state.explicit = true,
                     None => {
                         let start = word_around(text, sel.head).0;
-                        self.start_completion(text, start, sel.head, None, true);
+                        self.start_completion(text, start, at, None, true);
                     }
                 }
             }
@@ -230,8 +213,8 @@ impl IntelState {
                 self.formatting = Some(hash(text));
                 self.requests.push(IntelRequest::Format { at });
             }
-            IntelCommand::Completion { at: asked, items, incomplete } => {
-                self.receive_completion(text, sel, asked, items, incomplete);
+            IntelCommand::Completion { at: asked, items, incomplete, source } => {
+                self.receive_completion(text, sel, asked, items, incomplete, source);
             }
             IntelCommand::Hover { at: asked, hover } => {
                 if let Some(popup) = self.hover.as_mut().filter(|p| p.at == asked) {
@@ -256,9 +239,9 @@ impl IntelState {
                     None => {}
                 }
             }
-            IntelCommand::Resolved { token, item } => {
+            IntelCommand::Resolved { token, item, at, source } => {
                 if let Some(state) = self.completion.as_mut().filter(|c| c.token == token.0) {
-                    state.merge(token.1, item.map(|i| *i));
+                    state.merge(token.1, item.map(|i| *i), source.map(|s| (s, at)));
                 }
             }
             IntelCommand::Formatted { edits } => {
@@ -271,22 +254,14 @@ impl IntelState {
         }
     }
 
-    fn start_completion(
-        &mut self,
-        text: &str,
-        anchor: usize,
-        caret: usize,
-        trigger: Option<char>,
-        explicit: bool,
-    ) {
+    fn start_completion(&mut self, text: &str, anchor: usize, at: Pos, trigger: Option<char>, explicit: bool) {
         self.tokens += 1;
-        let line = position(text, caret).line;
-        let mut completion = Completion::new(self.tokens, anchor, line, explicit, trigger.is_some());
+        let mut completion = Completion::new(self.tokens, anchor, at.line, explicit, trigger.is_some());
         completion.before = hash_before(text, anchor);
         self.offscreen = false;
         self.completion = Some(completion);
         self.hover = None;
-        self.requests.push(IntelRequest::Completion { at: position(text, caret), trigger });
+        self.requests.push(IntelRequest::Completion { at, trigger });
     }
 
     fn receive_completion(
@@ -296,6 +271,7 @@ impl IntelState {
         asked: Pos,
         items: Vec<CompletionItem>,
         incomplete: bool,
+        source: Option<Arc<String>>,
     ) {
         let Some(state) = &mut self.completion else { return };
         let anchor = position(text, state.anchor);
@@ -310,6 +286,7 @@ impl IntelState {
         }
         self.tokens += 1;
         state.receive(self.tokens, items, incomplete, slice(text, state.anchor, sel.head));
+        state.source = source.map(|s| (s, asked));
         if state.stale {
             state.stale = false;
             state.waiting = true;
@@ -332,21 +309,14 @@ impl IntelState {
         let byte = ops::byte_of(text, caret);
         // 本当にキャレットの直前に入った文字だけを、打った文字とみなす。
         let typed = typed.filter(|&c| text[..byte].ends_with(c));
-        let line = position(text, caret).line;
+        let at = position(text, caret);
 
         if let Some(state) = &mut self.completion {
-            state.accepting = None;
-            let keep = line == state.line
-                && caret >= state.anchor
-                && slice(text, state.anchor, caret).chars().all(is_word)
-                && (caret > state.anchor || state.triggered || state.explicit);
-            if keep {
-                state.filter(slice(text, state.anchor, caret));
+            if state.filter_at(text, caret, at.line) {
                 if state.waiting {
                     state.stale = true;
                 } else if state.incomplete {
                     state.waiting = true;
-                    let at = position(text, caret);
                     self.requests.push(IntelRequest::Completion { at, trigger: None });
                 } else if state.filtered.is_empty() && !state.explicit {
                     self.completion = None;
@@ -362,30 +332,29 @@ impl IntelState {
                 let start = word_around(text, caret).0;
                 let number = slice(text, start, caret).starts_with(|c: char| c.is_ascii_digit());
                 if !number && self.dismissed != Some(start) {
-                    self.start_completion(text, start, caret, None, false);
+                    self.start_completion(text, start, at, None, false);
                 }
             } else if is_trigger(text, caret, c) {
-                self.start_completion(text, caret, caret, Some(c), false);
+                self.start_completion(text, caret, at, Some(c), false);
             }
         }
 
         match (&mut self.signature, typed) {
-            (None, Some('(' | ',')) => self.start_signature(text, caret),
-            (Some(signature), _) if signature.line != line => self.signature = None,
+            (None, Some('(' | ',')) => self.start_signature(at),
+            (Some(signature), _) if signature.line != at.line => self.signature = None,
             (Some(signature), _) => {
                 if signature.waiting {
                     signature.stale = true;
                 } else {
                     signature.waiting = true;
-                    self.requests.push(IntelRequest::SignatureHelp { at: position(text, caret) });
+                    self.requests.push(IntelRequest::SignatureHelp { at });
                 }
             }
             (None, _) => {}
         }
     }
 
-    fn start_signature(&mut self, text: &str, caret: usize) {
-        let at = position(text, caret);
+    fn start_signature(&mut self, at: Pos) {
         self.signature =
             Some(Signature { line: at.line, help: None, waiting: true, stale: false, rect: None });
         self.requests.push(IntelRequest::SignatureHelp { at });
@@ -393,19 +362,10 @@ impl IntelState {
 
     fn caret_moved(&mut self, text: &str, sel: Sel) {
         let line = position(text, sel.head).line;
-        if let Some(state) = &mut self.completion {
-            // 確定を待つ間にキャレットが動いたら、確定しない。
-            state.accepting = None;
-            let inside = sel.is_empty()
-                && line == state.line
-                && sel.head >= state.anchor
-                && (sel.head > state.anchor || state.triggered || state.explicit)
-                && slice(text, state.anchor, sel.head).chars().all(is_word);
-            if inside {
-                state.filter(slice(text, state.anchor, sel.head));
-            } else {
-                self.completion = None;
-            }
+        if let Some(state) = &mut self.completion
+            && (!sel.is_empty() || !state.filter_at(text, sel.head, line))
+        {
+            self.completion = None;
         }
         if self.hover.as_ref().is_some_and(|h| h.keyboard) {
             self.hover = None;
@@ -440,10 +400,10 @@ impl IntelState {
         if state.before != hash_before(text, state.anchor) {
             return None;
         }
-        let edit = completion::accept(text, caret, state.anchor, item);
+        let edit = completion::accept_in(text, caret, state.anchor, item, state.source.as_ref(), state.extra_sources.get(&index))?;
         // 関数を選んで `()` の中に入ったら、引数のヒントを出す。
         if edit.sel.is_empty() && item.snippet && slice(&edit.text, 0, edit.sel.head).ends_with('(') {
-            self.start_signature(&edit.text, edit.sel.head);
+            self.start_signature(position(&edit.text, edit.sel.head));
         }
         self.last_sel = edit.sel;
         Some(edit)
@@ -604,7 +564,7 @@ impl IntelState {
         let index = pointer
             .filter(|_| frame.response.hovered())
             .and_then(|p| marks::char_at(frame, p));
-        let word = index.map(|i| word_around(frame.text, i)).filter(|w| w.0 < w.1);
+        let word = index.and_then(|i| super::line_ops::word_at(frame.text, i));
 
         if command && frame.enabled && let Some((start, end)) = word {
             let mut rects = Vec::new();

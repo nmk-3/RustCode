@@ -1,7 +1,7 @@
 //! ワークスペース全体の検索(担当: workbench エージェント)。
 mod engine;
 
-pub(crate) use engine::is_generated;
+pub(crate) use engine::{fold, is_generated};
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};

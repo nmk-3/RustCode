@@ -1,6 +1,5 @@
 //! 見た目の総点検: 長い名前、日本語、狭い画面、高解像度、大量の行やタブ、再描画、押せるか、読めるか。
 //! 描いた結果(図形)を調べるので、画面は出さない。道具は `visual_audit`。
-use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui::{self, Pos2, Vec2, pos2, vec2};
@@ -9,31 +8,7 @@ use super::tests::Harness;
 use super::visual_audit::{self as audit, NORMAL, SMALL, Shot, over};
 use crate::theme::{Theme, contrast};
 use crate::ui::widgets::{self, Variant};
-
-/// テストごとの作業フォルダー。
-pub(super) struct Workspace(pub PathBuf);
-
-impl Workspace {
-    pub fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("rustcode-visual-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    pub fn file(&self, relative: &str, text: &str) -> PathBuf {
-        let path = self.0.join(relative);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, text).unwrap();
-        path
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        crate::paths::remove_dir_retrying(&self.0);
-    }
-}
+pub(super) use crate::paths::TempDir as Workspace;
 
 const LONG_ASCII: &str =
     "this_is_an_extremely_long_file_name_that_keeps_going_and_going_and_going_until_nothing_fits_anymore.rs";
@@ -804,12 +779,14 @@ fn the_new_plugin_and_other_dialogs_fit_and_are_readable() {
     for name in ["Dark Modern", "Paper"] {
         h.app.settings.theme = name.to_owned();
         h.app.apply_theme(&ctx);
-        for command in ["plugins.create", "help.shortcuts", "help.about", "file.openRecent", "workbench.selectTheme"] {
+        for command in ["plugins.create", "help.shortcuts", "help.about", "file.openRecent", "preferences.theme"] {
             for (size, ppp) in [(SMALL, 1.0), (SMALL, 2.0), (NORMAL, 1.0)] {
                 h.app.run_command(command, Some(&ctx));
                 let shot = audit::settle(&mut h, size, ppp);
                 if command == "plugins.create" {
                     assert!(shot.find("Cancel").is_some(), "プラグインの作成の画面が出る");
+                } else if command == "preferences.theme" {
+                    assert!(h.app.palette.choosing_theme(), "the theme picker must be open");
                 }
                 for i in shot.off_screen() {
                     failures.push(format!("{name} {size:?} x{ppp} [{command}] off screen {:?} {:?}", i.text, i.visible()));

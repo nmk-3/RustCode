@@ -3,15 +3,13 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
     self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, pos2, vec2,
 };
 use syntect::easy::HighlightLines;
-use syntect::highlighting::ThemeSet;
-use syntect::parsing::SyntaxSet;
 
 use super::icons::{self, BUTTON_SIZE, Icon};
 use super::lines::{self, Hunk};
@@ -175,7 +173,7 @@ impl DiffView {
         };
         // コミットの中身は変わらず、今の状態にも左右されない。
         let committed = matches!(self.source, Source::Commit { .. });
-        let entry = entry_of(snapshot, &rel).filter(|_| !committed).cloned();
+        let entry = if committed { None } else { entry_of(snapshot, &rel).cloned() };
         let epoch = if committed { 0 } else { git.epoch };
         let rel = entry.as_ref().map_or(rel, |e| e.rel.clone());
         self.request(ui.ctx(), theme, epoch, snapshot.top.clone(), rel.clone(), entry.clone());
@@ -697,8 +695,9 @@ fn load(top: &Path, rel: &str, entry: Option<&Entry>, source: &Source, wanted: &
     if *source == Source::Work && file.as_ref().is_some_and(|m| m.len() > MAX_DIFF_BYTES as u64) {
         return problem(&t("The file is too large, so no diff is shown."));
     }
-    let mut blobs = match exec::blobs(top, &specs) {
-        Ok(blobs) => blobs.into_iter(),
+    let mut blobs = match exec::bounded_blobs(top, &specs, MAX_DIFF_BYTES) {
+        Ok(exec::BlobBatch::Ready(blobs)) => blobs.into_iter(),
+        Ok(exec::BlobBatch::TooLarge) => return problem(&t("The file is too large, so no diff is shown.")),
         Err(e) => return problem(&exec::describe(&e)),
     };
     let old = blobs.next().flatten();
@@ -713,7 +712,14 @@ fn load(top: &Path, rel: &str, entry: Option<&Entry>, source: &Source, wanted: &
             Err(e) => return problem(&tf("Cannot read: {error}", &[("error", &e)])),
         }
     } else {
-        match std::fs::read(top.join(rel)) {
+        // Metadata is only a hint: bound the actual read if the work file grows in the meantime.
+        let read = std::fs::File::open(top.join(rel)).and_then(|file| {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            file.take(MAX_DIFF_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        match read {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return problem(&tf("Cannot read: {error}", &[("error", &e)])),
@@ -733,12 +739,11 @@ fn load(top: &Path, rel: &str, entry: Option<&Entry>, source: &Source, wanted: &
     if old.len() > MAX_DIFF_BYTES || new.len() > MAX_DIFF_BYTES {
         return problem(&t("The file is too large, so no diff is shown."));
     }
-    let decode = |bytes: &[u8]| crate::document::decode(bytes).map(|(text, _)| text);
-    let (Ok(old_text), Ok(new_text)) = (decode(&old), decode(&new)) else {
+    let Some(pair) = super::ops::decode_diff(&old, &new) else {
         return problem(&t("Diffs of binary files cannot be shown."));
     };
 
-    let (old_lines, new_lines) = (lines::display_lines(&old_text), lines::display_lines(&new_text));
+    let (old_lines, new_lines) = (lines::display_lines(&pair.before), lines::display_lines(&pair.after));
     let hunks = lines::diff_lines(&old_lines, &new_lines);
     let note = match missing {
         (true, false) => Some(mark("This is a new file.")),
@@ -748,7 +753,7 @@ fn load(top: &Path, rel: &str, entry: Option<&Entry>, source: &Source, wanted: &
         _ => Some(mark("The only differences are line endings, encoding, or the final newline.")),
     };
     // 文字コードが違うと、一部だけの差し替えはできない(ファイル全体ならできる)。
-    let note = if can_apply && !super::ops::same_encoding(&old, &new) {
+    let note = if can_apply && !pair.compatible {
         can_apply = false;
         Some(super::ops::ENCODING_DIFFERS)
     } else {
@@ -780,27 +785,21 @@ fn load(top: &Path, rel: &str, entry: Option<&Entry>, source: &Source, wanted: &
     }
 }
 
-fn syntax_set() -> &'static SyntaxSet {
-    static SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SET.get_or_init(two_face::syntax::extra_newlines)
-}
-
 fn highlight(rel: &str, lines: &[&str], bytes: usize, wanted: &Wanted) -> Vec<Line> {
     let (_, theme_name, dark, text_color) = wanted;
     let plain = || lines.iter().map(|&l| Line { text: l.to_owned(), ..Line::default() }).collect();
-    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
-    let themes = &THEMES.get_or_init(ThemeSet::load_defaults).themes;
+    if lines.is_empty() || bytes > MAX_HIGHLIGHT_BYTES {
+        return plain();
+    }
+    let themes = &crate::editor::builtin_themes().themes;
     let fallback = if *dark { "base16-ocean.dark" } else { "InspiredGitHub" };
     let Some(theme) = themes.get(theme_name).or_else(|| themes.get(fallback)) else { return plain() };
-    let set = syntax_set();
+    let set = crate::editor::builtin_syntax_set();
     let name = rel.rsplit('/').next().unwrap_or(rel);
     let extension = name.rsplit_once('.').map_or(name, |(_, e)| e);
     let Some(syntax) = set.find_syntax_by_extension(name).or_else(|| set.find_syntax_by_extension(extension)) else {
         return plain();
     };
-    if bytes > MAX_HIGHLIGHT_BYTES {
-        return plain();
-    }
     let mut highlighter = HighlightLines::new(syntax, theme);
     lines
         .iter()

@@ -90,6 +90,7 @@
   "Cannot resolve the plugin folder": "No se puede resolver la carpeta del complemento",
   "Cannot resolve the plugin folder: {error}": "No se puede resolver la carpeta del complemento: {error}",
   "Cannot run git: {error}": "No se puede ejecutar git: {error}",
+  "Cannot save over {path}: another open tab has unsaved changes": "No se puede sobrescribir {path}: otra pestaña abierta tiene cambios sin guardar.",
   "Cannot save settings: {error}": "No se puede guardar la configuración: {error}",
   "Cannot save the permission approval: {error}": "No se puede guardar la aprobación de permisos: {error}",
   "Cannot save the plugin settings: {error}": "No se puede guardar la configuración del complemento: {error}",

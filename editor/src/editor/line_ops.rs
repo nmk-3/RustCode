@@ -22,7 +22,7 @@ pub enum EditCommand {
 }
 
 /// 単語を作る文字。VS Code と同じく、日本語の文字も単語に含める(記号と空白で区切る)。
-fn is_word(c: char) -> bool {
+pub fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
@@ -31,13 +31,18 @@ pub fn continues_word(left: Option<char>, right: Option<char>) -> bool {
     left.is_some_and(is_word) && right.is_some_and(is_word)
 }
 
-/// `at` に接する単語の範囲(文字インデックス)。
-pub fn word_at(text: &str, at: usize) -> Option<(usize, usize)> {
+/// カーソルに接する単語。空白の中ならカーソル位置の空範囲を返す。
+pub fn word_around(text: &str, at: usize) -> (usize, usize) {
     let byte = byte_of(text, at);
     let left = text[..byte].chars().rev().take_while(|&c| is_word(c)).count();
     let right = text[byte..].chars().take_while(|&c| is_word(c)).count();
-    let at = text[..byte].chars().count();
-    (left + right > 0).then(|| (at - left, at + right))
+    let at = if byte == text.len() { text.chars().count() } else { at };
+    (at - left, at + right)
+}
+
+pub fn word_at(text: &str, at: usize) -> Option<(usize, usize)> {
+    let (start, end) = word_around(text, at);
+    (start < end).then_some((start, end))
 }
 
 /// 選択にかかる行の番号(0 始まり、両端を含む)。行頭で終わる選択は、その行を含めない。

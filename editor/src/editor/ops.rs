@@ -58,6 +58,12 @@ pub fn byte_of(text: &str, index: usize) -> usize {
     text.char_indices().nth(index).map_or(text.len(), |(b, _)| b)
 }
 
+/// 文字位置の範囲を借りる。端を越えた位置は本文の末尾にそろえる。
+pub fn slice(text: &str, start: usize, end: usize) -> &str {
+    let rest = &text[byte_of(text, start)..];
+    &rest[..byte_of(rest, end.saturating_sub(start))]
+}
+
 /// 1 始まりの (行, 列)。
 pub fn line_col(text: &str, index: usize) -> (usize, usize) {
     let before = &text[..byte_of(text, index)];

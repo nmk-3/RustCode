@@ -19,16 +19,21 @@ pub const MAX_HIGHLIGHT_BYTES: usize = 1024 * 1024;
 const MAX_LINE_BYTES: usize = 4000;
 
 /// TOML や TypeScript なども含む構文の一式(bat が同梱しているもの)。
-fn syntax_set() -> &'static SyntaxSet {
+pub(crate) fn syntax_set() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
     SET.get_or_init(two_face::syntax::extra_newlines)
 }
 
+/// The shared built-in color table. Each view retains its own fallback policy.
+pub(crate) fn builtin_themes() -> &'static ThemeSet {
+    static SET: OnceLock<ThemeSet> = OnceLock::new();
+    SET.get_or_init(ThemeSet::load_defaults)
+}
+
 /// syntect の組み込み、なければ two-face の同梱テーマ(名前で指定する)。
 fn theme(name: &str) -> Option<&'static Theme> {
-    static SET: OnceLock<ThemeSet> = OnceLock::new();
     static EXTRA: OnceLock<EmbeddedLazyThemeSet> = OnceLock::new();
-    let set = SET.get_or_init(ThemeSet::load_defaults);
+    let set = builtin_themes();
     set.themes.get(name).or_else(|| {
         let extra = EmbeddedLazyThemeSet::theme_names().iter().find(|n| n.as_name() == name);
         match extra {

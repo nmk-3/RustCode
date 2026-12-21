@@ -2,7 +2,7 @@
 
 ## English
 
-RustCode shows English by default. This plugin adds a Simplified Chinese (zh-CN) translation of the whole UI (menus, commands, settings, dialogs, messages). It runs no code and needs no permissions.
+RustCode selects the display language automatically by default. Permission prompts remain in English. This plugin adds a Simplified Chinese (zh-CN) translation of the UI (menus, commands, settings, dialogs, messages). It runs no code and needs no permissions.
 
 ### Install
 
@@ -13,7 +13,7 @@ RustCode shows English by default. This plugin adds a Simplified Chinese (zh-CN)
 
 - Command Palette (`Ctrl+Shift+P`) → `Preferences: Configure Display Language` → `简体中文`.
 - Or open Settings → `Display Language`.
-- Choose `English` to go back. The choice is saved as `"language": "zh-CN"` in `settings.json`.
+- Choose `English` to go back. The choice is saved as `"display_language": "en"` in `settings.json`.
 
 ### How it was made
 
@@ -27,7 +27,7 @@ To make your own pack, see section 14 of `PLUGINS.md` and the Japanese pack (`ja
 
 ## 简体中文
 
-RustCode 默认显示英文。安装此插件后，菜单、命令、设置、对话框和消息等整个界面都会变成简体中文 (zh-CN)。它不运行任何代码，也不需要权限。
+RustCode 默认自动选择显示语言。此插件提供简体中文界面；权限提示仍显示为英文。它不运行任何代码，也不需要权限。
 
 ### 安装
 
@@ -38,7 +38,7 @@ RustCode 默认显示英文。安装此插件后，菜单、命令、设置、�
 
 - 命令面板 (`Ctrl+Shift+P`) →“首选项: 配置显示语言”（`Preferences: Configure Display Language`）→“简体中文”。
 - 或在设置中找到“显示语言”（`Display Language`）。
-- 选择 `English` 即可切换回英文。所选语言会以 `"language": "zh-CN"` 保存在 `settings.json` 中。
+- 选择 `English` 即可切换回英文。所选语言会以 `"display_language": "en"` 保存在 `settings.json` 中。
 
 ### 制作方式
 

@@ -248,8 +248,10 @@ class timers:
 class tasks:
     @staticmethod
     def cancel(task):
-        _task_handlers.pop(task, None)
-        return call("tasks.cancel", task=task)
+        cancelled = call("tasks.cancel", task=task)
+        if cancelled:
+            _task_handlers.pop(task, None)
+        return cancelled
 
 
 class workspace:
@@ -338,7 +340,7 @@ class process:
         return stream(callback, "process.spawn", command=command, cwd=cwd)
 
     @staticmethod
-    def write(task, data, close=False):
+    def write(task, data=None, close=False):
         """Send to the standard input of a spawned process. With close=True, input is closed afterwards."""
         return call("process.write", task=task, data=data, close=close)
 

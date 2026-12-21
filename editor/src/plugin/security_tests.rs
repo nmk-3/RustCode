@@ -3,59 +3,13 @@
 //! 画面のなりすまし、資源の使い切りを確かめる。
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::api::{HostCall, HostError};
 use super::guard::PathGuard;
 use super::state::CallState;
 use super::*;
-
-struct Temp(PathBuf);
-
-impl Temp {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("rustcode-sec-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("plugins")).unwrap();
-        std::fs::create_dir_all(dir.join("data")).unwrap();
-        // 8.3 形式や大文字小文字の違いを含まない、実際の場所にそろえる。
-        let real = dir.canonicalize().unwrap();
-        let shown = real.to_string_lossy().strip_prefix(r"\\?\").map(PathBuf::from).unwrap_or(real);
-        Self(shown)
-    }
-
-    fn plugins(&self) -> PathBuf {
-        self.0.join("plugins")
-    }
-
-    fn data(&self) -> PathBuf {
-        self.0.join("data")
-    }
-
-    fn plugin(&self, id: &str, extra: &str, script: &str) -> PathBuf {
-        let dir = self.plugins().join(id);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("plugin.toml"), format!("id='{id}'\nname='{id}'\n{extra}")).unwrap();
-        std::fs::write(dir.join("main.rhai"), script).unwrap();
-        dir
-    }
-
-    fn host(&self) -> PluginHost {
-        let mut host = PluginHost::default();
-        host.set_data_dir(&self.data());
-        host.load(&self.plugins(), &BTreeSet::new());
-        host
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        crate::paths::remove_dir_retrying(&self.0);
-    }
-}
+use crate::paths::TempDir;
 
 const ACT: &str = "[[commands]]\nid='act'\ntitle='act'\n";
 
@@ -100,7 +54,7 @@ fn junction(link: &Path, target: &Path) -> bool {
 
 #[test]
 fn a_plugin_cannot_write_into_another_plugin_folder_nested_inside_its_own_through_a_link() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let outer = temp.plugin("outer", "", "");
     // 開発用に、別の場所にあるプラグインをリンクで置くことがある。実体が outer の中にある場合。
     let inner_real = outer.join("inner-real");
@@ -129,7 +83,7 @@ fn a_repository_cannot_run_its_own_programs_through_a_plugins_git() {
         eprintln!("git がないので飛ばします");
         return;
     }
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let work = temp.0.join("work");
     std::fs::create_dir_all(&work).unwrap();
     let git = |args: &[&str]| {
@@ -161,7 +115,7 @@ fn a_repository_cannot_run_its_own_programs_through_a_plugins_git() {
 #[cfg(windows)]
 #[test]
 fn started_programs_do_not_search_the_working_folder_for_executables_and_git_is_hardened() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     // 利用者がすでに設定した値は調べず、その後ろに追加した設定だけを見る。
     let next = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     temp.plugin(
@@ -223,7 +177,7 @@ fn texts_that_plugins_control_cannot_pose_as_other_text_in_dialogs() {
 
 #[test]
 fn rustcode_program_files_cannot_be_replaced_by_plugins() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let own = temp.plugin("own", "", "");
     let guard = PathGuard::new(&temp.data(), &temp.plugins(), std::slice::from_ref(&own), &own);
     let exe = std::env::current_exe().unwrap();
@@ -246,7 +200,7 @@ fn network_drives_other_than_the_workspace_are_refused_before_touching_them() {
 
 #[test]
 fn storing_big_values_back_to_back_is_refused_so_the_disk_cannot_be_flooded() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "s",
         &format!("{ACT}[[commands]]\nid='small'\ntitle='small'\n"),
@@ -277,7 +231,7 @@ fn storing_big_values_back_to_back_is_refused_so_the_disk_cannot_be_flooded() {
 
 #[test]
 fn a_callback_that_keeps_failing_stops_the_plugins_asynchronous_work() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "loop",
         ACT,
@@ -297,7 +251,7 @@ fn a_callback_that_keeps_failing_stops_the_plugins_asynchronous_work() {
 
 #[test]
 fn an_on_change_handler_that_is_always_slow_is_stopped_like_a_failing_one() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin("slow", "", "fn on_change() { insert(\"x\"); let t = timestamp(); while t.elapsed < 0.2 {} }");
     let mut host = temp.host();
     for _ in 0..3 {
@@ -309,7 +263,7 @@ fn an_on_change_handler_that_is_always_slow_is_stopped_like_a_failing_one() {
 #[test]
 fn checking_a_path_stays_cheap_with_the_maximum_number_of_plugins() {
     use super::guard::Protected;
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let folders: Vec<PathBuf> = (0..200).map(|i| temp.plugin(&format!("p{i}"), "", "")).collect();
     let work = temp.0.join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -350,7 +304,7 @@ fn short_name(path: &Path) -> PathBuf {
 #[cfg(windows)]
 #[test]
 fn short_names_and_odd_spellings_of_the_data_folder_are_protected() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let own = temp.plugin("own", "", "");
     let guard = PathGuard::new(&temp.data(), &temp.plugins(), std::slice::from_ref(&own), &own);
     let target = temp.data().join("plugin-permissions.json");
@@ -382,7 +336,7 @@ fn short_names_and_odd_spellings_of_the_data_folder_are_protected() {
 #[cfg(windows)]
 #[test]
 fn an_approval_belongs_to_one_folder_one_command_line_and_one_set_of_permissions() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let manifest = |command: &str, permissions: &str| {
         format!(
             "id='x'\nname='x'\nruntime='process'\ncommand={command}\npermissions={permissions}\n{ACT}"
@@ -434,7 +388,7 @@ fn an_approval_belongs_to_one_folder_one_command_line_and_one_set_of_permissions
 #[cfg(windows)]
 #[test]
 fn windows_device_names_are_not_writable_as_files() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let own = temp.plugin("own", "", "");
     let work = temp.0.join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -448,7 +402,7 @@ fn windows_device_names_are_not_writable_as_files() {
 #[test]
 fn giant_or_multiline_texts_in_dialogs_decorations_and_logs_are_cut_down() {
     use super::contrib::DialogRequest;
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "t",
         ACT,
@@ -518,7 +472,7 @@ fn finishes_within<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T 
 #[cfg(windows)]
 #[test]
 fn device_names_as_the_script_or_in_file_paths_never_block_the_loader() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     for device in ["con", "nul", "aux", "prn", "com1", "lpt1", "conin$", "con.rhai", "nul.txt", "com1.rhai"] {
         let dir = temp.plugins().join(format!("d-{}", device.replace(['.', '$'], "_")));
         std::fs::create_dir_all(&dir).unwrap();
@@ -566,7 +520,7 @@ fn device_names_as_the_script_or_in_file_paths_never_block_the_loader() {
 #[test]
 fn starting_a_program_never_touches_the_network_on_the_ui_thread() {
     // 作業フォルダーが、つながらないネットワークの場所でも、依頼を受けた側(UI スレッド)は待たされない。
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "n",
         &format!("permissions=['process']\n{ACT}"),
@@ -597,7 +551,7 @@ fn starting_a_program_never_touches_the_network_on_the_ui_thread() {
 #[test]
 fn an_approval_does_not_outlive_its_folder() {
     // 削除したプラグインの承認が残っていると、あとで同じ名前・同じ宣言の別のものが、確認なしで動いてしまう。
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let manifest = "id='x'\nname='x'\nruntime='process'\ncommand=['cmd','/Q']\npermissions=['process']\n";
     let write = |folder: &str, script: &str| {
         let dir = temp.plugins().join(folder);
@@ -633,7 +587,7 @@ fn an_approval_does_not_outlive_its_folder() {
 fn a_callback_that_is_always_slow_cannot_keep_the_ui_thread_busy() {
     // 結果を受け取る関数が毎回遅いと、フレームのたびに UI スレッドが止まる(エラーにならないので、
     // 失敗の数え方では止まらない)。遅さが続いたら、そのプラグインの非同期の処理を止める。
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "slow",
         ACT,
@@ -705,7 +659,7 @@ fn odd_values() -> Vec<serde_json::Value> {
 #[test]
 fn odd_request_parameters_never_panic_the_host() {
     use serde_json::json;
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let work = temp.0.join("work");
     std::fs::create_dir_all(work.join("sub")).unwrap();
     std::fs::write(work.join("a.txt"), "あいう\nabc\n").unwrap();
@@ -803,7 +757,7 @@ fn odd_request_parameters_never_panic_the_host() {
 fn the_settings_folder_cannot_be_read_even_when_the_open_folder_contains_it() {
     // 開いているフォルダーが設定フォルダーを含んでいても、ほかのプラグインの保存領域や設定の値
     // (API キーなどを入れた設定)を `workspace.read` や `fs` で読ませない。
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     std::fs::create_dir_all(temp.data().join("plugin-storage")).unwrap();
     std::fs::write(temp.data().join("plugin-storage/other.json"), r#"{"token":"secret-token"}"#).unwrap();
     std::fs::write(temp.data().join("plugin-settings.json"), r#"{"other":{"apiKey":"secret-key"}}"#).unwrap();
@@ -845,7 +799,7 @@ fn the_settings_folder_cannot_be_read_even_when_the_open_folder_contains_it() {
 
 #[test]
 fn one_plugin_cannot_fill_the_dialog_queue_and_dialogs_show_the_unforgeable_id() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "spam",
         &format!("id='spam'\n{ACT}").replace("id='spam'\n", ""),
@@ -871,7 +825,7 @@ fn one_plugin_cannot_fill_the_dialog_queue_and_dialogs_show_the_unforgeable_id()
 #[cfg(windows)]
 #[test]
 fn a_process_plugin_on_the_network_is_refused_without_touching_it() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let dir = temp.plugins().join("net");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -897,7 +851,7 @@ fn decorations_diagnostics_and_completions_cannot_pile_up_into_gigabytes() {
     use serde_json::json;
     // 権限のないプラグインでも、ファイルや言語を変えながら繰り返すと、件数と文字数の上限だけでは
     // 数 GB を覚えさせられる(メモリ不足でアプリごと終了する)。合計に上限がある。
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin("m", ACT, "fn act() {}");
     let mut host = temp.host();
     let hover = "あ".repeat(2_000);
@@ -946,7 +900,7 @@ fn decorations_diagnostics_and_completions_cannot_pile_up_into_gigabytes() {
 
 #[test]
 fn in_memory_values_do_not_pass_to_a_different_folder_that_claims_the_same_id() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let manifest = |id: &str| format!("id='{id}'\nname='{id}'\n{ACT}");
     let write = |folder: &str, id: &str, script: &str| {
         let dir = temp.plugins().join(folder);
@@ -974,7 +928,7 @@ fn in_memory_values_do_not_pass_to_a_different_folder_that_claims_the_same_id() 
 fn open_file_cannot_be_used_to_read_the_settings_folder_without_permission() {
     // `open_file` で開いたファイルの本文は、あとで `get_text` で読める(権限なしの道)。
     // 設定フォルダーのファイル(ほかのプラグインの保存領域や設定の値)は、その道でも読ませない。
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     std::fs::write(temp.data().join("plugin-settings.json"), r#"{"other":{"apiKey":"secret-key"}}"#).unwrap();
     std::fs::write(temp.0.join("note.txt"), "ふつうのファイル").unwrap();
     temp.plugin(
@@ -1003,7 +957,7 @@ fn open_file_cannot_be_used_to_read_the_settings_folder_without_permission() {
 fn a_file_the_plugin_opened_cannot_be_read_back_without_a_read_permission() {
     // `open_file` は権限なしで使える。開いたファイルの本文を `get_text` で読めると、
     // `workspace.read` を通さずに、フォルダー内のどのファイルでも読めてしまう。
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let script = "fn act() { notify(`text=${get_text()}|sel=${selection()}`); }";
     temp.plugin("plain", ACT, script);
     temp.plugin("reader", &format!("permissions=['workspace.read']\n{ACT}"), script);
@@ -1033,7 +987,7 @@ fn a_file_the_plugin_opened_cannot_be_read_back_without_a_read_permission() {
 
 #[test]
 fn a_junction_inside_the_open_folder_cannot_lead_workspace_functions_outside() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let work = temp.0.join("work");
     let outside = temp.0.join("outside");
     std::fs::create_dir_all(&work).unwrap();
@@ -1081,7 +1035,7 @@ fn saving_right_after_opening_a_file_needs_a_write_permission_too() {
     // 表示中のファイルがないとき(名前のないタブなど)、保存の権限の確認は対象がなくて素通りする。
     // 同じ呼び出しで `open_file` してから `file.save` すると、開いたファイルを書き直せてしまう
     // (文字コードや改行が変わる、更新日時が変わってビルドが走る、など)。
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     std::fs::write(temp.0.join("a.txt"), "x\r\ny\n").unwrap();
     let script = "fn act() { open_file(\"a.txt\"); run_command(\"file.save\"); }";
     temp.plugin("plain", ACT, script);
@@ -1101,7 +1055,7 @@ fn saving_right_after_opening_a_file_needs_a_write_permission_too() {
 #[test]
 fn saving_from_a_preview_still_needs_a_write_permission() {
     // プレビューの表示中は本文のタブではないが、`file.save` は元のファイルに書く。
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let file = temp.0.join("a.md");
     std::fs::write(&file, "x").unwrap();
     temp.plugin("plain", ACT, "fn act() { run_command(\"file.save\"); }");
@@ -1119,7 +1073,7 @@ fn saving_from_a_preview_still_needs_a_write_permission() {
 #[cfg(windows)]
 #[test]
 fn opening_a_network_path_is_refused_without_touching_it() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin("n", ACT, r#"fn act() { try { open_file("\\\\192.0.2.1\\share\\a"); } catch { notify("refused"); } }"#);
     let (plugins, data) = (temp.plugins(), temp.data());
     let (elapsed, effects) = finishes_within(Duration::from_secs(120), move || {
@@ -1137,7 +1091,7 @@ fn opening_a_network_path_is_refused_without_touching_it() {
 #[cfg(windows)]
 #[test]
 fn folders_holding_the_program_or_a_repository_cannot_be_removed() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let guard = PathGuard::new(&temp.data(), &temp.plugins(), &[], Path::new(""));
     let exe = std::env::current_exe().unwrap();
     // 判定だけで、何も消さない。
@@ -1152,7 +1106,7 @@ fn folders_holding_the_program_or_a_repository_cannot_be_removed() {
 #[cfg(windows)]
 #[test]
 fn protected_places_stay_protected_through_a_network_path() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     std::fs::create_dir_all(temp.0.join(".git")).unwrap();
     std::fs::write(temp.0.join(".git/config"), "x").unwrap();
     let local = temp.0.to_string_lossy().into_owned();
@@ -1169,7 +1123,7 @@ fn protected_places_stay_protected_through_a_network_path() {
 
 #[test]
 fn a_huge_column_in_a_diagnostic_does_not_overflow() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "d",
         ACT,
@@ -1185,7 +1139,7 @@ fn a_huge_column_in_a_diagnostic_does_not_overflow() {
 
 #[test]
 fn captures_that_copy_the_same_text_many_times_are_refused() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "s",
         ACT,
@@ -1206,7 +1160,7 @@ fn captures_that_copy_the_same_text_many_times_are_refused() {
 
 #[test]
 fn saved_values_are_not_handed_to_another_folder_with_the_same_id() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     let manifest = "id='x'\nname='x'\n[[commands]]\nid='act'\ntitle='act'\n[[settings]]\nkey='token'\ntitle='t'\ntype='string'\n";
     let script = r#"fn act() {
         notify("s:" + get_setting("token"));
@@ -1239,7 +1193,7 @@ fn saved_values_are_not_handed_to_another_folder_with_the_same_id() {
 
 #[test]
 fn join_cannot_be_fed_an_array_that_repeats_a_big_string() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "s",
         ACT,

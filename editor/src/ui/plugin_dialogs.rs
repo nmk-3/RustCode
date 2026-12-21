@@ -36,6 +36,8 @@ struct Shown {
     cursor: usize,
     /// 複数選択でチェックした項目の番号。
     checked: Vec<bool>,
+    /// Immutable for the life of the request; controls quick-pick row height.
+    detailed: bool,
     /// 入力欄の文字。
     text: String,
     /// IME の変換中。
@@ -68,11 +70,11 @@ fn filter(items: &[PickItem], query: &str) -> Vec<usize> {
 
 impl Shown {
     fn new(dialog: PendingDialog, since: f64) -> Self {
-        let (filtered, checked, text) = match &dialog.request {
+        let (filtered, checked, detailed, text) = match &dialog.request {
             DialogRequest::QuickPick { items, .. } => {
-                (filter(items, ""), vec![false; items.len()], String::new())
+                ((0..items.len()).collect(), vec![false; items.len()], items.iter().any(|i| !i.detail.is_empty()), String::new())
             }
-            DialogRequest::InputBox { value, .. } => (Vec::new(), Vec::new(), value.clone()),
+            DialogRequest::InputBox { value, .. } => (Vec::new(), Vec::new(), false, value.clone()),
             DialogRequest::Confirm { .. } => Default::default(),
         };
         Self {
@@ -82,6 +84,7 @@ impl Shown {
             filtered,
             cursor: 0,
             checked,
+            detailed,
             text,
             composing: false,
             started: false,
@@ -152,9 +155,10 @@ fn ok_cancel(ui: &mut egui::Ui, theme: &Theme) -> Option<bool> {
 
 /// 選んだ値を返したら Some。
 fn quick_pick(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Value> {
-    let DialogRequest::QuickPick { placeholder, items, multiple, .. } = &shown.dialog.request else { return None };
-    let (multiple, items, placeholder) = (*multiple, items.clone(), placeholder.clone());
     let ctx = ui.ctx().clone();
+    let enter = shown.take_enter(&ctx);
+    let DialogRequest::QuickPick { placeholder, items, multiple, .. } = &shown.dialog.request else { return None };
+    let multiple = *multiple;
     let input = Id::unique(("plugin-pick", shown.dialog.task));
     let count = shown.filtered.len();
     let mut moved = false;
@@ -177,7 +181,6 @@ fn quick_pick(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Val
         step(Key::PageUp, -10);
     });
     let toggle = multiple && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Space));
-    let enter = shown.take_enter(&ctx);
 
     let hint = if placeholder.is_empty() { t("Type to filter") } else { placeholder.as_str().into() };
     let response = ui.add(
@@ -188,7 +191,7 @@ fn quick_pick(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Val
             .desired_width(f32::INFINITY),
     );
     if response.changed() {
-        shown.filtered = filter(&items, &shown.query);
+        shown.filtered = filter(items, &shown.query);
         shown.cursor = 0;
         moved = true;
     }
@@ -199,7 +202,7 @@ fn quick_pick(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Val
     ui.add_space(4.0);
 
     let mut clicked = None;
-    let detailed = items.iter().any(|i| !i.detail.is_empty());
+    let detailed = shown.detailed;
     let height = if detailed { 40.0 } else { 24.0 };
     if shown.filtered.is_empty() {
         ui.label(RichText::new(t("No matching items")).color(theme.text_dim));

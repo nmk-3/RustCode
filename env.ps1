@@ -7,4 +7,9 @@ if (Test-Path "$PSScriptRoot\rustup\toolchains") {
     $toolchain = "$env:RUSTUP_HOME\toolchains\stable-x86_64-pc-windows-msvc\bin"
     if (($env:PATH -split ';') -notcontains $toolchain) { $env:PATH = "$toolchain;$env:PATH" }
 }
-if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = "$PSScriptRoot\target" }
+if (-not $env:CARGO_TARGET_DIR) {
+    $env:CARGO_TARGET_DIR = "$PSScriptRoot\target"
+} else {
+    # Resolve once in the caller's PowerShell location, before build.ps1 enters editor/.
+    $env:CARGO_TARGET_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:CARGO_TARGET_DIR)
+}

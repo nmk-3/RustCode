@@ -124,8 +124,11 @@ impl Settings {
 
     pub fn save(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(crate::paths::data_dir())?;
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(Self::path(), json)
+        self.save_to(&Self::path())
+    }
+
+    fn save_to(&self, path: &Path) -> io::Result<()> {
+        crate::document::write_file(path, &serde_json::to_vec_pretty(self)?)
     }
 }
 
@@ -156,6 +159,20 @@ pub fn auto_language_label() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_save_creates_and_replaces_complete_json() {
+        let dir = crate::paths::TempDir::new("settings-atomic");
+        let path = dir.0.join("settings.json");
+        let mut settings = Settings::default();
+        settings.save_to(&path).unwrap();
+        settings.font_size = 22.0;
+        settings.save_to(&path).unwrap();
+        let (actual, backup) = Settings::load_from(&path);
+        assert_eq!(actual.font_size, 22.0);
+        assert!(backup.is_none());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
 
     #[test]
     fn old_settings_files_still_load() {

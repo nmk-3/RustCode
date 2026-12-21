@@ -83,6 +83,35 @@ fn accepting_replaces_the_word_and_adds_imports() {
 }
 
 #[test]
+fn completion_honours_full_edit_and_rebases_only_changes_to_the_prefix() {
+    let mut c = item("print");
+    c.replace = Some(span((1, 3), (1, 8)));
+    let origin = (Arc::new("😀 print; x".to_owned()), Pos { line: 1, col: 7 });
+    let src = Some(&origin);
+    // The protocol has converted UTF-16 offsets to one-based scalar columns.
+    c.extra_edits = vec![
+        TextChange { span: span((1, 7), (1, 8)), new_text: "overlap".into() },
+        TextChange { span: span((1, 10), (1, 11)), new_text: "y".into() },
+    ];
+    let edit = completion::accept_in("😀 print; x", 6, 2, &c, src, None).unwrap();
+    assert_eq!((edit.text.as_str(), edit.sel), ("😀 print; y", Sel::caret(7)));
+    let typed = completion::accept_in("😀 prinsst; x", 8, 2, &c, src, None).unwrap();
+    assert_eq!((typed.text.as_str(), typed.sel), ("😀 print; y", Sel::caret(7)));
+    assert!(completion::accept_in("😀 print; elsewhere", 6, 2, &c, src, None).is_none());
+    // Moving the caret, without typing, must not apply a range behind it.
+    let moved = (Arc::new("printing".to_owned()), Pos { line: 1, col: 3 });
+    let mut partial = item("printer");
+    partial.replace = Some(span((1, 1), (1, 6)));
+    assert!(completion::accept_in("printing", 6, 0, &partial, Some(&moved), None).is_none());
+
+    let mut insert = item("two");
+    insert.replace = Some(span((1, 2), (1, 2)));
+    insert.extra_edits = vec![TextChange { span: span((1, 1), (1, 1)), new_text: "+".into() }];
+    let edit = accept("ab", 1, 1, &insert);
+    assert_eq!((edit.text.as_str(), edit.sel), ("+atwob", Sel::caret(5)));
+}
+
+#[test]
 fn trigger_characters_and_words() {
     assert!(is_trigger("s.", 2, '.'));
     assert!(!is_trigger("1.", 2, '.'));
@@ -206,7 +235,7 @@ impl Driver {
     fn reply(&mut self, labels: &[&str]) {
         let at = position(&self.text, self.sel.head);
         let items = labels.iter().map(|l| item(l)).collect();
-        let command = IntelCommand::Completion { at, items, incomplete: false };
+        let command = IntelCommand::Completion { at, items, incomplete: false, source: None };
         self.state.command(command, &self.text, self.sel);
         self.frame(Vec::new(), false);
     }
@@ -279,7 +308,7 @@ fn unresolved_items_wait_briefly_for_details() {
     let mut wanted = item("HashMap");
     wanted.data = Some(Default::default());
     let at = position(&d.text, d.sel.head);
-    let command = IntelCommand::Completion { at, items: vec![wanted.clone()], incomplete: false };
+    let command = IntelCommand::Completion { at, items: vec![wanted.clone()], incomplete: false, source: None };
     d.state.command(command, &d.text, d.sel);
     d.frame(Vec::new(), false);
     let token = d.state.take_requests().iter().find_map(|r| match r {
@@ -289,10 +318,10 @@ fn unresolved_items_wait_briefly_for_details() {
     let token = token.expect("選択中の候補の詳しい情報を聞く");
     assert!(d.press(Key::Tab).0.is_none(), "返事を待つ");
     // 待つ間に次の一覧が届いても、選んだ候補は失われない。
-    let command = IntelCommand::Completion { at, items: vec![item("Hash")], incomplete: true };
+    let command = IntelCommand::Completion { at, items: vec![item("Hash")], incomplete: true, source: None };
     d.state.command(command, &d.text, d.sel);
     wanted.extra_edits = vec![TextChange { span: span((1, 1), (1, 1)), new_text: "use x::HashMap;\n".into() }];
-    let command = IntelCommand::Resolved { token, item: Some(Box::new(wanted)) };
+    let command = IntelCommand::Resolved { token, item: Some(Box::new(wanted)), at, source: None };
     d.state.command(command, &d.text, d.sel);
     d.frame(Vec::new(), false);
     assert_eq!(d.text, "use x::HashMap;\nHashMap");
@@ -379,7 +408,7 @@ fn a_completion_is_not_applied_after_earlier_lines_changed() {
     let mut wanted = item("HashMap");
     wanted.extra_edits = vec![TextChange { span: span((1, 1), (1, 1)), new_text: "use x::HashMap;\n".into() }];
     let at = position(&d.text, d.sel.head);
-    d.state.command(IntelCommand::Completion { at, items: vec![wanted], incomplete: false }, &d.text, d.sel);
+    d.state.command(IntelCommand::Completion { at, items: vec![wanted], incomplete: false, source: None }, &d.text, d.sel);
     d.frame(Vec::new(), false);
     // 同じ長さの書き換え(キャレットの位置は変わらない)。
     d.text = d.text.replacen("x = 1", "y = 2", 1);

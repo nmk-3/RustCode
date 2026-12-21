@@ -2,10 +2,8 @@
 //!
 //! 部品の検査、入力値の引き継ぎ、メニューの絞り込み、飾りと指摘、画面と設定の状態を調べる。
 //! 画面に描いた結果は、app の `plugin_ui_tests` と ui の各ファイルのテストで調べる。
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -15,40 +13,7 @@ use super::contrib::{
 };
 use super::*;
 use crate::lsp;
-
-struct Temp(PathBuf);
-
-impl Temp {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("rustcode-uitest-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("plugins")).unwrap();
-        std::fs::create_dir_all(dir.join("data")).unwrap();
-        Self(dir)
-    }
-
-    fn plugin(&self, id: &str, extra: &str, script: &str) {
-        let dir = self.0.join("plugins").join(id);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("plugin.toml"), format!("id='{id}'\nname='{id}'\n{extra}")).unwrap();
-        std::fs::write(dir.join("main.rhai"), script).unwrap();
-    }
-
-    fn host(&self) -> PluginHost {
-        let mut host = PluginHost::default();
-        host.set_data_dir(&self.0.join("data"));
-        host.load(&self.0.join("plugins"), &BTreeSet::new());
-        host
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        crate::paths::remove_dir_retrying(&self.0);
-    }
-}
+use crate::paths::TempDir;
 
 fn ctx() -> EditorContext {
     EditorContext { line: 1, col: 1, ..Default::default() }
@@ -244,7 +209,7 @@ const MARKS: &str = r##"
 
 #[test]
 fn decorations_and_diagnostics_are_per_file_and_per_plugin() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin("p", ACT, MARKS);
     let mut host = temp.host();
     host.run_command("plugin.p.act", &ctx());
@@ -275,7 +240,7 @@ fn decorations_and_diagnostics_are_per_file_and_per_plugin() {
     assert_eq!(host.diagnostics().len(), 4);
 
     // 無効にすると、飾りも指摘も消える。
-    host.load(&temp.0.join("plugins"), &["p".to_owned()].into());
+    host.load(&temp.plugins(), &["p".to_owned()].into());
     assert!(host.decorations(path).is_empty());
     assert_eq!(host.diagnostic_counts(), (0, 0));
     assert!(host.all_file_diagnostics().is_empty());
@@ -283,7 +248,7 @@ fn decorations_and_diagnostics_are_per_file_and_per_plugin() {
 
 #[test]
 fn decorations_are_replaced_and_cleared_by_an_empty_list() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "p",
         ACT,
@@ -326,7 +291,7 @@ const VIEW: &str = r#"
 
 #[test]
 fn widget_events_reach_commands_and_on_ui_with_their_values() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "p",
         VIEW,
@@ -385,7 +350,7 @@ fn widget_events_reach_commands_and_on_ui_with_their_values() {
 
 #[test]
 fn a_view_is_opened_once_and_explains_why_it_does_not_work() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin("p", &format!("permissions=['network']\n{VIEW}"), "fn act() {} fn on_ui(e) {}");
     temp.plugin("ok", VIEW.replace("'v'", "'w'").as_str(), "fn act() {} fn on_ui(e) {}");
     let mut host = temp.host();
@@ -404,7 +369,7 @@ fn a_view_is_opened_once_and_explains_why_it_does_not_work() {
 
 #[test]
 fn status_entries_keep_their_plugin_and_command() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "p",
         ACT,
@@ -427,7 +392,7 @@ fn status_entries_keep_their_plugin_and_command() {
 
 #[test]
 fn every_setting_kind_is_validated_and_listed_for_the_page() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "p",
         r#"
@@ -478,13 +443,13 @@ fn every_setting_kind_is_validated_and_listed_for_the_page() {
 
     // 無効なプラグインの設定は、画面に出さない。
     let mut host = temp.host();
-    host.load(&temp.0.join("plugins"), &["p".to_owned()].into());
+    host.load(&temp.plugins(), &["p".to_owned()].into());
     assert!(host.settings_sections().is_empty());
 }
 
 #[test]
 fn dialog_requests_are_kept_in_order_with_the_plugin_name() {
-    let temp = Temp::new();
+    let temp = TempDir::with_plugins();
     temp.plugin(
         "p",
         ACT,

@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -13,34 +12,7 @@ use super::manifest::Manifest;
 use super::runtime::rhai::Script;
 use super::state::CallState;
 use super::*;
-
-/// テストごとの作業フォルダー。
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("rustcode-plugin-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn plugin(&self, folder: &str, manifest: &str, script: &str) -> PathBuf {
-        let dir = self.0.join(folder);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
-        std::fs::write(dir.join("main.rhai"), script).unwrap();
-        dir
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        crate::paths::remove_dir_retrying(&self.0);
-    }
-}
+use crate::paths::TempDir;
 
 fn samples_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins")
@@ -50,7 +22,7 @@ const SAMPLES: [&str; 5] = ["insert-datetime", "monokai-theme", "text-tools", "t
 
 /// 利用者が追加したプラグインに左右されないよう、同梱のサンプルだけを読む。
 fn sample_host() -> (TempDir, PluginHost) {
-    let temp = TempDir::new();
+    let temp = TempDir::new("plugin");
     for id in SAMPLES {
         install_from_folder(&temp.0, &samples_dir().join(id)).unwrap();
     }
@@ -319,16 +291,16 @@ fn script_api_reflects_edits_within_a_call() {
 
 #[test]
 fn bad_plugins_do_not_break_others() {
-    let temp = TempDir::new();
+    let temp = TempDir::new("plugin");
     let manifest = |id: &str| {
         format!("id='{id}'\nname='{id}'\n[[commands]]\nid='go'\ntitle='t'\nfunction='act'\nkeybinding='Ctrl+S'")
     };
-    temp.plugin("a-good", &manifest("good"), "fn act() { notify(\"ok\") }");
-    temp.plugin("b-syntax", &manifest("syntax"), "fn act( {");
-    temp.plugin("c-missing", &manifest("missing"), "fn other() {}");
-    temp.plugin("d-duplicate", &manifest("good"), "fn act() {}");
-    temp.plugin("e-toml", "id = ", "");
-    temp.plugin("f-escape", "id='f'\nname='f'\nmain='../a-good/main.rhai'", "");
+    temp.write_plugin("a-good", &manifest("good"), "fn act() { notify(\"ok\") }");
+    temp.write_plugin("b-syntax", &manifest("syntax"), "fn act( {");
+    temp.write_plugin("c-missing", &manifest("missing"), "fn other() {}");
+    temp.write_plugin("d-duplicate", &manifest("good"), "fn act() {}");
+    temp.write_plugin("e-toml", "id = ", "");
+    temp.write_plugin("f-escape", "id='f'\nname='f'\nmain='../a-good/main.rhai'", "");
     std::fs::create_dir(temp.0.join("g-empty")).unwrap();
 
     let mut host = PluginHost::default();
@@ -343,13 +315,13 @@ fn bad_plugins_do_not_break_others() {
 
 #[test]
 fn failing_handlers_are_logged_and_on_change_is_disabled() {
-    let temp = TempDir::new();
-    temp.plugin(
+    let temp = TempDir::new("plugin");
+    temp.write_plugin(
         "bad",
         "id='bad'\nname='bad'",
         "fn on_change() { insert(\"x\"); throw \"失敗\"; }",
     );
-    temp.plugin("good", "id='good'\nname='good'", "fn on_change() { insert(\"y\"); }");
+    temp.write_plugin("good", "id='good'\nname='good'", "fn on_change() { insert(\"y\"); }");
     let mut host = PluginHost::default();
     host.load(&temp.0, &BTreeSet::new());
     let ctx = context("", "", 1, 1);
@@ -366,8 +338,8 @@ fn failing_handlers_are_logged_and_on_change_is_disabled() {
 
 #[test]
 fn on_save_cannot_save_again() {
-    let temp = TempDir::new();
-    temp.plugin("loop", "id='loop'\nname='l'", "fn on_save() { run_command(\"file.save\"); }");
+    let temp = TempDir::new("plugin");
+    temp.write_plugin("loop", "id='loop'\nname='l'", "fn on_save() { run_command(\"file.save\"); }");
     let mut host = PluginHost::default();
     host.load(&temp.0, &BTreeSet::new());
     assert!(host.emit(PluginEvent::Save, &context("", "", 1, 1)).is_empty());
@@ -376,8 +348,8 @@ fn on_save_cannot_save_again() {
 
 #[test]
 fn stored_values_survive_reload_and_run_command_accepts_short_ids() {
-    let temp = TempDir::new();
-    temp.plugin(
+    let temp = TempDir::new("plugin");
+    temp.write_plugin(
         "counter",
         "id='counter'\nname='c'\n[[commands]]\nid='up'\ntitle='t'\nfunction='up'",
         r#"fn up() {
@@ -404,7 +376,7 @@ fn stored_values_survive_reload_and_run_command_accepts_short_ids() {
 
 #[test]
 fn template_works_and_is_never_overwritten() {
-    let temp = TempDir::new();
+    let temp = TempDir::new("plugin");
     let script = create_template(&temp.0, " my-plugin ").unwrap();
     assert_eq!(script, temp.0.join("my-plugin").join("main.rhai"));
     assert!(create_template(&temp.0, "my-plugin").is_err());
@@ -422,9 +394,9 @@ fn template_works_and_is_never_overwritten() {
 
 #[test]
 fn install_validates_and_copies() {
-    let source = TempDir::new();
-    let plugins = TempDir::new();
-    let dir = source.plugin("src", "id='tool'\nname='道具'", "fn on_save() {}");
+    let source = TempDir::new("plugin");
+    let plugins = TempDir::new("plugin");
+    let dir = source.write_plugin("src", "id='tool'\nname='道具'", "fn on_save() {}");
     std::fs::create_dir_all(dir.join("data/.git")).unwrap();
     std::fs::write(dir.join("data/日本語.txt"), "x").unwrap();
     std::fs::write(dir.join("data/.git/config"), "x").unwrap();
@@ -435,9 +407,9 @@ fn install_validates_and_copies() {
     assert!(install_from_folder(&plugins.0, &dir).is_err(), "上書きしない");
     assert!(install_from_folder(&plugins.0, &plugins.0.join("tool")).is_err());
 
-    let invalid = source.plugin("invalid", "id='Bad Id'\nname='x'", "");
+    let invalid = source.write_plugin("invalid", "id='Bad Id'\nname='x'", "");
     assert!(install_from_folder(&plugins.0, &invalid).is_err());
-    let huge = source.plugin("huge", "id='huge'\nname='x'", "");
+    let huge = source.write_plugin("huge", "id='huge'\nname='x'", "");
     let file = std::fs::File::create(huge.join("big.bin")).unwrap();
     file.set_len(21 * 1024 * 1024).unwrap();
     assert!(install_from_folder(&plugins.0, &huge).is_err());
@@ -458,7 +430,8 @@ fn code_blocks(markdown: &str, lang: &str) -> Vec<String> {
                 current = None;
             }
             Some(block) => {
-                block.push_str(line.get(..indent.min(line.len())).filter(|p| p.trim().is_empty()).map_or(line, |_| &line[indent..]));
+                let strip = indent.min(line.len());
+                block.push_str(line.get(..strip).filter(|p| p.trim().is_empty()).map_or(line, |_| &line[strip..]));
                 block.push('\n');
             }
             None if line.trim_start() == fence => {
@@ -469,6 +442,12 @@ fn code_blocks(markdown: &str, lang: &str) -> Vec<String> {
         }
     }
     blocks
+}
+
+#[test]
+fn indented_doc_example_handles_short_blank_lines() {
+    let markdown = "    ```rhai\n    let a = 1;\n\n  \n    a\n    ```";
+    assert_eq!(code_blocks(markdown, "rhai"), ["let a = 1;\n\n\na\n"]);
 }
 
 #[test]
@@ -499,9 +478,9 @@ fn documented_examples_are_correct() {
     }
 
     // 「最初の例」と「TODO 検索」は実際に読み込んで動かす。
-    let temp = TempDir::new();
-    temp.plugin("hello", &find(&manifests, "id = \"hello\""), &find(&scripts, "fn greet"));
-    temp.plugin("todo-find", &find(&manifests, "id = \"todo-find\""), &find(&scripts, "fn scan"));
+    let temp = TempDir::new("plugin");
+    temp.write_plugin("hello", &find(&manifests, "id = \"hello\""), &find(&scripts, "fn greet"));
+    temp.write_plugin("todo-find", &find(&manifests, "id = \"todo-find\""), &find(&scripts, "fn scan"));
     let mut host = PluginHost::default();
     host.load(&temp.0, &BTreeSet::new());
     assert!(host.log_lines().is_empty(), "{:?}", host.log_lines());
@@ -589,9 +568,9 @@ fn effects_are_bounded() {
 
 #[test]
 fn each_plugin_has_its_own_effect_allowance() {
-    let temp = TempDir::new();
-    temp.plugin("a", "id='a'\nname='a'", "fn on_open() { for i in 0..200 { notify(\"a\"); } }");
-    temp.plugin("b", "id='b'\nname='b'", "fn on_open() { notify(\"b\"); }");
+    let temp = TempDir::new("plugin");
+    temp.write_plugin("a", "id='a'\nname='a'", "fn on_open() { for i in 0..200 { notify(\"a\"); } }");
+    temp.write_plugin("b", "id='b'\nname='b'", "fn on_open() { notify(\"b\"); }");
     let mut host = PluginHost::default();
     host.load(&temp.0, &BTreeSet::new());
     let effects = host.emit(PluginEvent::Open, &context("", "", 1, 1));
@@ -600,7 +579,7 @@ fn each_plugin_has_its_own_effect_allowance() {
 
 #[test]
 fn open_file_uses_real_names_and_rejects_remote_paths() {
-    let temp = TempDir::new();
+    let temp = TempDir::new("plugin");
     std::fs::write(temp.0.join("Note.txt"), "x").unwrap();
     let ctx = EditorContext { workspace_root: Some(temp.0.clone()), ..Default::default() };
     let open = |path: &str| {
@@ -621,7 +600,7 @@ fn open_file_uses_real_names_and_rejects_remote_paths() {
 fn keybindings_cannot_take_editing_keys() {
     let used = super::manifest::reserved_keybindings();
     for key in ["Ctrl+Left", "Ctrl+Shift+End", "Ctrl+Backspace", "Ctrl+Enter", "Ctrl+Shift+V", "Alt+F4"] {
-        assert!(used.contains(&super::manifest::parse_keybinding(key).unwrap()), "{key}");
+        assert!(used.contains(&crate::commands::parse_shortcut(key).unwrap()), "{key}");
     }
 }
 
@@ -642,11 +621,11 @@ const RIG_ACT: &str = "[[commands]]\nid='act'\ntitle='act'\n";
 impl Rig {
     /// `permissions` は plugin.toml にそのまま書く(承認もする)。
     fn new(permissions: &[&str], script: &str) -> Self {
-        let temp = TempDir::new();
+        let temp = TempDir::new("plugin");
         let list = permissions.iter().map(|p| format!("'{p}'")).collect::<Vec<_>>().join(",");
-        let dir = temp.plugin("p", &format!("id='p'\nname='p'\npermissions=[{list}]\n{RIG_ACT}"), script);
+        let dir = temp.write_plugin("p", &format!("id='p'\nname='p'\npermissions=[{list}]\n{RIG_ACT}"), script);
         let _ = dir;
-        let aux = TempDir::new();
+        let aux = TempDir::new("plugin");
         std::fs::create_dir_all(aux.0.join("workspace/sub")).unwrap();
         std::fs::create_dir_all(aux.0.join("data")).unwrap();
         let mut host = PluginHost::default();
@@ -990,15 +969,15 @@ fn storage_settings_clipboard_and_editor_state_are_available() {
             notify(`level=${get_setting("level")}`);
         }
     "#;
-    let temp = TempDir::new();
-    temp.plugin(
+    let temp = TempDir::new("plugin");
+    temp.write_plugin(
         "p",
         &format!(
             "id='p'\nname='p'\npermissions=['clipboard']\n{RIG_ACT}\n[[settings]]\nkey='level'\ntype='number'\ntitle='t'\ndefault=3\n"
         ),
         manifest_script,
     );
-    let aux = TempDir::new();
+    let aux = TempDir::new("plugin");
     std::fs::create_dir_all(aux.0.join("data")).unwrap();
     let mut host = PluginHost::default();
     host.set_data_dir(&aux.0.join("data"));
@@ -1036,8 +1015,8 @@ fn ui_functions_queue_dialogs_decorations_and_statuses() {
         fn typed(r) { notify(`typed:${r.value}`); }
         fn answered(r) { notify(`answered:${r.value}`); }
     "##;
-    let temp = TempDir::new();
-    temp.plugin(
+    let temp = TempDir::new("plugin");
+    temp.write_plugin(
         "p",
         &format!("id='p'\nname='p'\n{RIG_ACT}\n[[contributes.views]]\nid='main'\ntitle='画面'\n"),
         script,
@@ -1241,7 +1220,7 @@ fn the_api_table_matches_the_host_calls_the_permissions_and_both_sdks() {
 #[test]
 fn documented_python_and_javascript_blocks_are_valid_code() {
     let guide = include_str!("../../../PLUGINS.md");
-    let temp = TempDir::new();
+    let temp = TempDir::new("plugin");
     let check = |program: &str, args: &[&str], file: &str, source: &str| {
         let ok = std::process::Command::new(program).arg("--version").output().is_ok_and(|o| o.status.success());
         if !ok {

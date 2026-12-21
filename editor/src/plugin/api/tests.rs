@@ -380,6 +380,13 @@ fn find_files_and_search_use_glob_regex_and_gitignore() {
     assert!(h.call("workspace.findFiles", json!({ "pattern": "" })).is_err());
     assert!(h.call("workspace.findFiles", json!({ "pattern": "!*.rs" })).is_err());
 
+    std::fs::write(h.path("ws").join("columns.txt"), "🍵 あabcああ\nあ").unwrap();
+    let columns = h.value("workspace.search", json!({ "query": "あ", "include": "columns.txt" }));
+    let positions: Vec<_> = columns.as_array().unwrap().iter()
+        .map(|v| (v["line"].as_u64().unwrap(), v["col"].as_u64().unwrap(), v["endCol"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(positions, [(1, 3, 4), (1, 7, 8), (1, 8, 9), (2, 1, 2)]);
+
     let hits = h.value("workspace.search", json!({ "query": "todo" }));
     let hits = hits.as_array().unwrap();
     assert_eq!(hits.len(), 2, "{hits:?}");

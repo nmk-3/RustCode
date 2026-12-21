@@ -37,7 +37,8 @@ pub(crate) fn tone_on(color: Color32, bg: Color32) -> Color32 {
 
 /// `min` のコントラストを満たすまで調整する。
 pub(crate) fn tone_min(color: Color32, bg: Color32, min: f32) -> Color32 {
-    let target = if luminance(bg) < 0.4 { Color32::WHITE } else { Color32::BLACK };
+    let bg_lum = luminance(bg) + 0.05;
+    let target = if 1.05 / bg_lum >= bg_lum / 0.05 { Color32::WHITE } else { Color32::BLACK };
     for step in 0..=20 {
         let candidate = theme::mix(color, target, step as f32 * 0.05);
         if contrast(candidate, bg) >= min {

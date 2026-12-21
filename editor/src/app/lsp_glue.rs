@@ -50,11 +50,11 @@ impl App {
         }
         for event in self.lsp.poll() {
             match event {
-                LspEvent::Completion { id, items, incomplete } => {
-                    self.lsp_reply(id, |p| IntelCommand::Completion { at: p.at, items, incomplete });
+                LspEvent::Completion { id, items, incomplete, source } => {
+                    self.lsp_reply(id, |p| IntelCommand::Completion { at: p.at, items, incomplete, source });
                 }
-                LspEvent::Resolved { id, item } => {
-                    self.lsp_reply(id, |p| IntelCommand::Resolved { token: p.token, item: item.map(Box::new) });
+                LspEvent::Resolved { id, item, source } => {
+                    self.lsp_reply(id, |p| IntelCommand::Resolved { token: p.token, item: item.map(Box::new), at: p.at, source });
                 }
                 LspEvent::Hover { id, hover } => {
                     self.lsp_reply(id, |p| IntelCommand::Hover { at: p.at, hover });
@@ -70,7 +70,8 @@ impl App {
                 }
                 LspEvent::Definition { id, locations } => {
                     let ready = self.server_ready(id);
-                    if self.lsp_glue.pending.remove(&id).is_none() {
+                    let Some(p) = self.lsp_glue.pending.remove(&id) else { continue };
+                    if p.cancelled || !self.definition_origin_is_active(p.salt, p.doc) {
                         continue;
                     }
                     match locations.into_iter().next() {
@@ -86,6 +87,10 @@ impl App {
                 LspEvent::Message(message) => self.notify(message),
             }
         }
+    }
+
+    fn definition_origin_is_active(&self, salt: u64, doc: u64) -> bool {
+        self.group().salt == salt && self.active_text_doc().is_some_and(|i| self.docs[i].id == doc)
     }
 
     /// 依頼先のサーバーが動いているか。停止や中断で届く空の返事は、「該当なし」と知らせない。
@@ -115,13 +120,18 @@ impl App {
         let mut token = (0, 0);
         let kind = std::mem::discriminant(&request);
         // 吹き出しや候補は最新の返事だけを使う。古い返事が後の表示を上書きしないように。
+        let definition = matches!(request, IntelRequest::Definition { .. });
+        if definition {
+            // Navigation is window-wide: a superseded reply must never switch tabs.
+            self.lsp_glue.pending.retain(|_, p| p.kind != kind);
+        }
         let latest_only = matches!(
             request,
             IntelRequest::Completion { .. } | IntelRequest::Hover { .. } | IntelRequest::SignatureHelp { .. }
         );
         let empty = match request {
             IntelRequest::Completion { at, .. } => {
-                Some(IntelCommand::Completion { at, items: Vec::new(), incomplete: false })
+                Some(IntelCommand::Completion { at, items: Vec::new(), incomplete: false, source: None })
             }
             IntelRequest::Hover { at } => Some(IntelCommand::Hover { at, hover: None }),
             IntelRequest::SignatureHelp { at } => Some(IntelCommand::SignatureHelp { at, help: None }),
@@ -152,12 +162,16 @@ impl App {
             self.lsp_send(salt, doc, command);
         }
         if explicit {
-            let why = match self.lsp.status() {
-                Some(status) => tf("The language server is unavailable ({status})", &[("status", &status)]),
-                None => t("The language server is not available for this file").into_owned(),
-            };
-            self.notify(why);
+            self.notify_lsp_unavailable();
         }
+    }
+
+    fn notify_lsp_unavailable(&mut self) {
+        let why = match self.lsp.status() {
+            Some(status) => tf("The language server is unavailable ({status})", &[("status", &status)]),
+            None => t("The language server is not available for this file").into_owned(),
+        };
+        self.notify(why);
     }
 
     fn lsp_send(&mut self, salt: u64, doc: u64, command: IntelCommand) {
@@ -225,11 +239,7 @@ impl App {
             && let Some(i) = self.active_text_doc()
             && !self.docs[i].path.as_deref().is_some_and(|p| self.lsp.handles(p))
         {
-            let why = match self.lsp.status() {
-                Some(status) => tf("The language server is unavailable ({status})", &[("status", &status)]),
-                None => t("The language server is not available for this file").into_owned(),
-            };
-            self.notify(why);
+            self.notify_lsp_unavailable();
             return true;
         }
         match id {
@@ -285,6 +295,17 @@ mod tests {
     use crate::app::tests::Harness;
     use crate::editor::EditorRequest;
     use crate::lsp::LanguageService;
+
+    #[test]
+    fn definition_reply_requires_the_original_active_text_tab_and_group() {
+        let mut h = Harness::new();
+        let salt = h.app.group().salt;
+        let original = h.app.docs[h.app.active_text_doc().unwrap()].id;
+        assert!(h.app.definition_origin_is_active(salt, original));
+        assert!(!h.app.definition_origin_is_active(salt.wrapping_add(1), original));
+        h.app.new_file();
+        assert!(!h.app.definition_origin_is_active(salt, original));
+    }
 
     struct Project(PathBuf);
 

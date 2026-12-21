@@ -12,7 +12,7 @@ use ignore::overrides::{Override, OverrideBuilder};
 use serde_json::{Value, json};
 
 use super::{CallCx, HostCall, HostError, Outcome};
-use crate::document::{Encoding, decode, encode, write_file};
+use crate::document::{Encoding, decode, decode_lf, encode, uses_crlf, write_file};
 use crate::plugin::guard::{inside, on_other_network_drive, within};
 use crate::plugin::log::truncate;
 use crate::plugin::tasks::{RELOAD_EVERYTHING, TaskSink};
@@ -116,8 +116,7 @@ fn read_bytes(path: &Path, max: u64) -> Result<Vec<u8>, HostError> {
 /// エディターと同じ読み方(UTF-8 / BOM 付き / Shift_JIS、改行は `\n`)。
 fn read_text(path: &Path) -> Result<String, HostError> {
     let bytes = read_bytes(path, MAX_READ_BYTES)?;
-    let (text, _) = decode(&bytes).map_err(|_| HostError::failed(crate::tr!("Files that are not text cannot be read")))?;
-    Ok(if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text })
+    decode_lf(&bytes).ok_or_else(|| HostError::failed(crate::tr!("Files that are not text cannot be read")))
 }
 
 /// 既存のファイルの文字コードと改行を保って書く。新しいファイルは UTF-8 で、渡された改行のまま。
@@ -133,12 +132,11 @@ fn write_text(path: &Path, text: &str) -> Result<(), HostError> {
         // 元の文字コードと改行が分からないまま UTF-8 で上書きすると、ファイルが壊れる。
         // 読めない、大きすぎる、テキストでない場合は、書かずに失敗にする。
         let old = read_bytes(path, MAX_WRITE_BYTES as u64)?;
-        let (old, encoding) = decode(&old).map_err(|_| {
+        let (old, encoding) = decode(&old).ok_or_else(|| {
             let binary = std::io::Error::other(crate::tr!("Files that are not text cannot be read").into_owned());
             io_error("write", path, &binary)
         })?;
-        let crlf = old.matches("\r\n").count() * 2 > old.matches('\n').count();
-        format = Some((encoding, crlf));
+        format = Some((encoding, uses_crlf(&old)));
     } else if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_error("create", parent, &e))?;
     }
@@ -269,16 +267,18 @@ fn search(
             break;
         }
         let Ok(content) = read_bytes(&full, MAX_SEARCH_FILE_BYTES) else { continue };
-        let Ok((text, _)) = decode(&content) else { continue };
+        let Some((text, _)) = decode(&content) else { continue };
         for (number, line) in text.lines().enumerate() {
             let room = limit - found.len();
             if room == 0 || bytes > MAX_RESULT_BYTES {
                 break;
             }
             let mut shown = None;
+            let (mut previous_byte, mut next_col) = (0, 1);
             for hit in needle.find_iter(line).filter(|m| !m.is_empty()).take(room) {
-                let col = line[..hit.start()].chars().count() + 1;
+                let col = next_col + line[previous_byte..hit.start()].chars().count();
                 let end = col + hit.as_str().chars().count();
+                (previous_byte, next_col) = (hit.end(), end);
                 let shown = shown.get_or_insert_with(|| truncate(line, MAX_LINE_CHARS));
                 bytes += shown.len() + path.len();
                 found.push(json!({ "path": path, "line": number + 1, "col": col, "endCol": end, "text": shown }));

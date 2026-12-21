@@ -97,9 +97,9 @@ pub type RequestId = u64;
 
 #[derive(Clone, Debug)]
 pub enum LspEvent {
-    Completion { id: RequestId, items: Vec<CompletionItem>, incomplete: bool },
+    Completion { id: RequestId, items: Vec<CompletionItem>, incomplete: bool, source: Option<Arc<String>> },
     /// 補完候補の詳しい情報。失敗したときは None。
-    Resolved { id: RequestId, item: Option<CompletionItem> },
+    Resolved { id: RequestId, item: Option<CompletionItem>, source: Option<Arc<String>> },
     Hover { id: RequestId, hover: Option<Hover> },
     Definition { id: RequestId, locations: Vec<Location> },
     SignatureHelp { id: RequestId, help: Option<SignatureHelp> },

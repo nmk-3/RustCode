@@ -4,10 +4,25 @@
 const rustcode = require("./rustcode");
 
 // 大きな整数などが丸められないように、数値は元の書き方のまま残す。
-const parse = (text) =>
-  JSON.parse(text, (key, value, context) =>
-    typeof value === "number" && context && JSON.rawJSON ? JSON.rawJSON(context.source) : value,
-  );
+const hasRawNumbers = typeof JSON.rawJSON === "function" && typeof JSON.isRawJSON === "function"
+  && JSON.parse("1", (_key, _value, context) => context?.source) === "1";
+
+function parse(text) {
+  if (hasRawNumbers) {
+    return JSON.parse(text, (_key, value, context) =>
+      typeof value === "number" ? JSON.rawJSON(context.source) : value);
+  }
+  const value = JSON.parse(text);
+  // Older engines cannot recover original number tokens after parsing. Only proceed
+  // when each token will round-trip byte for byte; numbers inside strings are skipped.
+  const tokens = /"(?:[^"\\]|\\.)*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+  for (const [token] of text.matchAll(tokens)) {
+    if (token[0] !== '"' && JSON.stringify(Number(token)) !== token) {
+      throw new Error("この Node.js では数値の元の表記を保てないため、変換しません。");
+    }
+  }
+  return value;
+}
 
 const sortKeys = (value) => {
   if (Array.isArray(value)) return value.map(sortKeys);

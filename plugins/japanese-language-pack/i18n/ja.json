@@ -90,6 +90,7 @@
   "Cannot resolve the plugin folder": "プラグインフォルダーを特定できません",
   "Cannot resolve the plugin folder: {error}": "プラグインフォルダーを特定できません: {error}",
   "Cannot run git: {error}": "git を実行できません: {error}",
+  "Cannot save over {path}: another open tab has unsaved changes": "{path} に上書きできません。別のタブに未保存の変更があります。",
   "Cannot save settings: {error}": "設定を保存できません: {error}",
   "Cannot save the permission approval: {error}": "権限の承認を保存できません: {error}",
   "Cannot save the plugin settings: {error}": "プラグインの設定を保存できません: {error}",

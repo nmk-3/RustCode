@@ -72,14 +72,8 @@ impl App {
             "edit.replace" => self.request(EditorRequest::Replace),
             "edit.gotoLine" => self.request(EditorRequest::GotoLineDialog),
             "edit.toggleComment" => self.request(EditorRequest::ToggleComment),
-            "view.toggleRenderWhitespace" => {
-                self.settings.render_whitespace = !self.settings.render_whitespace;
-                self.save_settings();
-            }
-            "view.toggleIndentGuides" => {
-                self.settings.indent_guides = !self.settings.indent_guides;
-                self.save_settings();
-            }
+            "view.toggleRenderWhitespace" => self.toggle_setting(|s| &mut s.render_whitespace),
+            "view.toggleIndentGuides" => self.toggle_setting(|s| &mut s.indent_guides),
             "markdown.preview" => self.open_preview(),
             _ => return false,
         }

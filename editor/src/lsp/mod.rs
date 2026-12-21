@@ -68,6 +68,8 @@ struct Doc {
     /// その 1 つ前に送った本文(古い版に対する診断が届くことがある)。
     previous: Arc<String>,
     version: i32,
+    // Keep the watermark even when an empty publish removes the visible diagnostics.
+    latest_diagnostic_version: Option<i64>,
     /// didOpen を送ったサーバーの世代。
     opened: Option<u64>,
     /// まだ送っていない変更の (最初, 最後) の時刻。
@@ -99,8 +101,8 @@ impl Request {
     /// 失敗したときに返す空の返事。
     fn empty(self, id: RequestId) -> LspEvent {
         match self {
-            Self::Completion => LspEvent::Completion { id, items: Vec::new(), incomplete: false },
-            Self::Resolve => LspEvent::Resolved { id, item: None },
+            Self::Completion => LspEvent::Completion { id, items: Vec::new(), incomplete: false, source: None },
+            Self::Resolve => LspEvent::Resolved { id, item: None, source: None },
             Self::Hover => LspEvent::Hover { id, hover: None },
             Self::Definition => LspEvent::Definition { id, locations: Vec::new() },
             Self::SignatureHelp => LspEvent::SignatureHelp { id, help: None },
@@ -342,6 +344,7 @@ impl LanguageService {
                 previous: text.clone(),
                 text,
                 version: 0,
+                latest_diagnostic_version: None,
                 opened: None,
                 changed: None,
             };
@@ -357,6 +360,7 @@ impl LanguageService {
             return;
         }
         doc.opened = Some(server.generation);
+        doc.latest_diagnostic_version = None;
         doc.changed = None;
         doc.sent = doc.text.clone();
         doc.previous = doc.text.clone();
@@ -702,10 +706,10 @@ impl LanguageService {
         let event = match pending.request {
             Request::Completion => {
                 let (items, incomplete) = protocol::completion(result, &lines, resolvable);
-                LspEvent::Completion { id, items, incomplete }
+                LspEvent::Completion { id, items, incomplete, source: Some(pending.text.clone()) }
             }
             Request::Resolve => {
-                LspEvent::Resolved { id, item: protocol::completion_item(result, &lines, true) }
+                LspEvent::Resolved { id, item: protocol::completion_item(result, &lines, true), source: Some(pending.text.clone()) }
             }
             Request::Hover => LspEvent::Hover { id, hover: protocol::hover(&result, &lines) },
             Request::Definition => {
@@ -745,10 +749,20 @@ impl LanguageService {
     fn publish(&mut self, kind: ServerKind, params: &Value, disk: Option<String>) {
         let Some(path) = params["uri"].as_str().and_then(text::uri_to_path) else { return };
         let key = text::key(&path);
+        let version = params["version"].as_i64();
+        if let (Some(doc), Some(version)) = (self.docs.get_mut(&key), version) {
+            let current = i64::from(doc.version);
+            if !(current - 1..=current).contains(&version)
+                || doc.latest_diagnostic_version.is_some_and(|seen| version < seen)
+            {
+                return;
+            }
+            doc.latest_diagnostic_version = Some(version);
+        }
         let doc = self.docs.get(&key);
         // 1 つ前の版に対する診断は、その本文で位置を変換する。
         let base = doc.map(|doc| {
-            let old = params["version"].as_i64() == Some(i64::from(doc.version) - 1);
+            let old = version == Some(i64::from(doc.version) - 1);
             if old { &doc.previous } else { &doc.sent }
         });
         let lines = match (base, &disk) {

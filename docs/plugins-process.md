@@ -318,7 +318,7 @@ rustcode.run();
 | `process.write` | `task`, `data?`, `close?` | `spawn` した相手の標準入力に送る。`close` で入力を閉じる |
 
 - `command` は文字列の配列です(`["git", "status"]`)。シェルは通さないので、引用符の心配は要りません。
-- `process.spawn` の `task` には `{type: "stdout"\|"stderr", data}` が届き、最後に `{type: "exit", code}` が `done: true` で届きます。`tasks.cancel` で止めると、子プロセスも止まります。
+- `process.spawn` の `task` には `{type: "stdout"\|"stderr", data}` が届き、最後に `{type: "exit", code}` が `done: true` で届きます。`tasks.cancel` でキャンセルに成功した場合、子プロセスも止まり、SDK はコールバックを解除します。キャンセル後の終了通知には依存しないでください。Python では `rustcode.process.write(task, close=True)` でデータを送らずに標準入力だけを閉じられます。
 - 起動した子は、プラグインを止めたとき(無効化・再読み込み・アプリの終了)に残りません。
 
 ### ネットワーク(`network` 権限)

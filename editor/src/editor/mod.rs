@@ -33,6 +33,7 @@ use syntect::parsing::SyntaxReference;
 use self::analysis::{Analysis, Lang};
 use self::find::{FindAction, FindState, GotoResult, GotoState};
 use self::highlight::HighlightCache;
+pub(crate) use self::highlight::{builtin_themes, syntax_set as builtin_syntax_set};
 pub use self::highlight::{code_job, language_names, language_of_token};
 
 /// 言語の割り当て表(色分けの代わりの構文と、コメントの形)にある、すべての拡張子とファイル名。
@@ -393,6 +394,16 @@ fn load_state(ctx: &egui::Context, id: Id) -> TextEditState {
 }
 
 impl DocView {
+    /// 検索の初期値は選択中の文字列か、カーソルに接する単語。
+    fn search_seed<'a>(&self, text: &'a str) -> &'a str {
+        let (from, to) = if self.sel.is_empty() {
+            line_ops::word_around(text, self.sel.head)
+        } else {
+            (self.sel.min(), self.sel.max())
+        };
+        ops::slice(text, from, to)
+    }
+
     /// TextEdit の状態に選択範囲を書き込む。
     fn store_sel(&self, ctx: &egui::Context, id: Id) {
         let mut state = load_state(ctx, id);
@@ -896,14 +907,9 @@ impl EditorView {
                 EditorRequest::Find | EditorRequest::Replace => {
                     self.find.open = true;
                     self.find.replace_visible = matches!(request, EditorRequest::Replace);
-                    let (from, to) = if view.sel.is_empty() {
-                        line_ops::word_at(&doc.text, view.sel.head).unwrap_or_default()
-                    } else {
-                        (view.sel.min(), view.sel.max())
-                    };
-                    let seed: String = doc.text.chars().skip(from).take(to - from).collect();
+                    let seed = view.search_seed(&doc.text);
                     if !seed.is_empty() && !seed.contains('\n') {
-                        self.find.query = if self.find.options.regex { regex::escape(&seed) } else { seed };
+                        self.find.set_literal_query(seed);
                     }
                     self.find.focus_query = true;
                     self.find.had_focus = true;
@@ -1068,13 +1074,7 @@ impl EditorView {
         if self.find.query.is_empty()
             && let Some(view) = self.docs.get(&doc.id)
         {
-            let (from, to) = if view.sel.is_empty() {
-                line_ops::word_at(&doc.text, view.sel.head).unwrap_or_default()
-            } else {
-                (view.sel.min(), view.sel.max())
-            };
-            let seed: String = doc.text.chars().skip(from).take(to - from).collect();
-            self.find.query = if self.find.options.regex { regex::escape(&seed) } else { seed };
+            self.find.set_literal_query(view.search_seed(&doc.text));
         }
         if !self.find.query.is_empty() {
             self.find.open = true;

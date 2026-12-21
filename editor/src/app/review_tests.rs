@@ -1,5 +1,4 @@
 //! レビューで見つけた不具合の再発を防ぐテスト(データの消失・フォーカスの横取り・パニック)。
-use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui::{self, Event, Key, Modifiers, Pos2, pos2};
@@ -7,29 +6,7 @@ use eframe::egui::{self, Event, Key, Modifiers, Pos2, pos2};
 use super::tests::{CTRL, Harness, key_event};
 use super::*;
 use crate::editor::EditorRequest;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("rustcode-review-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn file(&self, name: &str, text: &str) -> PathBuf {
-        let path = self.0.join(name);
-        std::fs::write(&path, text).unwrap();
-        path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        crate::paths::remove_dir_retrying(&self.0);
-    }
-}
+use crate::paths::TempDir;
 
 /// 入力候補を出したまま、キャレットが候補の単語より前へ移っても落ちない。
 #[test]

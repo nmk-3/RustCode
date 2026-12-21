@@ -1,14 +1,13 @@
 //! 画面を出さずに、アプリ全体を 1 フレームずつ動かすテスト。
-use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui::{self, Event, Key, Modifiers, Pos2, RawInput, Rect, ViewportEvent, ViewportId, vec2};
 
-use super::dispatch::parse_shortcut;
 use super::plugins::CHANGE_DEBOUNCE;
 use super::*;
-use crate::commands::{BUILTIN_COMMANDS, EDITOR_KEY_COMMANDS};
+use crate::commands::{BUILTIN_COMMANDS, EDITOR_KEY_COMMANDS, parse_shortcut};
 use crate::editor::EditorRequest;
+use crate::paths::TempDir;
 use crate::plugin::PluginEffect;
 
 /// 画面を出さずにアプリ全体を 1 フレームずつ動かす(設定は読み書きしない)。
@@ -106,24 +105,6 @@ pub(super) fn key_event(key: Key, modifiers: Modifiers) -> Event {
 }
 
 pub(super) const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
-
-/// テストごとの作業フォルダー。
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("rustcode-app-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        crate::paths::remove_dir_retrying(&self.0);
-    }
-}
 
 /// コマンド c (関数 run) を持つプラグインを読み込む。
 fn load_plugin(h: &mut Harness, temp: &TempDir, script: &str) {

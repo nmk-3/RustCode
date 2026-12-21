@@ -90,6 +90,7 @@
   "Cannot resolve the plugin folder": "无法解析插件文件夹",
   "Cannot resolve the plugin folder: {error}": "无法解析插件文件夹：{error}",
   "Cannot run git: {error}": "无法运行 git：{error}",
+  "Cannot save over {path}: another open tab has unsaved changes": "无法覆盖 {path}：另一个打开的标签页有未保存的更改。",
   "Cannot save settings: {error}": "无法保存设置：{error}",
   "Cannot save the permission approval: {error}": "无法保存权限批准：{error}",
   "Cannot save the plugin settings: {error}": "无法保存插件设置：{error}",

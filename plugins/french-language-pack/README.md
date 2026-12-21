@@ -2,14 +2,14 @@
 
 ## English
 
-RustCode shows English by default. This plugin adds a French translation of the whole UI (menus, commands, settings, dialogs, messages), following the terminology of the French version of VS Code. It runs no code and needs no permissions.
+RustCode selects the display language automatically by default. Permission prompts remain in English. This plugin adds a French translation of the UI (menus, commands, settings, dialogs, messages), following the terminology of the French version of VS Code. It runs no code and needs no permissions.
 
 ### Enable
 
 1. Put this folder (`french-language-pack`) in RustCode's `plugins` folder, or run `Plugins: Install from Folder…` in the Command Palette and pick this folder.
 2. Run `Plugins: Reload` (or restart RustCode).
 3. Command Palette (`Ctrl+Shift+P`) -> `Preferences: Configure Display Language` -> `Français`. Or open Settings -> `Display Language`.
-4. Choose `English` to go back. The choice is saved as `"language": "fr"` in `settings.json`.
+4. Choose `English` to go back. The choice is saved as `"display_language": "en"` in `settings.json`.
 
 ### How it was made
 
@@ -17,14 +17,14 @@ RustCode shows English by default. This plugin adds a French translation of the 
 
 ## Français
 
-RustCode s'affiche en anglais par défaut. Ce plug-in traduit toute l'interface en français (menus, commandes, paramètres, boîtes de dialogue, messages) en suivant la terminologie de VS Code en français. Il n'exécute aucun code et ne demande aucune permission.
+Par défaut, RustCode choisit automatiquement la langue d’affichage. Ce plug-in traduit l’interface en français en suivant la terminologie de VS Code ; les demandes d’autorisation restent en anglais. Il n'exécute aucun code et ne demande aucune permission.
 
 ### Activation
 
 1. Placez ce dossier (`french-language-pack`) dans le dossier `plugins` de RustCode, ou exécutez « Plugins : installer depuis un dossier… » (`Plugins: Install from Folder…`) dans la palette de commandes et choisissez ce dossier.
 2. Exécutez « Plugins : recharger » (`Plugins: Reload`) ou redémarrez RustCode.
 3. Palette de commandes (`Ctrl+Maj+P`) -> « Préférences : configurer la langue d'affichage » -> `Français`. Ou ouvrez les paramètres -> « Langue d'affichage ».
-4. Choisissez `English` pour revenir à l'anglais. Le choix est enregistré sous la forme `"language": "fr"` dans `settings.json`.
+4. Choisissez `English` pour revenir à l'anglais. Le choix est enregistré sous la forme `"display_language": "en"` dans `settings.json`.
 
 ### Fabrication
 

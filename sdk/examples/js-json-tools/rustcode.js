@@ -135,9 +135,10 @@ const timers = {
 };
 
 const tasks = {
-  cancel: (task) => {
-    taskHandlers.delete(task);
-    return call("tasks.cancel", { task });
+  cancel: async (task) => {
+    const cancelled = await call("tasks.cancel", { task });
+    if (cancelled) taskHandlers.delete(task);
+    return cancelled;
   },
 };
 

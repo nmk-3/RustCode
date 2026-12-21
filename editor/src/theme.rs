@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use eframe::epaint::text::VariationCoords;
+use eframe::epaint::text::{Blob, VariationCoords};
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Margin, Shadow, Stroke,
@@ -966,27 +966,34 @@ fn font_key(language: &str, extras: &[Cjk]) -> String {
 struct FontCache {
     dir: std::path::PathBuf,
     loaded: std::collections::HashMap<String, Option<Arc<FontData>>>,
+    // Different face or weight definitions may refer to the same font file.
+    files: std::collections::HashMap<String, Blob>,
 }
 
 impl FontCache {
     fn new(dir: std::path::PathBuf) -> Self {
-        Self { dir, loaded: Default::default() }
+        Self { dir, loaded: Default::default(), files: Default::default() }
     }
 
     /// 候補から最初に読めたものを返す。読めなければ None(黙って飛ばす)。
     fn load(&mut self, name: &str, candidates: &[(&str, u32)], tweak: &FontTweak) -> Option<Arc<FontData>> {
         let dir = &self.dir;
+        let files = &mut self.files;
         self.loaded
             .entry(name.to_owned())
             .or_insert_with(|| {
                 candidates.iter().find_map(|(file, index)| {
-                    let bytes = std::fs::read(dir.join(file)).ok()?;
-                    if !has_face(&bytes, *index) {
-                        return None;
-                    }
-                    let mut data = FontData::from_owned(bytes).tweak(tweak.clone());
-                    data.index = *index;
-                    Some(Arc::new(data))
+                    let blob = if let Some(blob) = files.get(*file) {
+                        if !has_face(blob.as_ref().as_ref(), *index) { return None }
+                        Arc::clone(blob)
+                    } else {
+                        let bytes = std::fs::read(dir.join(file)).ok()?;
+                        if !has_face(&bytes, *index) { return None }
+                        let blob: Blob = Arc::new(bytes);
+                        files.insert((*file).to_owned(), Arc::clone(&blob));
+                        blob
+                    };
+                    Some(Arc::new(FontData::from_blob(blob, *index).tweak(tweak.clone())))
                 })
             })
             .clone()
@@ -1250,6 +1257,23 @@ mod tests {
         let axes = data.variation_axes();
         let weight = axes.iter().find(|a| a.tag.as_ref() == b"wght").expect("wght 軸がある");
         assert!(weight.range.min <= 400.0 && weight.range.max >= 620.0, "{:?}", weight.range);
+    }
+
+    #[test]
+    fn font_faces_share_file_bytes_without_sharing_indices_or_tweaks() {
+        let dir = crate::paths::TempDir::new("font-sharing");
+        let mut header = b"ttcf\0\x01\0\0".to_vec();
+        header.extend_from_slice(&2u32.to_be_bytes());
+        std::fs::write(dir.0.join("sample.ttc"), header).unwrap();
+        let mut cache = FontCache::new(dir.0.clone());
+        let plain = FontTweak::default();
+        let other = FontTweak { y_offset_factor: 0.1, ..FontTweak::default() };
+        let a = cache.load("body", &[("sample.ttc", 0)], &plain).unwrap();
+        let b = cache.load("other", &[("sample.ttc", 1)], &other).unwrap();
+        assert!(Arc::ptr_eq(&a.font, &b.font));
+        assert_ne!(a.index, b.index);
+        assert_ne!(a.tweak.y_offset_factor, b.tweak.y_offset_factor);
+        assert!(cache.load("missing-face", &[("sample.ttc", 2)], &plain).is_none());
     }
 
     #[test]

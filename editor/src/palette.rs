@@ -8,9 +8,10 @@ use eframe::egui::{
 };
 
 use crate::explorer::icons as file_icons;
-use crate::ui::filetype;
+use crate::i18n::{mark, t, t_dyn};
+use crate::search::fold;
 use crate::theme::{self, Theme};
-use crate::ui::widgets;
+use crate::ui::{filetype, widgets};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -104,9 +105,23 @@ pub fn workspace_files(root: &Path) -> Vec<Item> {
         .collect()
 }
 
-/// 文字数を変えない小文字化(強調する位置がずれないようにする)。
-fn fold(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
+/// 検索語の変換は一度だけ。候補の名前とパスを調べるときも同じバッファーを使う。
+struct FuzzyQuery {
+    letters: Vec<char>,
+    buffer: Vec<char>,
+}
+
+impl FuzzyQuery {
+    fn new(query: &str) -> Self {
+        let query = query.chars().filter(|c| !c.is_whitespace()).map(fold).collect();
+        Self { letters: query, buffer: Vec::new() }
+    }
+
+    fn find(&mut self, text: &str) -> Option<(usize, Vec<usize>)> {
+        self.buffer.clear();
+        self.buffer.extend(text.chars().map(fold));
+        fuzzy(&self.letters, &self.buffer)
+    }
 }
 
 /// 区切りの直後(単語の先頭)か。
@@ -116,9 +131,10 @@ fn word_start(text: &[char], at: usize) -> bool {
 
 /// 部分列マッチ。(点数, 一致した文字の位置)。点数は小さいほど良い。
 /// 続けて現れる一致を、飛び飛びの一致より優先する。
-fn fuzzy(query: &str, text: &str) -> Option<(usize, Vec<usize>)> {
-    let query: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).map(fold).collect();
-    let text: Vec<char> = text.chars().map(fold).collect();
+fn fuzzy(query: &[char], text: &[char]) -> Option<(usize, Vec<usize>)> {
+    if query.len() > text.len() {
+        return None;
+    }
     if query.is_empty() {
         return Some((text.len(), Vec::new()));
     }
@@ -126,17 +142,17 @@ fn fuzzy(query: &str, text: &str) -> Option<(usize, Vec<usize>)> {
     let mut starts = text.windows(query.len()).enumerate().filter(|(_, w)| *w == query).map(|(i, _)| i);
     let first = starts.next();
     if let Some(first) = first {
-        let at = std::iter::once(first).chain(starts).find(|&i| word_start(&text, i)).unwrap_or(first);
-        let cost = if word_start(&text, at) { at } else { at + 50 };
+        let at = std::iter::once(first).chain(starts).find(|&i| word_start(text, i)).unwrap_or(first);
+        let cost = if word_start(text, at) { at } else { at + 50 };
         return Some((cost * 100 + text.len(), (at..at + query.len()).collect()));
     }
-    let mut positions = Vec::with_capacity(query.len());
+    let mut positions = Vec::new();
     let mut pos = 0;
     let mut cost = 0;
     for (n, q) in query.iter().enumerate() {
         let found = text[pos..].iter().position(|c| c == q)?;
         cost += if n == 0 { found } else { found * 4 };
-        if !word_start(&text, pos + found) {
+        if !word_start(text, pos + found) {
             cost += 2;
         }
         positions.push(pos + found);
@@ -180,6 +196,10 @@ impl Palette {
         }
     }
 
+    pub fn choosing_theme(&self) -> bool {
+        self.mode == Some(Mode::Themes)
+    }
+
     pub fn is_open(&self) -> bool {
         self.mode.is_some()
     }
@@ -216,18 +236,18 @@ impl Palette {
         }
         self.found_for = Some(self.query.clone());
         let rank = |value: &str| self.recent.iter().position(|r| r == value).unwrap_or(usize::MAX);
-        let empty = self.query.trim().is_empty();
+        let mut query = FuzzyQuery::new(&self.query);
         let by_path = matches!(self.mode, Some(Mode::Files | Mode::Recent | Mode::Trusted));
         let mut scored: Vec<(usize, usize, Found)> = self
             .items
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
-                if empty {
+                if query.letters.is_empty() {
                     let found = Found { item: i, in_detail: false, positions: Vec::new() };
                     return Some((0, rank(&item.value), found));
                 }
-                let label = fuzzy(&self.query, &item.label);
+                let label = query.find(&item.label);
                 let found = |score, in_detail, positions| {
                     (score, rank(&item.value), Found { item: i, in_detail, positions })
                 };
@@ -235,14 +255,19 @@ impl Palette {
                     Some((score, positions)) => Some(found(score, false, positions)),
                     // パスでも探せる。ラベルの一致より後ろに並べる。
                     None if by_path => {
-                        fuzzy(&self.query, &item.detail).map(|(s, p)| found(s + 1_000_000, true, p))
+                        query.find(&item.detail).map(|(s, p)| found(s + 1_000_000, true, p))
                     }
                     None => None,
                 }
             })
             .collect();
-        scored.sort_by_key(|(score, recent, found)| (*score, *recent, found.item));
-        scored.truncate(MAX_SHOWN);
+        // 項目番号まで比べるので同点でも順序は一意。表示する上位分だけを並べ替える。
+        let order = |(score, recent, found): &(usize, usize, Found)| (*score, *recent, found.item);
+        if scored.len() > MAX_SHOWN {
+            scored.select_nth_unstable_by_key(MAX_SHOWN, order);
+            scored.truncate(MAX_SHOWN);
+        }
+        scored.sort_unstable_by_key(order);
         self.found = scored.into_iter().map(|s| s.2).collect();
     }
 
@@ -290,18 +315,18 @@ impl Palette {
                 theme.popup_frame().inner_margin(8.0).show(ui, |ui| {
                     ui.set_width(width);
                     let hint = match mode {
-                        Mode::Commands => crate::i18n::mark("Type a command name to run"),
-                        Mode::Files => crate::i18n::mark("Search files by name (type > for commands, : to go to a line)"),
-                        Mode::Themes => crate::i18n::mark("Select a color theme (use the arrow keys to preview)"),
-                        Mode::Recent => crate::i18n::mark("Select a folder to open"),
-                        Mode::Trusted => crate::i18n::mark("Select a folder to revoke trust (Esc to close)"),
-                        Mode::Languages => crate::i18n::mark("Select a language mode for this file"),
-                        Mode::DisplayLanguages => crate::i18n::mark("Select a display language"),
+                        Mode::Commands => mark("Type a command name to run"),
+                        Mode::Files => mark("Search files by name (type > for commands, : to go to a line)"),
+                        Mode::Themes => mark("Select a color theme (use the arrow keys to preview)"),
+                        Mode::Recent => mark("Select a folder to open"),
+                        Mode::Trusted => mark("Select a folder to revoke trust (Esc to close)"),
+                        Mode::Languages => mark("Select a language mode for this file"),
+                        Mode::DisplayLanguages => mark("Select a display language"),
                     };
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut self.query)
                             .id(query_id)
-                            .hint_text(crate::i18n::t_dyn(hint))
+                            .hint_text(t_dyn(hint))
                             .font(FontId::proportional(15.0))
                             .margin(vec2(12.0, 9.0))
                             .desired_width(f32::INFINITY),
@@ -338,9 +363,9 @@ impl Palette {
                     if let Some(line) = self.line_query() {
                         message(ui, theme, &crate::i18n::tf("Press Enter to go to line {line}", &[("line", &line)]));
                     } else if self.loading.is_some() {
-                        message(ui, theme, &crate::i18n::t("Loading the file list…"));
+                        message(ui, theme, &t("Loading the file list…"));
                     } else if self.found.is_empty() {
-                        message(ui, theme, &crate::i18n::t("No matching items"));
+                        message(ui, theme, &t("No matching items"));
                     } else if let Some(i) = self.list(ui, mode, theme, themes, moved || changed) {
                         chosen = Some(i);
                     }
@@ -440,7 +465,7 @@ fn hint_bar(ui: &mut egui::Ui, theme: &Theme, shown: usize, total: usize) {
     let painter = ui.painter();
     let y = rect.center().y + 1.0;
     let mut x = rect.left() + 8.0;
-    for (keys, label) in [("↑+↓", crate::i18n::t("Navigate")), ("Enter", crate::i18n::t("Select")), ("Esc", crate::i18n::t("Close"))] {
+    for (keys, label) in [("↑+↓", t("Navigate")), ("Enter", t("Select")), ("Esc", t("Close"))] {
         let used = widgets::keycaps_width(painter, keys);
         widgets::keycaps(painter, theme, pos2(x + used, y), keys);
         x += used + 6.0;
@@ -563,7 +588,7 @@ fn paint_row(
         let used = widgets::keycaps(painter, theme, pos2(right, y), &item.detail);
         right -= used + if used > 0.0 { 8.0 } else { 0.0 };
     }
-    let note = if current { crate::i18n::t("In use") } else if recent { crate::i18n::t("Recent") } else { "".into() };
+    let note = if current { t("In use") } else if recent { t("Recent") } else { "".into() };
     if !note.is_empty() {
         let galley = painter.layout_no_wrap(note.into_owned(), FontId::proportional(11.0), dim);
         right -= galley.size().x;
@@ -597,7 +622,7 @@ mod tests {
     use super::*;
 
     fn score(query: &str, text: &str) -> Option<usize> {
-        fuzzy(query, text).map(|f| f.0)
+        FuzzyQuery::new(query).find(text).map(|f| f.0)
     }
 
     #[test]
@@ -609,11 +634,11 @@ mod tests {
 
     #[test]
     fn matched_positions_are_character_indices() {
-        assert_eq!(fuzzy("保存", "ファイル: 保存").unwrap().1, [6, 7]);
-        assert_eq!(fuzzy("fb", "foo_bar").unwrap().1, [0, 4]);
-        assert_eq!(fuzzy("İ", "aİb").unwrap().1, [1]);
+        assert_eq!(FuzzyQuery::new("保存").find("ファイル: 保存").unwrap().1, [6, 7]);
+        assert_eq!(FuzzyQuery::new("fb").find("foo_bar").unwrap().1, [0, 4]);
+        assert_eq!(FuzzyQuery::new("İ").find("aİb").unwrap().1, [1]);
         // 単語の先頭の一致を選ぶ。
-        assert_eq!(fuzzy("ab", "cab ab").unwrap().1, [4, 5]);
+        assert_eq!(FuzzyQuery::new("ab").find("cab ab").unwrap().1, [4, 5]);
     }
 
     #[test]
@@ -625,6 +650,24 @@ mod tests {
         palette.update_matches();
         let order: Vec<usize> = palette.found.iter().map(|f| f.item).collect();
         assert_eq!(order, [2, 0, 1]);
+    }
+
+    #[test]
+    fn capped_results_respect_score_recent_order_and_path_highlights() {
+        let mut palette = Palette::default();
+        let items = (0..MAX_SHOWN + 5)
+            .map(|i| Item { label: "a.rs".into(), detail: "日本語/a.rs".into(), value: i.to_string() })
+            .collect();
+        palette.open(Mode::Files, items);
+        palette.set_recent(vec![MAX_SHOWN.to_string()]);
+        palette.query = " A ".into();
+        palette.update_matches();
+        let order: Vec<_> = palette.found.iter().map(|f| f.item).collect();
+        assert_eq!(order, std::iter::once(MAX_SHOWN).chain(0..MAX_SHOWN - 1).collect::<Vec<_>>());
+        palette.query = "日語".into();
+        palette.update_matches();
+        assert_eq!(palette.found.len(), MAX_SHOWN);
+        assert!(palette.found.iter().all(|f| f.in_detail && f.positions == [0, 2]));
     }
 
     #[test]

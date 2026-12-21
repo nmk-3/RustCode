@@ -556,10 +556,11 @@ mod exe_icon {
     #[test]
     fn dump_exe_icon_and_check_it_is_up_to_date() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/rustcode.ico");
+        let expected = ico();
         if std::env::var_os("RUSTCODE_DUMP_ICON").is_some() {
-            std::fs::write(path, ico()).unwrap();
+            std::fs::write(path, &expected).unwrap();
         }
         let saved = std::fs::read(path).expect("assets/rustcode.ico");
-        assert_eq!(saved.len(), ico().len(), "run with RUSTCODE_DUMP_ICON=1");
+        assert!(saved == expected, "icon bytes differ: run with RUSTCODE_DUMP_ICON=1");
     }
 }

@@ -108,6 +108,14 @@ impl App {
         ctx.request_repaint();
     }
 
+    fn close_after_save(&mut self, id: u64) {
+        if self.index_of(id).is_some_and(|i| self.changed_after_save(i)) {
+            self.notify(t("The file was not closed because a plugin changed its content while saving."));
+        } else {
+            self.close_doc(id);
+        }
+    }
+
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context) {
         // パネルの描画中に開いたダイアログのぶん。
         self.yield_to_dialog(ctx);
@@ -139,13 +147,7 @@ impl App {
                             Some(0) => {
                                 keep = false;
                                 if self.save(i, false, false) {
-                                    if self.index_of(id).is_some_and(|i| self.changed_after_save(i)) {
-                                        self.notify(
-                                            t("The file was not closed because a plugin changed its content while saving."),
-                                        );
-                                    } else {
-                                        self.close_doc(id);
-                                    }
+                                    self.close_after_save(id);
                                 } else if let Some(Dialog::Overwrite { close, .. }) = &mut self.dialog {
                                     // 上書きを確かめてから閉じる。
                                     *close = true;
@@ -239,13 +241,7 @@ impl App {
                                     // 保存できなければ、残りも閉じない。
                                     cancelled = true;
                                 } else if close {
-                                    if self.index_of(id).is_some_and(|i| self.changed_after_save(i)) {
-                                        self.notify(
-                                            t("The file was not closed because a plugin changed its content while saving."),
-                                        );
-                                    } else {
-                                        self.close_doc(id);
-                                    }
+                                    self.close_after_save(id);
                                 }
                             }
                             Some(1) => {
