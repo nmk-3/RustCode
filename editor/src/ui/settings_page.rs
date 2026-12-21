@@ -1,6 +1,6 @@
 //! 設定のタブ。変更はすぐに反映する。
 use eframe::egui::{
-    self, Align2, CursorIcon, FontId, Id, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2,
+    self, CursorIcon, FontId, Id, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2,
 };
 
 use super::filetype;
@@ -15,6 +15,7 @@ use crate::theme::{self, Scale, Theme};
 
 const MAX_WIDTH: f32 = 920.0;
 const NAV_WIDTH: f32 = 170.0;
+const MAX_PLUGIN_TEXT_BYTES: usize = 64 * 1024;
 
 /// 設定タブの表示状態(検索語など)。
 #[derive(Clone, Default)]
@@ -22,6 +23,8 @@ pub(crate) struct SettingsPage {
     query: String,
     /// 表示する分類。None はすべて。
     category: Option<Category>,
+    /// このプラグインの項目だけを出す(検索語を書き換えるまで)。
+    only_plugin: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -82,7 +85,7 @@ const ROWS: &[Row] = &[
         Category::Appearance,
         mark("Display Language"),
         mark("Language of menus, labels and messages. Language packs are added by plugins."),
-        "language",
+        "display_language",
         Control::DisplayLanguage,
     ),
     row(Category::Appearance, mark("Color Theme"), mark("Choose the overall colors. Plugins can add more themes."), "theme", Control::Theme),
@@ -203,6 +206,7 @@ impl SettingsPage {
     pub(crate) fn show_plugin(&mut self, name: &str) {
         self.category = Some(Category::Plugins);
         name.clone_into(&mut self.query);
+        self.only_plugin = Some(name.to_owned());
     }
 
     /// 設定を変えたら true(呼び出し側で保存して反映する)。
@@ -248,7 +252,9 @@ impl SettingsPage {
                     ui.vertical(|ui| {
                         ui.set_width(NAV_WIDTH);
                         ui.add_space(8.0);
-                        self.navigation(ui, theme, !plugins.is_empty());
+                        egui::ScrollArea::vertical().id_salt("settings-nav").auto_shrink(false).show(ui, |ui| {
+                            self.navigation(ui, theme, !plugins.is_empty());
+                        });
                     });
                     ui.add_space(12.0);
                 }
@@ -280,8 +286,12 @@ impl SettingsPage {
             }
             let color = widgets::blend(theme.text_dim, theme.text, on.max(hover));
             let at = pos2(rect.left() + 12.0, rect.center().y);
-            ui.painter().text(at, Align2::LEFT_CENTER, t_dyn(title), FontId::proportional(13.0), color);
+            let label = t_dyn(title);
+            let galley = widgets::fit(ui.painter(), &label, FontId::proportional(13.0), color, NAV_WIDTH - 16.0);
+            let response = if galley.elided { response.on_hover_text(label) } else { response };
+            ui.painter().galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
             if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                self.only_plugin = None;
                 self.category = category;
             }
         }
@@ -301,7 +311,11 @@ impl SettingsPage {
         let mut changed = false;
         let mut shown = 0;
         let filter = self.category.filter(|_| !ignore_category && self.query.trim().is_empty());
+        let only = self.only_plugin.as_ref().filter(|name| **name == self.query);
         for category in Category::ALL {
+            if only.is_some() {
+                break;
+            }
             if filter.is_some_and(|c| c != category) {
                 continue;
             }
@@ -320,6 +334,7 @@ impl SettingsPage {
             }
         }
         if filter.is_none_or(|c| c == Category::Plugins) {
+            let plugins = plugins.iter().filter(|s| only.is_none_or(|name| s.name == *name));
             shown += plugin_rows(ui, theme, plugins, &self.query, actions);
         }
         if shown == 0 {
@@ -385,15 +400,15 @@ fn setting(ui: &mut egui::Ui, theme: &Theme, row: &Row, settings: &mut Settings,
             }
         })
         .response;
-    modified_edge(ui, theme, response.rect, modified);
+    modified_edge(ui, theme, response.rect, modified, Id::unique(("setting-edge", row.key)));
     ui.add_space(8.0);
     changed
 }
 
 /// 既定値から変えた項目の左端に、アクセント色の縦の印を出す。
-fn modified_edge(ui: &mut egui::Ui, theme: &Theme, card: Rect, modified: bool) {
+fn modified_edge(ui: &mut egui::Ui, theme: &Theme, card: Rect, modified: bool, id: Id) {
     let hovered = ui.rect_contains_pointer(card);
-    let t = widgets::ease(ui.ctx(), Id::unique(("setting-edge", card.min.y as i32, card.min.x as i32)), hovered || modified);
+    let t = widgets::ease(ui.ctx(), id, hovered || modified);
     if t > 0.0 {
         let color = if modified { theme.accent } else { theme.border_strong() };
         let edge = Rect::from_min_max(card.left_top() + vec2(0.0, 12.0), card.left_bottom() + vec2(3.0, -12.0));
@@ -416,10 +431,10 @@ fn matching<'a>(section: &'a SettingsSection, query: &str) -> Vec<&'a (SettingSp
 }
 
 /// プラグインの設定を並べて、出した数を返す。
-fn plugin_rows(
+fn plugin_rows<'a>(
     ui: &mut egui::Ui,
     theme: &Theme,
-    plugins: &[SettingsSection],
+    plugins: impl Iterator<Item = &'a SettingsSection>,
     query: &str,
     actions: &mut Vec<AppAction>,
 ) -> usize {
@@ -511,6 +526,8 @@ fn plugin_setting(
                         egui::TextEdit::singleline(&mut text)
                     };
                     if ui.add(edit.desired_width(ui.available_width().min(360.0))).changed() {
+                        // 保存できる大きさ(plugin/settings.rs の上限)を超える分は、入力の時点で切る。
+                        text.truncate(text.floor_char_boundary(MAX_PLUGIN_TEXT_BYTES));
                         new = Some(text.into());
                     }
                 }
@@ -528,7 +545,7 @@ fn plugin_setting(
             }
         })
         .response;
-    modified_edge(ui, theme, response.rect, modified);
+    modified_edge(ui, theme, response.rect, modified, Id::unique(("setting-edge", plugin, &spec.key)));
     ui.add_space(8.0);
     new
 }

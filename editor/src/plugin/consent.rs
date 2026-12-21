@@ -94,6 +94,7 @@ impl PluginHost {
         if self.plugins[index].error.is_some() {
             self.register_contributions();
         }
+        self.register_translations();
         let mut effects = self.emit_to(&shown.id, PluginEvent::Startup, &serde_json::Value::Null, ctx);
         if let Err(e) = saved {
             push_log(&self.services.borrow().log, &e);
@@ -119,6 +120,7 @@ impl PluginHost {
             self.declined.insert(id.to_owned());
             // 承認待ちの状態で作り直す(コードは実行しない)。
             self.start(index);
+            self.register_translations();
         }
         saved
     }
@@ -133,7 +135,9 @@ impl PluginHost {
 
 /// 確認の画面の本文(見出しとボタンを除く)。
 pub(crate) fn review_body(ui: &mut egui::Ui, theme: &Theme, request: &ReviewRequest) {
-    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+    // 低いウィンドウでも、下のボタンが画面の外に出ないようにする。
+    let height = (ui.ctx().content_rect().height() - 220.0).clamp(80.0, 360.0);
+    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
         if request.changed {
             let text = crate::tr!("The permissions or the command to run have changed since you last approved this plugin.");
             ui.add(egui::Label::new(RichText::new(text).color(theme.warning)).wrap());
@@ -193,11 +197,22 @@ pub(super) fn permission_section(ui: &mut egui::Ui, theme: &Theme, plugin: &Plug
 pub(crate) fn command_line(command: &[String]) -> String {
     let quote = |arg: &String| {
         let shown = visible_text(arg);
-        if shown.is_empty() || shown.contains([' ', '"']) {
+        if shown.is_empty() || shown.contains(|c: char| c.is_whitespace() || c == '"') {
             format!("\"{}\"", shown.replace('"', "\\\""))
         } else {
             shown
         }
     };
     command.iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_with_unusual_spaces_are_quoted() {
+        assert_eq!(command_line(&["a\u{a0}b".into(), "c\u{3000}d".into()]), "\"a\u{a0}b\" \"c\u{3000}d\"");
+        assert_eq!(command_line(&["a\u{200d}".into()]), r"a\u{200D}");
+    }
 }

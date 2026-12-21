@@ -133,7 +133,16 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
             };
             cx.services.settings.get(&cx.info.id, spec)
         }
-        C::TaskCancel { task } => Value::from(cx.services.tasks.cancel(cx.info.instance, task)),
+        C::TaskCancel { task } => {
+            let cancelled = cx.services.tasks.cancel(cx.info.instance, task);
+            if cancelled {
+                // 中止したダイアログは、画面からも下げる。
+                let instance = cx.info.instance;
+                cx.services.dialogs.retain(|d| !(d.instance == instance && d.task == task));
+                (cx.services.tasks.waker)();
+            }
+            Value::from(cancelled)
+        }
         C::StorageGet { key } => store(cx)?.get(&key).cloned().unwrap_or_default(),
         C::StorageSet { key, value } => {
             storage_set(cx, key, value)?;

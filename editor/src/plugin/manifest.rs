@@ -311,12 +311,12 @@ pub(super) fn read_text(path: &Path, max: u64) -> Result<String, String> {
 }
 
 /// 見えない文字や、表示の向きを変える文字(利用者を惑わせるのに使える)。
-fn is_invisible(c: char) -> bool {
+pub(crate) fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(
             u32::from(c),
             0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x180E | 0x200B | 0x200E | 0x200F | 0x202A..=0x202E
-                | 0x2060..=0x206F | 0x3164 | 0xFEFF | 0xFFA0 | 0xFFF9..=0xFFFB | 0xE0000..=0xE007F
+                | 0x2028 | 0x2029 | 0x2060..=0x206F | 0x3164 | 0xFEFF | 0xFFA0 | 0xFFF9..=0xFFFB | 0xE0000..=0xE007F
         )
 }
 
@@ -348,6 +348,14 @@ pub(crate) fn display_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// 改行は残して、見えない文字、制御文字、向きを変える文字を取り除く(複数行の表示用)。
+pub(crate) fn strip_invisible(text: &str) -> String {
+    text.chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|&c| c == '\n' || !is_invisible(c))
+        .collect()
+}
+
 /// 見えない文字を `\u{...}` の形で見えるようにする(起動するコマンドの表示用)。
 pub(crate) fn visible_text(text: &str) -> String {
     text.chars()
@@ -355,7 +363,7 @@ pub(crate) fn visible_text(text: &str) -> String {
             '\n' => "\\n".to_owned(),
             '\r' => "\\r".to_owned(),
             '\t' => "\\t".to_owned(),
-            c if is_invisible(c) => format!("\\u{{{:04X}}}", u32::from(c)),
+            c if is_invisible(c) || matches!(c, '\u{200C}' | '\u{200D}') => format!("\\u{{{:04X}}}", u32::from(c)),
             c => c.to_string(),
         })
         .collect()
@@ -370,6 +378,7 @@ impl Manifest {
         self.description = display_text(&self.description, 400);
         for command in &mut self.commands {
             command.title = display_text(&command.title, 120);
+            command.keybinding = display_text(&command.keybinding, 64);
         }
         for view in &mut self.contributes.views {
             view.title = display_text(&view.title, 80);
@@ -382,6 +391,14 @@ impl Manifest {
         }
         for setting in &mut self.settings {
             setting.title = display_text(&setting.title, 120);
+            setting.description = crate::plugin::log::clip(&strip_invisible(&setting.description), 2_000, 30);
+        }
+        for language in &mut self.contributes.languages {
+            language.name = display_text(&language.name, 80);
+        }
+        for snippet in &mut self.contributes.snippets {
+            snippet.prefix = display_text(&snippet.prefix, 100);
+            snippet.description = display_text(&snippet.description, 200);
         }
         for theme in &mut self.themes {
             // 長すぎる名前は、切り詰めずに `build` が断る。

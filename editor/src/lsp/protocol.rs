@@ -221,7 +221,8 @@ pub fn locations(result: &Value) -> Vec<(String, Value)> {
     list.into_iter()
         .filter_map(|item| match item["targetUri"].as_str() {
             Some(uri) => {
-                let range = item.get("targetSelectionRange").unwrap_or(&item["targetRange"]);
+                let selection = item.get("targetSelectionRange").filter(|r| !r.is_null());
+                let range = selection.unwrap_or(&item["targetRange"]);
                 Some((uri.to_owned(), range.clone()))
             }
             None => Some((item["uri"].as_str()?.to_owned(), item["range"].clone())),

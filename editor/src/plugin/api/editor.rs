@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use serde_json::{Value, json};
 
 use super::{CallCx, HostCall, HostError, Outcome};
-use crate::plugin::guard::on_other_network_drive;
+use crate::plugin::guard::{on_other_network_drive, within};
 use crate::plugin::permission::Permission;
 
 const MAX_PATH_CHARS: usize = 4_096;
@@ -44,7 +44,7 @@ fn resolve_open_path(root: Option<&Path>, path: &str) -> Result<PathBuf, &'stati
 /// フォルダーの外にあるファイルなら、その実際の場所(ローカルのドライブだけ)。
 fn outside_workspace(root: Option<&Path>, path: &Path) -> Option<PathBuf> {
     let full = root.map_or_else(|| path.to_path_buf(), |root| root.join(path));
-    if !matches!(full.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))) {
+    if !matches!(full.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) {
         return None;
     }
     let real = full.canonicalize().ok()?;
@@ -66,7 +66,12 @@ fn check_target(cx: &CallCx, expected: Option<&str>) -> Result<(), HostError> {
     // プラグインが開いたファイルは、書き込みの権限がなければ書き換えさせない。書き換えた本文は、自動保存や
     // 利用者の保存でディスクに書かれるので、`workspace.write` を通さない書き込みの道になってしまう。
     if cx.call.plugin_opened && !cx.info.permissions.contains(&Permission::Fs) {
-        cx.require(Permission::WorkspaceWrite)?;
+        // フォルダーの外のファイルは、`file.save` と同じく `fs` が要る。
+        let outside = current.is_some_and(|path| {
+            let root = cx.call.workspace_root.as_deref();
+            !root.is_some_and(|root| within(root, &path.to_string_lossy()).is_ok())
+        });
+        cx.require(if outside { Permission::Fs } else { Permission::WorkspaceWrite })?;
     }
     Ok(())
 }
@@ -148,6 +153,14 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
 #[cfg(test)]
 mod open_path_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_spellings_of_outside_files_are_recognized() {
+        // canonicalize は "\\?\C:\..." の形を返す。
+        let file = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert!(outside_workspace(None, &file).is_some(), "{}", file.display());
+    }
 
     #[test]
     fn network_and_device_spellings_are_refused_without_looking_at_them() {

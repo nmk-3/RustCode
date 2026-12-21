@@ -68,12 +68,14 @@ impl App {
         let mut closed = None;
         let mut hovered = None;
         let bottom = if self.settings.show_status_bar && !self.chrome.zen { statusbar::HEIGHT } else { 0.0 };
-        egui::Area::new(Id::unique("toasts"))
+        let area = egui::Area::new(Id::unique("toasts"))
             .order(egui::Order::Foreground)
             .anchor(Align2::RIGHT_BOTTOM, [-12.0, -(bottom + 10.0)])
             .show(ctx, |ui| {
                 for (index, (message, _)) in self.toasts.iter().enumerate() {
-                    let appear = widgets::enter(ui.ctx(), Id::unique(("toast", message)));
+                    // 同じ文面が同時に出ても、ID が重ならないようにする。
+                    let nth = self.toasts[..index].iter().filter(|t| &t.0 == message).count();
+                    let appear = widgets::enter(ui.ctx(), Id::unique(("toast", message, nth)));
                     ui.set_opacity(appear);
                     ui.add_space((1.0 - appear) * 14.0);
                     let kind = severity(message);
@@ -124,6 +126,12 @@ impl App {
         }
         if let Some(closed) = closed {
             self.retire_toasts(|index, _| index == closed);
+            ctx.request_repaint();
+        } else if self.toasts.len() > 1
+            && area.response.rect.height() > ctx.content_rect().height() - bottom - 10.0
+        {
+            // 画面に入りきらないときは、古いものから履歴(ベル)へ移す。
+            self.retire_toasts(|index, _| index == 0);
             ctx.request_repaint();
         }
         // いちばん早く消える通知の時刻にもう一度描く。

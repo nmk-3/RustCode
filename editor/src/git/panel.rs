@@ -33,7 +33,7 @@ pub enum Section {
 #[derive(Default)]
 pub struct PanelState {
     pub message: String,
-    pub amend: bool,
+    amend: Option<Amend>,
     /// IME の変換中。
     composing: bool,
     pub focus_commit: bool,
@@ -41,6 +41,34 @@ pub struct PanelState {
     pub hint_message: bool,
     collapsed: HashSet<Section>,
     selected: Option<(Section, String)>,
+}
+
+struct Amend {
+    /// 「直前のコミットを修正」を選んだときのコミット。
+    id: String,
+    /// 空欄に自動で入れたメッセージ。手入力の下書きは解除しても残す。
+    prefilled: Option<String>,
+}
+
+impl PanelState {
+    pub(super) fn amend_target(&self) -> Option<&str> {
+        self.amend.as_ref().map(|a| a.id.as_str())
+    }
+
+    pub(super) fn set_amend(&mut self, commit: Option<&Commit>) {
+        if let Some(previous) = self.amend.take().and_then(|a| a.prefilled)
+            && self.message == previous
+        {
+            self.message.clear();
+        }
+        if let Some(commit) = commit {
+            let prefilled = self.message.is_empty().then(|| {
+                self.message.clone_from(&commit.message);
+                commit.message.clone()
+            });
+            self.amend = Some(Amend { id: commit.id.clone(), prefilled });
+        }
+    }
 }
 
 fn message_id() -> Id {
@@ -192,14 +220,14 @@ impl GitState {
         let changes = snapshot.entries.iter().any(|e| e.index.is_some() || e.work.is_some());
         let label = if self.busy > 0 {
             t("Running…")
-        } else if self.panel.amend {
+        } else if self.panel.amend.is_some() {
             t("Amend Last Commit")
         } else if snapshot.merging.is_some() {
             t("Commit Merge")
         } else {
             t("Commit")
         };
-        let enabled = self.busy == 0 && (changes || self.panel.amend || snapshot.merging.is_some());
+        let enabled = self.busy == 0 && (changes || self.panel.amend.is_some() || snapshot.merging.is_some());
         let mut commit = submit;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
@@ -214,17 +242,10 @@ impl GitState {
             icons::paint(ui.painter(), Icon::Chevron, rect.center(), theme.button_fg);
             egui::Popup::menu(&arrow).show(|ui| {
                 ui.set_min_width(200.0);
-                let mut amend = self.panel.amend;
-                let can_amend = !head.unborn;
+                let mut amend = self.panel.amend.is_some();
+                let can_amend = self.busy == 0 && snapshot.amendable_head().is_some();
                 if ui.add_enabled(can_amend, egui::Checkbox::new(&mut amend, t("Amend Last Commit"))).changed() {
-                    self.panel.amend = amend;
-                    // 修正するときは、元のメッセージから書き始められるようにする。
-                    let previous = snapshot.history.first().map_or("", |c| c.message.as_str());
-                    if amend && self.panel.message.is_empty() {
-                        previous.clone_into(&mut self.panel.message);
-                    } else if !amend && self.panel.message == previous {
-                        self.panel.message.clear();
-                    }
+                    self.panel.set_amend(if amend { snapshot.amendable_head() } else { None });
                 }
                 if ui.button(t("Stage All and Commit")).clicked() {
                     actions.push(AppAction::Git(GitAction::CommitAll));
@@ -238,7 +259,7 @@ impl GitState {
         }
         if waited.is_some_and(|w| w >= SLOW) {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(t("Running a Git operation…")).small().color(theme.text_dim));
                 let hint = t("If a hook or network operation does not finish, you can stop it here");
                 if ui.link(RichText::new(t("Cancel")).small()).on_hover_text(hint.as_ref()).clicked() {
@@ -280,7 +301,7 @@ impl GitState {
             }
             if snapshot.stashes > 0 {
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let text = tf("Stashed changes: {count}", &[("count", &snapshot.stashes)]);
                     ui.label(RichText::new(text).small().color(theme.text_dim));
                     if ui.link(RichText::new(t("Restore Latest")).small()).clicked() {
@@ -595,8 +616,9 @@ fn paint_button(
         let stroke = Stroke::new(1.0, theme.focus_border);
         ui.painter().rect_stroke(rect, rounding, stroke, StrokeKind::Outside);
     }
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(13.0), theme.button_fg);
     let icon_width = if icon.is_some() { 20.0 } else { 0.0 };
+    let job = LayoutJob::single_section(text.to_owned(), format(13.0, theme.button_fg));
+    let galley = ui.painter().layout_job(elided(job, rect.width() - icon_width - 8.0));
     let left = rect.center().x - (galley.size().x + icon_width) / 2.0;
     if let Some(icon) = icon {
         icons::paint(ui.painter(), icon, pos2(left + 7.0, rect.center().y), theme.button_fg);

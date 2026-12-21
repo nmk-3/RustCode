@@ -41,6 +41,7 @@ impl App {
             .frame(Frame::new().fill(theme.editor_bg))
             .show(ui, |ui| {
                 let bar = ui.max_rect();
+                ui.shrink_clip_rect(bar);
                 let font = FontId::proportional(12.5);
                 let widths: Vec<f32> = parts
                     .iter()
@@ -65,10 +66,11 @@ impl App {
                 for (i, (name, part)) in parts.iter().enumerate().skip(skip) {
                     let last = i + 1 == parts.len();
                     let icon = if last { 20.0 } else { 0.0 };
-                    let rect = egui::Rect::from_min_size(
-                        pos2(x, bar.top() + 2.0),
-                        vec2((widths[i] + icon + 6.0).min(bar.right() - x - 4.0), HEIGHT - 4.0),
-                    );
+                    let width = (widths[i] + icon + 6.0).min(bar.right() - x - 4.0);
+                    if width <= 0.0 {
+                        break;
+                    }
+                    let rect = egui::Rect::from_min_size(pos2(x, bar.top() + 2.0), vec2(width, HEIGHT - 4.0));
                     let response = ui.interact(rect, Id::unique(("crumb", salt, i)), Sense::click());
                     let hover = super::widgets::ease(ui.ctx(), response.id.with("hover"), response.hovered());
                     if hover > 0.0 {

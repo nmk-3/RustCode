@@ -78,9 +78,17 @@ impl PluginModules {
         let source = read_text(&real, MAX_SCRIPT_BYTES)?;
         let mut ast = engine.compile(&source).map_err(|e| crate::tr!("Syntax error: {error}", error = e))?;
         ast.set_source(name);
+        // panic しても(呼び出し元で捕まえる)、「読み込み中」に残さない。
+        struct Loading<'a>(&'a std::cell::RefCell<Vec<PathBuf>>);
+        impl Drop for Loading<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().pop();
+            }
+        }
         self.loading.borrow_mut().push(real.clone());
+        let loading = Loading(&self.loading);
         let module = Module::eval_ast_as_new(Scope::new(), &ast, engine);
-        self.loading.borrow_mut().pop();
+        drop(loading);
         let module: Shared<Module> = module.map_err(|e| e.to_string())?.into();
         self.cache.borrow_mut().insert(real, module.clone());
         Ok(module)

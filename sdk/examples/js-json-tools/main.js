@@ -67,12 +67,21 @@ rustcode.command("choose", async (context) => {
 // 開いたときと保存したときに、壊れた場所を知らせる。
 async function check(context) {
   if (!context.path.toLowerCase().endsWith(".json")) return;
-  const text = await rustcode.editor.getText();
+  // 依頼が届くまでに別のタブへ切り替わっていたら、別のファイルの中身なので何もしない。
+  const current = await rustcode.editor.get();
+  if (current.path !== context.path) return;
+  const text = current.text;
   const found = [];
   try {
     if (text.trim()) JSON.parse(text);
   } catch (error) {
-    const position = Number(/position (\d+)/.exec(error.message)?.[1] ?? text.length);
+    // Node.js の版と誤りの種類で、位置の書き方が違う。
+    const at = /line (\d+) column (\d+)/.exec(error.message);
+    let position = Number(/position (\d+)/.exec(error.message)?.[1] ?? text.length);
+    if (at) {
+      const before = text.split("\n").slice(0, Number(at[1]) - 1);
+      position = before.reduce((sum, line) => sum + line.length + 1, 0) + Number(at[2]) - 1;
+    }
     const lines = text.slice(0, position).split("\n");
     found.push({
       line: lines.length,

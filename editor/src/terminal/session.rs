@@ -73,7 +73,7 @@ pub fn resize_screen(parser: &mut Parser, rows: u16, cols: u16) {
             row - excess + 1,
             col + 1
         );
-        feed(parser, sequence.as_bytes());
+        feed_plain(parser, &sequence);
     }
     let offset = parser.screen().scrollback();
     parser.screen_mut().set_scrollback(0);
@@ -103,8 +103,14 @@ fn clear_split_wide(parser: &mut Parser, new_cols: u16) {
     if !sequence.is_empty() {
         let (row, col) = screen.cursor_position();
         sequence.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
-        feed(parser, sequence.as_bytes());
+        feed_plain(parser, &sequence);
     }
+}
+
+/// 色や下線を外した状態で送って、元の指定に戻す(空白や新しい行に色が付かないように)。
+fn feed_plain(parser: &mut Parser, sequence: &str) {
+    let attributes = parser.screen().attributes_formatted();
+    feed(parser, &[b"\x1b[m", sequence.as_bytes(), &attributes].concat());
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -302,6 +308,17 @@ mod tests {
         parser.screen_mut().set_scrollback(0);
         resize_screen(&mut parser, 8, 30);
         assert_eq!(parser.screen().cursor_position(), (3, 7));
+    }
+
+    #[test]
+    fn narrowing_does_not_paint_with_the_current_color() {
+        let mut parser = new_parser(3, 10);
+        feed(&mut parser, "abcd日\x1b[41m".as_bytes());
+        resize_screen(&mut parser, 3, 5);
+        assert_eq!(parser.screen().cell(0, 4).unwrap().bgcolor(), vt100::Color::Default);
+        // 指定していた色は残る。
+        feed(&mut parser, b"\r\nx");
+        assert_eq!(parser.screen().cell(1, 0).unwrap().bgcolor(), vt100::Color::Idx(1));
     }
 
     #[test]

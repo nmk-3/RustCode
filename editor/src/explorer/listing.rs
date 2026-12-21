@@ -19,7 +19,7 @@ pub fn read_entries(dir: &Path) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
     for item in read.flatten() {
         let raw = item.file_name();
-        if raw == ".git" {
+        if is_git(&raw) {
             continue;
         }
         let path = item.path();
@@ -33,6 +33,16 @@ pub fn read_entries(dir: &Path) -> Result<Vec<Entry>, String> {
     }
     sort_entries(&mut entries);
     Ok(entries)
+}
+
+/// `.git` か。Windows では大文字と小文字を区別しない。
+fn is_git(name: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) { name.eq_ignore_ascii_case(".git") } else { name == ".git" }
+}
+
+/// ルートからの相対パスが `.git` の中か。
+pub fn under_git(relative: &Path) -> bool {
+    relative.components().next().is_some_and(|c| is_git(c.as_os_str()))
 }
 
 /// ファイル名として使えるかを調べる(存在確認はしない)。
@@ -57,7 +67,7 @@ pub fn validate_name(name: &str) -> Result<(), String> {
         stem.strip_prefix(prefix)
             .is_some_and(|n| n.len() == 1 && n.chars().all(|c| matches!(c, '1'..='9')))
     };
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT") {
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT") {
         return Err(crate::i18n::t("This is a reserved name in Windows").into_owned());
     }
     Ok(())

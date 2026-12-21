@@ -48,6 +48,8 @@ struct List {
     filtered: Vec<(usize, Vec<usize>)>,
     selected: usize,
     scroll: usize,
+    /// 画面に収まる行数(描くまでは未定)。
+    fit: Option<usize>,
     wheel: f32,
     /// Ctrl+Space で出した(単語が空でも閉じない)。
     explicit: bool,
@@ -326,7 +328,12 @@ pub fn accept(text: &str, anchor: usize, caret: usize, item: &Item, indent: Inde
 fn take(ui: &mut egui::Ui, key: Key) -> bool {
     ui.input_mut(|i| {
         let before = i.events.len();
-        i.events.retain(|e| !plain_press(e, key));
+        // 同じ回に文字が入力されていれば、その後のキーは順序が入れ替わらないように残す。
+        let mut typed = false;
+        i.events.retain(|e| {
+            typed |= matches!(e, Event::Text(_));
+            typed || !plain_press(e, key)
+        });
         i.events.len() != before
     })
 }
@@ -453,7 +460,7 @@ impl Suggest {
             return;
         }
         self.list =
-            Some(List { anchor, items, filtered, selected: 0, scroll: 0, wheel: 0.0, explicit: requested, rect: None });
+            Some(List { anchor, items, filtered, selected: 0, scroll: 0, fit: None, wheel: 0.0, explicit: requested, rect: None });
     }
 
     /// 本文を描いたあとに呼ぶ。クリックで確定したら編集を返す。
@@ -486,15 +493,21 @@ impl List {
     fn reveal(&mut self) {
         if self.selected < self.scroll {
             self.scroll = self.selected;
-        } else if self.selected >= self.scroll + VISIBLE_ROWS {
-            self.scroll = self.selected + 1 - VISIBLE_ROWS;
+        } else if self.selected >= self.scroll + self.fit.unwrap_or(VISIBLE_ROWS) {
+            self.scroll = self.selected + 1 - self.fit.unwrap_or(VISIBLE_ROWS);
         }
     }
 
     fn show(&mut self, ui: &mut egui::Ui, id: Id, theme: &Theme, anchor: Rect, font_size: f32) -> Option<usize> {
-        let rows = self.filtered.len().min(VISIBLE_ROWS);
-        let size = vec2(WIDTH, rows as f32 * ROW + 8.0);
         let screen = ui.ctx().content_rect();
+        // 低い画面では、入力中の行を覆わないように行数を減らす。
+        let room = (anchor.top() - screen.top()).max(screen.bottom() - anchor.bottom()) - 10.0;
+        let fit = ((room / ROW) as usize).clamp(3, VISIBLE_ROWS);
+        if self.fit.replace(fit) != Some(fit) {
+            self.reveal();
+        }
+        let rows = self.filtered.len().min(fit);
+        let size = vec2(WIDTH, rows as f32 * ROW + 8.0);
         let below = anchor.bottom() + 2.0;
         let y = if below + size.y <= screen.bottom() { below } else { anchor.top() - size.y - 2.0 };
         let x = (anchor.left() - 30.0).min(screen.right() - size.x - 4.0).max(screen.left() + 4.0);
@@ -509,7 +522,7 @@ impl List {
                 self.wheel += ui.input(|i| i.smooth_scroll_delta().y);
                 let steps = (self.wheel / ROW).trunc();
                 self.wheel -= steps * ROW;
-                let limit = self.filtered.len().saturating_sub(VISIBLE_ROWS);
+                let limit = self.filtered.len().saturating_sub(rows);
                 self.scroll = self.scroll.saturating_add_signed(-(steps as isize)).min(limit);
             }
             let font = FontId::monospace(font_size.min(16.0));
@@ -548,7 +561,8 @@ impl List {
                     short = item.detail.lines().next().unwrap_or("").chars().take(8).collect::<String>();
                     std::borrow::Cow::Borrowed(short.as_str())
                 };
-                painter.text(
+                // 長い補足が候補の名前に重ならないように切り取る。
+                painter.with_clip_rect(row.with_min_x(text_area.right() + 2.0)).text(
                     pos2(row.right() - 6.0, row.center().y),
                     Align2::RIGHT_CENTER,
                     detail,
@@ -557,10 +571,10 @@ impl List {
                 );
             }
             // 続きがあることを示すつまみ。
-            if self.filtered.len() > VISIBLE_ROWS {
+            if self.filtered.len() > rows {
                 let track = rect.height() - 8.0;
                 let height = (track * rows as f32 / self.filtered.len() as f32).max(16.0);
-                let limit = (self.filtered.len() - VISIBLE_ROWS) as f32;
+                let limit = (self.filtered.len() - rows) as f32;
                 let top = rect.top() + 4.0 + (track - height) * self.scroll as f32 / limit;
                 let bar = Rect::from_min_size(pos2(rect.right() - 4.0, top), vec2(2.5, height));
                 painter.rect_filled(bar, 1.0, theme.text_dim.gamma_multiply(0.6));

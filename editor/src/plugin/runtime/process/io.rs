@@ -213,7 +213,8 @@ fn parse_line(line: &[u8], link: &Link) -> Option<Incoming> {
     }
     // method がないものは、こちらの依頼への返事。
     let Some(Value::String(id)) = id else { return stray() };
-    if let Some(error) = message.remove("error") {
+    // 成功の返事に "error": null を添える実装がある。
+    if let Some(error) = message.remove("error").filter(|e| !e.is_null()) {
         let detail = error["message"].as_str().map_or_else(|| error.to_string(), str::to_owned);
         if id == INITIALIZE_ID {
             link.subscribe(&Value::Null);
@@ -275,11 +276,24 @@ fn decode(bytes: &[u8]) -> String {
 fn read_errors(stderr: ChildStderr, inbox: Inbox, last: Arc<Mutex<String>>) {
     let mut reader = BufReader::new(stderr);
     let mut line = Vec::new();
+    // 長い行を区切ったときに、途中で切れた文字は次に回す。
+    let mut carried = Vec::new();
     loop {
         line.clear();
-        match (&mut reader).take(MAX_ERROR_LINE as u64).read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+        line.append(&mut carried);
+        let room = (MAX_ERROR_LINE - line.len()) as u64;
+        match (&mut reader).take(room).read_until(b'\n', &mut line) {
+            Err(_) => return,
+            Ok(0) if line.is_empty() => return,
+            Ok(0) => {}
+            Ok(_) => {
+                if !line.ends_with(b"\n")
+                    && let Err(e) = std::str::from_utf8(&line)
+                    && e.error_len().is_none()
+                {
+                    carried = line.split_off(e.valid_up_to());
+                }
+            }
         }
         let text = decode(&line);
         let text = text.trim_end();
@@ -395,5 +409,17 @@ mod link_tests {
         assert!(!link.send(&big));
         link.subscribe(&json!({ "events": ["save"] }));
         assert_eq!(link.queued_out.load(Ordering::SeqCst), MAX_QUEUED_OUT - 10);
+    }
+    #[test]
+    fn a_null_error_is_a_success() {
+        let link = Link {
+            outbox: Mutex::default(),
+            queued_out: AtomicUsize::new(0),
+            queued_in: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
+        };
+        let line = br#"{"id":"initialize","result":{"events":["save"]},"error":null}"#;
+        assert!(parse_line(line, &link).is_none());
+        assert!(link.handles(PluginEvent::Save));
     }
 }

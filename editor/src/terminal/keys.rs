@@ -68,6 +68,8 @@ fn control_code(key: Key) -> Option<u8> {
         Key::OpenBracket => Some(0x1b),
         Key::Backslash => Some(0x1c),
         Key::CloseBracket => Some(0x1d),
+        Key::Num6 => Some(0x1e),
+        Key::Slash | Key::Minus => Some(0x1f),
         _ => match key.name().as_bytes() {
             [letter @ b'A'..=b'Z'] => Some(letter - b'A' + 1),
             _ => None,

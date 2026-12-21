@@ -9,6 +9,7 @@ use eframe::egui;
 use super::{App, Dialog, TabContent};
 use crate::document::Document;
 use crate::plugin::PluginEvent;
+use crate::plugin::inside;
 use crate::ui::View;
 
 /// 入力が止まってから自動保存するまで。
@@ -34,7 +35,7 @@ struct AutoSave {
 }
 
 /// 大文字と小文字の違いやリンクがあっても、同じファイルか。
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
 }
 
@@ -192,15 +193,28 @@ impl App {
 
     /// ほかのプログラムが変えたかもしれないので、読み直す。
     pub(crate) fn reload_from_disk(&mut self, ctx: &egui::Context) {
-        self.docs.iter_mut().for_each(Document::reload_if_clean);
+        self.reload_clean_docs(ctx);
         // 大量のファイル操作では監視の通知が落ちることがあるので、読み直す。
         self.explorer.refresh(ctx);
         self.git_after_save();
     }
 
+    fn reload_clean_docs(&mut self, ctx: &egui::Context) {
+        let mut reloaded = false;
+        for doc in &mut self.docs {
+            reloaded |= doc.reload_if_clean();
+        }
+        // 版の更新と表示は次の描画になる。
+        if reloaded {
+            ctx.request_repaint();
+        }
+    }
+
     pub(crate) fn file_renamed(&mut self, from: &Path, to: &Path) {
         for doc in &mut self.docs {
-            if let Some(rest) = doc.path.as_ref().and_then(|p| p.strip_prefix(from).ok()) {
+            // Windows では、大文字と小文字が違っても同じ場所。
+            if let Some(path) = doc.path.as_ref().filter(|p| inside(p, from)) {
+                let rest: PathBuf = path.components().skip(from.components().count()).collect();
                 doc.path = Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) });
             }
         }
@@ -208,7 +222,7 @@ impl App {
 
     pub(crate) fn file_deleted(&mut self, deleted: &Path) {
         for doc in &mut self.docs {
-            if doc.path.as_ref().is_some_and(|p| p.starts_with(deleted)) {
+            if doc.path.as_ref().is_some_and(|p| inside(p, deleted)) {
                 doc.mark_unsaved();
             }
         }
@@ -257,7 +271,7 @@ impl App {
         // フォルダーの中で開いているファイルは、外で書き換わったらすぐ読み直す(未保存のものは残す)。
         self.explorer.watch_files(ctx, self.docs.iter().filter_map(|d| d.path.as_deref()));
         if self.explorer.files_touched(ctx) {
-            self.docs.iter_mut().for_each(Document::reload_if_clean);
+            self.reload_clean_docs(ctx);
         }
         self.run_close_queue();
         self.auto_save(ctx);
@@ -316,5 +330,26 @@ impl App {
                 entry.swallow = true;
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod case_tests {
+    use super::super::tests::Harness;
+
+    #[test]
+    fn renaming_and_deleting_ignore_the_case_of_paths() {
+        let dir = std::env::temp_dir().join(format!("rustcode-case-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        let file = dir.join("Sub").join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&file));
+        let i = h.app.active_text_doc().unwrap();
+        h.app.file_renamed(&dir.join("SUB"), &dir.join("new"));
+        assert_eq!(h.app.docs[i].path, Some(dir.join("new").join("a.txt")));
+        h.app.file_deleted(&dir.join("NEW"));
+        assert!(h.app.docs[i].is_dirty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

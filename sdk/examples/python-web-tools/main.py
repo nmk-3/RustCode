@@ -25,7 +25,11 @@ def fetch(context, arg):
         return
     suffix = "(途中まで)" if response["truncated"] else ""
     # 待っている間に別のファイルへ切り替わっても、書き換えないように path を付ける。
-    rustcode.editor.replace_selection(response["body"], path=context["path"] or None)
+    if context["path"]:
+        rustcode.editor.replace_selection(response["body"], path=context["path"])
+    else:
+        # 無題のタブは path で区別できないので、書き換えずに新しいタブへ出す。
+        rustcode.editor.new_document(response["body"])
     rustcode.window.notify(f"{len(response['body'])} 文字を挿入しました{suffix}")
 
 
@@ -44,20 +48,27 @@ def git_status(context, arg):
     if not root:
         rustcode.window.notify("フォルダーを開いてください")
         return
-    result = rustcode.process.exec(["git", "status", "--short"], cwd=root, timeout_ms=10000)
+    # -z は日本語の名前をそのまま返す。パスはリポジトリの先頭からになる。
+    top = rustcode.process.exec(["git", "rev-parse", "--show-toplevel"], cwd=root, timeout_ms=10000)
+    result = rustcode.process.exec(["git", "status", "--short", "-z"], cwd=root, timeout_ms=10000)
     if result["code"] != 0:
         rustcode.window.notify(f"git が失敗しました: {result['stderr'].strip()}")
         return
     items = []
-    for line in result["stdout"].splitlines():
-        status, name = line[:2].strip(), line[3:].strip().strip('"')
+    entries = iter(result["stdout"].split("\0"))
+    for entry in entries:
+        if not entry:
+            continue
+        status, name = entry[:2].strip(), entry[3:]
+        if "R" in status or "C" in status:
+            next(entries, None)  # 元の名前
         items.append({"label": name, "description": status, "value": name})
     if not items:
         rustcode.window.notify("変更はありません")
         return
     chosen = rustcode.window.quick_pick(items, title="変更のあるファイル")
     if chosen:
-        rustcode.editor.open(os.path.join(root, chosen))
+        rustcode.editor.open(os.path.normpath(os.path.join(top["stdout"].rstrip("\n"), chosen)))
 
 
 rustcode.run()

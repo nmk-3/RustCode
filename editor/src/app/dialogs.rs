@@ -167,7 +167,11 @@ impl App {
                     }
                     Dialog::Quit => {
                         let names: Vec<String> =
-                            self.docs.iter().filter(|d| d.is_dirty()).take(8).map(|d| d.name()).collect();
+                            (0..self.docs.len())
+                            .filter(|&i| self.changed_after_save(i))
+                            .take(8)
+                            .map(|i| self.docs[i].name())
+                            .collect();
                         heading(
                             ui,
                             &theme,
@@ -231,11 +235,17 @@ impl App {
                             Some(0) => {
                                 keep = false;
                                 let (id, close) = (*id, *close);
-                                if self.save(i, false, true)
-                                    && close
-                                    && self.index_of(id).is_some_and(|i| !self.changed_after_save(i))
-                                {
-                                    self.close_doc(id);
+                                if !self.save(i, false, true) {
+                                    // 保存できなければ、残りも閉じない。
+                                    cancelled = true;
+                                } else if close {
+                                    if self.index_of(id).is_some_and(|i| self.changed_after_save(i)) {
+                                        self.notify(
+                                            t("The file was not closed because a plugin changed its content while saving."),
+                                        );
+                                    } else {
+                                        self.close_doc(id);
+                                    }
                                 }
                             }
                             Some(1) => {

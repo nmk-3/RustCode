@@ -729,6 +729,8 @@ fn handle_keys(ui: &mut egui::Ui, view: &mut DocView, id: Id, doc: &mut Document
                 view.select(&ctx, id, moved(target, shift));
             }
             Special::Text(typed) => {
+                // 本文の改行は常に `\n`。
+                let typed = typed.replace("\r\n", "\n").replace('\r', "\n");
                 let single = typed.chars().next().filter(|_| typed.chars().count() == 1);
                 match single.and_then(|c| ops::type_char(&doc.text, sel, c, &key)) {
                     Some(edit) => view.apply(&ctx, id, doc, edit),
@@ -1187,7 +1189,7 @@ impl EditorView {
         let gutter_width = digits as f32 * char_width + 32.0;
         let ruler_width = if full.width() > 320.0 { RULER_WIDTH } else { 0.0 };
         let minimap_width = if opts.minimap && full.width() > 420.0 { MINIMAP_WIDTH } else { 0.0 };
-        let gutter_rect = Rect::from_min_max(full.min, pos2(full.left() + gutter_width, full.bottom()));
+        let gutter_rect = Rect::from_min_max(full.min, pos2((full.left() + gutter_width).min(full.right()), full.bottom()));
         let text_rect = Rect::from_min_max(
             pos2(gutter_rect.right(), full.top()),
             pos2((full.right() - minimap_width - ruler_width).max(gutter_rect.right()), full.bottom()),
@@ -1282,6 +1284,7 @@ impl EditorView {
             }
             // undo は history が担当する。TextEdit 側に本文の複製を溜めない。
             state.clear_undoer();
+            state.clone().store(ui.ctx(), id);
 
             let origin = output.galley_pos;
             if let Some(align) = scroll_request.take() {
@@ -1433,11 +1436,16 @@ impl EditorView {
         paint::gutter(ui.painter(), gutter_clip, theme, &font, &galley, &rows, origin, current_line - 1);
         paint::line_markers(ui.painter(), gutter_clip, theme, &galley, &rows, origin, opts.line_markers);
         // プラグインの行番号の印・行末の文字。吹き出しは、ポインターが他の部品の上にあるときは出さない。
-        let hovers = plugin_decor::overlay(ui.painter(), gutter_clip, &page, theme, opts.font_size, &placed);
+        let (hovers, after) = plugin_decor::overlay(ui.painter(), gutter_clip, &page, theme, opts.font_size, &placed);
         if !hovers.is_empty() {
             let pointer = ui.input(|i| i.pointer.hover_pos());
             let on_top = pointer.is_some_and(|p| ctx.layer_id_at(p).is_none_or(|l| l == ui.layer_id()));
-            plugin_decor::tooltip(ui, id.with("plugin-hover"), pointer.filter(|_| on_top), &hovers);
+            // 切り取られて見えない部分や、固定表示の裏の飾りには出さない。
+            let shown = |p: Pos2| {
+                on_top && clip.y_range().contains(p.y) && p.y >= clip.top() + sticky_height
+                    && p.x >= gutter_clip.left() && p.x <= text_rect.right()
+            };
+            plugin_decor::tooltip(ui, id.with("plugin-hover"), pointer.filter(|&p| shown(p)), &hovers);
         }
         // 行番号を押すと行を選ぶ。ドラッグで複数行。
         let gutter = ui.interact(gutter_clip, id.with("gutter"), Sense::click_and_drag());
@@ -1490,6 +1498,7 @@ impl EditorView {
             galley: &galley,
             origin,
             rows: &rows,
+            after: &after,
             clip: inner_clip,
             response: &response,
             text: &doc.text,

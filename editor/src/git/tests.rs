@@ -147,6 +147,11 @@ impl Fixture {
         self.state.snapshot().expect("リポジトリとして読めていません")
     }
 
+    fn select_amend(&mut self) {
+        let commit = self.snapshot().amendable_head().unwrap().clone();
+        self.state.panel.set_amend(Some(&commit));
+    }
+
     /// (パス, インデックスの状態, 作業ツリーの状態)
     fn entries(&self) -> Vec<(String, String, String)> {
         let letter = |s: Option<FileStatus>| s.map_or("-", FileStatus::letter).to_owned();
@@ -288,11 +293,11 @@ fn commits_in_a_new_repository_and_undoes_them() {
 
     // 直前のコミットの修正。
     f.state.panel.message = "直した最初".into();
-    f.state.panel.amend = true;
+    f.select_amend();
     f.run(GitAction::Commit);
     assert_eq!(f.snapshot().history.len(), 1);
     assert_eq!(f.snapshot().history[0].subject, "直した最初");
-    assert!(!f.state.panel.amend);
+    assert!(f.state.panel.amend_target().is_none());
 
     // 最初のコミットも取り消せる。
     f.run(GitAction::UndoCommit);
@@ -825,6 +830,31 @@ fn a_hanging_hook_can_be_cancelled_without_leaving_the_index_locked() {
 }
 
 #[test]
+fn an_external_commit_cancels_amend_but_keeps_a_typed_draft() {
+    let mut f = Fixture::new("amend-head");
+    f.write("a.txt", "1\n");
+    f.commit_all("最初");
+    f.open(&f.dir.clone());
+    f.select_amend();
+    let target = f.state.panel.amend_target().unwrap().to_owned();
+    f.state.panel.message = "下書き".into();
+    f.reload();
+    assert_eq!(f.state.panel.amend_target(), Some(target.as_str()));
+
+    // 信頼や作者の確認中に、別のプログラムがコミットした場合。
+    f.write("a.txt", "2\n");
+    f.commit_all("別のコミット");
+    f.write("a.txt", "3\n");
+    let op = Op::Commit { message: "下書き".into(), amend: Some(target), stage: vec!["a.txt".into()] };
+    assert!(matches!(ops::run(&f.dir, &op, fake_trash), Err(Failure::Other(_))));
+    assert!(f.git(&["diff", "--cached", "--name-only"]).is_empty());
+    assert_eq!(f.git(&["log", "-1", "--format=%s"]).trim(), "別のコミット");
+    f.reload();
+    assert!(f.state.panel.amend_target().is_none());
+    assert_eq!(f.state.panel.message, "下書き");
+}
+
+#[test]
 fn publishing_pushing_and_pulling_with_a_local_remote() {
     let mut f = Fixture::new("remote");
     f.write("a.txt", "一\n");
@@ -860,10 +890,15 @@ fn publishing_pushing_and_pulling_with_a_local_remote() {
         plain(&other, &["push", "-q"]);
     };
     send("b.txt", "二\n", "相手の一つ目");
+    f.select_amend();
     f.run(GitAction::Fetch);
     assert_eq!((f.snapshot().head.ahead, f.snapshot().head.behind), (0, 1), "{:?}", f.notices);
+    assert!(f.state.panel.amend_target().is_some());
+    assert_eq!(f.state.panel.message, "最初");
     f.run(GitAction::Pull);
     assert_eq!(f.read("b.txt"), "二\n", "{:?}", f.notices);
+    assert!(f.state.panel.amend_target().is_none());
+    assert!(f.state.panel.message.is_empty());
 
     // 無視しているファイルは、取り込みで上書きしない。
     f.write("secret.env", "手元の秘密\n");
@@ -872,11 +907,18 @@ fn publishing_pushing_and_pulling_with_a_local_remote() {
     f.run(GitAction::Pull);
     assert_eq!(f.read("secret.env"), "手元の秘密\n", "{:?}", f.notices);
     std::fs::remove_file(f.path("secret.env")).unwrap();
+    f.select_amend();
+    f.state.panel.message = "手元".into();
     f.run(GitAction::Pull);
+    assert!(f.state.panel.amend_target().is_none());
+    assert_eq!(f.state.panel.message, "手元");
 
     // 両方にコミットがあると、送信は断られ、取り込みは併合してよいか確かめる。
+    let pulled = f.git(&["rev-parse", "HEAD"]);
     f.write("c.txt", "三\n");
-    f.commit_all("手元");
+    f.reload();
+    f.run(GitAction::CommitAll);
+    assert_eq!(f.git(&["rev-parse", "HEAD^"]), pulled, "{:?}", f.notices);
     send("d.txt", "四\n", "相手の二つ目");
     f.reload();
     f.notices.clear();
@@ -1059,4 +1101,42 @@ fn hunks_are_not_spliced_across_encodings() {
     assert!(ops::same_encoding(b"a\n", "あ\n".as_bytes()));
     assert!(ops::same_encoding(b"a\n", &sjis));
     assert!(!ops::same_encoding(b"a\n", "\u{feff}a\n".as_bytes()));
+}
+
+#[test]
+fn rebasing_pull_does_not_overwrite_ignored_files() {
+    let f = Fixture::new("rebase-ignored");
+    f.write(".gitignore", "secret.env\n");
+    f.commit_all("最初");
+    f.git(&["init", "-q", "--bare", "../remote.git"]);
+    f.git(&["remote", "add", "origin", "../remote.git"]);
+    f.git(&["push", "-q", "-u", "origin", "main"]);
+    f.git(&["switch", "-q", "-c", "other"]);
+    f.write("secret.env", "相手\n");
+    f.git(&["add", "-f", "secret.env"]);
+    f.git(&["commit", "-q", "-m", "相手"]);
+    f.git(&["push", "-q", "origin", "other:main"]);
+    f.git(&["switch", "-q", "main"]);
+    f.write("c.txt", "手元\n");
+    f.commit_all("手元");
+    f.git(&["config", "pull.rebase", "TRUE"]);
+    f.write("secret.env", "手元の秘密\n");
+
+    let result = ops::run(&f.dir, &Op::Pull { merge: false }, fake_trash);
+    assert!(matches!(result, Err(Failure::Blocked)), "{result:?}");
+    assert_eq!(f.read("secret.env"), "手元の秘密\n");
+    // 重ならなければ、そのまま載せ替える。
+    std::fs::remove_file(f.path("secret.env")).unwrap();
+    ops::run(&f.dir, &Op::Pull { merge: false }, fake_trash).unwrap();
+    assert_eq!(f.read("secret.env"), "相手\n");
+}
+
+#[test]
+fn a_linked_work_tree_has_its_own_git_folder() {
+    let f = Fixture::new("linked");
+    // git の版によってパスの書き方が違うので、`.git` ファイルは自分で書く。
+    f.write("../linked/.git", "gitdir: ../main/.git/worktrees/linked\n");
+    let linked = f.base.join("linked");
+    assert_eq!(super::exec::own_git_dir(&linked), Some(linked.join("../main/.git/worktrees/linked")));
+    assert_eq!(super::exec::own_git_dir(&f.dir), Some(f.dir.join(".git")));
 }

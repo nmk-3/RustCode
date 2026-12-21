@@ -235,8 +235,14 @@ impl App {
             (mark("Toggle Terminal"), "view.toggleTerminal"),
             (mark("New File"), "file.new"),
         ];
-        let step = (rect.height() / rows.len() as f32).min(28.0);
-        let first = if rect.height() > 340.0 { center.y + 6.0 } else { center.y - step * 2.0 };
+        // 低いときは、重ならない数の行だけを出す。
+        let count = ((rect.height() / 20.0) as usize).min(rows.len());
+        let step = (rect.height() / rows.len() as f32).clamp(20.0, 28.0);
+        let first = if rect.height() > 340.0 {
+            center.y + 6.0
+        } else {
+            center.y - step * count.saturating_sub(1) as f32 / 2.0
+        };
         let keys = rows.map(|(_, id)| {
             let key = shortcut_label(id);
             painter.layout_no_wrap(key.to_owned(), FontId::proportional(11.5), self.theme.text_dim)
@@ -244,7 +250,11 @@ impl App {
         let widest = keys.iter().map(|k| k.size().x).fold(0.0, f32::max);
         let key_x = (center.x + 12.0).min(rect.right() - widest - 20.0);
         let gap = if rect.width() < 320.0 { 8.0 } else { 20.0 };
-        for (i, ((label, _), galley)) in rows.into_iter().zip(keys).enumerate() {
+        // 名前を置く幅もないほど狭いときは、案内を出さない。
+        if key_x - gap - rect.left() - 8.0 < 16.0 {
+            return;
+        }
+        for (i, ((label, _), galley)) in rows.into_iter().zip(keys).take(count).enumerate() {
             let y = first + i as f32 * step;
             let space = key_x - gap - rect.left() - 8.0;
             let text = widgets::fit(painter, &t_dyn(label), FontId::proportional(13.0), self.theme.text_dim, space);

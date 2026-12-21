@@ -2,6 +2,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use super::manifest::is_invisible;
+
 /// 1 回の呼び出しで溜められるログの行数。
 const MAX_PENDING_LINES: usize = 1_000;
 pub(crate) const MAX_MESSAGE_CHARS: usize = 2_000;
@@ -36,11 +38,23 @@ pub(crate) fn push_log(sink: &LogSink, line: &str) {
 /// プラグインが出した文章を、1 行ずつ `[id]` を付けて残す。
 /// 改行を含む文章で、別のプラグインや本体の行に見せかけられないようにする。
 pub(crate) fn push_plugin_log(sink: &LogSink, id: &str, text: &str) {
-    let plain = |line: &str| -> String { line.chars().filter(|c| !c.is_control() || *c == '\t').collect() };
+    let plain = |line: &str| -> String { line.chars().filter(|&c| c == '\t' || !is_invisible(c)).collect() };
     if text.trim().is_empty() {
         push_log(sink, &format!("[{id}]"));
     }
     for line in text.lines().take(20) {
         push_log(sink, &format!("[{id}] {}", plain(&truncate(line, MAX_MESSAGE_CHARS))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_log_lines_cannot_reorder_or_forge_text() {
+        let sink = LogSink::default();
+        push_plugin_log(&sink, "p", "a\u{202e}b\n[other] c\u{1b}");
+        assert_eq!(*sink.borrow(), ["[p] ab", "[p] [other] c"]);
     }
 }

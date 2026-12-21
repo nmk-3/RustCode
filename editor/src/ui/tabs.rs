@@ -113,7 +113,9 @@ impl App {
         let scroll_to_active = self.chrome.shown_tab.insert(salt, shown) != Some(shown);
         let views: Vec<(u64, TabView)> =
             group.tabs.iter().map(|t| (t.key, self.tab_view(&t.content))).collect();
-        let dragging = self.chrome.dragged_tab;
+        // ドラッグ中に閉じられたタブは、落とせない。
+        let dragging =
+            self.chrome.dragged_tab.filter(|k| self.groups.iter().any(|g| g.tabs.iter().any(|t| t.key == *k)));
         let mut new_drag = None;
         let focused_group = g == self.focused;
         let theme = &self.theme;
@@ -200,8 +202,11 @@ impl App {
                                 ui.painter().rect_filled(rect.shrink(1.0), 4.0, theme.raised(theme.hover, 0.08));
                             }
                             let color = if response.hovered() { theme.text } else { theme.text_dim };
-                            let painter = ui.painter().with_clip_rect(rect.shrink2(vec2(4.0, 0.0)));
-                            painter.text(rect.center(), Align2::CENTER_CENTER, &item.title, item_font.clone(), color);
+                            let clip = rect.shrink2(vec2(4.0, 0.0)).intersect(ui.clip_rect());
+                            let painter = ui.painter().with_clip_rect(clip);
+                            let galley = widgets::fit(&painter, &item.title, item_font.clone(), color, rect.width() - 8.0);
+                            let response = if galley.elided { response.on_hover_text(&item.title) } else { response };
+                            painter.galley(rect.center() - galley.size() / 2.0, galley, color);
                             if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                 ops.push(TabOp::Plugin(item.clone(), g));
                             }
@@ -386,6 +391,8 @@ impl App {
                     if let Some(key) = dragged
                         && let Some(pointer) = ui.input(|i| i.pointer.interact_pos())
                         && bar.contains(pointer)
+                        // 上にモーダルなどが重なっている所では落とさない。
+                        && ui.ctx().layer_id_at(pointer) == Some(ui.layer_id())
                     {
                         let index = rects.iter().position(|r| pointer.x < r.center().x).unwrap_or(rects.len());
                         let x = rects
@@ -469,7 +476,7 @@ fn tab_menu(
         let relative = root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(path);
         item(ui, &t("Copy Relative Path"), "", TabOp::CopyText(relative.display().to_string()));
         if root.is_some_and(|r| path.starts_with(r)) {
-            item(ui, &t("Reveal in File Explorer"), "", TabOp::Reveal(path.clone()));
+            item(ui, &t("Reveal in Explorer View"), "", TabOp::Reveal(path.clone()));
         }
         item(ui, &t("Reveal in File Explorer"), "", TabOp::RevealInWindows(path.clone()));
     }

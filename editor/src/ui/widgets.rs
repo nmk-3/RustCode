@@ -393,15 +393,18 @@ pub(crate) fn section_header(
     painter.add(Shape::line(vec![rotate(-3.5, -2.0), rotate(0.0, 2.0), rotate(3.5, -2.0)], Stroke::new(1.4, color)));
     let font = theme::semibold(ui.ctx(), tokens::text_size::SMALL);
     // 長い名前は「…」で省く(件数の丸い表示の分は残す)。
-    let room = rect.width() - 26.0 - 8.0 - if count.is_some() { 34.0 } else { 0.0 };
+    let pill = count.map(|count| {
+        let label = count.to_string();
+        let width = (label.len() as f32 * 6.0 + 10.0).max(18.0);
+        (label, width)
+    });
+    let room = rect.width() - 26.0 - 8.0 - pill.as_ref().map_or(0.0, |(_, width)| width + 16.0);
     let galley = fit(painter, title, font, theme.side_bar_heading, room);
     let text_pos = pos2(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0);
     let text_width = galley.size().x;
     painter.galley(text_pos, galley, theme.side_bar_heading);
-    if let Some(count) = count {
-        let center = pos2(text_pos.x + text_width + 14.0 + tokens::space::XS, rect.center().y);
-        let label = count.to_string();
-        let width = (label.len() as f32 * 6.0 + 10.0).max(18.0);
+    if let Some((label, width)) = pill {
+        let center = pos2(text_pos.x + text_width + 5.0 + tokens::space::XS + width / 2.0, rect.center().y);
         let pill = Rect::from_center_size(center, vec2(width, 15.0));
         painter.rect_filled(pill, 7.5, theme.accent_soft(theme.hover, 0.2));
         painter.text(

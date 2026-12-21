@@ -261,8 +261,10 @@ impl App {
         // 開いている settings.json にも反映する(古い内容を保存し直さないように)。
         self.docs
             .iter_mut()
-            .filter(|d| d.path.as_ref() == Some(&self.settings_file))
-            .for_each(Document::reload_if_clean);
+            .filter(|d| d.path.as_deref().is_some_and(|p| files::same_file(p, &self.settings_file)))
+            .for_each(|d| {
+                d.reload_if_clean();
+            });
     }
 
     /// エディターで保存した settings.json を反映する。
@@ -313,6 +315,10 @@ impl App {
             self.chrome.pending_input = Some((input, wait - 1));
             return;
         }
+        // 待つ間にダイアログやパレットが開いたら、そちらには渡さない。
+        if self.modal_open(ctx) {
+            return;
+        }
         match input {
             PendingInput::Event(event) => ctx.input_mut(|i| i.events.push(event)),
             PendingInput::Viewport(command) => ctx.send_viewport_cmd(command),
@@ -347,7 +353,7 @@ impl App {
 
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quit_confirmed
-            && self.docs.iter().any(Document::is_dirty)
+            && (0..self.docs.len()).any(|i| self.changed_after_save(i))
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             // タスクバーから閉じた場合も、確認が見えるようにする。
@@ -382,8 +388,7 @@ impl App {
         self.yield_to_dialog(&ctx);
         self.yield_to_plugin_dialog(&ctx);
         if let Some(id) = self.deferred_command.take()
-            && self.dialog.is_none()
-            && !self.palette.is_open()
+            && !self.modal_open(&ctx)
         {
             self.run_command(&id, Some(&ctx));
         }

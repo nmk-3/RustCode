@@ -2,7 +2,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use crate::plugin::guard::{probe_is_safe, python_launcher};
+use crate::plugin::guard::{inside, probe_is_safe, python_launcher};
 
 /// 拡張子を省略したときに、順に試すもの。
 const EXTENSIONS: [&str; 4] = ["exe", "com", "cmd", "bat"];
@@ -34,7 +34,8 @@ pub(super) fn program(name: &str, dir: &Path, search: Option<&OsStr>) -> Result<
     let dir = std::path::absolute(dir).map_err(|e| crate::tr!("Cannot resolve the plugin folder: {error}", error = e))?;
     if name.contains(['/', '\\']) {
         let path = dir.join(name);
-        if !probe_is_safe(&path, Some(&dir)) {
+        // "D:sub/tool.exe" はプラグインのフォルダーにつながらず、ドライブの「今のフォルダー」を指す。
+        if !path.is_absolute() || !probe_is_safe(&path, Some(&dir)) {
             return Err(crate::tr!(
                 "Programs on network locations or on paths without a drive cannot be started: {path}",
                 path = path.display()
@@ -47,9 +48,12 @@ pub(super) fn program(name: &str, dir: &Path, search: Option<&OsStr>) -> Result<
         return Err(missing());
     }
     let search = search.unwrap_or_default();
+    // 大文字小文字、短い名前、リンクの違いで、同梱のファイルを拾わないように、実際の場所でも比べる。
+    let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
     std::env::split_paths(search)
         // 相対の項目は、今のフォルダーしだいで別の場所になる。ネットワークの項目は、調べると待たされる。
-        .filter(|entry| entry.is_absolute() && !entry.starts_with(&dir) && probe_is_safe(entry, None))
+        .filter(|entry| entry.is_absolute() && !inside(entry, &dir) && probe_is_safe(entry, None))
+        .filter(|entry| !entry.canonicalize().is_ok_and(|real| inside(&real, &real_dir)))
         .find_map(|entry| existing_file(&entry.join(name)))
         .map(|program| python_launcher(program, search, &dir))
         .ok_or_else(missing)

@@ -7,13 +7,12 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::UNIX_EPOCH;
 
-use encoding_rs::SHIFT_JIS;
 use ignore::WalkBuilder;
 use ignore::overrides::{Override, OverrideBuilder};
 use serde_json::{Value, json};
 
 use super::{CallCx, HostCall, HostError, Outcome};
-use crate::document::{Encoding, decode};
+use crate::document::{Encoding, decode, encode, write_file};
 use crate::plugin::guard::{inside, on_other_network_drive, within};
 use crate::plugin::log::truncate;
 use crate::plugin::tasks::{RELOAD_EVERYTHING, TaskSink};
@@ -89,6 +88,8 @@ fn anywhere(cx: &CallCx, path: &str) -> Result<PathBuf, HostError> {
 /// 削除や移動の対象が、リンクやジャンクションでないことを確かめる
 /// (行き先のほうを消してしまわないように)。
 fn refuse_link(path: &Path) -> Result<(), HostError> {
+    // 末尾に区切りがあると、Windows はリンクの先を調べるので取り除く。
+    let path: PathBuf = path.components().collect();
     if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(HostError::failed(crate::tr!("Links and junctions cannot be deleted or renamed")));
     }
@@ -152,17 +153,15 @@ fn write_text(path: &Path, text: &str) -> Result<(), HostError> {
     let bytes = match encoding {
         Encoding::Utf8 => text.as_bytes().to_vec(),
         Encoding::Utf8Bom => [b"\xEF\xBB\xBF".as_slice(), text.trim_start_matches('\u{feff}').as_bytes()].concat(),
-        Encoding::ShiftJis => {
-            let (bytes, _, unmappable) = SHIFT_JIS.encode(text);
-            if unmappable {
-                return Err(HostError::failed(
-                    crate::tr!("This file is Shift_JIS and contains characters it cannot represent, so it was not written"),
-                ));
-            }
-            bytes.into_owned()
-        }
+        // エディターの保存と同じ変換(外字も書ける)。
+        Encoding::ShiftJis => encode(text, encoding).map_err(|_| {
+            HostError::failed(
+                crate::tr!("This file is Shift_JIS and contains characters it cannot represent, so it was not written"),
+            )
+        })?,
     };
-    std::fs::write(path, bytes).map_err(|e| io_error("write", path, &e))
+    // 途中で失敗しても元の内容が残るように書く。
+    write_file(path, &bytes).map_err(|e| io_error("write", path, &e))
 }
 
 fn stat(path: &Path) -> Value {
@@ -216,9 +215,11 @@ fn list_directory(dir: &Path, path_of: impl Fn(&str) -> String) -> Result<Value,
     Ok(Value::Array(entries.into_iter().map(|e| e.2).collect()))
 }
 
-fn list_recursive(dir: &Path, root: &Path, sink: &TaskSink) -> Value {
+fn list_recursive(dir: &Path, root: &Path, private: Option<PathBuf>, sink: &TaskSink) -> Value {
     let entries = walk(dir)
         .take_while(|_| !sink.cancelled())
+        // 設定フォルダーの中身は、見つからないことにする(フォルダー自体の名前は出る)。
+        .filter(|e| !private.as_ref().is_some_and(|p| e.path().parent().is_some_and(|d| inside(d, p))))
         .take(MAX_ENTRIES)
         .map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -353,9 +354,11 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
             if !dir.is_dir() {
                 return Err(HostError::failed(crate::tr!("{path} is not a folder", path = display_path(&dir))));
             }
+            cx.guard().readable(&dir)?;
+            let private = cx.guard().private_dir();
             spawn(cx, move |sink| {
                 let result = if recursive {
-                    Ok(list_recursive(&dir, &root, &sink))
+                    Ok(list_recursive(&dir, &root, private, &sink))
                 } else {
                     let parent = relative(&root, &dir);
                     list_directory(&dir, |name| {
@@ -405,6 +408,7 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
         }
         C::WorkspaceStat { path } => {
             let (full, _) = in_workspace(cx, &path)?;
+            cx.guard().readable(&full)?;
             Ok(Outcome::Ready(stat(&full)))
         }
         C::WorkspaceWriteFile { path, text } => {
@@ -452,12 +456,17 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
             cx.guard().readable(&path)?;
             Ok(Outcome::Ready(Value::from(read_text(&path)?)))
         }
-        C::FsStat { path } => Ok(Outcome::Ready(stat(&anywhere(cx, &path)?))),
+        C::FsStat { path } => {
+            let path = anywhere(cx, &path)?;
+            cx.guard().readable(&path)?;
+            Ok(Outcome::Ready(stat(&path)))
+        }
         C::FsList { path } => {
             let dir = anywhere(cx, &path)?;
             if !dir.is_dir() {
                 return Err(HostError::failed(crate::tr!("{path} is not a folder", path = display_path(&dir))));
             }
+            cx.guard().readable(&dir)?;
             spawn(cx, move |sink| {
                 let result = list_directory(&dir, |name| display_path(&dir.join(name)));
                 sink.finish(result);
@@ -487,5 +496,25 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
             delete(cx, &path, permanent)
         }
         other => Err(HostError::unavailable(&format!("{other:?}"))),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn a_trailing_separator_does_not_hide_a_junction() {
+        let dir = std::env::temp_dir().join(format!("rustcode-refuse-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let link = dir.join("link");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(dir.join("real")).output();
+        assert!(made.is_ok_and(|o| o.status.success()));
+        for spelled in ["link", "link\\", "link/", "link\\."] {
+            assert!(refuse_link(&dir.join(spelled)).is_err(), "{spelled}");
+        }
+        assert!(refuse_link(&dir.join("real\\")).is_ok());
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

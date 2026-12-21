@@ -28,6 +28,10 @@ struct Pending {
     at: Pos,
     /// 補完候補の詳しい情報を聞いた場合の宛先。
     token: ResolveToken,
+    /// 依頼の種類。
+    kind: std::mem::Discriminant<IntelRequest>,
+    /// サーバーを止めたので、返事は空になる。
+    cancelled: bool,
 }
 
 /// エディターからの依頼: (salt, ドキュメント, 内容)。
@@ -59,12 +63,13 @@ impl App {
                     self.lsp_reply(id, |p| IntelCommand::SignatureHelp { at: p.at, help });
                 }
                 LspEvent::Formatting { id, edits } => {
-                    if edits.is_empty() && self.lsp_glue.pending.contains_key(&id) {
+                    if edits.is_empty() && self.server_ready(id) {
                         self.notify(t("Nothing to format (the file cannot be formatted while it has syntax errors)"));
                     }
                     self.lsp_reply(id, |_| IntelCommand::Formatted { edits });
                 }
                 LspEvent::Definition { id, locations } => {
+                    let ready = self.server_ready(id);
                     if self.lsp_glue.pending.remove(&id).is_none() {
                         continue;
                     }
@@ -73,13 +78,21 @@ impl App {
                             let start = location.span.start;
                             self.show_definition(ctx, &location.path, start.line, start.col);
                         }
-                        None => self.notify(t("Definition not found")),
+                        None if ready => self.notify(t("Definition not found")),
+                        None => {}
                     }
                 }
                 LspEvent::Diagnostics => ctx.request_repaint(),
                 LspEvent::Message(message) => self.notify(message),
             }
         }
+    }
+
+    /// 依頼先のサーバーが動いているか。停止や中断で届く空の返事は、「該当なし」と知らせない。
+    fn server_ready(&self, id: RequestId) -> bool {
+        let doc = self.lsp_glue.pending.get(&id).filter(|p| !p.cancelled).and_then(|p| self.index_of(p.doc));
+        // フォルダーの切り替えや無効化のあとは、扱う対象でなくなっている。
+        doc.and_then(|i| self.docs[i].path.as_deref()).is_some_and(|p| self.lsp.handles(p))
     }
 
     /// 定義の場所へ移る。返事を待つ間に別の欄へ移っていたら、移らない。
@@ -100,6 +113,12 @@ impl App {
             .filter(|&(size, _)| size > 0)
             .unwrap_or((self.settings.tab_size, self.settings.insert_spaces));
         let mut token = (0, 0);
+        let kind = std::mem::discriminant(&request);
+        // 吹き出しや候補は最新の返事だけを使う。古い返事が後の表示を上書きしないように。
+        let latest_only = matches!(
+            request,
+            IntelRequest::Completion { .. } | IntelRequest::Hover { .. } | IntelRequest::SignatureHelp { .. }
+        );
         let empty = match request {
             IntelRequest::Completion { at, .. } => {
                 Some(IntelCommand::Completion { at, items: Vec::new(), incomplete: false })
@@ -122,7 +141,10 @@ impl App {
             IntelRequest::Format { at } => (self.lsp.format(&path, indent.0, indent.1), at),
         };
         if let Some(id) = id {
-            self.lsp_glue.pending.insert(id, Pending { salt, doc, at, token });
+            if latest_only {
+                self.lsp_glue.pending.retain(|_, p| p.salt != salt || p.kind != kind);
+            }
+            self.lsp_glue.pending.insert(id, Pending { salt, doc, at, token, kind, cancelled: false });
             return;
         }
         // 送れなかった依頼には、ここで空の返事をして、エディター側の待ちを終わらせる。
@@ -191,7 +213,9 @@ impl App {
 
     pub(crate) fn restart_lsp(&mut self) {
         self.lsp.restart();
-        self.lsp_glue = LspGlue::default();
+        // 待っている依頼は残す。停止で積まれた空の返事を届けて、エディター側の待ちを終わらせる。
+        self.lsp_glue.synced.clear();
+        self.lsp_glue.pending.values_mut().for_each(|p| p.cancelled = true);
     }
 
     /// 言語サーバーのコマンドなら実行して true。

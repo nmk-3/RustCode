@@ -255,6 +255,8 @@ pub struct PluginHost {
     next_instance: u64,
     /// 次に依頼を調べ始めるプラグイン。
     poll_cursor: usize,
+    /// 次の `next_delivery` で、外部プロセスの依頼を先に調べる。
+    requests_first: bool,
 }
 
 impl Default for PluginHost {
@@ -279,6 +281,7 @@ impl Default for PluginHost {
             opened_views: BTreeSet::new(),
             next_instance: 1,
             poll_cursor: 0,
+            requests_first: false,
         }
     }
 }
@@ -327,7 +330,8 @@ impl PluginHost {
             Ok(entries) => {
                 listed = true;
                 entries
-                    .filter_map(Result::ok)
+                    // 途中で読めなかったら、一覧は不完全なので、承認を捨てない。
+                    .filter_map(|e| e.inspect_err(|_| listed = false).ok())
                     .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
                     .map(|e| e.path())
                     .filter(|p| p.is_dir())
@@ -648,7 +652,7 @@ impl PluginHost {
 
     /// プラグインが追加した配色テーマ。
     pub fn themes(&self) -> Vec<Theme> {
-        self.plugins.iter().filter(|p| p.enabled).flat_map(|p| p.themes.iter().cloned()).collect()
+        self.plugins.iter().filter(|p| p.enabled && p.error.is_none()).flat_map(|p| p.themes.iter().cloned()).collect()
     }
 
     /// 下部パネル「出力」に出すログ。

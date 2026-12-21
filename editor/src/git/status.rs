@@ -70,6 +70,13 @@ pub struct Snapshot {
     pub merging: Option<String>,
 }
 
+impl Snapshot {
+    /// 修正の対象を特定できないときと、マージの途中では、修正を選べない。
+    pub(super) fn amendable_head(&self) -> Option<&Commit> {
+        self.history.first().filter(|_| !self.head.unborn && self.merging.is_none())
+    }
+}
+
 /// リポジトリでなければ None。
 pub type Load = Option<Box<Snapshot>>;
 

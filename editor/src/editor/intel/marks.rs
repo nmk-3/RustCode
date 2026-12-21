@@ -63,7 +63,12 @@ pub(super) fn char_at(frame: &IntelFrame, pointer: Pos2) -> Option<usize> {
         return None;
     }
     let x = local.x - row.pos.x;
-    let column = row.glyphs.iter().position(|g| x >= g.pos.x && x < g.pos.x + g.advance_width)?;
+    let column = row.glyphs.iter().position(|g| x >= g.pos.x && x < g.pos.x + g.advance_width).or_else(|| {
+        // 行末の診断の波線(幅 7)の上。
+        let end = row.glyphs.last().map_or(0.0, |g| g.pos.x + g.advance_width);
+        let line_end = row.ends_with_newline || index + 1 == frame.galley.rows.len();
+        (line_end && x >= end && x < end + 7.0).then_some(row.glyphs.len())
+    })?;
     Some(frame.rows.start_of(index) + column)
 }
 
@@ -160,7 +165,13 @@ pub(super) fn inline_message(
     let color = severity_color(diagnostic.severity, frame.theme).gamma_multiply(0.75);
     let message = diagnostic.message.lines().next().unwrap_or("");
     let font = FontId::proportional((caret.height() / 1.4 - 2.0).max(9.0));
-    painter.text(pos2(caret.right() + 28.0, caret.center().y), Align2::LEFT_CENTER, message, font, color);
+    // プラグインの行末の文字があれば、その後ろに出す。
+    let x = frame
+        .after
+        .iter()
+        .filter(|r| r.y_range().contains(caret.center().y))
+        .fold(caret.right() + 28.0, |x, r| x.max(r.right() + 12.0));
+    painter.text(pos2(x, caret.center().y), Align2::LEFT_CENTER, message, font, color);
 }
 
 #[cfg(test)]

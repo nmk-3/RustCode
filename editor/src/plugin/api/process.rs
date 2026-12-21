@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{CallCx, HostCall, HostError, Outcome};
 use crate::job::Job;
-use crate::plugin::guard::{probe_is_safe, python_launcher};
+use crate::plugin::guard::{probe_is_safe, python_launcher, within};
 use crate::plugin::tasks::{RELOAD_DOCUMENTS, TaskSink};
 
 const MAX_ARGS: usize = 256;
@@ -44,6 +44,9 @@ struct Spec {
 /// PATH の項目のうち、ネットワークの場所は調べない(つながらないと、UI スレッドが何十秒も止まる)。
 /// "D:tool" のようなドライブ名つきの名前は、その場所の「今のフォルダー」を指すので使わない。
 fn find_program(name: &str, plugin_dir: &Path, path: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if drive_relative(Path::new(name)) {
+        return None;
+    }
     if name.contains(['/', '\\']) {
         let given = Path::new(name);
         let full = if given.is_absolute() { given.to_path_buf() } else { plugin_dir.join(given) };
@@ -59,6 +62,11 @@ fn find_program(name: &str, plugin_dir: &Path, path: Option<std::ffi::OsString>)
         .flat_map(|dir| extensions.iter().map(move |ext| dir.join(format!("{name}{ext}"))))
         .find(|candidate| candidate.is_file())
         .map(|program| python_launcher(program, &path, plugin_dir))
+}
+
+/// "D:sub\\tool" の形。基準のフォルダーにつながらず、そのドライブの「今のフォルダー」を指す。
+fn drive_relative(path: &Path) -> bool {
+    matches!(path.components().next(), Some(std::path::Component::Prefix(_))) && !path.is_absolute()
 }
 
 fn missing_folder(cwd: &Path) -> HostError {
@@ -77,6 +85,7 @@ fn spec(cx: &CallCx, command: Vec<String>, cwd: Option<String>) -> Result<Spec, 
     }
     let base = cx.call.workspace_root.clone().unwrap_or_else(|| cx.info.dir.clone());
     let cwd = match cwd.filter(|c| !c.is_empty()) {
+        Some(cwd) if drive_relative(Path::new(&cwd)) => return Err(missing_folder(Path::new(&cwd))),
         Some(cwd) => base.join(cwd),
         None => base,
     };
@@ -92,10 +101,14 @@ fn spec(cx: &CallCx, command: Vec<String>, cwd: Option<String>) -> Result<Spec, 
     }
     let found = find_program(&program, &cx.info.dir, std::env::var_os("PATH"))
         .ok_or_else(|| HostError::failed(crate::tr!("Program not found: {program}", program = program)))?;
-    if !probe_is_safe(&found, Some(&cx.info.dir)) && !found.starts_with(&cx.info.dir) {
+    let in_plugin = found.starts_with(&cx.info.dir) && !found.components().any(|c| matches!(c, std::path::Component::ParentDir));
+    if !probe_is_safe(&found, Some(&cx.info.dir)) && !in_plugin {
         return Err(HostError::failed(crate::tr!("Programs on network locations cannot be started: {path}", path = found.display())));
     }
-    Ok(Spec { program: found, args, cwd, trusted_workspace: cx.call.workspace_trusted })
+    // 信頼は、開いているフォルダーの中だけのもの。外のリポジトリで git を動かすときは固める。
+    let trusted_workspace = cx.call.workspace_trusted
+        && anchor.is_some_and(|root| within(root, &cwd.to_string_lossy()).is_ok());
+    Ok(Spec { program: found, args, cwd, trusted_workspace })
 }
 
 /// 起動した子プロセス。破棄すると、子や孫まで止める。
@@ -184,7 +197,14 @@ impl Drop for Running {
 }
 
 /// 出力の文字コード。UTF-8 でなければ Shift_JIS(日本語版 Windows のコンソール)とみなす。
-fn decode_output(bytes: &[u8]) -> String {
+fn decode_output(mut bytes: &[u8], truncated: bool) -> String {
+    // 上限で文字の途中が切れただけなら、その文字を捨てる(全体を Shift_JIS と取り違えない)。
+    if truncated
+        && let Err(e) = std::str::from_utf8(bytes)
+        && e.error_len().is_none()
+    {
+        bytes = &bytes[..e.valid_up_to()];
+    }
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
         Err(_) => {
@@ -273,8 +293,8 @@ fn exec(spec: &Spec, stdin: Option<String>, timeout: Duration, sink: &TaskSink) 
     let (stderr, cut_err) = stderr.recv_timeout(DRAIN).unwrap_or_default();
     Ok(json!({
         "code": status.code().unwrap_or(-1),
-        "stdout": decode_output(&stdout),
-        "stderr": decode_output(&stderr),
+        "stdout": decode_output(&stdout, cut_out),
+        "stderr": decode_output(&stderr, cut_err),
         "truncated": cut_out || cut_err,
     }))
 }
@@ -433,7 +453,8 @@ mod tests {
         out += &decoder.push(&bytes[3..], false);
         out += &decoder.push(&[], true);
         assert_eq!(out, "日本語の出力");
-        assert_eq!(decode_output(&bytes), "日本語の出力");
+        assert_eq!(decode_output(&bytes, false), "日本語の出力");
+        assert_eq!(decode_output(&"日本語".as_bytes()[..7], true), "日本");
     }
 
     #[test]
@@ -461,6 +482,7 @@ mod tests {
         for name in [format!("{drive}:Cargo.toml"), format!("{drive}:Cargo"), "x:y".to_owned()] {
             assert_eq!(find_program(&name, &std::env::temp_dir(), Some(search.clone())), None, "{name}");
         }
+        assert_eq!(find_program(&format!(r"{drive}:sub\tool.exe"), &std::env::temp_dir(), None), None);
     }
 }
 

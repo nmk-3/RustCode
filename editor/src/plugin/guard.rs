@@ -140,7 +140,22 @@ pub(crate) fn probe_is_safe(path: &Path, anchor: Option<&Path>) -> bool {
 }
 
 fn folded(path: &Path) -> Vec<String> {
-    path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()
+    path.components()
+        .map(|c| {
+            // "\\?\C:" と "C:"、"\\?\UNC\h\s" と "\\h\s" は同じ場所。
+            let text = match c {
+                Component::Prefix(p) => match p.kind() {
+                    Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => format!("{}:", char::from(letter)),
+                    Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
+                        format!(r"\\{}\{}", host.to_string_lossy(), share.to_string_lossy())
+                    }
+                    _ => c.as_os_str().to_string_lossy().into_owned(),
+                },
+                _ => c.as_os_str().to_string_lossy().into_owned(),
+            };
+            text.to_lowercase()
+        })
+        .collect()
 }
 
 /// `path` が `dir` 自身かその中か(大文字小文字を区別しない)。両方とも実際の場所にしておく。
@@ -361,5 +376,17 @@ impl PathGuard {
             return Err(crate::i18n::mark("Plugins cannot change the RustCode settings folder"));
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_and_plain_spellings_are_the_same_place() {
+        assert!(inside(Path::new(r"\\?\C:\Data\x"), Path::new(r"c:\data")));
+        assert!(inside(Path::new(r"\\h\s\a"), Path::new(r"\\?\UNC\H\S")));
+        assert!(!inside(Path::new(r"D:\data\x"), Path::new(r"C:\data")));
     }
 }

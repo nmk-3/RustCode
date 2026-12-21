@@ -140,6 +140,12 @@ impl App {
     /// メニューから本文を編集する。クリックで外れたフォーカスを戻してから送る。
     fn send_to_editor(&mut self, input: PendingInput, ctx: &egui::Context) {
         if self.active_text_doc().is_none() {
+            // コピーや貼り付けは、本文のない画面(差分や設定など)の欄にもそのまま送る。
+            if matches!(input, PendingInput::Viewport(_)) {
+                self.chrome.pending_input = Some((input, 1));
+                ctx.request_repaint();
+                return;
+            }
             self.notify(t("Open a file first"));
             return;
         }
@@ -499,7 +505,10 @@ impl App {
         if self.terminal.has_focus() {
             // ターミナル操作中はシェルのキーを奪わない(Ctrl+Shift+V は貼り付け)。
             bindings.retain(|(s, id)| {
-                id == "view.toggleTerminal" || (s.modifiers.shift && id != "markdown.preview")
+                // 本文へ移るコマンドのキー(Shift+F1 など)もシェルに渡す。
+                const TO_EDITOR: &[&str] =
+                    &["markdown.preview", "editor.showHover", "editor.previousProblem", "git.previousChange"];
+                id == "view.toggleTerminal" || (s.modifiers.shift && !TO_EDITOR.contains(&id.as_str()))
             });
         }
         let typed = ctx.input(|i| i.events.iter().position(is_typing));

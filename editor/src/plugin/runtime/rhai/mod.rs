@@ -287,7 +287,9 @@ impl Script {
             constants.set_var(name, value);
         }
         engine.register_global_module(constants.into());
-        *shared.functions.borrow_mut() = ast.iter_functions().map(|f| f.name.to_owned()).collect();
+        // 結果を受け取る関数は、引数が 0 個か 1 個のものだけ(`run_handler`)。
+        *shared.functions.borrow_mut() =
+            ast.iter_functions().filter(|f| f.params.len() <= 1).map(|f| f.name.to_owned()).collect();
         let hidden_globals = hidden_globals(source, &ast);
         Ok(Self { engine, ast, hidden_globals, shared, limits })
     }

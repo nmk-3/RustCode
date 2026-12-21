@@ -564,6 +564,11 @@ impl LanguageService {
 
     pub fn restart(&mut self) {
         self.stop_all();
+        // 信頼が取り消されると、呼び出し側は閉じたことを伝えてこないので、ここで忘れる。
+        // (信頼されていれば、開いているファイルは伝え直される。)
+        if !self.trusted() {
+            self.docs.clear();
+        }
         self.trust_dismissed = false;
         // 後から入れたサーバーも見つかるように、探し直す。
         if !cfg!(test) {

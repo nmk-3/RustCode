@@ -1,6 +1,7 @@
 //! リポジトリを書き換える操作。専用のスレッドで 1 つずつ実行する。
 //!
 //! ネットワークを使う操作(取得・取り込み・送信)は、利用者が頼んだときだけ。強制の送信はしない。
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
 
@@ -34,8 +35,8 @@ pub enum Op {
     Stage(Vec<String>),
     Unstage { paths: Vec<String>, unborn: bool },
     Discard(Vec<Target>),
-    /// `stage` は先にステージするファイル。
-    Commit { message: String, amend: bool, stage: Vec<String> },
+    /// `amend` は修正するコミットの ID。`stage` は先にステージするファイル。
+    Commit { message: String, amend: Option<String>, stage: Vec<String> },
     Init,
     Switch { name: String, remote: bool },
     StashAndSwitch { name: String, remote: bool },
@@ -111,6 +112,15 @@ fn fail(message: &str) -> Failure {
     Failure::Other(message.to_owned())
 }
 
+/// 確認画面やキューで待つ間に、別のコミットが先頭になっていたら操作を止める。
+fn check_head(dir: &Path, expected: &str) -> Result<(), Failure> {
+    let head = exec::read(dir, &["rev-parse", "HEAD"])?;
+    if String::from_utf8_lossy(&head).trim() != expected {
+        return Err(fail(&t("Cancelled because the last commit changed after you confirmed")));
+    }
+    Ok(())
+}
+
 /// `dir` は作業ツリーの先頭(`Init` は開いているフォルダー)。
 pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
     match op {
@@ -127,9 +137,13 @@ pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
             said(tf("Discarded {count} changes", &[("count", &targets.len())]))
         }
         Op::Commit { message, amend, stage } => {
+            if !stage.is_empty() && let Some(expected) = amend {
+                check_head(dir, expected)?;
+            }
             exec::write_paths(dir, &["add", "-A"], stage)?;
             let mut args = vec!["commit", "--quiet", "-F", "-"];
-            if *amend {
+            if let Some(expected) = amend {
+                check_head(dir, expected)?;
                 args.push("--amend");
             }
             exec::write(dir, &args, Some(message.as_bytes())).map_err(|stderr| {
@@ -195,10 +209,7 @@ pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
             said(t("Restored the stashed changes"))
         }
         Op::UndoCommit(expected) => {
-            let head = exec::read(dir, &["rev-parse", "HEAD"])?;
-            if String::from_utf8_lossy(&head).trim() != expected {
-                return Err(fail(&t("Cancelled because the last commit changed after you confirmed")));
-            }
+            check_head(dir, expected)?;
             let message = exec::read(dir, &["log", "-1", "--format=%B"])?;
             if exec::read(dir, &["rev-parse", "-q", "--verify", "HEAD~1"]).is_ok() {
                 exec::write(dir, &["reset", "--quiet", "--soft", "HEAD~1"], None)?;
@@ -297,11 +308,18 @@ fn pull(dir: &Path, merge: bool) -> Result<Done, Failure> {
         return said(tf("Pulled {count} commits", &[("count", &behind)]));
     }
     let rebase = exec::read(dir, &["config", "--get", "pull.rebase"])
-        .is_ok_and(|v| !matches!(String::from_utf8_lossy(&v).trim(), "" | "false"));
+        .is_ok_and(|v| {
+            let v = String::from_utf8_lossy(&v).trim().to_ascii_lowercase();
+            !matches!(v.as_str(), "" | "false" | "no" | "off" | "0")
+        });
     if rebase && !merge {
         // ターミナルで始めたリベースは、中止すると作業が失われるので、触らない。
         if rebasing(dir)? {
             return Err(fail(&t("A rebase is already in progress. Finish or abort it in a terminal")));
+        }
+        // リベースには `--no-overwrite-ignore` がないので、先に調べる。
+        if overwrites_ignored(dir)? {
+            return Err(Failure::Blocked);
         }
         if let Err(stderr) = exec::write(dir, &["rebase", "--quiet", "@{upstream}"], None) {
             // 途中の状態は扱えないので、元に戻す。ここで残っていれば、今の操作が作ったもの。
@@ -325,11 +343,56 @@ fn pull(dir: &Path, merge: bool) -> Result<Done, Failure> {
     }
     match exec::write(dir, &["merge", "--quiet", "--no-edit", NO_CLOBBER, "@{upstream}"], None) {
         Ok(_) => said(tf("Merged {count} commits", &[("count", &behind)])),
-        Err(_) if exec::read(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() => {
+        Err(stderr)
+            if stderr != exec::cancelled()
+                && exec::read(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() =>
+        {
             said(t("There are conflicts. Fix them, click \"Mark as Resolved\", then commit"))
         }
         Err(stderr) => Err(blocked(stderr)),
     }
+}
+
+/// 取り込み先で増えるファイルの場所に、git が管理していないファイルがあるか。
+fn overwrites_ignored(dir: &Path) -> Result<bool, Failure> {
+    let out = exec::read(dir, &["diff", "--name-status", "-z", "--no-renames", "HEAD", "@{upstream}"])?;
+    let out = String::from_utf8_lossy(&out);
+    let mut fields = out.split('\0');
+    let (mut added, mut deleted) = (Vec::new(), HashSet::new());
+    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        match status {
+            "A" => added.push(path),
+            "D" => {
+                deleted.insert(path.to_lowercase());
+            }
+            _ => {}
+        }
+    }
+    let tracked = |path: &str| exec::read(dir, &["ls-files", "--error-unmatch", "--", path]).is_ok();
+    for path in added {
+        // 大文字と小文字だけの名前の変更は、同じファイル。
+        if cfg!(windows) && deleted.contains(&path.to_lowercase()) {
+            continue;
+        }
+        if let Some(parent) = blocker(dir, path)? {
+            let parent = parent.strip_prefix(dir).unwrap_or(&parent).to_string_lossy().replace('\\', "/");
+            if !tracked(&parent) {
+                return Ok(true);
+            }
+            continue;
+        }
+        match std::fs::symlink_metadata(dir.join(path)) {
+            // フォルダーがファイルに変わる場合は、中に管理していないファイルがなければよい。
+            Ok(meta) if meta.is_dir() => {
+                if !exec::read(dir, &["ls-files", "--others", "-z", "--", path])?.is_empty() {
+                    return Ok(true);
+                }
+            }
+            Ok(_) => return Ok(true),
+            Err(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// リベースの途中か。
@@ -511,6 +574,10 @@ fn apply_hunk(
     let mode = listing.split(' ').next().filter(|m| !m.is_empty()).ok_or_else(|| fail(&t("The file is not staged")))?;
     let index_spec = format!(":{rel}");
     let changed = || fail(&t("The content has changed. Reopen the diff"));
+    // リンクは一部だけを差し替えられない。読むと行き先の中身になる。
+    if mode == "120000" || stage && std::fs::symlink_metadata(dir.join(rel)).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(changed());
+    }
 
     // ステージするときの相手は、作業ツリーを git に入る形(改行コードなどを変換後)にしたもの。
     let other = if stage {
@@ -565,6 +632,9 @@ fn splice(base: &[u8], range: &Range<usize>, from: &[u8], source: &Range<usize>)
     fn split(bytes: &[u8]) -> Vec<&[u8]> {
         bytes.split_inclusive(|&c| c == b'\n').collect()
     }
+    // 改行を補うときは、元の改行コードに合わせる。
+    let styled = if base.contains(&b'\n') { base } else { from };
+    let eol: &[u8] = if styled.windows(2).any(|w| w == b"\r\n") { b"\r\n" } else { b"\n" };
     let mut lines = split(base);
     let from = split(from);
     let end = range.end.min(lines.len());
@@ -573,7 +643,7 @@ fn splice(base: &[u8], range: &Range<usize>, from: &[u8], source: &Range<usize>)
     for line in lines {
         // 最後の行だった(改行のない)行の後ろに続くときは、改行を補う。
         if out.last().is_some_and(|&c| c != b'\n') {
-            out.push(b'\n');
+            out.extend_from_slice(eol);
         }
         out.extend(line);
     }
@@ -590,5 +660,7 @@ mod tests {
         // 改行のない最後の行の後ろに足す。
         assert_eq!(splice(b"a\nb", &(2..2), b"a\nb\nc", &(2..3)), b"a\nb\nc");
         assert_eq!(splice(b"a\nb\n", &(0..1), b"", &(0..0)), b"b\n");
+        // CRLF のファイルには CRLF を補う。
+        assert_eq!(splice(b"a\r\nb", &(2..2), b"a\r\nb\r\nc", &(2..3)), b"a\r\nb\r\nc");
     }
 }

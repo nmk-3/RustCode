@@ -15,12 +15,19 @@ impl App {
         }
     }
 
-    /// 本文ではない欄(検索、コミットメッセージ、ターミナル、パレットなど)を使っている。
-    /// 遅れて届いた返事で、そこからフォーカスを奪わない。
-    pub(crate) fn typing_elsewhere(&self, ctx: &egui::Context) -> bool {
+    /// パレットか、何かのダイアログが開いている。
+    pub(crate) fn modal_open(&self, ctx: &egui::Context) -> bool {
         self.palette.is_open()
             || self.dialog.is_some()
             || self.git.dialog_open()
+            || self.plugins.has_dialog()
+            || ctx.memory(|m| m.top_modal_layer().is_some())
+    }
+
+    /// 本文ではない欄(検索、コミットメッセージ、ターミナル、パレットなど)を使っている。
+    /// 遅れて届いた返事で、そこからフォーカスを奪わない。
+    pub(crate) fn typing_elsewhere(&self, ctx: &egui::Context) -> bool {
+        self.modal_open(ctx)
             || ctx.memory(|m| m.focused()).is_some() && !self.groups.iter().any(|g| g.editor.has_focus(ctx))
     }
 

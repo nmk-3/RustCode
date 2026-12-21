@@ -295,7 +295,8 @@ pub(super) fn accept(text: &str, caret: usize, anchor: usize, item: &CompletionI
         .into_iter()
         .filter(|c| c.1 <= start || c.0 >= caret)
         .collect();
-    let before: Vec<_> = changes.iter().filter(|c| c.1 <= start).cloned().collect();
+    // 重なる編集は適用されないので、実際に適用されるものだけで位置を数える。
+    let (_, before) = apply_changes(text, changes.iter().filter(|c| c.1 <= start).cloned().collect());
     changes.push((start, caret, insert));
     let (new_text, _) = apply_changes(text, changes);
     // 手前の編集(use の追加など)でずれた後の、挿入位置。
@@ -378,7 +379,9 @@ pub(super) fn show(
     let font = FontId::monospace(font_size);
     let detail_font = FontId::proportional((font_size - 2.0).max(10.0));
     let row = (font_size * 1.6).round().max(20.0);
-    let rows = state.filtered.len().min(VISIBLE_ROWS);
+    // 低い画面では、上下の広いほうに収まる行数にする。
+    let room = (anchor.top() - screen.top()).max(screen.bottom() - anchor.bottom()) - 10.0;
+    let rows = state.filtered.len().min(VISIBLE_ROWS).min(((room / row) as usize).max(3));
 
     if state.reveal {
         state.scroll = state.scroll.clamp(state.selected.saturating_sub(rows.saturating_sub(1)), state.selected);

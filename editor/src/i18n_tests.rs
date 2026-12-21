@@ -536,3 +536,20 @@ fn trust_and_destructive_prompts_are_locked() {
         assert!(is_locked(locked), "{locked}");
     }
 }
+
+#[test]
+fn auto_tells_the_chinese_scripts_apart() {
+    set_packs(vec![pack("zh-CN", "S", &[("Save", "s")]), pack("zh-TW", "T", &[("Save", "t")])]);
+    let tables = [("zh-CN", "s"), ("zh-TW", "t")]
+        .map(|(id, v)| (id.to_owned(), std::sync::Arc::new(Table::from([("Save".to_owned(), v.to_owned())]))));
+    for (locale, expected) in [("zh-Hans-CN", "zh-CN"), ("zh-SG", "zh-CN"), ("zh-HK", "zh-TW"), ("zh-Hant", "zh-TW")] {
+        assert_eq!(super::pick_auto(&tables, locale).map(|f| f.0).as_deref(), Some(expected), "{locale}");
+    }
+}
+
+#[test]
+fn auto_is_reserved_and_invisible_fillers_are_removed() {
+    set_packs(vec![pack("AUTO", "x", &[("Save", "x")])]);
+    assert_eq!(available_languages().len(), 1);
+    assert_eq!(sanitize("a\u{3164}\u{115f}\u{1160}\u{ffa0}\u{34f}b"), "ab");
+}

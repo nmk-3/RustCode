@@ -54,7 +54,7 @@ impl App {
             Some(root) => self
                 .docs
                 .iter()
-                .filter(|d| d.path.as_ref().is_some_and(|p| p.starts_with(root)) && d.is_dirty())
+                .filter(|d| d.path.as_ref().is_some_and(|p| crate::plugin::inside(p, root)) && d.is_dirty())
                 .count(),
             None => 0,
         };

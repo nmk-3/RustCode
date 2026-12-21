@@ -121,7 +121,7 @@ fn row_of_line(page: &Page, line: usize, last: bool) -> Option<Rect> {
     Some(page.galley.rows[row].rect().translate(page.origin.to_vec2()))
 }
 
-/// 行番号の横の印と、行末の文字を描き、吹き出しを出す場所を返す。
+/// 行番号の横の印と、行末の文字を描き、吹き出しを出す場所と行末の文字の範囲を返す。
 pub(super) fn overlay(
     painter: &egui::Painter,
     gutter: Rect,
@@ -129,8 +129,9 @@ pub(super) fn overlay(
     theme: &Theme,
     font_size: f32,
     placed: &[Placed],
-) -> Vec<(Rect, String)> {
+) -> (Vec<(Rect, String)>, Vec<Rect>) {
     let mut hovers = Vec::new();
+    let mut after = Vec::new();
     let mut rects = Vec::new();
     let marks = painter.with_clip_rect(gutter.intersect(painter.clip_rect()));
     let text = painter.with_clip_rect(page.clip.intersect(painter.clip_rect()));
@@ -158,6 +159,7 @@ pub(super) fn overlay(
                 let font = FontId::proportional(font_size * 0.9);
                 let drawn = text.text(pos2(*x, row.center().y), Align2::LEFT_CENTER, line, font, color);
                 *x = drawn.right() + 12.0;
+                after.push(drawn);
                 hover(drawn, &mut hovers);
             }
             DecorationKind::Line => {
@@ -169,7 +171,7 @@ pub(super) fn overlay(
             }
         }
     }
-    hovers
+    (hovers, after)
 }
 
 /// ポインターの下の吹き出しを出す。

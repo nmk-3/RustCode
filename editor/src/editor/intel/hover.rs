@@ -37,6 +37,12 @@ pub(super) struct Signature {
     pub rect: Option<Rect>,
 }
 
+/// 吹き出しの中身の高さの上限。`anchor` の上下の広いほうに収める。
+fn room(ui: &egui::Ui, anchor: Rect) -> f32 {
+    let screen = ui.ctx().content_rect();
+    ((anchor.top() - screen.top()).max(screen.bottom() - anchor.bottom()) - 24.0).clamp(40.0, 300.0)
+}
+
 /// `anchor` の上(入らなければ下)に出す吹き出し。描いた範囲を返す。
 fn bubble(
     ui: &mut egui::Ui,
@@ -79,8 +85,9 @@ pub(super) fn show_hover(
     anchor: Rect,
     font_size: f32,
 ) {
+    let height = room(ui, anchor);
     let rect = bubble(ui, id, theme, anchor, popup.rect, 560.0, |ui| {
-        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
             for diagnostic in &popup.diagnostics {
                 ui.horizontal_top(|ui| {
                     let (icon, _) =
@@ -125,7 +132,9 @@ pub(super) fn show_signature(
     font_size: f32,
 ) {
     let Some(help) = &signature.help else { return };
+    let height = room(ui, anchor);
     let rect = bubble(ui, id, theme, anchor, signature.rect, 620.0, |ui| {
+        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
         let font = FontId::monospace(font_size - 1.0);
         let mut job = LayoutJob::default();
         let (start, end) = help.active.unwrap_or((0, 0));
@@ -154,6 +163,7 @@ pub(super) fn show_signature(
             ui.separator();
             markdown::show(ui, theme, first, font_size - 2.0);
         }
+        });
     });
     signature.rect = Some(rect);
 }

@@ -67,6 +67,9 @@ pub(crate) trait Runtime {
     /// 続きは `Invocation::Completion` で届く。
     fn reply(&mut self, _request: u64, _result: Result<Outcome, HostError>) {}
 
+    /// 中止された処理の、返事の記録を捨てる。
+    fn forget(&mut self, _task: TaskId) {}
+
     /// 止める。子プロセスを残さない。
     fn shutdown(&mut self) {}
 }

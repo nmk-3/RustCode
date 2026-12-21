@@ -297,7 +297,12 @@ impl GitState {
             keep = false;
         }
         if let Some(next) = next {
-            self.open_dialog(ctx, next);
+            // `open_dialog` は使わない。取り出し中なので、戻り先が消える欄で上書きされる。
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            self.dialog = Some(next);
+            ctx.request_repaint();
         } else if keep {
             self.dialog = Some(dialog);
         } else {

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -115,9 +116,7 @@ impl Settings {
             return (settings, None);
         }
         // 次の保存で上書きされるので、手で直せるように控えを残す。
-        let backup = path.with_extension("json.bak");
-        let kept = std::fs::write(&backup, &bytes).is_ok();
-        (Self::default(), kept.then_some(backup))
+        (Self::default(), backup_broken(path, &bytes))
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -125,6 +124,26 @@ impl Settings {
         let json = serde_json::to_string_pretty(self)?;
         std::fs::write(Self::path(), json)
     }
+}
+
+/// 起動を繰り返しても同じ控えは増やさない。別のウィンドウが先に作った場合も上書きしない。
+fn backup_broken(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    for n in 0u64.. {
+        let backup = path.with_extension(if n == 0 { "json.bak".to_owned() } else { format!("json.bak{n}") });
+        match std::fs::File::create_new(&backup) {
+            Ok(mut file) => {
+                file.write_all(bytes).ok()?;
+                return Some(backup);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if std::fs::read(&backup).is_ok_and(|old| old == bytes) {
+                    return Some(backup);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// 言語の選択肢の先頭に出す「自動」の名前。
@@ -157,6 +176,26 @@ mod tests {
         let (s, backup) = Settings::load_from(&path);
         assert_eq!(s.font_size, 14.0);
         assert_eq!(std::fs::read_to_string(backup.unwrap()).unwrap(), "{\"font_size\":20,}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn broken_settings_keep_all_previous_backups_and_reuse_identical_ones() {
+        let dir = std::env::temp_dir().join(format!("rustcode-settings-many-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        for n in 0..100 {
+            let name = if n == 0 { "settings.json.bak".to_owned() } else { format!("settings.json.bak{n}") };
+            std::fs::write(dir.join(name), format!("earlier {n}")).unwrap();
+        }
+        std::fs::write(&path, "{broken").unwrap();
+        let expected = dir.join("settings.json.bak100");
+        for _ in 0..2 {
+            assert_eq!(Settings::load_from(&path).1.as_ref(), Some(&expected));
+        }
+        assert_eq!(std::fs::read_to_string(&expected).unwrap(), "{broken");
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bak")).unwrap(), "earlier 0");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 102);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

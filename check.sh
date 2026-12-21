@@ -5,7 +5,9 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 # このフォルダーに rustup/ があればそれを、なければインストール済みの Rust を使う
 if [ -d "$ROOT/rustup/toolchains" ]; then
     export RUSTUP_HOME="$ROOT/rustup" CARGO_HOME="$ROOT/cargo"
-    export PATH="$(cd "$ROOT/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin" && pwd):$PATH"
+    # 見つからないまま進むと PATH の先頭が空(= 今のフォルダー)になるので、ここで止める。
+    BIN="$(cd "$ROOT/rustup/toolchains/stable-x86_64-pc-windows-msvc/bin" && pwd)" || exit 1
+    export PATH="$BIN:$PATH"
 fi
 # 外部プロセス型プラグインのテストが Python / Node を使う。Git Bash の PATH にないときは、
 # ふつうの場所を探して足す(なければ、そのテストは「飛ばします」と表示して終わる)。

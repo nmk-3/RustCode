@@ -81,6 +81,8 @@ pub struct IntelFrame<'a> {
     pub changed: bool,
     /// このファイルで言語サーバーが使える。
     pub enabled: bool,
+    /// プラグインが描いた行末の文字の範囲。
+    pub after: &'a [Rect],
     /// IME の変換中。届いた編集は、確定するまで当てない。
     pub composing: bool,
 }
@@ -94,6 +96,8 @@ pub struct IntelState {
     completion: Option<Completion>,
     /// Esc で閉じた単語の先頭。同じ単語では自動で出さない。
     dismissed: Option<usize>,
+    /// 候補の一覧が画面の外にある。
+    offscreen: bool,
     signature: Option<Signature>,
     hover: Option<HoverPopup>,
     /// マウスが止まっている単語: (範囲, 止まり始めた時刻)。
@@ -279,6 +283,7 @@ impl IntelState {
         let line = position(text, caret).line;
         let mut completion = Completion::new(self.tokens, anchor, line, explicit, trigger.is_some());
         completion.before = hash_before(text, anchor);
+        self.offscreen = false;
         self.completion = Some(completion);
         self.hover = None;
         self.requests.push(IntelRequest::Completion { at: position(text, caret), trigger });
@@ -389,6 +394,8 @@ impl IntelState {
     fn caret_moved(&mut self, text: &str, sel: Sel) {
         let line = position(text, sel.head).line;
         if let Some(state) = &mut self.completion {
+            // 確定を待つ間にキャレットが動いたら、確定しない。
+            state.accepting = None;
             let inside = sel.is_empty()
                 && line == state.line
                 && sel.head >= state.anchor
@@ -466,7 +473,8 @@ impl IntelState {
         if left {
             self.completion = None;
         }
-        if self.completion.as_ref().is_some_and(Completion::visible) {
+        // 画面外にスクロールして見えない一覧は、キーを取らない。
+        if !self.offscreen && self.completion.as_ref().is_some_and(Completion::visible) {
             let keys = [
                 Key::ArrowUp,
                 Key::ArrowDown,
@@ -697,12 +705,13 @@ impl IntelState {
         let mut select = None;
         if let Some(state) = &mut self.completion {
             let anchor = marks::cursor_rect(frame, state.anchor);
+            self.offscreen = !on_screen(anchor);
             if state.visible() && on_screen(anchor) {
                 clicked = completion::show(ui, id.with("list"), frame.theme, state, anchor, font_size);
                 select = state.current();
             } else {
                 state.rects.clear();
-                if state.explicit && state.filtered.is_empty() {
+                if on_screen(anchor) && state.explicit && state.filtered.is_empty() {
                     let message = if state.waiting { t("Loading…") } else { t("No suggestions") };
                     notice(ui, id.with("notice"), frame.theme, anchor, &message);
                 }

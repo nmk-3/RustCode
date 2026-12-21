@@ -30,8 +30,10 @@ fn language_by_key<'a>(contributions: &'a EditorContributions, key: &str) -> Opt
     if key.is_empty() {
         return None;
     }
+    // `.env` のようなファイルは、キーが先頭のドット付きになる。
+    let bare = key.trim_start_matches('.');
     contributions.languages.iter().find(|l| {
-        l.extensions.iter().any(|e| lower_key(e) == key) || l.filenames.iter().any(|f| f.trim().to_lowercase() == key)
+        l.extensions.iter().any(|e| lower_key(e) == bare) || l.filenames.iter().any(|f| f.trim().to_lowercase() == key)
     })
 }
 
@@ -126,7 +128,7 @@ fn keywords_of(spec: &LanguageSpec) -> Vec<&str> {
         .keywords
         .iter()
         .map(|k| k.trim())
-        .filter(|k| !k.is_empty() && k.chars().count() <= MAX_KEYWORD_CHARS && !k.contains(char::is_whitespace))
+        .filter(|k| !k.is_empty() && k.chars().count() <= MAX_KEYWORD_CHARS && !k.contains(|c: char| c.is_whitespace() || c.is_control()))
         .filter(|k| seen.insert(*k))
         .take(MAX_KEYWORDS)
         .collect();
@@ -142,7 +144,8 @@ fn sublime_syntax(name: &str, spec: &LanguageSpec) -> Option<String> {
     if keywords.is_empty() && comment == ops::Comment::None {
         return None;
     }
-    let mut yaml = format!("name: {}\nscope: source.plugin\ncontexts:\n  main:\n", quote(name));
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let mut yaml = format!("name: {}\nscope: source.plugin\ncontexts:\n  main:\n", quote(&name));
     let mut rule = |regex: &str, scope: &str, push: Option<&str>| {
         yaml += &format!("    - match: {}\n      scope: {scope}\n", quote(regex));
         if let Some(push) = push {
@@ -183,7 +186,7 @@ fn generated(spec: &LanguageSpec) -> Option<&'static SyntaxReference> {
 pub(super) fn items(contributions: &EditorContributions, key: &str) -> Vec<Item> {
     let wants = |language: &str| {
         let language = lower_key(language);
-        language == "*" || language == key
+        language == "*" || language == key.trim_start_matches('.')
     };
     let item = |label: &str, insert: &str, kind, detail: &str| Item {
         label: label.to_owned(),

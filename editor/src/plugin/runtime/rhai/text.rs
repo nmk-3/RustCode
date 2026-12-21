@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::bindings::{json_of, to_dynamic};
 use super::convert::MAX_VALUE_DEPTH;
-use super::{MAX_ARRAY, MAX_STRING, ScriptResult, fail};
+use super::{MAX_ARRAY, MAX_MAP, MAX_STRING, ScriptResult, fail};
 
 /// 正規表現の、コンパイル後の大きさの上限。
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -17,6 +17,15 @@ const MAX_PATTERN: usize = 2_000;
 /// 同じパターンを何度も使う処理のために、作った正規表現を覚えておく数。
 const CACHE: usize = 64;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+/// 配列やマップが、Rhai の上限を超えていないか(`json_parse` は上限の確認を通らないため)。
+fn too_big(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.len() > MAX_ARRAY || items.iter().any(too_big),
+        Value::Object(map) => map.len() > MAX_MAP || map.values().any(too_big),
+        _ => false,
+    }
+}
 
 fn depth_of(value: &Value, depth: usize) -> usize {
     match value {
@@ -183,6 +192,9 @@ pub(super) fn register(engine: &mut Engine) {
         let value: Value = serde_json::from_str(text).or_else(|e| fail(crate::tr!("Invalid JSON: {error}", error = e)))?;
         if depth_of(&value, 0) > MAX_VALUE_DEPTH {
             return fail(crate::tr!("JSON can be nested up to 32 levels"));
+        }
+        if too_big(&value) {
+            return fail(crate::tr!("The JSON is too large"));
         }
         Ok(to_dynamic(&value))
     });

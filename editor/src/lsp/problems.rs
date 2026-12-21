@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
-    self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, TextEdit, pos2, vec2,
+    self, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, TextEdit, pos2, vec2,
 };
 
 use super::{Diagnostic, LanguageService, Severity};
@@ -195,7 +195,8 @@ pub fn problems_ui(
         ui.add(
             TextEdit::singleline(&mut state.query)
                 .hint_text(crate::i18n::t("Filter (message, code, file name)"))
-                .desired_width(ui.available_width().min(260.0)),
+                // 入力欄は左右の余白の分だけ外に広がる。
+                .desired_width((ui.available_width() - 8.0).clamp(0.0, 260.0)),
         );
         if let Some(status) = service.status() {
             ui.add_space(8.0);
@@ -306,15 +307,11 @@ fn file_row(painter: &egui::Painter, theme: &Theme, rect: Rect, file: &File, ope
     let end = left + galley.size().x;
     painter.galley(pos2(left, y - galley.size().y / 2.0), galley, theme.text);
 
-    let badge = Rect::from_center_size(pos2(end + 20.0, y), vec2(24.0, 15.0));
+    let count = painter.layout_no_wrap(file.list.len().to_string(), FontId::proportional(11.0), theme.badge_fg);
+    let size = vec2((count.size().x + 10.0).max(24.0), 15.0);
+    let badge = Rect::from_min_size(pos2(end + 8.0, y - size.y / 2.0), size);
     painter.rect_filled(badge, 7.5, theme.badge_bg);
-    painter.text(
-        badge.center(),
-        Align2::CENTER_CENTER,
-        file.list.len(),
-        FontId::proportional(11.0),
-        theme.badge_fg,
-    );
+    painter.galley(badge.center() - count.size() / 2.0, count, theme.badge_fg);
 }
 
 fn item_row(painter: &egui::Painter, theme: &Theme, rect: Rect, diagnostic: &Diagnostic) {

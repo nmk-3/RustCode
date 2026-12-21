@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::{CallCx, HostCall, HostError, Outcome, PluginState};
 use crate::plugin::contrib::{self, DialogRequest, PendingDialog, StatusItem, view_key};
 use crate::plugin::log::{clip, push_plugin_log, truncate};
-use crate::plugin::manifest::display_text;
+use crate::plugin::manifest::{display_text, strip_invisible};
 
 const MAX_STATUS_CHARS: usize = 120;
 const MAX_STATUS_ITEMS: usize = 8;
@@ -15,6 +15,7 @@ const MAX_DIALOGS: usize = 16;
 /// 1 つのプラグインが、回答を待たせられる数。1 つのプラグインが枠を使い切って、ほかを出せなくしないため。
 const MAX_DIALOGS_PER_PLUGIN: usize = 4;
 const MAX_PICK_ITEMS: usize = 5_000;
+const MAX_PICK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DECORATIONS: usize = 5_000;
 const MAX_DECORATED_FILES: usize = 200;
 /// 飾りと指摘を付けるファイルのパスの長さ(覚えておくキーになる)。
@@ -91,7 +92,7 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
     use HostCall as C;
     Ok(Outcome::Ready(match request {
         C::Notify { message } => {
-            cx.call.notify(clip(&message, 500, 10))?;
+            cx.call.notify(clip(&strip_invisible(&message), 500, 10))?;
             Value::Null
         }
         C::Log { message } => {
@@ -100,7 +101,7 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
         }
         C::SetStatus { id, text, tooltip, command } => {
             let id = truncate(&id, 64);
-            let text = truncate(&text.replace(['\r', '\n'], " "), MAX_STATUS_CHARS);
+            let text = truncate(&strip_invisible(&text.replace(['\r', '\n'], " ")), MAX_STATUS_CHARS);
             if text.is_empty() {
                 cx.state.status.remove(&id);
             } else if cx.state.status.len() >= MAX_STATUS_ITEMS && !cx.state.status.contains_key(&id) {
@@ -112,17 +113,20 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
                     })?),
                     None => None,
                 };
-                cx.state.status.insert(id, StatusItem { text, tooltip: clip(&tooltip, 500, 10), command });
+                cx.state.status.insert(id, StatusItem { text, tooltip: clip(&strip_invisible(&tooltip), 500, 10), command });
             }
+            (cx.services.tasks.waker)();
             Value::Null
         }
         C::SetPanel { widgets } => {
             set_widgets(cx, "", widgets)?;
+            (cx.services.tasks.waker)();
             Value::Null
         }
         C::SetView { view, widgets } => {
             let view = check_view(cx, &view)?;
             set_widgets(cx, view, widgets)?;
+            (cx.services.tasks.waker)();
             Value::Null
         }
         C::ViewValues { view } => {
@@ -147,6 +151,14 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
                 item.description = truncate(&item.description, 500);
                 item.detail = truncate(&item.detail, 500);
             }
+            // value は切り詰められない(そのまま返す)ので、全体の大きさで断る。
+            let bytes: usize = items
+                .iter()
+                .map(|i| i.label.len() + i.description.len() + i.detail.len() + i.value.to_string().len())
+                .sum();
+            if bytes > MAX_PICK_BYTES {
+                return Err(HostError::limit(crate::tr!("The value is too large")));
+            }
             let title = display_text(&title, 200);
             let placeholder = truncate(&placeholder, 200);
             return dialog(cx, DialogRequest::QuickPick { title, placeholder, items, multiple });
@@ -156,7 +168,7 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
                 cx,
                 DialogRequest::InputBox {
                     title: display_text(&title, 200),
-                    prompt: clip(&prompt, 1_000, 10),
+                    prompt: clip(&strip_invisible(&prompt), 1_000, 10),
                     value: truncate(&value, 20_000),
                     placeholder: truncate(&placeholder, 200),
                     password,
@@ -171,7 +183,7 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
             buttons.iter_mut().for_each(|b| *b = display_text(b, 40));
             return dialog(
                 cx,
-                DialogRequest::Confirm { title: display_text(&title, 200), message: clip(&message, 2_000, 30), buttons },
+                DialogRequest::Confirm { title: display_text(&title, 200), message: clip(&strip_invisible(&message), 2_000, 30), buttons },
             );
         }
         C::EditorSetDecorations { path, mut decorations } => {

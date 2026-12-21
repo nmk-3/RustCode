@@ -161,7 +161,7 @@ impl Watch {
                     let parents = event
                         .paths
                         .iter()
-                        .filter(|p| !p.strip_prefix(&base).is_ok_and(|r| r.starts_with(".git")))
+                        .filter(|p| !p.strip_prefix(&base).is_ok_and(listing::under_git))
                         .filter_map(|p| p.parent());
                     for parent in parents {
                         if dirty.dirs.len() >= 1024 {
@@ -442,6 +442,14 @@ impl Explorer {
 
         while let Ok((dir, result)) = self.loader.rx.try_recv() {
             let again = self.loader.pending.remove(&dir);
+            // 外で消された(改名された)フォルダーは忘れる。残すと読み直しのたびに失敗し続ける。
+            if result.is_err()
+                && dir != root
+                && std::fs::metadata(&dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                self.forget(&dir);
+                continue;
+            }
             if again == Some(true) {
                 self.loader.request(&dir, ctx);
             }
@@ -711,11 +719,15 @@ impl Explorer {
                         } else {
                             crate::ui::widgets::blend(theme.side_bar, theme.hover, hover_t)
                         };
+                        // 深い階層でも、絵が右端の印に重ならないようにする。
+                        let marker = if status(&entry.path).is_some() { 18.0 } else { 4.0 };
+                        let icon_clip = rect.with_max_x(rect.right() - marker).intersect(painter.clip_rect());
+                        let icon_painter = painter.with_clip_rect(icon_clip);
                         if entry.is_dir {
-                            icons::chevron(painter, pos2(x + 6.0, y), *open, theme.text_dim);
-                            icons::folder_named_on(painter, pos2(x + 23.0, y), *open, &entry.name, row_bg);
+                            icons::chevron(&icon_painter, pos2(x + 6.0, y), *open, theme.text_dim);
+                            icons::folder_named_on(&icon_painter, pos2(x + 23.0, y), *open, &entry.name, row_bg);
                         } else {
-                            icons::file_on(painter, pos2(x + 23.0, y), &entry.name, row_bg);
+                            icons::file_on(&icon_painter, pos2(x + 23.0, y), &entry.name, row_bg);
                         }
                         let git = status(&entry.path);
                         let color = git.map_or(theme.text, |s| s.color(theme));
@@ -921,7 +933,7 @@ fn name_input_row(
         InputKind::Rename(_) if input.folder => icons::folder(ui.painter(), center, false),
         _ => icons::file(ui.painter(), center, &input.text),
     }
-    let field = Rect::from_min_max(pos2(x + 33.0, rect.top() + 1.0), pos2(rect.right() - 6.0, rect.bottom() - 1.0));
+    let field = Rect::from_min_max(pos2((x + 33.0).min(rect.right() - 46.0), rect.top() + 1.0), pos2(rect.right() - 6.0, rect.bottom() - 1.0));
     let id = Id::unique("explorer_name_input");
     let builder = egui::UiBuilder::new().max_rect(field).layout(Layout::left_to_right(Align::Center));
     let mut output = ui

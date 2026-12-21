@@ -1,5 +1,8 @@
 //! ブロックの並びを描く。
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use eframe::egui::epaint::text::{CharIndex, LayoutJob, TextFormat};
+use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{
     self, Align2, Color32, FontId, Frame, Margin, OpenUrl, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
 };
@@ -20,12 +23,16 @@ const QUOTE: f32 = 18.0;
 /// 前回の描画で分かったこと。
 #[derive(Default)]
 pub struct Layout {
+    /// タブごとにスクロール位置と列幅を分ける番号。
+    id: Option<u64>,
     /// 各ブロックの高さ(下の余白を含む)。
     heights: Vec<Option<f32>>,
     /// 色を付けたコードブロック。
     code: std::collections::HashMap<usize, LayoutJob>,
-    /// 高さを測ったときの (幅, 文字の大きさ, テーマ名)。
-    key: (u32, u32, String),
+    /// 高さを測ったときの幅。
+    width: u32,
+    /// 色を付けたときの (文字の大きさ, テーマ名)。
+    key: (u32, String),
     /// この見出し(アンカー名)までスクロールする。
     anchor: Option<String>,
 }
@@ -52,12 +59,19 @@ pub fn show(
     size: f32,
     actions: &mut Vec<AppAction>,
 ) {
-    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = *layout.id.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed));
+    egui::ScrollArea::vertical().id_salt(("preview", id)).auto_shrink(false).show(ui, |ui| {
         let width = (ui.available_width() - MARGIN * 2.0).clamp(100.0, MAX_WIDTH);
-        let key = (width.round() as u32, size.to_bits(), theme.name.clone());
+        let key = (size.to_bits(), theme.name.clone());
         if layout.key != key {
             layout.key = key;
             layout.invalidate();
+        }
+        // 幅が変わっても、色付けはやり直さない。
+        if layout.width != width.round() as u32 {
+            layout.width = width.round() as u32;
+            layout.heights.clear();
         }
         layout.heights.resize(blocks.len(), None);
         let left = ui.max_rect().left() + ((ui.available_width() - width) / 2.0).max(MARGIN);
@@ -84,12 +98,7 @@ pub fn show(
                 egui::UiBuilder::new().max_rect(area).id_salt(("preview-block", i)),
                 |ui| painter.block(ui, block, i, layout),
             );
-            let gap = match &block.kind {
-                Kind::Item { .. } => size * 0.3,
-                Kind::Heading { .. } => size * 0.7,
-                _ => size * 0.9,
-            };
-            ui.add_space(gap);
+            ui.add_space(gap_after(&block.kind, size));
             layout.heights[i] = Some(ui.cursor().top() - top);
             if let Kind::Heading { inlines, .. } = &block.kind
                 && target.as_deref() == Some(anchor_of(inlines).as_str())
@@ -103,6 +112,15 @@ pub fn show(
         }
         ui.add_space(40.0);
     });
+}
+
+/// ブロックの下の余白。
+fn gap_after(kind: &Kind, size: f32) -> f32 {
+    match kind {
+        Kind::Item { .. } => size * 0.3,
+        Kind::Heading { .. } => size * 0.7,
+        _ => size * 0.9,
+    }
 }
 
 /// GitHub と同じ形の見出しのアンカー名。
@@ -123,7 +141,11 @@ fn percent_decode(text: &str) -> String {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((&b, tail)) = rest.split_first() {
-        let hex = tail.get(..2).and_then(|h| std::str::from_utf8(h).ok());
+        // `from_str_radix` は "+1" も受け付けるので、16 進の数字だけにする。
+        let hex = tail
+            .get(..2)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| std::str::from_utf8(h).ok());
         match hex.filter(|_| b == b'%').and_then(|h| u8::from_str_radix(h, 16).ok()) {
             Some(decoded) => {
                 bytes.push(decoded);
@@ -143,7 +165,8 @@ impl Painter<'_> {
         let theme = self.theme;
         let left = ui.cursor().left();
         let top = ui.cursor().top();
-        let indent = block.quote as f32 * QUOTE + block.depth as f32 * INDENT;
+        // 入れ子が深くても、本文は枠の中に残す。
+        let indent = (block.quote as f32 * QUOTE + block.depth as f32 * INDENT).min((ui.available_width() - 60.0).max(0.0));
         let width = (ui.available_width() - indent).max(60.0);
         let area = Rect::from_min_size(pos2(left + indent, top), vec2(width, f32::INFINITY));
         let color = if block.quote > 0 { theme.text_dim } else { theme.text };
@@ -181,8 +204,8 @@ impl Painter<'_> {
             }
         });
         // 引用の左の線。前後の引用とつながるように、下の余白まで伸ばす。
-        let bottom = response.response.rect.bottom() + self.size * 0.9;
-        for level in 0..block.quote {
+        let bottom = response.response.rect.bottom() + gap_after(&block.kind, self.size);
+        for level in 0..block.quote.min((indent / QUOTE).ceil() as usize) {
             let x = left + level as f32 * QUOTE + 2.0;
             let bar = Rect::from_min_max(pos2(x, top), pos2(x + 3.0, bottom));
             ui.painter().rect_filled(bar, 1.5, theme.accent.gamma_multiply(0.55));
@@ -267,9 +290,17 @@ impl Painter<'_> {
             chars += length;
             job.append(&span.text, 0.0, format);
         }
-        let sense = if links.is_empty() { Sense::hover() } else { Sense::click() };
-        let (position, galley, response) = egui::Label::new(job).wrap().sense(sense).layout_in_ui(ui);
-        ui.painter().galley(position, galley.clone(), color);
+        let mut label = egui::Label::new(job).wrap();
+        if !links.is_empty() {
+            label = label.sense(Sense::click());
+        }
+        let (position, galley, response) = label.layout_in_ui(ui);
+        if ui.style().interaction.selectable_labels {
+            // ドラッグで選んでコピーできるようにする。
+            LabelSelectionState::label_text_selection(ui, &response, position, galley.clone(), color, Stroke::NONE);
+        } else {
+            ui.painter().galley(position, galley.clone(), color);
+        }
         if links.is_empty() {
             return;
         }
@@ -335,8 +366,12 @@ impl Painter<'_> {
             }
             return;
         }
-        let button = Rect::from_min_size(rect.right_top() + vec2(-62.0, 6.0), vec2(56.0, 22.0));
-        if ui.put(button, egui::Button::new(crate::i18n::t("Copy")).small()).clicked() {
+        // 訳した文字に合わせて幅を広げる。
+        let label = crate::i18n::t("Copy");
+        let measured = ui.painter().layout_no_wrap(label.to_string(), egui::TextStyle::Button.resolve(ui.style()), theme.text);
+        let width = (measured.size().x + 24.0).max(56.0);
+        let button = Rect::from_min_size(rect.right_top() + vec2(-6.0 - width, 6.0), vec2(width, 22.0));
+        if ui.put(button, egui::Button::new(label.as_ref()).small()).clicked() {
             ui.ctx().copy_text(text.to_owned());
             self.actions.push(AppAction::Notify(crate::i18n::t("Code copied").into_owned()));
         }

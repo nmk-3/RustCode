@@ -14,6 +14,8 @@ use crate::ui::icons::Icon;
 pub(crate) struct NewPluginForm {
     pub(crate) name: String,
     pub(crate) kind: TemplateKind,
+    /// 名前の欄へフォーカスを移した。
+    focused: bool,
     /// 選んだ種類に必要で、見つからないプログラム(選び直したときに調べる)。
     missing: Option<(TemplateKind, Option<&'static str>)>,
 }
@@ -55,8 +57,11 @@ impl App {
                 .margin(vec2(8.0, 5.0))
                 .desired_width(f32::INFINITY),
         );
-        // 種類を選ぶ操作のあとも、そのまま名前を打てるようにする。
-        edit.request_focus();
+        // 開いたときと種類を選んだあとだけ移す(毎回移すと、Tab でほかの部品へ行けない)。
+        if !form.focused {
+            edit.request_focus();
+            form.focused = true;
+        }
         ui.add_space(10.0);
         ui.label(RichText::new(t("Template type")).small().color(theme.text_dim));
         ui.add_space(2.0);
@@ -71,7 +76,10 @@ impl App {
                     TemplateKind::Language => Kind::Text,
                 };
                 filetype::paint_kind(ui.painter(), rect, emblem, filetype::background(theme.dark));
-                ui.radio_value(&mut form.kind, kind, kind.title());
+                if ui.radio_value(&mut form.kind, kind, kind.title()).clicked() {
+                    form.focused = false;
+                    ui.ctx().request_repaint();
+                }
             }
         });
         ui.add_space(4.0);
@@ -80,7 +88,13 @@ impl App {
             let text = tf("{program} was not found on this computer. Install it before using this template.", &[("program", &program)]);
             ui.add(egui::Label::new(RichText::new(text).color(theme.warning)).wrap());
         }
-        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+        // IME の変換の確定や、ボタンの上で押した Enter は、作成にしない。
+        let ime = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if enter {
+            form.focused = false;
+        }
+        let enter = enter && !ime;
         let pressed = buttons(ui, theme, &[&t("Create"), &t("Cancel")]);
         if pressed == Some(0) || enter {
             match plugin::create_template_of(&paths::plugins_dir(), &form.name, form.kind) {

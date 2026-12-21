@@ -168,6 +168,11 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
         }
     }
     let decoded = String::from_utf8_lossy(&decoded).into_owned();
+    // "localhost" は自分のコンピューター。
+    let decoded = match decoded.get(..10) {
+        Some(host) if host.eq_ignore_ascii_case("localhost/") => decoded[9..].to_owned(),
+        _ => decoded,
+    };
     let path = match decoded.strip_prefix('/') {
         Some(local) if local.as_bytes().get(1) == Some(&b':') => local.to_owned(),
         Some(_) => decoded,

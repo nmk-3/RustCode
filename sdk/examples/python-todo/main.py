@@ -32,7 +32,7 @@ def read_lines(path):
         return None
     if b"\0" in data:
         return None
-    return data.decode("utf-8", "replace").splitlines()
+    return data.decode("utf-8-sig", "replace").splitlines()
 
 
 def scan(root, top):
@@ -83,7 +83,9 @@ def scan_all(context, arg):
 @rustcode.command("scan-folder")
 def scan_folder(context, arg):
     # エクスプローラーの右クリックでは、arg に {path, isDir} が入る。
-    show(context["workspace"], arg["path"])
+    # ほかから引数なしで呼ばれたときは、開いているフォルダー全体を調べる。
+    path = arg.get("path") if isinstance(arg, dict) else None
+    show(context["workspace"], path or context["workspace"])
     rustcode.window.show_view("todo")
 
 
@@ -103,7 +105,13 @@ def mark(context):
         return
     wanted = pattern()
     found = []
-    for number, line in enumerate(rustcode.editor.get_text().split("\n"), start=1):
+    # 本文を読めないとき(別のタブへ切り替わった、このプラグインが開いた)は、ファイルから読む。
+    current = rustcode.editor.get()
+    text = current["text"] if current["path"] == context["path"] else ""
+    lines = text.split("\n") if text else read_lines(context["path"])
+    if lines is None:
+        return
+    for number, line in enumerate(lines, start=1):
         match = wanted.search(line)
         if match and len(found) < MAX_HITS:
             found.append({"line": number, "col": match.start() + 1, "endLine": number,

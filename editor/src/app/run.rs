@@ -33,12 +33,14 @@ fn quote(text: &str) -> String {
 /// `file` のフォルダーから上へ(`root` の中なら `root` まで)`name` を探す。
 fn find_upward(name: &str, file: Option<&Path>, root: Option<&Path>) -> Option<PathBuf> {
     if let Some(file) = file {
-        let inside = root.filter(|r| file.starts_with(r));
+        use crate::plugin::inside;
+        // Windows では、大文字と小文字が違っても同じ場所。
+        let top = root.filter(|r| inside(file, r));
         for dir in file.ancestors().skip(1) {
             if dir.join(name).is_file() {
                 return Some(dir.to_path_buf());
             }
-            if inside == Some(dir) {
+            if top.is_some_and(|r| inside(dir, r) && inside(r, dir)) {
                 break;
             }
         }

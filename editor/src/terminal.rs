@@ -160,6 +160,10 @@ impl TerminalPanel {
             Some(index) => {
                 self.active = index;
                 self.reset_view();
+                // さかのぼって見ていても、実行の出力が見えるようにする。
+                if let Ok(session) = &self.tabs[index].session {
+                    session.parser().screen_mut().set_scrollback(0);
+                }
             }
             None => {
                 self.open_tab(cwd, cells, ctx);
@@ -307,26 +311,20 @@ impl TerminalPanel {
         let ctx = ui.ctx().clone();
         let Some(tab) = self.tabs.get_mut(self.active) else {
             self.focus_requested = false;
-            ui.painter().text(
-                area.center(),
-                egui::Align2::CENTER_CENTER,
-                t("Click + to open a new terminal"),
-                egui::FontId::proportional(13.0),
-                theme.text_dim,
-            );
+            let font = egui::FontId::proportional(13.0);
+            let text = t("Click + to open a new terminal").into_owned();
+            let galley = ui.painter().layout(text, font, theme.text_dim, area.width());
+            ui.painter_at(area).galley(area.center() - galley.size() / 2.0, galley, theme.text_dim);
             return;
         };
         let session = match &mut tab.session {
             Ok(session) => session,
             Err(error) => {
                 self.focus_requested = false;
-                ui.painter().text(
-                    grid.min,
-                    egui::Align2::LEFT_TOP,
-                    tf("Cannot start the shell: {error}", &[("error", &error)]),
-                    egui::FontId::proportional(13.0),
-                    theme.text,
-                );
+                let font = egui::FontId::proportional(13.0);
+                let text = tf("Cannot start the shell: {error}", &[("error", &error)]);
+                let galley = ui.painter().layout(text, font, theme.text, grid.width());
+                ui.painter_at(area).galley(grid.min, galley, theme.text);
                 return;
             }
         };
@@ -432,6 +430,8 @@ fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selec
                     output.extend_from_slice(text.as_bytes());
                 }
             }
+            // 変換中に IME が切られたら、残った文字を消す(残すとキーが届かない)。
+            Event::Ime(_) => preedit.clear(),
             Event::Copy => {
                 if !copy_selection(ctx, session, selection) {
                     output.push(0x03);

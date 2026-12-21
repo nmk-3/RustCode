@@ -78,7 +78,14 @@ fn paths_round_trip_through_uris() {
     assert_eq!(uri_to_path("file:///d%3A/a/b.rs").unwrap(), PathBuf::from(r"D:\a\b.rs"));
     assert_eq!(path_to_uri(Path::new(r"\\?\c:\a.rs")), "file:///C:/a.rs");
     assert!(uri_to_path("untitled:1").is_none());
+    assert_eq!(uri_to_path("file://localhost/C:/a.rs").unwrap(), PathBuf::from(r"C:\a.rs"));
     assert_eq!(key(Path::new(r"C:\A\B.rs")), key(Path::new(r"c:/a/b.rs")));
+}
+
+#[test]
+fn an_overlong_header_line_is_rejected() {
+    let bytes = format!("X: {}\r\nContent-Length: 2\r\n\r\n{{}}", "a".repeat(9000));
+    assert!(read_message(&mut BufReader::new(bytes.as_bytes())).is_err());
 }
 
 #[test]

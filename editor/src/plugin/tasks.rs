@@ -120,8 +120,18 @@ impl Drop for TaskSink {
         }
         let result = Err(HostError::failed(crate::tr!("The operation was interrupted")));
         let completion = Completion { instance: self.instance, task: self.task, result, done: true };
-        if self.sender.try_send(completion).is_ok() {
-            (self.waker)();
+        match self.sender.try_send(completion) {
+            Ok(()) => (self.waker)(),
+            // 満杯のときは、別のスレッドで空きを待つ(捨てると、処理の枠が空かない)。
+            Err(TrySendError::Full(completion)) => {
+                let (sender, waker) = (self.sender.clone(), self.waker.clone());
+                let _ = std::thread::Builder::new().name("plugin-task-end".into()).spawn(move || {
+                    if sender.send(completion).is_ok() {
+                        waker();
+                    }
+                });
+            }
+            Err(TrySendError::Disconnected(_)) => {}
         }
     }
 }
@@ -258,10 +268,13 @@ impl Tasks {
 
     pub fn cancel_instance(&mut self, instance: u64) {
         let inputs = &mut self.inputs;
+        let reload = &mut self.reload;
         self.running.retain(|task, (owner, control)| {
             let keep = *owner != instance;
             if !keep {
                 inputs.remove(task);
+                // 途中まで書き換えているかもしれない。
+                *reload = (*reload).max(control.reload.load(Ordering::SeqCst));
                 control.cancel();
             }
             keep
@@ -307,5 +320,34 @@ impl PluginHost {
 impl Drop for Tasks {
     fn drop(&mut self) {
         self.cancel_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopping_a_plugin_still_reports_disk_changes() {
+        let mut tasks = Tasks::default();
+        let sink = tasks.open(1).unwrap();
+        sink.changes_disk(RELOAD_EVERYTHING);
+        tasks.cancel_instance(1);
+        assert_eq!(tasks.reload, RELOAD_EVERYTHING);
+    }
+
+    #[test]
+    fn an_interrupted_task_is_reported_even_when_the_queue_is_full() {
+        let mut tasks = Tasks::default();
+        let busy = tasks.open(1).unwrap();
+        for _ in 0..QUEUE {
+            assert!(busy.progress(Value::Null));
+        }
+        drop(tasks.open(2).unwrap());
+        let started = std::time::Instant::now();
+        while tasks.running() > 1 {
+            tasks.next();
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the slot was never freed");
+        }
     }
 }

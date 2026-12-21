@@ -256,9 +256,11 @@ impl DiffView {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add_space(10.0);
                 // 右側のボタンの分を残して、左の表示は切り詰める。
-                let room = (ui.available_width() - 210.0).max(80.0);
+                let room = (ui.available_width() - 210.0).max(0.0);
                 ui.allocate_ui(vec2(room, 24.0), |ui| {
                     ui.set_width(room);
+                    // 狭いときに、右側のボタンに重ねない。
+                    ui.shrink_clip_rect(ui.max_rect());
                     ui.horizontal_centered(|ui| {
                         let (icon, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
                         let name = self.path.file_name().unwrap_or_default().to_string_lossy();
@@ -700,8 +702,16 @@ fn load(top: &Path, rel: &str, entry: Option<&Entry>, source: &Source, wanted: &
         Err(e) => return problem(&exec::describe(&e)),
     };
     let old = blobs.next().flatten();
+    // リンクはたどらず、git と同じように行き先の文字列を中身にする。
+    let link = *source == Source::Work
+        && std::fs::symlink_metadata(top.join(rel)).is_ok_and(|m| m.file_type().is_symlink());
     let new = if *source != Source::Work {
         blobs.next().flatten()
+    } else if link {
+        match std::fs::read_link(top.join(rel)) {
+            Ok(target) => Some(target.to_string_lossy().replace('\\', "/").into_bytes()),
+            Err(e) => return problem(&tf("Cannot read: {error}", &[("error", &e)])),
+        }
     } else {
         match std::fs::read(top.join(rel)) {
             Ok(bytes) => Some(bytes),
@@ -712,6 +722,7 @@ fn load(top: &Path, rel: &str, entry: Option<&Entry>, source: &Source, wanted: &
     let mut can_apply = old.is_some()
         && new.is_some()
         && !conflicted
+        && !link
         && match source {
             Source::Staged => matches!(entry.and_then(|e| e.index), Some(FileStatus::Modified | FileStatus::Renamed)),
             Source::Work => work == Some(FileStatus::Modified),

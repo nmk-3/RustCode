@@ -72,7 +72,9 @@ const LOCKING: [&str; 9] = ["add", "commit", "merge", "rebase", "reset", "restor
 
 /// 止めた git が残したロックを消す。残すと、次の操作がすべて失敗する。
 fn remove_stale_lock(dir: &Path, started: SystemTime) {
-    let lock = dir.join(".git").join("index.lock");
+    // 作業ツリーを分けている場合、ロックはその作業ツリー専用のフォルダーにある。
+    let Some(own) = own_git_dir(dir) else { return };
+    let lock = own.join("index.lock");
     // ファイルの時刻は少し粗いので、余裕を持たせる。
     let started = started - std::time::Duration::from_millis(50);
     if std::fs::metadata(&lock).and_then(|m| m.modified()).is_ok_and(|at| at >= started) {
@@ -154,18 +156,22 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
         command.stdin(Stdio::piped());
     }
     let started = SystemTime::now();
-    let mut child = command.spawn().map_err(|e| tf("Cannot run git: {error}", &[("error", &e)]))?;
+    let failed = |e: std::io::Error| tf("Cannot run git: {error}", &[("error", &e)]);
     // 中止できるようにする。アプリが終わったときに、フックが残らないようにもなる。
-    let job = cancel.as_ref().and_then(|cancel| {
-        let job = Job::new().filter(|job| job.assign(&child)).map(Arc::new);
-        cancel.hold(job.clone());
-        if cancel.requested.load(Ordering::SeqCst)
-            && let Some(job) = &job
-        {
-            job.terminate();
+    // `cmd\git.exe` はすぐに本体を起動するので、最初からジョブに入れて起動する。
+    let (mut child, job): (_, Option<Arc<Job>>) = match &cancel {
+        #[cfg(windows)]
+        Some(cancel) => {
+            let (child, job) = Job::spawn(&mut command).map_err(failed)?;
+            let job = Arc::new(job);
+            cancel.hold(Some(job.clone()));
+            if cancel.requested.load(Ordering::SeqCst) {
+                job.terminate();
+            }
+            (child, Some(job))
         }
-        job
-    });
+        _ => (command.spawn().map_err(failed)?, None),
+    };
     // 大きな入力と出力が互いに待ち合わないように、書き込みは別スレッドで行う。
     let writer = child.stdin.take().map(|mut stdin| {
         let input = input.unwrap_or_default().to_vec();
@@ -463,14 +469,22 @@ pub(super) fn native(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// 共有の `.git` フォルダー。作業ツリーを分けている場合は `.git` がファイルになる。
-fn git_dir(top: &Path) -> Option<PathBuf> {
+/// この作業ツリーの git のフォルダー(`index` や `HEAD` がある)。
+pub(super) fn own_git_dir(top: &Path) -> Option<PathBuf> {
     let dot = top.join(".git");
     if dot.is_dir() {
         return Some(dot);
     }
     let text = std::fs::read_to_string(&dot).ok()?;
-    let own = top.join(native(text.strip_prefix("gitdir:")?.trim()));
+    Some(top.join(native(text.strip_prefix("gitdir:")?.trim())))
+}
+
+/// 共有の `.git` フォルダー。作業ツリーを分けている場合は `.git` がファイルになる。
+fn git_dir(top: &Path) -> Option<PathBuf> {
+    let own = own_git_dir(top)?;
+    if own == top.join(".git") && own.is_dir() {
+        return Some(own);
+    }
     let common = match std::fs::read_to_string(own.join("commondir")) {
         Ok(common) => own.join(native(common.trim())),
         Err(_) => own,

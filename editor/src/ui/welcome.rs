@@ -198,9 +198,18 @@ fn project_kinds_cached(ctx: &egui::Context, folder: &Path) -> Vec<Kind> {
     if let Some(found) = ctx.data(|d| d.get_temp::<Vec<Kind>>(id)) {
         return found;
     }
-    let kinds = project_kinds(folder);
-    ctx.data_mut(|d| d.insert_temp(id, kinds.clone()));
-    kinds
+    // 応答しないネットワークドライブなどで画面が固まらないように、別のスレッドで調べる。
+    ctx.data_mut(|d| d.insert_temp(id, Vec::<Kind>::new()));
+    let (ctx, folder) = (ctx.clone(), folder.to_path_buf());
+    // スレッドを作れなければ、言語の絵を出さないだけ。
+    let _ = std::thread::Builder::new().name("project-kinds".into()).spawn(move || {
+        let kinds = project_kinds(&folder);
+        if !kinds.is_empty() {
+            ctx.data_mut(|d| d.insert_temp(id, kinds));
+            ctx.request_repaint();
+        }
+    });
+    Vec::new()
 }
 
 fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str) {
@@ -324,7 +333,9 @@ fn card(ui: &mut egui::Ui, theme: &Theme, icon: Icon, title: &str, description: 
     let clipped = painter.with_clip_rect(rect.shrink(8.0).intersect(painter.clip_rect()));
     let x = rect.left() + 54.0;
     let title_font = theme::semibold(ui.ctx(), tokens::text_size::EMPHASIS);
-    clipped.text(pos2(x, rect.top() + 20.0), Align2::LEFT_CENTER, title, title_font, theme.text);
+    let heading = widgets::fit(&clipped, title, title_font, theme.text, rect.right() - 12.0 - x);
+    let response = if heading.elided { response.on_hover_text(title) } else { response };
+    clipped.galley(pos2(x, rect.top() + 20.0 - heading.size().y / 2.0), heading, theme.text);
     let font = FontId::proportional(tokens::text_size::SMALL);
     // ホバーで地が明るく(暗く)なっても読める色にする。
     let dim = theme::ensure_contrast(theme.text_dim, theme.raised(theme.layer(Layer::Raised), 0.05), 4.5);

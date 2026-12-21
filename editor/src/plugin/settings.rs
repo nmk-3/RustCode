@@ -80,7 +80,8 @@ impl PluginSettings {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(file, serde_json::to_vec_pretty(&self.values)?)
+        // 途中で失敗しても、全プラグインの設定が入ったファイルを壊さない。
+        crate::document::write_file(file, &serde_json::to_vec_pretty(&self.values)?)
     }
 
     /// 保存した値。なければ(型が合わなければ)宣言の既定値。
@@ -95,8 +96,13 @@ impl PluginSettings {
 
     pub fn set(&mut self, plugin: &str, spec: &SettingSpec, value: Value) -> Result<(), String> {
         accepts(spec, &value)?;
+        let previous = self.values.clone();
         self.values.entry(plugin.to_owned()).or_default().insert(spec.key.clone(), value);
-        self.write().map_err(|e| crate::tr!("Cannot save the plugin settings: {error}", error = e))
+        self.write().map_err(|e| {
+            // 保存できなかった値は、使わない。
+            self.values = previous;
+            crate::tr!("Cannot save the plugin settings: {error}", error = e)
+        })
     }
 }
 

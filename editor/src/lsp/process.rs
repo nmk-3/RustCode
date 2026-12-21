@@ -127,7 +127,8 @@ pub fn launch(
     let (tx, rx) = channel::<Value>();
     let proc = Arc::new(Mutex::new(Proc::default()));
     let link = Link { tx: tx.clone(), proc: proc.clone() };
-    let session = Session { proc, tx, settings, generation, events: events.clone(), ctx: ctx.clone() };
+    let folders = initialize["workspaceFolders"].clone();
+    let session = Session { proc, tx, settings, folders, generation, events: events.clone(), ctx: ctx.clone() };
     let spawned = thread::Builder::new()
         .name("lsp-read".into())
         .spawn(move || session.run(program, &cwd, initialize, rx));
@@ -145,6 +146,8 @@ struct Session {
     tx: Sender<Value>,
     /// workspace/configuration への返事。
     settings: Value,
+    /// workspace/workspaceFolders への返事。
+    folders: Value,
     generation: u64,
     events: Events,
     ctx: egui::Context,
@@ -168,14 +171,18 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        hide_window(&mut command);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        // `.cmd` などはすぐに次のプロセスを起動するので、Windows では最初からジョブに入れる。
+        let spawned = if cfg!(windows) {
+            Job::spawn(&mut command).map(|(child, job)| (child, Some(job)))
+        } else {
+            command.spawn().map(|child| (child, None))
+        };
+        let (mut child, job) = match spawned {
+            Ok(spawned) => spawned,
             Err(e) => {
                 return self.emit(failed(crate::i18n::tf("Cannot start {program}: {error}", &[("program", &program.program.display()), ("error", &e)])));
             }
         };
-        let job = Job::new().filter(|job| job.assign(&child));
         let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         {
             let mut proc = lock(&self.proc);
@@ -199,11 +206,15 @@ impl Session {
             thread::spawn(move || {
                 let mut reader = BufReader::new(stderr);
                 let mut line = Vec::new();
+                // 長い行の 2 つ目以降の塊は残さない。
+                let mut rest = false;
                 // 読み続けないと、サーバーがパイプの空きを待って止まる。
-                while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                // 改行のない大量の出力でメモリが増え続けないように、区切って読む。
+                while reader.by_ref().take(8 * 1024).read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
                     let text = String::from_utf8_lossy(&line).trim().to_owned();
+                    let skip = std::mem::replace(&mut rest, !line.ends_with(b"\n"));
                     line.clear();
-                    if text.is_empty() {
+                    if skip || text.is_empty() {
                         continue;
                     }
                     let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
@@ -271,7 +282,10 @@ impl Session {
         match (method, message.get("id").cloned()) {
             // サーバーからの依頼は、画面の更新を待たずにここで返事をする。
             (Some(method), Some(id)) => {
-                let reply = server_request(&method, &message["params"], &self.settings);
+                let reply = match method.as_str() {
+                    "workspace/workspaceFolders" => Some(self.folders.clone()),
+                    _ => server_request(&method, &message["params"], &self.settings),
+                };
                 let _ = self.tx.send(match reply {
                     Some(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
                     None => json!({
@@ -320,7 +334,6 @@ fn server_request(method: &str, params: &Value, settings: &Value) -> Option<Valu
         | "client/unregisterCapability"
         | "window/workDoneProgress/create"
         | "window/showMessageRequest"
-        | "workspace/workspaceFolders"
         | "workspace/codeLens/refresh"
         | "workspace/semanticTokens/refresh"
         | "workspace/inlayHint/refresh"
@@ -374,6 +387,10 @@ pub fn read_message(input: &mut impl BufRead) -> io::Result<Value> {
         if input.by_ref().take(8 * 1024).read_until(b'\n', &mut line)? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        // 切れた残りを別の行として読むと、区切りを取り違える。
+        if !line.ends_with(b"\n") {
+            return Err(broken("header too long"));
+        }
         let header = String::from_utf8_lossy(&line);
         let header = header.trim();
         if header.is_empty() {
@@ -392,16 +409,4 @@ pub fn read_message(input: &mut impl BufRead) -> io::Result<Value> {
     let mut body = vec![0; length];
     input.read_exact(&mut body)?;
     serde_json::from_slice(&body).map_err(|_| broken("bad json"))
-}
-
-/// コンソールの窓を出さない。
-fn hide_window(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    let _ = command;
 }

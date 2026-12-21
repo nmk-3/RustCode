@@ -165,6 +165,7 @@ impl Driver {
             let response = ui.allocate_response(vec2(900.0, 600.0), Sense::click());
             response.request_focus();
             let frame = IntelFrame {
+                after: &[],
                 galley: &galley,
                 origin: response.rect.min,
                 rows: &rows,

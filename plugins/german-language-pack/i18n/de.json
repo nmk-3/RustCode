@@ -524,6 +524,7 @@
   "Restricted Mode": "Eingeschränkter Modus",
   "Retry": "Wiederholen",
   "Reveal in File Explorer": "Im Datei-Explorer anzeigen",
+  "Reveal in Explorer View": "In der Explorer-Ansicht anzeigen",
   "Revoked trust: {path}": "Vertrauen entzogen: {path}",
   "Revoked trust: {path} (the parent folder is still trusted)": "Vertrauen entzogen: {path} (der übergeordnete Ordner ist weiterhin vertrauenswürdig)",
   "Run": "Ausführen",

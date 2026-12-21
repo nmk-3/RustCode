@@ -14,6 +14,8 @@ use serde_json::Value;
 pub const MAX_WIDGETS: usize = 500;
 /// 一覧・木・表の項目の合計。
 pub const MAX_ITEMS: usize = 5_000;
+/// 表のセルの合計(行と列の数は `MAX_ITEMS` でも抑える)。
+const MAX_CELLS: usize = 100_000;
 pub const MAX_DEPTH: usize = 8;
 /// ボタンなどの `arg` の合計。
 pub const MAX_ARG_BYTES: usize = 1024 * 1024;
@@ -394,6 +396,7 @@ fn shorten(text: &mut String, max: usize) {
 
 #[derive(Default)]
 struct Budget {
+    cells: usize,
     widgets: usize,
     items: usize,
     arg_bytes: usize,
@@ -466,6 +469,10 @@ fn check_widgets(
             }
             Widget::Table { columns, rows, arg, .. } => {
                 budget.items += columns.len() + rows.len();
+                budget.cells += rows.iter().map(Vec::len).sum::<usize>();
+                if budget.cells > MAX_CELLS {
+                    return Err(crate::tr!("There can be up to {max} items in total", max = MAX_CELLS));
+                }
                 budget.arg_bytes += arg.to_string().len();
             }
             Widget::Input { arg, .. } | Widget::Checkbox { arg, .. } => budget.arg_bytes += arg.to_string().len(),

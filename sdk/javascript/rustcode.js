@@ -17,7 +17,11 @@ const util = require("util");
 const output = process.stdout.write.bind(process.stdout);
 // Standard output carries the protocol, so console.log and friends are redirected to standard error (the Output panel).
 const toLog = (...values) => process.stderr.write(util.format(...values) + "\n");
-console.log = console.info = console.debug = toLog;
+// console.table, dir, time, count, group and others also write to standard output, so replace them all.
+const errorConsole = new console.Console(process.stderr, process.stderr);
+for (const name of Object.keys(console)) {
+  if (typeof errorConsole[name] === "function") console[name] = errorConsole[name].bind(errorConsole);
+}
 
 const commandHandlers = new Map();
 const eventHandlers = new Map();
@@ -38,7 +42,19 @@ class RustCodeError extends Error {
   }
 }
 
-const send = (message) => output(JSON.stringify(message) + "\n");
+// The host rejects lone surrogates (a string cut in the middle of an emoji), so replace them.
+const wellFormed = (key, value) => (typeof value === "string" ? value.replace(/\p{Surrogate}/gu, "\uFFFD") : value);
+const send = (message) => output(JSON.stringify(message, wellFormed) + "\n");
+
+// Send and, if that throws (BigInt, circular value), forget the waiting entry.
+const request = (id, method, params) => {
+  try {
+    send({ jsonrpc: "2.0", id, method, params });
+  } catch (error) {
+    pending.delete(id);
+    throw error;
+  }
+};
 
 // Send a request to the host. Arguments whose value is undefined are not sent.
 function call(method, params = {}) {
@@ -46,7 +62,7 @@ function call(method, params = {}) {
   const id = nextId;
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    send({ jsonrpc: "2.0", id, method, params });
+    request(id, method, params);
   });
 }
 
@@ -63,7 +79,7 @@ async function stream(callback, method, params) {
       },
       reject,
     });
-    send({ jsonrpc: "2.0", id, method, params });
+    request(id, method, params);
   });
 }
 
@@ -97,13 +113,13 @@ const window = {
     call("window.setStatus", { id, text, tooltip, command }),
   setPanel: (widgets) => call("window.setPanel", { widgets }),
   setView: (view, widgets) => call("window.setView", { view, widgets }),
-  viewValues: (view = "") => call("window.viewValues", { view }),
+  viewValues: (view = "") => call("window.viewValues", { view: orUndefined(view) }),
   showView: (view) => call("window.showView", { view }),
   quickPick: (items, { title = "", placeholder = "", multiple = false } = {}) =>
     call("window.quickPick", { items, title, placeholder, multiple }),
   inputBox: ({ title = "", prompt = "", value = "", placeholder = "", password = false } = {}) =>
     call("window.inputBox", { title, prompt, value, placeholder, password }),
-  confirm: (message, { title = "", buttons } = {}) => call("window.confirm", { message, title, buttons }),
+  confirm: (message, { title = "", buttons } = {}) => call("window.confirm", { message, title, buttons: orUndefined(buttons) }),
 };
 
 const config = { get: (key) => call("config.get", { key }) };
@@ -218,7 +234,15 @@ function run() {
     const lines = (buffer + chunk).split("\n");
     buffer = lines.pop();
     for (const line of lines) {
-      if (line.trim()) handle(JSON.parse(line)).catch((error) => console.error(error.stack || String(error)));
+      if (!line.trim()) continue;
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch (error) {
+        console.error(`Ignored a line that is not JSON: ${error.message}`);
+        continue;
+      }
+      handle(message).catch((error) => console.error(error.stack || String(error)));
     }
   });
   process.stdin.on("end", () => process.exit(0));

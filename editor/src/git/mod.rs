@@ -296,6 +296,11 @@ impl GitState {
                     Err(e) => Repo::Failed(exec::describe(&e)),
                 };
                 self.label = self.snapshot().map(|s| branch_label(s));
+                // ターミナルなど、エディターの外で HEAD が変わったときも修正を解除する。
+                let head = self.snapshot().and_then(|s| s.amendable_head()).map(|c| c.id.as_str());
+                if self.panel.amend_target().is_some_and(|target| Some(target) != head) {
+                    self.panel.set_amend(None);
+                }
                 // マージが始まったら、用意されたメッセージを一度だけ入れる。
                 if !was_merging
                     && self.panel.message.is_empty()
@@ -351,12 +356,19 @@ impl GitState {
         };
         match result {
             Ok(done) => {
-                if let Op::Commit { message, .. } = inner {
-                    // 実行中に書き換えられていたら残す。
-                    if self.panel.message.trim() == message.trim() {
-                        self.panel.message.clear();
-                    }
-                    self.panel.amend = false;
+                // 実行中に書き換えられていたら残す。
+                if let Op::Commit { message, .. } = inner
+                    && self.panel.message.trim() == message.trim()
+                {
+                    self.panel.message.clear();
+                }
+                // 状態の再読み込みが終わる前にも、古いコミットの修正を持ち越さない。
+                if matches!(
+                    inner,
+                    Op::Commit { .. } | Op::UndoCommit(_) | Op::Switch { .. } | Op::StashAndSwitch { .. }
+                        | Op::CreateBranch { .. } | Op::Pull { .. }
+                ) {
+                    self.panel.set_amend(None);
                 }
                 if let Some(message) = done.message {
                     self.panel.message = message;
@@ -725,7 +737,7 @@ impl GitState {
             return;
         }
         let message = self.panel.message.trim().to_owned();
-        let amend = self.panel.amend && !snapshot.head.unborn;
+        let amend = self.panel.amend_target().map(str::to_owned);
         if message.is_empty() {
             self.panel.focus_commit = true;
             self.panel.hint_message = true;
@@ -740,7 +752,7 @@ impl GitState {
             snapshot.entries.iter().filter(|e| e.work.is_some()).map(|e| e.rel.clone()).collect();
         if everything {
             self.start(Op::Commit { message, amend, stage: all }, ctx);
-        } else if staged || amend || snapshot.merging.is_some() {
+        } else if staged || amend.is_some() || snapshot.merging.is_some() {
             self.start(Op::Commit { message, amend, stage: Vec::new() }, ctx);
         } else if all.is_empty() {
             self.open_dialog(ctx, dialogs::Dialog::nothing_to_commit());

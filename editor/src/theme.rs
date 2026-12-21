@@ -184,6 +184,13 @@ impl Scale {
 
 /// WCAG の相対輝度(0〜1)。
 pub fn luminance(c: Color32) -> f32 {
+    // 半透明の色(プラグインのテーマ)は、乗算済みの値だと実際よりずっと暗く見積もってしまう。
+    let c = if c.a() > 0 && c.a() < 255 {
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        Color32::from_rgb(r, g, b)
+    } else {
+        c
+    };
     let linear = |v: u8| {
         let v = f32::from(v) / 255.0;
         if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }

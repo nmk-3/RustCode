@@ -151,16 +151,20 @@ pub fn selection_text(screen: &mut vt100::Screen, selection: Selection) -> Strin
 
 /// `col` を含む単語の範囲(ダブルクリック用)。
 pub fn word_at(snap: &Snapshot, row: u16, col: u16) -> (u16, u16) {
+    // 全角文字の右半分は、左半分の文字として調べる。
+    let continuation = |c: u16| snap.cell(row, c).is_some_and(vt100::Cell::is_wide_continuation);
+    let lead = |c: u16| if continuation(c) { c.saturating_sub(1) } else { c };
     let is_word = |c: u16| {
-        snap.cell(row, c).is_some_and(|cell| {
-            cell.is_wide_continuation()
-                || cell.contents().chars().next().is_some_and(|ch| {
-                    !ch.is_whitespace() && !"\"'`()[]{}<>,;|。、「」()".contains(ch)
-                })
+        snap.cell(row, lead(c)).is_some_and(|cell| {
+            cell.contents().chars().next().is_some_and(|ch| {
+                !ch.is_whitespace() && !"\"'`()[]{}<>,;|。、「」()".contains(ch)
+            })
         })
     };
     if !is_word(col) {
-        return (col, (col + 1).min(snap.cols));
+        let start = lead(col);
+        let width = if snap.cell(row, start).is_some_and(vt100::Cell::is_wide) { 2 } else { 1 };
+        return (start, (start + width).min(snap.cols));
     }
     let start = (0..col).rev().find(|&c| !is_word(c)).map_or(0, |c| c + 1);
     let end = (col..snap.cols).find(|&c| !is_word(c)).unwrap_or(snap.cols);

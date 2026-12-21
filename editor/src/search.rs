@@ -252,7 +252,7 @@ impl SearchPanel {
             return;
         }
         let mut refresh = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let text = if self.job.is_some() {
                 ui.add(egui::Spinner::new().size(12.0));
                 crate::i18n::tf("Searching… {count} results", &[("count", &self.total)])

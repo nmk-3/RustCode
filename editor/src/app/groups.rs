@@ -194,7 +194,7 @@ impl App {
         let Some(tab) = self.groups.get(group).and_then(|g| g.tabs.get(index)) else { return };
         if let TabContent::Text(id) = tab.content
             && self.text_tabs(id) == 1
-            && self.index_of(id).is_some_and(|i| self.docs[i].is_dirty())
+            && self.index_of(id).is_some_and(|i| self.changed_after_save(i))
         {
             self.dialog = Some(Dialog::CloseDirty(id));
             return;

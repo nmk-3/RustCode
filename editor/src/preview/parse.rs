@@ -64,6 +64,9 @@ struct Builder {
     /// 画像の (URL, 代替テキスト)。
     image: Option<(String, String)>,
     table: Option<(Vec<Alignment>, Vec<Vec<Inlines>>)>,
+    heading: bool,
+    /// HTML のブロックは行ごとに届くので、まとめてから読む。
+    html: Option<String>,
 }
 
 impl Builder {
@@ -119,6 +122,11 @@ impl Builder {
                 if !self.inlines.is_empty() {
                     self.flush();
                 }
+                match tag {
+                    Tag::Heading { .. } => self.heading = true,
+                    Tag::HtmlBlock => self.html = Some(String::new()),
+                    _ => {}
+                }
             }
             Tag::BlockQuote(_) => {
                 self.flush();
@@ -169,8 +177,17 @@ impl Builder {
 
     fn end(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::Paragraph | TagEnd::HtmlBlock | TagEnd::Item => self.flush(),
+            TagEnd::Paragraph | TagEnd::Item => self.flush(),
+            TagEnd::HtmlBlock => {
+                if let Some(html) = self.html.take() {
+                    for line in strip_comments(&html).split_inclusive('\n') {
+                        self.html_text(line);
+                    }
+                }
+                self.flush();
+            }
             TagEnd::Heading(level) => {
+                self.heading = false;
                 let inlines = std::mem::take(&mut self.inlines);
                 self.push_block(Kind::Heading { level: level as usize, inlines });
             }
@@ -194,8 +211,13 @@ impl Builder {
             TagEnd::Link => self.link = None,
             TagEnd::Image => {
                 if let Some((url, alt)) = self.image.take() {
-                    self.flush();
-                    self.push_block(Kind::Image { alt, url });
+                    // 表と見出しの中では分けずに、代わりの文字をその場に置く。
+                    if self.table.is_some() || self.heading {
+                        self.text(if alt.is_empty() { &url } else { &alt }, false);
+                    } else {
+                        self.flush();
+                        self.push_block(Kind::Image { alt, url });
+                    }
                 }
             }
             TagEnd::TableCell => {
@@ -214,6 +236,30 @@ impl Builder {
     }
 }
 
+impl Builder {
+    fn html_text(&mut self, html: &str) {
+        let text = strip_html(html);
+        // `<br>` だけなら改行。
+        if text == "\n" && !html.ends_with('\n') {
+            self.text("\n", false);
+        } else if !text.trim().is_empty() || text == "\n" {
+            self.text(text.trim_end_matches('\n'), false);
+        }
+    }
+}
+
+/// コメントは複数の行にまたがるので、先に取り除く。閉じていなければ最後まで。
+fn strip_comments(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        rest = rest[start..].find("-->").map_or("", |end| &rest[start + end + 3..]);
+    }
+    out.push_str(rest);
+    out
+}
+
 /// HTML はタグを除いて文字だけにする。`<br>` は改行。
 fn strip_html(html: &str) -> String {
     let mut out = String::new();
@@ -230,7 +276,9 @@ fn strip_html(html: &str) -> String {
             rest = "";
             break;
         };
-        if tag.get(1..3).is_some_and(|name| name.eq_ignore_ascii_case("br")) {
+        if tag.get(1..3).is_some_and(|name| name.eq_ignore_ascii_case("br"))
+            && !tag[3..].starts_with(|c: char| c.is_ascii_alphanumeric())
+        {
             out.push('\n');
         }
         rest = &tag[end..];
@@ -249,12 +297,10 @@ pub fn parse(text: &str) -> Vec<Block> {
             Event::End(tag) => builder.end(tag),
             Event::Text(text) => builder.text(&text, false),
             Event::Code(code) => builder.text(&code, true),
-            Event::Html(html) | Event::InlineHtml(html) => {
-                let text = strip_html(&html);
-                if !text.trim().is_empty() || text == "\n" {
-                    builder.text(text.trim_end_matches('\n'), false);
-                }
-            }
+            Event::Html(html) | Event::InlineHtml(html) => match &mut builder.html {
+                Some(block) => block.push_str(&html),
+                None => builder.html_text(&html),
+            },
             Event::SoftBreak => {
                 let next = match events.peek() {
                     Some(Event::Text(t)) => t.chars().next(),
@@ -308,6 +354,15 @@ mod tests {
     fn japanese_lines_join_without_spaces() {
         let blocks = parse("日本語の\n文章\nand\nwords\n");
         assert!(matches!(&blocks[0].kind, Kind::Paragraph(i) if plain(i) == "日本語の文章 and words"));
+    }
+
+    #[test]
+    fn comments_breaks_and_images_inside_blocks() {
+        let blocks = parse("<!--\n隠す\n-->\n\na<br>b\n\n| x |\n|---|\n| ![絵](a.png) |\n\n# 題 ![印](b.png)\n");
+        assert_eq!(blocks.len(), 3, "{blocks:?}");
+        assert!(matches!(&blocks[0].kind, Kind::Paragraph(i) if plain(i) == "a\nb"));
+        assert!(matches!(&blocks[1].kind, Kind::Table { rows, .. } if plain(&rows[1][0]) == "絵"));
+        assert!(matches!(&blocks[2].kind, Kind::Heading { inlines, .. } if plain(inlines) == "題 印"));
     }
 
     #[test]

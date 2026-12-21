@@ -99,6 +99,18 @@ fn placeholder(chars: &[char], at: &mut usize, out: &mut Writer, depth: usize) {
             // 深すぎる入れ子は、そのまま文字として読む。
             if depth < 8 {
                 parse(chars, at, out, depth + 1);
+            } else {
+                let mut open = 0;
+                while let Some(&c) = chars.get(*at) {
+                    *at += 1;
+                    match c {
+                        '}' if open == 0 => break,
+                        '}' => open -= 1,
+                        '{' => open += 1,
+                        _ => {}
+                    }
+                    out.push(c);
+                }
             }
         }
         Some('|') => {
@@ -108,6 +120,12 @@ fn placeholder(chars: &[char], at: &mut usize, out: &mut Writer, depth: usize) {
             while let Some(&c) = chars.get(*at) {
                 *at += 1;
                 match c {
+                    '\\' if matches!(chars.get(*at), Some(',' | '|' | '\\')) => {
+                        if first {
+                            out.push(chars[*at]);
+                        }
+                        *at += 1;
+                    }
                     '|' => break,
                     ',' => first = false,
                     _ if first => out.push(c),
@@ -129,5 +147,23 @@ fn placeholder(chars: &[char], at: &mut usize, out: &mut Writer, depth: usize) {
     }
     if let Some(stop) = stop {
         out.stops.push((stop, start, out.length));
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn deep_nesting_keeps_braces_balanced() {
+        let source = "${1:${2:${3:${4:${5:${6:${7:${8:${9:X}}}}}}}}}";
+        let text = expand(source, "").text;
+        assert_eq!(text, "X");
+    }
+
+    #[test]
+    fn choices_can_contain_escaped_separators() {
+        assert_eq!(expand("${1|a\\|b,c|}", "").text, "a|b");
+        assert_eq!(expand("${1|a\\,b,c|}", "").text, "a,b");
     }
 }

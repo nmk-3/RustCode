@@ -288,6 +288,10 @@ impl Runtime for ProcessRuntime {
         }
     }
 
+    fn forget(&mut self, task: TaskId) {
+        self.waiting.remove(&task);
+    }
+
     /// 終了を頼み、少し待ってから、子や孫ごと止める。呼び出し元は待たない。
     fn shutdown(&mut self) {
         self.local.clear();

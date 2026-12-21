@@ -524,6 +524,7 @@
   "Restricted Mode": "Modo Restrito",
   "Retry": "Tentar Novamente",
   "Reveal in File Explorer": "Mostrar no Explorador de Arquivos",
+  "Reveal in Explorer View": "Mostrar na visão do Explorador",
   "Revoked trust: {path}": "Confiança revogada: {path}",
   "Revoked trust: {path} (the parent folder is still trusted)": "Confiança revogada: {path} (a pasta pai continua confiável)",
   "Run": "Executar",

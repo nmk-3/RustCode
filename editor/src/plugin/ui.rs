@@ -108,7 +108,7 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, actions: &mut Vec<App
                 ui.painter().rect_filled(rect.with_max_y(rect.center().y), egui::CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 }, egui::Color32::from_white_alpha(if plugin.enabled { 22 } else { 6 }));
                 let initial: String = plugin.name.chars().take(1).collect();
                 let font = theme::semibold(ui.ctx(), 16.0);
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, initial, font, egui::Color32::WHITE);
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, initial, font, if plugin.enabled { egui::Color32::WHITE } else { theme.text_dim });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // 定義が壊れているものは ID が分からないので切り替えられない。
                     let mut enabled = plugin.enabled;
@@ -180,7 +180,7 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, actions: &mut Vec<App
                 }
             }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let has_settings = plugin.manifest.as_ref().is_some_and(|m| !m.settings.is_empty());
                 if plugin.enabled && has_settings && ui.link(RichText::new(crate::tr!("Settings")).small()).clicked() {
                     actions.push(AppAction::OpenPluginSettings(plugin.id.clone()));

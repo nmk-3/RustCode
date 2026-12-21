@@ -64,17 +64,19 @@ impl Needle {
             return Ok(needle);
         }
         let mut source = if is_regex { text.to_owned() } else { regex::escape(text) };
-        if whole_word {
-            source = format!(r"\b(?:{source})\b");
-        }
-        let pattern = regex::RegexBuilder::new(&source)
-            .case_insensitive(!case_sensitive)
-            .build()
-            .map_err(|e| {
+        let build = |source: &str| {
+            regex::RegexBuilder::new(source).case_insensitive(!case_sensitive).build().map_err(|e| {
                 // 説明の最後の行が、原因を 1 文で表している。
                 let message = e.to_string();
                 message.lines().last().map(|l| l.trim_start_matches("error: ").to_owned()).unwrap_or_else(|| t("Invalid regular expression").into_owned())
-            })?;
+            })
+        };
+        if whole_word {
+            // 対にならない括弧は、囲むと正しい式になってしまうので、先に単独で調べる。
+            build(&source)?;
+            source = format!(r"\b(?:{source})\b");
+        }
+        let pattern = build(&source)?;
         needle.pattern = Some(pattern);
         Ok(needle)
     }
@@ -186,7 +188,10 @@ pub fn decode(bytes: &[u8]) -> Option<Cow<'_, str>> {
     if bytes.contains(&0) {
         return None;
     }
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    // UTF-8 の BOM が付いたファイルは、エディターと同じく UTF-8 としてだけ読む。
+    if let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        return std::str::from_utf8(rest).ok().map(Cow::Borrowed);
+    }
     if let Ok(text) = std::str::from_utf8(bytes) {
         return Some(Cow::Borrowed(text));
     }
@@ -198,10 +203,11 @@ pub fn decode(bytes: &[u8]) -> Option<Cow<'_, str>> {
 /// 検索やファイルの一覧に含めないフォルダー(.gitignore がなくても除く)。
 pub fn is_generated(path: &Path) -> bool {
     let Some(name) = path.file_name() else { return false };
-    name == ".git"
-        || name == "node_modules"
+    let is = |other: &str| if cfg!(windows) { name.eq_ignore_ascii_case(other) } else { name == other };
+    is(".git")
+        || is("node_modules")
         // Rust のビルド出力。
-        || (name == "target" && path.parent().is_some_and(|p| p.join("Cargo.toml").is_file()))
+        || (is("target") && path.parent().is_some_and(|p| p.join("Cargo.toml").is_file()))
 }
 
 /// `root` 以下を検索して、結果をファイルごとに `send` する。
@@ -361,5 +367,17 @@ mod tests {
         });
         assert_eq!(messages, 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    #[test]
+    fn unbalanced_brackets_are_errors_and_a_bom_means_utf8() {
+        assert!(Needle::with_options("foo)(bar", false, true, true).is_err());
+        assert!(Needle::with_options("foo|bar", false, true, true).is_ok());
+        assert!(decode(b"\xEF\xBB\xBF\x82\xa0").is_none());
     }
 }

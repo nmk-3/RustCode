@@ -44,21 +44,21 @@ pub struct Document {
     saved_text: String,
     pub encoding: Encoding,
     pub crlf: bool,
-    /// 保存されている文字コードと改行。変えただけでも未保存にする。
-    saved_format: (Encoding, bool),
+    /// 保存されている文字コードと改行。削除されたファイルは None。
+    saved_format: Option<(Encoding, bool)>,
     /// 利用者が選んだ字下げ (空白か, 幅)。None なら内容から判定する。
     pub indent_override: Option<(bool, usize)>,
     /// 利用者が選んだ言語(色分けとコメントの形)。None なら拡張子から判定する。
     pub language: Option<String>,
     /// 最後に読み書きした時点のディスク上の更新時刻。
-    disk_mtime: Option<SystemTime>,
+    disk_stamp: Option<(SystemTime, u64)>,
     pub undo: UndoState,
     /// 本文が変わるたびに大きくなる(`sync_revision` で更新)。言語サーバーや git の版として使う。
     pub revision: u64,
     /// `revision` を数えたときの本文。
     seen_text: String,
-    /// Shift_JIS で、そのまま書き直すとバイトが変わる行の元のバイト列。
-    original_lines: HashMap<String, Vec<u8>>,
+    /// Shift_JIS で、書き直すとバイトが変わる行だけを `saved_text` の行番号で持つ。
+    original_lines: HashMap<usize, Vec<u8>>,
 }
 
 impl Document {
@@ -71,10 +71,10 @@ impl Document {
             saved_text: String::new(),
             encoding: Encoding::Utf8,
             crlf: cfg!(windows),
-            saved_format: (Encoding::Utf8, cfg!(windows)),
+            saved_format: Some((Encoding::Utf8, cfg!(windows))),
             indent_override: None,
             language: None,
-            disk_mtime: None,
+            disk_stamp: None,
             original_lines: HashMap::new(),
             undo: UndoState::default(),
             revision: next_revision(),
@@ -107,15 +107,15 @@ impl Document {
             text,
             encoding,
             crlf,
-            saved_format: (encoding, crlf),
+            saved_format: Some((encoding, crlf)),
             indent_override: None,
             language: None,
-            disk_mtime: mtime(path),
+            disk_stamp: disk_stamp(path),
         })
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.text != self.saved_text || (self.encoding, self.crlf) != self.saved_format
+        self.text != self.saved_text || Some((self.encoding, self.crlf)) != self.saved_format
     }
 
     /// 保存に使う改行を変える。ファイルへの反映は次の保存のとき。
@@ -143,11 +143,18 @@ impl Document {
     }
 
     pub fn save_to(&mut self, path: &Path) -> io::Result<()> {
-        write_file(path, &self.to_bytes()?)?;
+        let bytes = self.to_bytes()?;
+        write_file(path, &bytes)?;
+        // 保存に失敗したときは元の対応を残す。別の文字コードに変えたら引き継がない。
+        if self.encoding != Encoding::ShiftJis {
+            self.original_lines.clear();
+        } else if !self.original_lines.is_empty() && self.text != self.saved_text {
+            self.original_lines = irregular_lines(&bytes);
+        }
         self.path = Some(path.to_path_buf());
         self.saved_text = self.text.clone();
-        self.saved_format = (self.encoding, self.crlf);
-        self.disk_mtime = mtime(path);
+        self.saved_format = Some((self.encoding, self.crlf));
+        self.disk_stamp = disk_stamp(path);
         Ok(())
     }
 
@@ -157,28 +164,82 @@ impl Document {
         if self.original_lines.is_empty() || self.encoding != Encoding::ShiftJis {
             return encode(&self.text.replace('\n', eol), self.encoding);
         }
-        let lines = self.text.split('\n').map(|line| match self.original_lines.get(line) {
-            Some(bytes) => Ok(bytes.clone()),
-            None => encode(line, self.encoding),
-        });
-        Ok(lines.collect::<io::Result<Vec<_>>>()?.join(eol.as_bytes()))
+        let preserved = self.preserved_lines();
+        let mut bytes = Vec::with_capacity(self.text.len());
+        for (i, line) in self.text.split('\n').enumerate() {
+            if i != 0 {
+                bytes.extend_from_slice(eol.as_bytes());
+            }
+            if let Some(raw) = preserved.get(&i) {
+                bytes.extend_from_slice(raw);
+            } else {
+                bytes.extend(encode(line, self.encoding)?);
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// 変更していない行の元のバイト列を、保存後の行番号に対応付ける。
+    fn preserved_lines(&self) -> HashMap<usize, &[u8]> {
+        let old = self.saved_text.split('\n');
+        let new = self.text.split('\n');
+        let (old_len, new_len) = (old.clone().count(), new.clone().count());
+        // まず両端を確定する。同じ文字の行の一方だけを編集しても、他方のコードがずれない。
+        let prefix = old.clone().zip(new.clone()).take_while(|(a, b)| a == b).count();
+        let suffix = old.clone().rev().zip(new.clone().rev()).take(old_len.min(new_len) - prefix)
+            .take_while(|(a, b)| a == b).count();
+        let mut kept = HashMap::new();
+        let mut middle = HashMap::<&str, (Vec<usize>, Vec<usize>)>::new();
+        for (i, line) in old.clone().enumerate() {
+            let Some(raw) = self.original_lines.get(&i) else { continue };
+            if i < prefix {
+                kept.insert(i, raw.as_slice());
+            } else if i >= old_len - suffix {
+                kept.insert(new_len - (old_len - i), raw.as_slice());
+            } else {
+                middle.entry(line).or_default();
+            }
+        }
+        if middle.is_empty() {
+            return kept;
+        }
+        // 複数箇所を編集して行が移動したときは、対象の文字列だけを標準コードの行も含めて数える。
+        for (i, line) in old.enumerate().take(old_len - suffix).skip(prefix) {
+            if let Some((before, _)) = middle.get_mut(line) {
+                before.push(i);
+            }
+        }
+        for (i, line) in new.enumerate().take(new_len - suffix).skip(prefix) {
+            if let Some((_, after)) = middle.get_mut(line) {
+                after.push(i);
+            }
+        }
+        for (before, after) in middle.into_values() {
+            for (n, &i) in after.iter().enumerate() {
+                // 出現回数が変わった行は、同じ位置に残っているものだけを引き継ぐ。
+                let row = if before.len() == after.len() { before[n] } else { i };
+                if let Some(raw) = self.original_lines.get(&row)
+                    && before.binary_search(&row).is_ok()
+                {
+                    kept.insert(i, raw.as_slice());
+                }
+            }
+        }
+        kept
     }
 
     /// このエディター以外がファイルを書き換えたか。
     pub fn changed_on_disk(&self) -> bool {
         match &self.path {
-            Some(p) => mtime(p).is_some_and(|now| Some(now) != self.disk_mtime),
+            Some(p) => disk_stamp(p).is_some_and(|now| Some(now) != self.disk_stamp),
             None => false,
         }
     }
 
-    /// 未編集のドキュメントをディスクの内容に更新する。
-    pub fn reload_if_clean(&mut self) {
-        if self.is_dirty() || !self.changed_on_disk() {
-            return;
-        }
+    /// 未編集のドキュメントをディスクの内容に更新する。読み直したら true。
+    pub fn reload_if_clean(&mut self) -> bool {
         // 読めない(消えた、書き込み中など)場合は、今の内容を残す。
-        let _ = self.reload();
+        !self.is_dirty() && self.changed_on_disk() && self.reload().is_ok()
     }
 
     /// 未保存の変更があっても、ディスクの内容に置き換える。
@@ -207,33 +268,34 @@ impl Document {
 
     /// ディスク上のファイルが削除されたときに、未保存扱いにする。
     pub fn mark_unsaved(&mut self) {
-        self.saved_text = format!("{}\u{0}", self.text);
-        self.disk_mtime = None;
+        self.saved_format = None;
+        self.disk_stamp = None;
     }
 }
 
 /// Shift_JIS には同じ文字に複数のコードがあり(NEC/IBM の拡張文字など)、書き直すと標準の側に
 /// そろってしまう。編集していない行が変わらないように、そういう行の元のバイト列を返す。
-fn irregular_lines(bytes: &[u8]) -> HashMap<String, Vec<u8>> {
-    bytes
-        .split(|&b| b == b'\n')
-        .filter_map(|line| {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let (text, _) = SHIFT_JIS.decode_without_bom_handling(line);
-            let changes = encode(&text, Encoding::ShiftJis).ok().as_deref() != Some(line);
-            changes.then(|| (text.into_owned(), line.to_vec()))
-        })
-        .collect()
+fn irregular_lines(bytes: &[u8]) -> HashMap<usize, Vec<u8>> {
+    let mut irregular = HashMap::new();
+    let mut lines = bytes.split(|&b| b == b'\n').enumerate().peekable();
+    while let Some((row, line)) = lines.next() {
+        // 末尾の単独の `\r` は改行ではなく本文。
+        let line = if lines.peek().is_some() { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
+        let (text, _) = SHIFT_JIS.decode_without_bom_handling(line);
+        if encode(&text, Encoding::ShiftJis).ok().as_deref() != Some(line) {
+            irregular.insert(row, line.to_vec());
+        }
+    }
+    irregular
 }
 
 /// 書き込みの途中で失敗(ディスク不足など)しても元の内容が残るように、
 /// 同じフォルダーの別ファイルに書いてから入れ替える。
-fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // 新しいファイルは失うものがないので直接書く。リンクはリンク先を書き換える。
     let Ok(target) = path.canonicalize() else { return std::fs::write(path, bytes) };
-    let temp = target.with_file_name(format!(".rustcode-save-{}.tmp", std::process::id()));
     // フォルダーに書けない場合などは、直接書くしかない。
-    let Ok(mut file) = std::fs::File::create_new(&temp) else { return std::fs::write(path, bytes) };
+    let Some((temp, mut file)) = create_temp(&target) else { return std::fs::write(path, bytes) };
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(e) = written {
@@ -245,6 +307,19 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     // ほかのプロセスが開いているなどで入れ替えられないときは、直接書く。
     write_directly(&target, &temp, bytes, |file, bytes| file.write_all(bytes).and_then(|()| file.sync_all()))
+}
+
+/// 保存用の一時ファイルを作る。前の失敗で残ったものがあれば、別の名前にする。
+fn create_temp(target: &Path) -> Option<(std::path::PathBuf, std::fs::File)> {
+    for n in 0..100 {
+        let temp = target.with_file_name(format!(".rustcode-save-{}-{n}.tmp", std::process::id()));
+        match std::fs::File::create_new(&temp) {
+            Ok(file) => return Some((temp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => break,
+        }
+    }
+    None
 }
 
 /// 入れ替えに失敗したあとの直接の書き込み。元のファイルを壊したかもしれないときは、
@@ -310,11 +385,12 @@ fn replace_file(target: &Path, temp: &Path) -> io::Result<()> {
     std::fs::rename(temp, target)
 }
 
-fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+/// 更新時刻と大きさ。時刻の刻みが同じうちの書き換えは、大きさで気づく。
+fn disk_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    std::fs::metadata(path).and_then(|m| Ok((m.modified()?, m.len()))).ok()
 }
 
-fn encode(text: &str, encoding: Encoding) -> io::Result<Vec<u8>> {
+pub(crate) fn encode(text: &str, encoding: Encoding) -> io::Result<Vec<u8>> {
     Ok(match encoding {
         Encoding::Utf8 => text.as_bytes().to_vec(),
         Encoding::Utf8Bom => [b"\xEF\xBB\xBF".as_slice(), text.as_bytes()].concat(),
@@ -326,7 +402,8 @@ fn encode(text: &str, encoding: Encoding) -> io::Result<Vec<u8>> {
                 let user = |c: char| ('\u{E000}'..='\u{E757}').contains(&c);
                 let end = rest.find(user).unwrap_or(rest.len());
                 let (part, _, unmappable) = SHIFT_JIS.encode(&rest[..end]);
-                if unmappable {
+                // 符号化できても、読み直すと `\`、`~`、全角ハイフンに変わる文字は断る。
+                if unmappable || rest[..end].contains(['\u{A5}', '\u{203E}', '\u{2212}']) {
                     return Err(io::Error::other(t("Contains characters that cannot be represented in Shift_JIS").into_owned()));
                 }
                 bytes.extend_from_slice(&part);
@@ -528,6 +605,125 @@ mod tests {
         assert!(!doc.is_dirty());
         doc.save_to(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes.into_owned());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustcode-doc-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saving_unedited_shift_jis_keeps_both_codes_of_one_character() {
+        let dir = temp_dir("sjis");
+        let path = dir.join("a.txt");
+        // 同じ文字の標準のコードと重複コード、末尾の単独の CR。
+        let bytes = b"\xFA\x5C\n\xED\x40\n\xFA\x5C\n\xED\x40\r";
+        std::fs::write(&path, bytes).unwrap();
+        let mut doc = Document::open(1, &path).unwrap();
+        assert_eq!(doc.encoding, Encoding::ShiftJis);
+        doc.save_to(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn editing_one_of_two_equal_lines_keeps_the_other_shift_jis_code() {
+        let dir = temp_dir("sjis-edit");
+        let path = dir.join("a.txt");
+        for (first, second) in [([0xFA, 0x5C], [0xED, 0x40]), ([0xED, 0x40], [0xFA, 0x5C])] {
+            let input = [first.as_slice(), b"\n", &second, b"\n"].concat();
+            for edit_first in [true, false] {
+                std::fs::write(&path, &input).unwrap();
+                let mut doc = Document::open(1, &path).unwrap();
+                let line = doc.text.lines().next().unwrap();
+                let (text, expected) = if edit_first {
+                    (format!("edited\n{line}\n"), [b"edited\n".as_slice(), &second, b"\n"].concat())
+                } else {
+                    (format!("{line}\nedited\n"), [first.as_slice(), b"\nedited\n"].concat())
+                };
+                doc.text = text;
+                doc.save_to(&path).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), expected);
+                doc.save_to(&path).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), expected);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shifted_lines_keep_their_codes_across_saves() {
+        let dir = temp_dir("sjis-shift");
+        let path = dir.join("shift.txt");
+        std::fs::write(&path, b"top\r\n\xED\x40\r\nbottom\r\n").unwrap();
+        let mut doc = Document::open(1, &path).unwrap();
+        doc.text.insert_str(0, "extra\n");
+        doc.text = doc.text.replace("bottom", "end");
+        doc.save_to(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"extra\r\ntop\r\n\xED\x40\r\nend\r\n");
+        doc.text = doc.text.replacen("extra\n", "", 1);
+        doc.mark_unsaved();
+        doc.set_crlf(false);
+        doc.save_to(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"top\n\xED\x40\nend\n");
+        assert!(!doc.is_dirty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn characters_that_shift_jis_would_change_are_refused() {
+        for text in ["\u{A5}", "\u{203E}", "\u{2212}"] {
+            assert!(encode(text, Encoding::ShiftJis).is_err());
+        }
+        assert_eq!(encode("\u{FF0D}", Encoding::ShiftJis).unwrap(), b"\x81\x7c");
+    }
+
+    #[test]
+    fn a_lossy_minus_does_not_overwrite_the_file_or_mark_it_saved() {
+        let dir = temp_dir("sjis-minus");
+        let path = dir.join("minus.txt");
+        let original = b"\xED\x40\n1";
+        std::fs::write(&path, original).unwrap();
+        let mut doc = Document::open(1, &path).unwrap();
+        doc.text = doc.text.replace('1', "\u{2212}1");
+        assert!(doc.save_to(&path).is_err());
+        assert!(doc.is_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        doc.text = doc.text.replace('\u{2212}', "-");
+        doc.save_to(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xED\x40\n-1");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_left_over_temporary_file_does_not_stop_safe_saving() {
+        let dir = temp_dir("temp");
+        let target = dir.join("a.txt");
+        let left = dir.join(format!(".rustcode-save-{}-0.tmp", std::process::id()));
+        std::fs::write(&left, "old").unwrap();
+        let (temp, file) = create_temp(&target).unwrap();
+        assert_ne!(temp, left);
+        drop(file);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_change_of_size_is_noticed_even_with_the_same_time() {
+        let dir = temp_dir("stamp");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "a").unwrap();
+        let doc = Document::open(1, &path).unwrap();
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, "ab").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        assert!(doc.changed_on_disk());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

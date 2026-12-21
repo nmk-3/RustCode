@@ -401,6 +401,8 @@ impl App {
         });
         if clear {
             self.chrome.notification_history.clear();
+            // 表示中の通知も一覧に出ているので、あとで履歴へ戻らないように消す。
+            self.toasts.clear();
         }
     }
 }

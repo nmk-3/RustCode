@@ -166,7 +166,12 @@ impl CallState {
         }
     }
 
+    /// プラグインに見せるキャレットの位置。本文を見せないときは、行数や行の長さも分からないようにする。
     pub fn line_col(&self) -> (usize, usize) {
+        if self.text_hidden { (1, 1) } else { self.position() }
+    }
+
+    fn position(&self) -> (usize, usize) {
         line_col_of(&self.text, self.selected.end)
     }
 
@@ -203,7 +208,7 @@ impl CallState {
 
     pub fn set_text(&mut self, text: &str) -> Result<(), &'static str> {
         self.check_editable()?;
-        let (line, col) = self.line_col();
+        let (line, col) = self.position();
         self.text = normalize(text);
         let cursor = offset_of(&self.text, line, col);
         self.selected = cursor..cursor;
@@ -255,7 +260,7 @@ impl CallState {
     /// 未確定の編集を effects に移す。`immediate` なら後続の操作より前に本文へ反映される形にする。
     fn flush(&mut self, immediate: bool) {
         if self.needs_snapshot(immediate) {
-            let (line, col) = self.line_col();
+            let (line, col) = self.position();
             self.effects.push(PluginEffect::SetText(self.text.clone()));
             self.effects.push(PluginEffect::GotoPosition { line, col });
             self.pending.clear();
@@ -425,5 +430,12 @@ mod tests {
                 PluginEffect::OpenFile("a.txt".into()),
             ]
         );
+    }
+    #[test]
+    fn hidden_text_does_not_reveal_line_lengths() {
+        let mut s = CallState::new(&EditorContext { plugin_opened: true, ..context("abc\ndefgh", "", 1, 1) });
+        s.restrict_for(&Default::default());
+        s.goto(99, 99).unwrap();
+        assert_eq!(s.line_col(), (1, 1));
     }
 }

@@ -387,7 +387,7 @@ fn copy_tree(from: &Path, to: &Path, depth: usize, budget: &mut Budget, limits: 
         // DirEntry::file_type はリンクを辿らない。
         let kind = entry.file_type()?;
         let text = name.to_string_lossy();
-        if kind.is_symlink() || text.starts_with(".git") || (kind.is_dir() && text == "__pycache__") {
+        if kind.is_symlink() || text.to_ascii_lowercase().starts_with(".git") || (kind.is_dir() && text.eq_ignore_ascii_case("__pycache__")) {
             continue;
         }
         budget.entries += 1;
@@ -398,14 +398,15 @@ fn copy_tree(from: &Path, to: &Path, depth: usize, budget: &mut Budget, limits: 
         if kind.is_dir() {
             copy_tree(&entry.path(), &target, depth + 1, budget, limits)?;
         } else if kind.is_file() {
-            budget.bytes = budget.bytes.saturating_add(entry.metadata()?.len());
-            if budget.bytes > limits.bytes {
-                return Err(error(crate::tr!(
-                    "The plugin is too large (up to {max} MB)",
-                    max = limits.bytes / 1024 / 1024
-                )));
+            let too_large = || error(crate::tr!("The plugin is too large (up to {max} MB)", max = limits.bytes / 1024 / 1024));
+            if budget.bytes.saturating_add(entry.metadata()?.len()) > limits.bytes {
+                return Err(too_large());
             }
-            std::fs::copy(entry.path(), target)?;
+            // 一覧の大きさが古いことがあるので、実際に写した量で数える。
+            budget.bytes = budget.bytes.saturating_add(std::fs::copy(entry.path(), target)?);
+            if budget.bytes > limits.bytes {
+                return Err(too_large());
+            }
         }
     }
     Ok(())
@@ -423,7 +424,7 @@ pub fn install_from_folder(plugins_dir: &Path, source: &Path) -> io::Result<Stri
         RuntimeKind::Rhai => &RHAI_LIMITS,
         RuntimeKind::Process => &PROCESS_LIMITS,
     };
-    let id = manifest.id;
+    let (id, runtime) = (manifest.id, manifest.runtime);
 
     std::fs::create_dir_all(plugins_dir)?;
     let plugins = plugins_dir.canonicalize()?;
@@ -443,6 +444,13 @@ pub fn install_from_folder(plugins_dir: &Path, source: &Path) -> io::Result<Stri
             // リンクは飛ばされるので、コピー先でもう一度確認する。
             let copied = Manifest::load(&staging).map_err(error)?;
             copied.script_path(&staging).map_err(error)?;
+            for theme in &copied.themes {
+                theme.build().map_err(error)?;
+            }
+            // コピーの間に定義が書き換わっていたら、置かない。
+            if copied.id != id || copied.runtime != runtime {
+                return Err(error(crate::tr!("The plugin has changed. Please review it again")));
+            }
             Ok(())
         })
         .and_then(|()| std::fs::rename(&staging, plugins_dir.join(&id)));

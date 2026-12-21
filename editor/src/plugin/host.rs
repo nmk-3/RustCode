@@ -77,8 +77,8 @@ impl PluginHost {
             }
             Err(e) => {
                 let message = format!("[{}] {e}", plugin.id);
+                push_plugin_log(&self.services.borrow().log, &plugin.id, &e);
                 plugin.runtime_error = Some(e);
-                push_log(&self.services.borrow().log, &message);
                 vec![PluginEffect::Notify(message)]
             }
         };
@@ -117,14 +117,18 @@ impl PluginHost {
         for plugin in self.plugins.iter_mut().filter(|p| target(p)) {
             let Some(runtime) = &mut plugin.runtime else { continue };
             call.restrict_for(&plugin.info.permissions);
+            // 前のプラグインがファイルを切り替えたあとの失敗は、このプラグインのせいにしない。
+            let switched = call.switched();
             let started = Instant::now();
             let result = runtime.invoke(Invocation::Event { event, payload }, &mut call, limit);
             // 入力のたびに UI を止める遅い処理は、エラーでなくても失敗と同じに数える。
             let slow = event == PluginEvent::Change && started.elapsed() > SLOW_CHANGE;
-            let failed = result.is_err() || slow;
+            let failed = (result.is_err() && !switched) || slow;
             if let Err(e) = result {
                 push_plugin_log(&self.services.borrow().log, &plugin.id, &e);
-                plugin.runtime_error = Some(e);
+                if !switched {
+                    plugin.runtime_error = Some(e);
+                }
             }
             if event == PluginEvent::Change {
                 if !failed {
@@ -176,15 +180,16 @@ impl PluginHost {
         let slow = asynchronous && !failed && started.elapsed() > SLOW_ASYNC;
         let mut effects = match result {
             Ok(()) => {
-                if !slow {
+                // 画面の操作などの成功で、非同期の失敗の数を戻さない。
+                if asynchronous && !slow {
                     plugin.async_failures = 0;
                 }
                 call.finish()
             }
             Err(e) => {
                 let message = format!("[{}] {e}", plugin.id);
+                push_plugin_log(&self.services.borrow().log, &plugin.id, &e);
                 plugin.runtime_error = Some(e);
-                push_log(&self.services.borrow().log, &message);
                 vec![PluginEffect::Notify(message)]
             }
         };
@@ -252,10 +257,21 @@ impl PluginHost {
 
     /// 非同期に届いたものを 1 つ取り出す。待たない。
     pub(crate) fn next_delivery(&mut self) -> Option<Delivery> {
-        let completion = self.services.borrow_mut().tasks.next();
-        if let Some(completion) = completion {
-            return Some(Delivery::Completion(completion));
+        // 結果が届き続けても外部プロセスの依頼と終了が後回しにならないように、交互に先に調べる。
+        self.requests_first = !self.requests_first;
+        if self.requests_first {
+            self.next_request().or_else(|| self.next_completion())
+        } else {
+            self.next_completion().or_else(|| self.next_request())
         }
+    }
+
+    fn next_completion(&mut self) -> Option<Delivery> {
+        self.services.borrow_mut().tasks.next().map(Delivery::Completion)
+    }
+
+    /// 外部プロセスのログと終了を処理して、依頼があれば 1 つ返す。
+    fn next_request(&mut self) -> Option<Delivery> {
         let mut found = None;
         let mut exited = Vec::new();
         let count = self.plugins.len();
@@ -289,7 +305,7 @@ impl PluginHost {
         for (index, reason) in exited {
             self.stop(index);
             let plugin = &mut self.plugins[index];
-            push_log(&self.services.borrow().log, &format!("[{}] {reason}", plugin.id));
+            push_plugin_log(&self.services.borrow().log, &plugin.id, &reason);
             plugin.runtime_error = Some(reason);
         }
         self.drain_log();
@@ -312,13 +328,22 @@ impl PluginHost {
                 call.restrict_for(&self.plugins[index].info.permissions);
                 call.begin_call();
                 // 本体の不具合で panic しても、アプリ全体を落とさず、この依頼の失敗にする(借りていた RefCell は戻る)。
+                let mut cancel = None;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    HostCall::parse(&method, params).and_then(|call_| self.request(index, &mut call, call_))
+                    HostCall::parse(&method, params).and_then(|call_| {
+                        if let HostCall::TaskCancel { task } = &call_ {
+                            cancel = Some(*task);
+                        }
+                        self.request(index, &mut call, call_)
+                    })
                 }))
                 .unwrap_or_else(|_| Err(HostError::failed(crate::tr!("An internal error occurred while handling the request"))));
                 // 失敗した依頼の操作は捨てる。
                 let effects = if result.is_ok() { call.finish() } else { Vec::new() };
                 if let Some(runtime) = &mut self.plugins[index].runtime {
+                    if let Some(task) = cancel.filter(|_| matches!(result, Ok(Outcome::Ready(Value::Bool(true))))) {
+                        runtime.forget(task);
+                    }
                     runtime.reply(request, result);
                 }
                 self.drain_log();
