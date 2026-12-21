@@ -498,8 +498,8 @@ fn overlays_do_not_let_clicks_through_and_dialog_buttons_work_on_hidpi() {
 
 // ---- 動きと負荷 -----------------------------------------------------------
 
-/// 落ち着いたあとに egui が求めている次の再描画の間隔と、その理由が点滅だけか。
-fn idle_repaint(h: &mut Harness, size: Vec2) -> (Duration, bool) {
+/// 落ち着いたあとの最短の再描画間隔と、点滅以外で再描画を求めた最初の箇所。
+fn idle_repaint(h: &mut Harness, size: Vec2) -> (Duration, Option<egui::RepaintCause>) {
     for _ in 0..8 {
         audit::shoot(h, size, 1.0, Vec::new(), 0.1);
     }
@@ -507,14 +507,16 @@ fn idle_repaint(h: &mut Harness, size: Vec2) -> (Duration, bool) {
     std::thread::sleep(Duration::from_millis(280));
     audit::shoot(h, size, 1.0, Vec::new(), 0.5);
     let mut shortest = Duration::MAX;
-    let mut only_blink = true;
+    let mut cause = None;
     for _ in 0..3 {
         let shot = audit::shoot(h, size, 1.0, Vec::new(), 0.5);
         shortest = shortest.min(shot.repaint);
         // 入力欄の点滅(egui の text_selection)だけは、止まっている間も一定の間隔で求めてよい。
-        only_blink &= h.ctx.repaint_causes().iter().all(|c| c.file.contains("text_selection"));
+        if cause.is_none() {
+            cause = h.ctx.repaint_causes().into_iter().find(|c| !c.file.contains("text_selection"));
+        }
     }
-    (shortest, only_blink)
+    (shortest, cause)
 }
 
 #[test]
@@ -531,18 +533,23 @@ fn motion_settles_and_idle_screens_do_not_repaint() {
     let half_second = Duration::from_millis(500);
     let mut failures = Vec::new();
     let mut check = |h: &mut Harness, label: &str| {
-        let (delay, blink) = idle_repaint(h, NORMAL);
+        let (delay, cause) = idle_repaint(h, NORMAL);
         // 点滅の分(0.3〜0.5 秒ごと)を除けば、止まっている画面は再描画を求めない。
-        if delay < half_second && !blink {
-            failures.push(format!("{label}: {delay:?}"));
+        if delay < half_second && let Some(cause) = cause {
+            // 依存クレートの絶対パスは CI のログに載せない。
+            let file = cause.file.rsplit(['/', '\\']).next().unwrap_or(cause.file);
+            failures.push(format!("{label}: {delay:?} ({file}:{})", cause.line));
         }
     };
     for command in VIEWS {
         h.app.run_command(command, Some(&ctx));
         check(&mut h, command);
     }
+    // シェルの起動出力が、端末やその後の画面の再描画に紛れないようにする。
+    h.app.terminal = crate::terminal::TerminalPanel::idle_for_test();
     h.app.run_command("view.toggleTerminal", Some(&ctx));
     check(&mut h, "terminal");
+    assert!(h.app.terminal.has_focus(), "フォーカスのある端末を検査する");
     h.app.run_command("view.toggleTerminal", Some(&ctx));
     h.app.notify("通知です");
     check(&mut h, "toast");

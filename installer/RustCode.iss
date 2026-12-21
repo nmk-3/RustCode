@@ -56,3 +56,43 @@ Name: "{userdesktop}\RustCode"; Filename: "{app}\rustcode.exe"; WorkingDir: "{ap
 
 [Run]
 Filename: "{app}\rustcode.exe"; Description: "{cm:LaunchProgram,RustCode}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{FF7ABEB1-9F9B-46F7-8469-BEF3A53259AA}_is1';
+
+// 自動更新を開始してから別のインストーラーで版やインストール先が変わったときは中止する。
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Expected, Installed, Location, Exe: String;
+  PreviousVersion, TargetVersion: Int64;
+  Retry: Integer;
+  FileStream: TFileStream;
+begin
+  Result := '';
+  Expected := ExpandConstant('{param:RUSTCODEUPDATE|}');
+  if Expected = '' then Exit;
+  Result := 'RustCode installation changed. Please check for updates again.';
+  if not RegQueryStringValue(HKCU64, UninstallKey, 'DisplayVersion', Installed) or
+     (Installed <> Expected) or
+     not RegQueryStringValue(HKCU64, UninstallKey, 'InstallLocation', Location) or
+     (CompareText(RemoveBackslashUnlessRoot(Location), RemoveBackslashUnlessRoot(WizardDirValue)) <> 0) then Exit;
+  Exe := AddBackslash(WizardDirValue) + 'rustcode.exe';
+  if not GetPackedVersion(Exe, PreviousVersion) or
+     (VersionToStr(PreviousVersion) <> Expected + '.0') or
+     not StrToVersion('{#AppVersion}.0', TargetVersion) or
+     (ComparePackedVersion(TargetVersion, PreviousVersion) <= 0) then Exit;
+  // 実行ファイルが解放されるまで待つ。ほかのプロセスは閉じない。
+  Result := 'RustCode is still running. Please close it and try again.';
+  for Retry := 1 to 100 do
+  begin
+    try
+      FileStream := TFileStream.Create(Exe, fmOpenReadWrite or fmShareExclusive);
+      FileStream.Free;
+      Result := '';
+      Exit;
+    except
+      Sleep(100);
+    end;
+  end;
+end;

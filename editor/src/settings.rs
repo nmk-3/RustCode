@@ -32,6 +32,8 @@ pub struct Settings {
     pub show_activity_bar: bool,
     pub show_status_bar: bool,
     pub lsp_enabled: bool,
+    /// インストーラー版の更新を取得し、最後のウィンドウを閉じたときに適用する。
+    pub auto_update: bool,
     /// 新しい順。
     pub recent_folders: Vec<PathBuf>,
     /// コマンドパレットで使ったコマンド(新しい順)。
@@ -57,6 +59,7 @@ impl Default for Settings {
             show_activity_bar: true,
             show_status_bar: true,
             lsp_enabled: true,
+            auto_update: true,
             recent_folders: Vec::new(),
             recent_commands: Vec::new(),
         }
@@ -161,6 +164,9 @@ mod tests {
         assert_eq!((s.font_size, s.word_wrap, s.theme.as_str()), (16.0, true, "Light+"));
         assert_eq!((s.tab_size, s.insert_spaces, s.indent_guides, s.lsp_enabled), (4, true, true, true));
         assert!(s.recent_folders.is_empty());
+        assert!(s.auto_update);
+        let off = Settings::parse(r#"{"auto_update":false}"#).unwrap();
+        assert!(!Settings::parse(&serde_json::to_string(&off).unwrap()).unwrap().auto_update);
         assert_eq!(Settings::parse(r#"{"tab_size":0,"font_size":1000}"#).unwrap().tab_size, 1);
     }
 

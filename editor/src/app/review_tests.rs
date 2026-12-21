@@ -263,6 +263,37 @@ fn click(h: &mut Harness, pos: Pos2) {
 }
 
 #[test]
+fn automatic_updates_can_be_switched_off_and_back_on_in_settings() {
+    let mut h = Harness::new();
+    h.app.run_command("view.settings", Some(&h.ctx.clone()));
+    h.idle();
+    let nav = h.text_position("Updates").expect("設定の更新カテゴリ");
+    click(&mut h, nav);
+    assert!(h.text_position("Automatic Updates").is_some());
+    assert!(h.text_position("auto_update").is_some());
+    assert!(h.app.settings.auto_update);
+    for (label, enabled) in [("On", false), ("Off", true)] {
+        let at = h.text_position(label).expect("更新スイッチのラベル");
+        click(&mut h, pos2(at.x - 34.0, at.y));
+        assert_eq!(h.app.settings.auto_update, enabled);
+    }
+}
+
+#[test]
+fn cancelling_quit_keeps_the_editor_and_unsaved_file_open() {
+    let mut h = Harness::new();
+    h.text("unsaved");
+    h.run(Vec::new(), true, false);
+    h.idle();
+    assert!(matches!(h.app.dialog, Some(Dialog::Quit)));
+    let at = h.text_position("Cancel").expect("未保存の変更を確認するダイアログ");
+    click(&mut h, at);
+    assert!(h.app.dialog.is_none() && !h.app.quit_confirmed);
+    assert_eq!(h.doc(0), "unsaved");
+    assert!(h.app.changed_after_save(0));
+}
+
+#[test]
 fn clicking_the_title_bar_keeps_the_editor_focused() {
     let mut h = Harness::new();
     h.text("a");
@@ -283,16 +314,18 @@ fn a_saved_settings_file_takes_effect_and_is_not_overwritten_while_broken() {
     h.app.run_command("preferences.openSettingsJson", Some(&h.ctx.clone()));
     h.idle();
     let i = h.app.active_text_doc().unwrap();
-    h.app.docs[i].text = "{\"font_size\": 22, \"minimap\": false}".into();
+    h.app.docs[i].text = "{\"font_size\": 22, \"minimap\": false, \"auto_update\": false}".into();
     h.press(Key::S, CTRL);
     h.idle();
     assert_eq!((h.app.settings.font_size, h.app.settings.minimap), (22.0, false));
+    assert!(!h.app.settings.auto_update);
 
     h.app.docs[i].text = "{\"font_size\": 18,}".into();
     h.press(Key::S, CTRL);
     h.idle();
     assert!(h.app.settings_broken);
     assert_eq!(h.app.settings.font_size, 22.0);
+    assert!(!h.app.settings.auto_update);
 }
 
 #[test]

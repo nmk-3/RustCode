@@ -3323,7 +3323,7 @@ dependencies = [
 
 [[package]]
 name = "rustcode"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "encoding_rs",
@@ -3334,14 +3334,17 @@ dependencies = [
  "regex",
  "rfd",
  "rhai",
+ "ring",
  "serde",
  "serde_json",
  "syntect",
+ "tempfile",
  "toml",
  "trash",
  "two-face",
  "ureq",
  "vt100",
+ "winreg",
 ]
 
 [[package]]

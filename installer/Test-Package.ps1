@@ -143,6 +143,17 @@ try {
     # 更新時に同梱ファイルは復元し、設定と後から追加したプラグインは残す。
     Write-TestData
     Set-Content -LiteralPath "$install\README.md" -Value 'old version' -Encoding Ascii
+    # 自動更新の保護: 同じ版や版違いの /RUSTCODEUPDATE では上書きしない。
+    foreach ($expected in $version, '0.0.1') {
+        $guardArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/NOCLOSEAPPLICATIONS',
+                       '/NORESTARTAPPLICATIONS', "/RUSTCODEUPDATE=$expected")
+        $guard = Start-Process -FilePath $setup -ArgumentList $guardArgs -WindowStyle Hidden -Wait -PassThru
+        if ($guard.ExitCode -eq 0) { throw "Setup unexpectedly succeeded with /RUSTCODEUPDATE=$expected." }
+        if ((Get-Content -LiteralPath "$install\README.md" -Raw).Trim() -cne 'old version') {
+            throw "Setup modified files despite /RUSTCODEUPDATE=$expected."
+        }
+    }
+    Write-Host 'Auto-update version guard OK'
     Invoke-SilentSetup $setup ($options + '/LANG=en')
     if ((Get-FileHash -LiteralPath "$install\README.md").Hash -ne (Get-FileHash -LiteralPath "$portable\README.md").Hash) {
         throw 'Reinstall did not restore the bundled files.'

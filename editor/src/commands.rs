@@ -101,6 +101,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     // ---- ヘルプ ---------------------------------------------------------
     ("help.shortcuts", crate::i18n::mark("Help: Keyboard Shortcuts"), ""),
     ("help.plugins", crate::i18n::mark("Help: How to Write Plugins"), ""),
+    ("help.checkUpdates", crate::i18n::mark("Help: Check for Updates"), ""),
     ("help.about", crate::i18n::mark("Help: About RustCode"), ""),
     // ---- メニューから使う標準の編集操作(キーは本文の入力欄が処理する)-----
     ("edit.undo", crate::i18n::mark("Edit: Undo"), ""),

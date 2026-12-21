@@ -64,6 +64,7 @@ use crate::ui::{BottomTab, ChromeState, PendingInput, PluginDialogs, View};
 
 pub struct App {
     pub(crate) settings: Settings,
+    updates: crate::update::Updater,
     pub(crate) theme: Theme,
     pub(crate) docs: Vec<Document>,
     /// 左右のエディターグループ(1 つか 2 つ)。
@@ -150,6 +151,7 @@ impl App {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let (settings, broken) = Settings::load();
         let mut app = Self::with_settings(settings);
+        app.updates = crate::update::Updater::new();
         app.note_broken_settings(broken);
         app.start_plugins(ctx);
         app.apply_theme(ctx);
@@ -189,6 +191,7 @@ impl App {
         lsp.set_trust(trust.clone());
         Self {
             settings,
+            updates: crate::update::Updater::default(),
             theme: Theme::dark_modern(),
             docs: Vec::new(),
             groups: vec![Group::new(0)],
@@ -450,6 +453,9 @@ impl App {
         }
         self.files_frame(&ctx);
         self.settings_frame(&ctx);
+        if let Some(message) = self.updates.poll(&ctx, self.settings.auto_update && !self.settings_broken) {
+            self.notify(message);
+        }
         self.flush_plugin_settings(&ctx);
         self.git_frame(&ctx);
         self.lsp_frame(&ctx, intel);
@@ -484,6 +490,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         theme::sync_fonts(ui.ctx());
         self.draw(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.updates.on_exit(self.settings.auto_update && !self.settings_broken);
     }
 }
 

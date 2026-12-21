@@ -33,12 +33,13 @@ enum Category {
     Editor,
     Files,
     Language,
+    Updates,
     /// プラグインが宣言した設定。
     Plugins,
 }
 
 impl Category {
-    const ALL: [Self; 4] = [Self::Appearance, Self::Editor, Self::Files, Self::Language];
+    const ALL: [Self; 5] = [Self::Appearance, Self::Editor, Self::Files, Self::Language, Self::Updates];
 
     fn title(self) -> &'static str {
         match self {
@@ -46,6 +47,7 @@ impl Category {
             Self::Editor => mark("Editor"),
             Self::Files => mark("Files"),
             Self::Language => mark("Language Server"),
+            Self::Updates => mark("Updates"),
             Self::Plugins => mark("Plugins"),
         }
     }
@@ -160,6 +162,13 @@ const ROWS: &[Row] = &[
         mark("Use completions, diagnostics and go to definition in Rust files."),
         "lsp_enabled",
         Control::Switch(|s| &mut s.lsp_enabled),
+    ),
+    row(
+        Category::Updates,
+        mark("Automatic Updates"),
+        mark("Installer only. Download stable releases from GitHub and install them when you close the last RustCode window."),
+        "auto_update",
+        Control::Switch(|s| &mut s.auto_update),
     ),
 ];
 
@@ -661,6 +670,7 @@ mod tests {
     fn rows_can_be_searched_and_reset() {
         assert!(ROWS.iter().any(|r| r.matches("minimap")));
         assert!(ROWS.iter().any(|r| r.matches("wrap")));
+        assert!(ROWS.iter().any(|r| r.matches("auto_update") && r.category == Category::Updates));
         assert!(!ROWS.iter().any(|r| r.matches("no such setting")));
         for row in ROWS {
             let mut settings = Settings::default();

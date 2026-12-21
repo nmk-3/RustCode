@@ -21,6 +21,7 @@ mod terminal;
 mod theme;
 mod trust;
 mod ui;
+mod update;
 
 use eframe::egui;
 

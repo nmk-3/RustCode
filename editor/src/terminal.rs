@@ -563,6 +563,19 @@ fn mouse(
 }
 
 #[cfg(test)]
+impl TerminalPanel {
+    /// 外部プロセスからの出力がない、入力待ちの端末で描画を検査する。
+    pub(crate) fn idle_for_test() -> Self {
+        Self {
+            tabs: vec![Tab { number: 1, runner: false, session: Ok(Session::idle_for_test()) }],
+            created: 1,
+            started: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

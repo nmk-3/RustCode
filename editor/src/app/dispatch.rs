@@ -206,6 +206,10 @@ impl App {
                     self.notify(t("PLUGINS.md not found"));
                 }
             }
+            "help.checkUpdates" => {
+                let notice = self.updates.check_now(ctx, self.settings.auto_update && !self.settings_broken);
+                self.notify(notice);
+            }
             "help.about" => self.dialog = Some(Dialog::About),
             "workspace.trust" => match self.explorer.root().map(std::path::Path::to_path_buf) {
                 Some(root) if self.trust.trusted(&root) => self.notify(t("This folder is already trusted")),

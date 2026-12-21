@@ -278,6 +278,36 @@ impl Drop for Session {
 }
 
 #[cfg(test)]
+impl Session {
+    /// 疑似コンソールを起動せず、プロンプトを表示した状態の画面を使う。
+    pub(super) fn idle_for_test() -> Self {
+        #[derive(Debug)]
+        struct NoChild;
+        impl ChildKiller for NoChild {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+                Box::new(NoChild)
+            }
+        }
+
+        let size = (24, 80);
+        let mut parser = new_parser(size.0, size.1);
+        feed(&mut parser, b"PS > ");
+        Self {
+            parser: Arc::new(Mutex::new(parser)),
+            input: channel().0,
+            master: None,
+            killer: Box::new(NoChild),
+            exit: Arc::new(Mutex::new(None)),
+            size,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 

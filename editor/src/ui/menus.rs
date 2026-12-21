@@ -168,6 +168,7 @@ pub(crate) const MENUS: &[(&str, &[Entry])] = &[
             Item("help.shortcuts", mark("Keyboard Shortcuts")),
             Item("help.plugins", mark("How to Write Plugins")),
             Separator,
+            Item("help.checkUpdates", mark("Check for Updates")),
             Item("help.about", mark("About RustCode")),
         ],
     ),
