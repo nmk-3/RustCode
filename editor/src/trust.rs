@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, Id, RichText, vec2};
+use eframe::egui::{self, Id, RichText, vec2};
 
 #[cfg(not(unix))]
 use crate::lsp::{normalize_path as normalize, path_key};
@@ -223,32 +223,110 @@ pub enum Answer {
     NotNow,
 }
 
-/// 右下に出す確認。入力は奪わないので、答えずに編集を続けられる。
-pub fn prompt(ctx: &egui::Context, server: &str, root: &Path) -> Option<Answer> {
+/// Layer occupied by the LSP trust modal.
+pub(crate) fn prompt_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Foreground, Id::unique("lsp-trust"))
+}
+
+/// 画面が出た直後のクリックで信頼したり閉じたりしないように、待つ時間(秒)。権限の確認画面と同じ。
+const ARM_DELAY: f64 = 0.6;
+
+/// 確認の画面が、同じフォルダーについて出続けている間の記録。
+#[derive(Clone)]
+struct Shown {
+    root: PathBuf,
+    since: f64,
+    frame: u64,
+    /// 最後にマウスのボタンを押し始めた時刻。
+    pressed: Option<f64>,
+}
+
+/// (クリックを受け付けるまでの残り時間(秒), 直近の押し始めが待ち時間の後か)。
+/// ほかの画面の下に隠れていたあとや、対象が変わったときは数え直す。
+fn arm_state(ctx: &egui::Context, root: &Path) -> (f64, bool) {
+    let id = prompt_layer().id.with("shown");
+    let (now, pressing) = ctx.input(|i| (i.time, i.pointer.any_pressed()));
+    let frame = ctx.cumulative_frame_nr();
+    let shown = ctx.data_mut(|data| {
+        let mut shown = data
+            .get_temp::<Shown>(id)
+            .filter(|shown| shown.root == root && frame <= shown.frame + 1)
+            .unwrap_or_else(|| Shown { root: root.to_path_buf(), since: now, frame, pressed: None });
+        shown.frame = frame;
+        if pressing {
+            shown.pressed = Some(now);
+        }
+        data.insert_temp(id, shown.clone());
+        shown
+    });
+    let wait = (ARM_DELAY - (now - shown.since)).max(0.0);
+    (wait, shown.pressed.is_some_and(|at| at - shown.since >= ARM_DELAY))
+}
+
+pub fn prompt(ctx: &egui::Context, server: &str, root: &Path, theme: &crate::theme::Theme) -> Option<Answer> {
+    use crate::theme;
+    use crate::ui::widgets::{self, Variant};
+
+    let (wait, late_press) = arm_state(ctx, root);
+    let armed = wait <= 0.0;
+    if !armed {
+        ctx.request_repaint_after(Duration::from_secs_f64(wait));
+    }
     let mut answer = None;
-    egui::Window::new(crate::i18n::t("Do you trust this folder?"))
-        .id(Id::unique("lsp-trust"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -40.0))
+    let modal = egui::Modal::new(prompt_layer().id)
+        .frame(theme.popup_frame().inner_margin(14.0))
+        .backdrop_color(theme.modal_backdrop())
         .show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.add(egui::Label::new(RichText::new(root.display().to_string()).monospace().small()).truncate());
-            ui.add_space(6.0);
-            ui.label(crate::i18n::tf(
-                "The language server ({server}) may run programs named in the project's build scripts, macros and settings to analyze your code. Enable it only for folders whose authors you trust.",
-                &[("server", &server)],
-            ));
-            ui.add_space(10.0);
+            ui.set_width(330.0);
             ui.horizontal(|ui| {
-                if ui.button(crate::i18n::t("Trust and Enable")).clicked() {
-                    answer = Some(Answer::Trust);
-                }
-                if ui.button(crate::i18n::t("Not Now")).clicked() {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+                let c = rect.center();
+                let triangle = theme::ensure_contrast(theme.warning, theme.popup_bg, 3.0);
+                ui.painter().add(egui::Shape::convex_polygon(vec![
+                    c + vec2(0.0, -8.0), c + vec2(-9.0, 7.0), c + vec2(9.0, 7.0),
+                ], triangle, egui::Stroke::NONE));
+                let ink = theme::ensure_contrast(egui::Color32::BLACK, triangle, 4.5);
+                ui.painter().line_segment([c + vec2(0.0, -2.5), c + vec2(0.0, 1.5)], egui::Stroke::new(1.8, ink));
+                ui.painter().circle_filled(c + vec2(0.0, 4.5), 1.0, ink);
+                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Do you trust this folder?"))
+                    .size(theme::tokens::text_size::TITLE).strong().color(theme.text)).wrap());
+            });
+            ui.add_space(5.0);
+            egui::Frame::new().inner_margin(egui::Margin {left: 28, right: 0, top: 0, bottom: 0}).show(ui, |ui| {
+                let path = root.display().to_string();
+                egui::Frame::new().fill(theme.widget_bg)
+                    .stroke(egui::Stroke::new(1.0, theme.border_soft()))
+                    .corner_radius(theme::tokens::radius::SM)
+                    .inner_margin(7.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(&path).color(theme.text_dim).monospace().small()).truncate())
+                            .on_hover_text(&path);
+                    });
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(crate::i18n::tf(
+                    "The language server ({server}) may run project build scripts, macros and commands. Trusting this folder also lets Git run its hooks and filters without asking. Continue only if you trust its authors.",
+                    &[("server", &server)],
+                )).color(theme.text)).wrap());
+            });
+            ui.add_space(10.0);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if widgets::compact_button_variant(ui, theme, &crate::i18n::t("Not Now"), Variant::Secondary).clicked() {
                     answer = Some(Answer::NotNow);
                 }
+                ui.add_enabled_ui(armed, |ui| {
+                    if widgets::compact_button_variant(ui, theme, &crate::i18n::t("Trust and Enable"), Variant::Primary).clicked() {
+                        answer = Some(Answer::Trust);
+                    }
+                });
             });
         });
+    // 出た直後の背景クリックは、ファイルを開いたダブルクリックの2回目などなので無視する。
+    // 待ち時間中に押し始めて、後で離したものも同じ。
+    if modal.should_close() && (late_press || !modal.backdrop_response.clicked()) {
+        return Some(Answer::NotNow);
+    }
     answer
 }
 
@@ -373,5 +451,185 @@ mod tests {
         trust.revoke(&alias).unwrap();
         assert!(!trust.trusted(&outside) && !trust.trusted(&alias));
         assert!(trust.trusted(&inside));
+    }
+
+    #[test]
+    fn centered_prompt_keeps_choices_visible_and_returns_only_clicked_choice() {
+        for (theme, expected, label) in [
+            (crate::theme::Theme::dark(), Answer::NotNow, "Not Now"),
+            (crate::theme::Theme::light(), Answer::Trust, "Trust and Enable"),
+        ] {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0));
+            let path = PathBuf::from("very-long-folder-name".repeat(12));
+            let mut time = 0.0;
+            let mut draw = |events| {
+                time += 0.05;
+                let mut answer = None;
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), focused: true, events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    answer = prompt(ui.ctx(), "rust-analyzer", &path, &theme);
+                });
+                output.textures_delta.clear();
+                (answer, output.shapes)
+            };
+            let mut shapes = Vec::new();
+            // 待ち時間(0.6 秒)を過ぎるまで描いてから押す。
+            for _ in 0..16 {
+                let (answer, current) = draw(Vec::new());
+                assert_eq!(answer, None);
+                shapes = current;
+            }
+            let bounds = |text: &str| {
+                shapes.iter().find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape.visual_bounding_rect()),
+                    _ => None,
+                }).expect("button or heading must be drawn")
+            };
+            let trust = bounds("Trust and Enable");
+            let decline = bounds("Not Now");
+            assert!(screen.contains_rect(trust) && screen.contains_rect(decline));
+            assert!(trust.right() < decline.left());
+            assert_eq!(ctx.memory(|m| m.top_modal_layer()), Some(prompt_layer()));
+            fn frame_rect(shape: &egui::Shape, fill: egui::Color32) -> Option<egui::Rect> {
+                match shape {
+                    egui::Shape::Rect(shape) if shape.fill == fill && shape.rect.width() > 300.0 => Some(shape.rect),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| frame_rect(s, fill)),
+                    _ => None,
+                }
+            }
+            let frame = shapes.iter().find_map(|s| frame_rect(&s.shape, theme.popup_bg)).expect("dialog frame");
+            assert!((frame.center().x - screen.center().x).abs() < 3.0);
+            assert!((frame.center().y - screen.center().y).abs() < 3.0);
+            let position = bounds(label).center();
+            let press = |pressed| egui::Event::PointerButton {
+                pos: position, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(draw(vec![egui::Event::PointerMoved(position)]).0, None);
+            assert_eq!(draw(vec![press(true)]).0, None);
+            assert_eq!(draw(vec![press(false)]).0, Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_click_just_after_the_prompt_appears_neither_trusts_nor_dismisses() {
+        let ctx = egui::Context::default();
+        let theme = crate::theme::Theme::dark();
+        theme.apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0));
+        // `root` が None のフレームは、確認の画面を出さない。
+        let draw = |time: f64, root: Option<&str>, events: Vec<egui::Event>| {
+            let mut answer = None;
+            let input = egui::RawInput { screen_rect: Some(screen), focused: true, time: Some(time), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                if let Some(root) = root {
+                    answer = prompt(ui.ctx(), "rust-analyzer", Path::new(root), &theme);
+                }
+            });
+            output.textures_delta.clear();
+            (answer, output.shapes)
+        };
+        let mut shapes = Vec::new();
+        for step in 1..=4 {
+            shapes = draw(f64::from(step) * 0.02, Some("project"), Vec::new()).1;
+        }
+        let trust_button = shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) if shape.galley.text() == "Trust and Enable" => Some(shape.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("button must be drawn");
+        let not_now = shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) if shape.galley.text() == "Not Now" => Some(shape.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("button must be drawn");
+        let outside = egui::pos2(10.0, 10.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let move_to = |pos| egui::Event::PointerMoved(pos);
+
+        // 出た直後: ボタンも背景も、押しても何も起きない。
+        let mut time = 0.1;
+        for pos in [trust_button, outside] {
+            for events in [vec![move_to(pos)], vec![button(pos, true)], vec![button(pos, false)]] {
+                assert_eq!(draw(time, Some("project"), events).0, None);
+                time += 0.02;
+            }
+        }
+        // 待ち時間の前に押し始めて、後で離しても信頼しない。
+        for step in 0..15 {
+            assert_eq!(draw(0.24 + f64::from(step) * 0.02, Some("project"), Vec::new()).0, None);
+        }
+        assert_eq!(draw(0.55, Some("project"), vec![move_to(trust_button)]).0, None);
+        assert_eq!(draw(0.57, Some("project"), vec![button(trust_button, true)]).0, None);
+        assert_eq!(draw(0.65, Some("project"), vec![button(trust_button, false)]).0, None);
+        // 待った後のクリックは通る。
+        assert_eq!(draw(0.70, Some("project"), vec![button(trust_button, true)]).0, None);
+        assert_eq!(draw(0.72, Some("project"), vec![button(trust_button, false)]).0, Some(Answer::Trust));
+        // 対象のフォルダーが変われば数え直す。
+        assert_eq!(draw(0.74, Some("other"), vec![button(trust_button, true)]).0, None);
+        assert_eq!(draw(0.76, Some("other"), vec![button(trust_button, false)]).0, None);
+        // いったん隠れて出直したときも数え直す。
+        assert_eq!(draw(2.00, Some("other"), Vec::new()).0, None);
+        for step in 0..3 {
+            assert_eq!(draw(2.02 + f64::from(step) * 0.02, None, Vec::new()).0, None);
+        }
+        // 出直した1フレーム目はまだ押す相手がないので、描いてから押す。
+        assert_eq!(draw(2.10, Some("other"), Vec::new()).0, None);
+        assert_eq!(draw(2.12, Some("other"), vec![button(trust_button, true)]).0, None);
+        assert_eq!(draw(2.14, Some("other"), vec![button(trust_button, false)]).0, None);
+
+        // 「いまはしない」は、出た直後でも効く。
+        assert_eq!(draw(2.16, Some("third"), vec![move_to(not_now)]).0, None);
+        assert_eq!(draw(2.18, Some("third"), vec![button(not_now, true)]).0, None);
+        assert_eq!(draw(2.20, Some("third"), vec![button(not_now, false)]).0, Some(Answer::NotNow));
+        // 背景を待ち時間中に押し始めて、後で離しても閉じない。
+        assert_eq!(draw(2.22, Some("fourth"), vec![move_to(outside)]).0, None);
+        for step in 0..28 {
+            assert_eq!(draw(2.24 + f64::from(step) * 0.02, Some("fourth"), Vec::new()).0, None);
+        }
+        assert_eq!(draw(2.80, Some("fourth"), vec![button(outside, true)]).0, None);
+        assert_eq!(draw(2.90, Some("fourth"), vec![button(outside, false)]).0, None);
+        // 待った後に押し始めた背景クリックは閉じる。
+        assert_eq!(draw(2.92, Some("fourth"), vec![button(outside, true)]).0, None);
+        assert_eq!(draw(2.94, Some("fourth"), vec![button(outside, false)]).0, Some(Answer::NotNow));
+    }
+
+    #[test]
+    fn modal_backdrop_and_escape_never_accept_trust() {
+        for escape in [false, true] {
+            let ctx = egui::Context::default();
+            let theme = crate::theme::Theme::dark();
+            theme.apply(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0));
+            let mut time = 0.0;
+            let mut draw = |events| {
+                time += 0.05;
+                let mut answer = None;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, time: Some(time), events, ..Default::default()
+                }, |ui| {
+                    answer = prompt(ui.ctx(), "rust-analyzer", Path::new("project"), &theme);
+                });
+                output.textures_delta.clear();
+                (answer, output.shapes)
+            };
+            // Esc は出た直後でも「いまはしない」。背景クリックは待ち時間の後だけ。
+            for _ in 0..if escape { 4 } else { 16 } { assert_eq!(draw(Vec::new()).0, None); }
+            let (answer, shapes) = draw(Vec::new());
+            assert!(answer.is_none());
+            assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.rect == screen && r.fill == egui::Color32::from_black_alpha(130))));
+            if escape {
+                let event = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+                assert_eq!(draw(vec![event]).0, Some(Answer::NotNow));
+            } else {
+                let pos = egui::pos2(10.0, 10.0);
+                let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+                assert_eq!(draw(vec![egui::Event::PointerMoved(pos)]).0, None);
+                assert_eq!(draw(vec![button(true)]).0, None);
+                assert_eq!(draw(vec![button(false)]).0, Some(Answer::NotNow));
+            }
+        }
     }
 }

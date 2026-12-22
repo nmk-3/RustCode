@@ -32,6 +32,8 @@ pub struct Settings {
     pub breadcrumbs: bool,
     pub show_activity_bar: bool,
     pub show_status_bar: bool,
+    /// フォルダーの名前で色を分ける（既定はオフ）。
+    pub colored_folders: bool,
     pub lsp_enabled: bool,
     /// インストーラー版の更新を取得し、最後のウィンドウを閉じたときに適用する。
     pub auto_update: bool,
@@ -93,6 +95,7 @@ impl Default for Settings {
             breadcrumbs: true,
             show_activity_bar: true,
             show_status_bar: true,
+            colored_folders: false,
             lsp_enabled: true,
             auto_update: true,
             recent_folders: Vec::new(),
@@ -222,6 +225,16 @@ mod tests {
         assert_eq!(actual.font_size, 22.0);
         assert!(backup.is_none());
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn folder_colors_default_off_and_persist() {
+        assert!(!Settings::default().colored_folders);
+        assert!(!Settings::parse("{}").unwrap().colored_folders);
+        for enabled in [false, true] {
+            let settings = Settings { colored_folders: enabled, ..Settings::default() };
+            assert_eq!(Settings::parse(&serde_json::to_string(&settings).unwrap()).unwrap().colored_folders, enabled);
+        }
     }
 
     #[test]

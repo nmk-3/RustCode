@@ -1,4 +1,8 @@
 {
+  "Folder Colors": "フォルダーの色分け",
+  "Color folder icons by their names.": "フォルダー名に応じてアイコンの色を変える。",
+  "Plain Text": "プレーンテキスト",
+  "OK": "OK",
   "//": "キーは英語の原文です。全キーの一覧は docs/i18n-keys.json にあります。{name} などの穴は、原文と同じ名前で残してください。",
   "Automatic (use an installed language pack)": "自動(入っている言語パックを使う)",
   " ({count} selected)": " ({count} 文字選択)",

@@ -44,6 +44,29 @@ pub(super) fn heading(ui: &mut egui::Ui, theme: &Theme, icon: Icon, title: &str,
     });
 }
 
+/// LSP の確認と同じコンパクトな警告表示。文章の右端を返す。
+pub(super) fn compact_warning_heading(ui: &mut egui::Ui, theme: &Theme, title: &str, detail: &str) -> f32 {
+    let title_right = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+        let c = rect.center();
+        let fill = theme::ensure_contrast(theme.warning, theme.popup_bg, 3.0);
+        ui.painter().add(egui::Shape::convex_polygon(vec![
+            c + vec2(0.0, -8.0), c + vec2(-9.0, 7.0), c + vec2(9.0, 7.0),
+        ], fill, egui::Stroke::NONE));
+        let ink = theme::ensure_contrast(egui::Color32::BLACK, fill, 4.5);
+        ui.painter().line_segment([c + vec2(0.0, -2.5), c + vec2(0.0, 1.5)], egui::Stroke::new(1.8, ink));
+        ui.painter().circle_filled(c + vec2(0.0, 4.5), 1.0, ink);
+        ui.add(egui::Label::new(RichText::new(title)
+            .size(theme::tokens::text_size::TITLE).strong().color(theme.text)).wrap()).rect.right()
+    }).inner;
+    ui.add_space(4.0);
+    let detail_right = egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(detail).color(theme.text_dim)).wrap()).rect.right()
+    }).inner;
+    title_right.max(detail_right)
+}
+
 /// 右寄せのボタンの列。`labels` は左から並ぶ順で、先頭が主な操作。押された番号を返す。
 /// 押すと未保存の変更が失われるボタンの名前。
 fn discarding(label: &str) -> bool {
@@ -53,7 +76,7 @@ fn discarding(label: &str) -> bool {
 pub(super) fn buttons(ui: &mut egui::Ui, theme: &Theme, labels: &[&str]) -> Option<usize> {
     let mut pressed = None;
     ui.add_space(18.0);
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         for (i, label) in labels.iter().enumerate().rev() {
             // 変更を捨てる選択肢は、取り消せないので赤みのあるボタンにする。
@@ -70,6 +93,73 @@ pub(super) fn buttons(ui: &mut egui::Ui, theme: &Theme, labels: &[&str]) -> Opti
         }
     });
     pressed
+}
+
+fn compact_confirmation_buttons(ui: &mut egui::Ui, theme: &Theme, labels: &[&str]) -> Option<usize> {
+    let mut pressed = None;
+    ui.add_space(10.0);
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (i, label) in labels.iter().enumerate().rev() {
+            // 変更を捨てる選択肢は、取り消せないので赤みのあるボタンにする。
+            let variant = if discarding(label) {
+                widgets::Variant::Danger
+            } else if i == 0 {
+                widgets::Variant::Primary
+            } else {
+                widgets::Variant::Secondary
+            };
+            if widgets::compact_button_variant(ui, theme, label, variant).clicked() {
+                pressed = Some(i);
+            }
+        }
+    });
+    pressed
+}
+
+/// 文章の実際の表示幅にボタン列を揃える。長い訳では折り返す。
+fn aligned_confirmation_buttons(ui: &mut egui::Ui, theme: &Theme, text_right: f32, labels: &[&str]) -> Option<usize> {
+    let footer_width = (text_right - ui.max_rect().left()).clamp(1.0, ui.available_width().max(1.0));
+    ui.allocate_ui_with_layout(vec2(footer_width, 0.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(footer_width);
+        compact_confirmation_buttons(ui, theme, labels)
+    }).inner
+}
+
+/// Keep the exact count, but remember only documents whose names can be displayed.
+#[derive(Default)]
+struct QuitFileList {
+    count: usize,
+    first: [usize; 32],
+}
+
+impl QuitFileList {
+    fn collect(indices: impl Iterator<Item = usize>) -> Self {
+        let mut list = Self::default();
+        for index in indices {
+            if let Some(slot) = list.first.get_mut(list.count) {
+                *slot = index;
+            }
+            list.count += 1;
+        }
+        list
+    }
+
+    fn label(&self, limit: usize, separator: &str, more_separator: &str, mut name: impl FnMut(usize) -> String) -> String {
+        let shown = self.count.min(self.first.len()).min(limit);
+        let mut text = String::new();
+        for &index in &self.first[..shown] {
+            if !text.is_empty() {
+                text.push_str(separator);
+            }
+            text.push_str(&name(index));
+        }
+        if self.count > shown {
+            text.push_str(more_separator);
+            text.push_str(&tf("+{count} more", &[("count", &(self.count - shown))]));
+        }
+        text
+    }
 }
 
 impl App {
@@ -123,12 +213,12 @@ impl App {
         let mut keep = true;
         let mut cancelled = false;
         let theme = self.theme.clone();
-        let frame = theme.popup_frame().inner_margin(20.0);
+        let frame = theme.popup_frame().inner_margin(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) | Dialog::Permission { .. } => 14.0, Dialog::Quit => 16.0, _ => 20.0 });
         let modal = egui::Modal::new(egui::Id::unique("dialog"))
             .frame(frame)
-            .backdrop_color(egui::Color32::from_black_alpha(if theme.dark { 130 } else { 70 }))
+            .backdrop_color(theme.modal_backdrop())
             .show(ctx, |ui| {
-                ui.set_width(420.0);
+                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => 380.0, Dialog::Quit => 356.0, _ => 420.0 });
                 match &mut dialog {
                     Dialog::CloseDirty(id) => {
                         let id = *id;
@@ -136,14 +226,14 @@ impl App {
                             keep = false;
                             return;
                         };
-                        heading(
+                        let text_right = compact_warning_heading(
                             ui,
                             &theme,
-                            Icon::Warning,
                             &tf("Do you want to save the changes to {name}?", &[("name", &self.docs[i].name())]),
                             &t("Your changes will be lost if you don't save."),
                         );
-                        match buttons(ui, &theme, &[&t("Save"), &t("Don't Save"), &t("Cancel")]) {
+                        let result = aligned_confirmation_buttons(ui, &theme, text_right, &[&t("Save"), &t("Don't Save"), &t("Cancel")]);
+                        match result {
                             Some(0) => {
                                 keep = false;
                                 if self.save(i, false, false) {
@@ -168,20 +258,46 @@ impl App {
                         }
                     }
                     Dialog::Quit => {
-                        let names: Vec<String> =
-                            (0..self.docs.len())
-                            .filter(|&i| self.changed_after_save(i))
-                            .take(8)
-                            .map(|i| self.docs[i].name())
-                            .collect();
-                        heading(
-                            ui,
-                            &theme,
-                            Icon::Warning,
-                            &t("You have unsaved changes. Save them before quitting?"),
-                            &names.join(", "),
-                        );
-                        match buttons(ui, &theme, &[&t("Save All and Quit"), &t("Quit Without Saving"), &t("Cancel")]) {
+                        let files = QuitFileList::collect((0..self.docs.len()).filter(|&i| self.changed_after_save(i)));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                            let c = rect.center();
+                            let triangle = theme::ensure_contrast(theme.warning, theme.popup_bg, 3.0);
+                            ui.painter().add(egui::Shape::convex_polygon(vec![
+                                c + vec2(0.0, -9.0), c + vec2(-10.0, 8.0), c + vec2(10.0, 8.0),
+                            ], triangle, egui::Stroke::NONE));
+                            let ink = theme::ensure_contrast(egui::Color32::BLACK, triangle, 4.5);
+                            ui.painter().line_segment([c + vec2(0.0, -3.0), c + vec2(0.0, 2.0)], egui::Stroke::new(1.8, ink));
+                            ui.painter().circle_filled(c + vec2(0.0, 5.0), 1.0, ink);
+                            ui.add(egui::Label::new(RichText::new(t("Quit with unsaved changes?"))
+                                .size(theme::tokens::text_size::TITLE).strong().color(theme.text)).wrap());
+                        });
+                        ui.add_space(4.0);
+                        egui::Frame::new().inner_margin(egui::Margin { left: 32, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
+                            egui::Frame::new().inner_margin(egui::Margin { left: 6, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
+                                let count = if files.count == 1 {
+                                    t("1 unsaved file").into_owned()
+                                } else {
+                                    tf("{count} unsaved files", &[("count", &files.count)])
+                                };
+                                ui.label(RichText::new(count).color(theme.text));
+                            });
+                            ui.add_space(4.0);
+                            egui::Frame::new().fill(theme.widget_bg)
+                                .stroke(egui::Stroke::new(1.0, theme.border_soft()))
+                                .corner_radius(theme::tokens::radius::SM)
+                                .inner_margin(theme::tokens::space::MD).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let detail = files.label(3, ", ", " ", |i| self.docs[i].name());
+                                    ui.add(egui::Label::new(RichText::new(detail).color(theme.text_dim)).truncate())
+                                        .on_hover_ui(|ui| {
+                                            let tooltip = files.label(32, "\n", "\n", |i| self.docs[i].name());
+                                            ui.add(egui::Label::new(tooltip).wrap());
+                                        });
+                                });
+                        });
+                        match compact_confirmation_buttons(ui, &theme, &[&t("Save All and Quit"), &t("Quit Without Saving"), &t("Cancel")]) {
                             Some(0) => {
                                 keep = false;
                                 if self.save_all() {
@@ -210,8 +326,8 @@ impl App {
                             root.display(),
                             t("Trusting a folder lets language servers (including build scripts and macros) and git hooks and filters run without asking. Only trust folders whose authors you trust.")
                         );
-                        heading(ui, &theme, Icon::Warning, &t("Do you trust this folder?"), &detail);
-                        match buttons(ui, &theme, &[&t("Trust"), &t("Cancel")]) {
+                        let text_right = compact_warning_heading(ui, &theme, &t("Do you trust this folder?"), &detail);
+                        match aligned_confirmation_buttons(ui, &theme, text_right, &[&t("Trust"), &t("Cancel")]) {
                             Some(0) => {
                                 keep = false;
                                 let root = root.clone();
@@ -226,14 +342,13 @@ impl App {
                             keep = false;
                             return;
                         };
-                        heading(
+                        let text_right = compact_warning_heading(
                             ui,
                             &theme,
-                            Icon::Warning,
                             &tf("{name} was changed outside the editor. Overwrite it?", &[("name", &self.docs[i].name())]),
                             &t("Overwriting discards the outside changes. If you reload instead, you can get your edits back with Undo (Ctrl+Z)."),
                         );
-                        match buttons(ui, &theme, &[&t("Overwrite"), &t("Reload from Disk"), &t("Cancel")]) {
+                        match aligned_confirmation_buttons(ui, &theme, text_right, &[&t("Overwrite"), &t("Reload from Disk"), &t("Cancel")]) {
                             Some(0) => {
                                 keep = false;
                                 let (id, close) = (*id, *close);
@@ -304,5 +419,48 @@ impl App {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
         self.dialog_shown = self.dialog.is_some();
+    }
+}
+
+#[cfg(test)]
+mod quit_design_tests {
+    use super::*;
+    use super::super::tests::Harness;
+
+    #[test]
+    fn quit_file_list_counts_every_dirty_document_but_formats_only_visible_names() {
+        let files = QuitFileList::collect((0..100).filter(|i| i % 2 == 0));
+        assert_eq!(files.count, 50);
+        let mut named = Vec::new();
+        let detail = files.label(3, ", ", " ", |i| { named.push(i); format!("f{i}") });
+        assert_eq!(named, [0, 2, 4]);
+        assert_eq!(detail, "f0, f2, f4 +47 more");
+        named.clear();
+        let tooltip = files.label(32, "\n", "\n", |i| { named.push(i); format!("f{i}") });
+        assert_eq!(named, (0..64).step_by(2).collect::<Vec<_>>());
+        assert!(tooltip.ends_with("f62\n+18 more"));
+    }
+
+    #[test]
+    fn quit_confirmation_counts_all_dirty_documents_and_shows_all_actions() {
+        let mut h = Harness::new();
+        for i in 0..10 {
+            if i != 0 {
+                h.app.new_file();
+                h.idle();
+            }
+            h.text("unsaved");
+        }
+        h.run(Vec::new(), true, false);
+        h.idle();
+        assert!(matches!(h.app.dialog, Some(Dialog::Quit)));
+        assert!(h.text_position("10 unsaved files").is_some());
+        assert!(h.text_containing("+7 more").is_some());
+        let save = h.text_position("Save All and Quit").expect("save button");
+        let discard = h.text_position("Quit Without Saving").expect("discard button");
+        let cancel = h.text_position("Cancel").expect("cancel button");
+        assert!(save.x < discard.x && discard.x < cancel.x);
+        assert!((save.y - cancel.y).abs() < 5.0);
+        assert!(!h.app.quit_confirmed);
     }
 }

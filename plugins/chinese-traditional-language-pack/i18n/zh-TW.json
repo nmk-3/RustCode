@@ -1,4 +1,8 @@
 {
+  "Folder Colors": "資料夾色彩",
+  "Color folder icons by their names.": "依資料夾名稱為圖示著色。",
+  "Plain Text": "純文字",
+  "OK": "確定",
   "//": "鍵是英文原文。所有鍵的清單請見 docs/i18n-keys.json。{name} 等預留位置請沿用與原文相同的名稱。",
   " ({count} selected)": " (已選取 {count} 項)",
   "\".\" and \"..\" cannot be used": "不可使用 \".\" 和 \"..\"",

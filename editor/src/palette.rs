@@ -240,7 +240,7 @@ impl Palette {
         let rank = |value: &str| self.recent.iter().position(|r| r == value).unwrap_or(usize::MAX);
         let mut query = FuzzyQuery::new(&self.query);
         let by_path = matches!(self.mode, Some(Mode::Files | Mode::Recent | Mode::Trusted));
-        let mut scored: Vec<(usize, usize, Found)> = self
+        let matches = self
             .items
             .iter()
             .enumerate()
@@ -261,10 +261,17 @@ impl Palette {
                     }
                     None => None,
                 }
-            })
-            .collect();
-        // 項目番号まで比べるので同点でも順序は一意。表示する上位分だけを並べ替える。
+            });
+        // Item index breaks ties: a result outside a batch's top K cannot enter the final top K.
         let order = |(score, recent, found): &(usize, usize, Found)| (*score, *recent, found.item);
+        let mut scored = Vec::new();
+        for candidate in matches {
+            scored.push(candidate);
+            if scored.len() == 2 * MAX_SHOWN {
+                scored.select_nth_unstable_by_key(MAX_SHOWN, order);
+                scored.truncate(MAX_SHOWN);
+            }
+        }
         if scored.len() > MAX_SHOWN {
             scored.select_nth_unstable_by_key(MAX_SHOWN, order);
             scored.truncate(MAX_SHOWN);
@@ -273,7 +280,7 @@ impl Palette {
         self.found = scored.into_iter().map(|s| s.2).collect();
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, theme: &Theme, themes: &[Theme]) -> Option<PaletteEvent> {
+    pub fn ui(&mut self, ctx: &egui::Context, theme: &Theme, themes: &[Theme], colored_folders: bool) -> Option<PaletteEvent> {
         let Some(mode) = self.mode else {
             // 次に開くときにまた下から滑り出せるよう、動きの記録を消す。
             ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique("palette_open_seeded")));
@@ -378,7 +385,7 @@ impl Palette {
                         message(ui, theme, &t("Loading the file list…"));
                     } else if self.found.is_empty() {
                         message(ui, theme, &t("No matching items"));
-                    } else if let Some(i) = self.list(ui, mode, theme, themes, moved || changed) {
+                    } else if let Some(i) = self.list(ui, mode, theme, themes, moved || changed, colored_folders) {
                         chosen = Some(i);
                     }
                     hint_bar(ui, theme, self.found.len(), self.items.len());
@@ -424,6 +431,7 @@ impl Palette {
         theme: &Theme,
         themes: &[Theme],
         follow: bool,
+        colored_folders: bool,
     ) -> Option<usize> {
         let height = LIST_HEIGHT.min(ui.ctx().content_rect().height() - 140.0).max(ROW * 3.0);
         let count = self.found.len();
@@ -459,7 +467,7 @@ impl Palette {
                 }
                 let recent = self.query.is_empty() && self.recent.contains(&item.value);
                 let current = matches!(mode, Mode::Themes | Mode::Languages | Mode::DisplayLanguages) && item.value == self.current;
-                paint_row(ui, rect, mode, theme, themes, item, found, (recent, current, selected));
+                paint_row(ui, rect, mode, theme, themes, item, found, (recent, current, selected), colored_folders);
                 if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     chosen = Some(found.item);
                 }
@@ -548,6 +556,7 @@ fn paint_row(
     item: &Item,
     found: &Found,
     (recent, current, selected): (bool, bool, bool),
+    colored_folders: bool,
 ) {
     let painter = ui.painter();
     let y = rect.center().y;
@@ -569,7 +578,7 @@ fn paint_row(
             x += 24.0;
         }
         Mode::Recent | Mode::Trusted => {
-            file_icons::folder_named(painter, pos2(x + 8.0, y), false, &item.label);
+            file_icons::folder_named(painter, pos2(x + 8.0, y), false, &item.label, colored_folders);
             x += 24.0;
         }
         Mode::Languages => {
@@ -683,6 +692,38 @@ mod tests {
     }
 
     #[test]
+    fn later_batches_can_displace_early_matches_without_losing_highlights_or_tie_order() {
+        let mut palette = Palette::default();
+        let last = 3 * MAX_SHOWN + 7;
+        let recent = 2 * MAX_SHOWN;
+        let items = (0..=last).map(|i| Item {
+            label: if i == last { "日本語" } else { "file" }.into(),
+            detail: "dir/日本語".into(),
+            value: i.to_string(),
+        }).collect();
+        palette.open(Mode::Files, items);
+        palette.set_recent(vec![recent.to_string(), "1".into(), recent.to_string()]);
+        for query in ["日語", "   "] {
+            palette.query = query.into();
+            palette.update_matches();
+            let found: Vec<_> = palette.found.iter().map(|f| f.item).collect();
+            let mut expected = Vec::new();
+            if query == "日語" {
+                expected.push(last); // Label matches outrank even recently used path matches.
+            }
+            expected.extend([recent, 1]);
+            expected.extend((0..).filter(|&i| i != 1).take(MAX_SHOWN - expected.len()));
+            assert_eq!(found, expected);
+            if query == "日語" {
+                assert!(!palette.found[0].in_detail && palette.found[0].positions == [0, 2]);
+                assert!(palette.found[1..].iter().all(|f| f.in_detail && f.positions == [4, 6]));
+            } else {
+                assert!(palette.found.iter().all(|f| !f.in_detail && f.positions.is_empty()));
+            }
+        }
+    }
+
+    #[test]
     fn text_typed_in_the_same_frame_as_enter_is_used() {
         let ctx = egui::Context::default();
         let theme = Theme::dark_modern();
@@ -690,7 +731,7 @@ mod tests {
         let frame = |palette: &mut Palette, events: Vec<egui::Event>| {
             let mut out = None;
             let input = egui::RawInput { focused: true, events, ..Default::default() };
-            let mut output = ctx.run_ui(input, |ui| out = out.take().or(palette.ui(ui.ctx(), &theme, &[])));
+            let mut output = ctx.run_ui(input, |ui| out = out.take().or(palette.ui(ui.ctx(), &theme, &[], false)));
             output.textures_delta.clear();
             out
         };

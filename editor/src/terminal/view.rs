@@ -222,6 +222,8 @@ pub fn paint(painter: &egui::Painter, area: Rect, snap: &Snapshot, options: &Pai
     let cell = metrics.cell;
     let at = |row: u16, col: u16| area.min + vec2(f32::from(col) * cell.x, f32::from(row) * cell.y);
 
+    // The final flush clears the row but retains its capacity for the next row.
+    let mut text = String::new();
     for row in 0..snap.rows {
         // 背景は同じ色をまとめて塗る(すき間ができないように)。
         let mut run: Option<(u16, Color32)> = None;
@@ -256,14 +258,14 @@ pub fn paint(painter: &egui::Painter, area: Rect, snap: &Snapshot, options: &Pai
         }
 
         // 半角英数は同じ書式をまとめ、それ以外は 1 文字ずつ升目に合わせて描く。
-        let mut text = String::new();
         let mut text_start = 0;
         let mut text_style = None;
         let flush = |text: &mut String, start: u16, style: Option<Style>| {
             if let Some(style) = style {
                 let width = cell.x * text.len() as f32;
-                if !text.trim_end().is_empty() {
-                    draw_text(painter, at(row, start), width, false, text.trim_end(), &metrics.font, style);
+                let visible = text.trim_end();
+                if !visible.is_empty() {
+                    draw_text(painter, at(row, start), width, false, visible, &metrics.font, style);
                 }
                 if style.underline {
                     let y = at(row, start).y + cell.y - 1.5;

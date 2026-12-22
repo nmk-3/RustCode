@@ -176,14 +176,15 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
             );
         }
         C::Confirm { title, message, mut buttons } => {
-            if buttons.is_empty() {
+            let default_ok = buttons.is_empty();
+            if default_ok {
                 buttons = vec!["OK".into()];
             }
             buttons.truncate(4);
             buttons.iter_mut().for_each(|b| *b = display_text(b, 40));
             return dialog(
                 cx,
-                DialogRequest::Confirm { title: display_text(&title, 200), message: clip(&strip_invisible(&message), 2_000, 30), buttons },
+                DialogRequest::Confirm { title: display_text(&title, 200), message: clip(&strip_invisible(&message), 2_000, 30), buttons, default_ok },
             );
         }
         C::EditorSetDecorations { path, mut decorations } => {
@@ -228,7 +229,7 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
             if diagnostics.is_empty() {
                 cx.state.diagnostics.remove(&key);
                 cx.state.retained.remove(&slot);
-            } else if cx.state.diagnostics.len() >= MAX_DECORATED_FILES && !cx.state.diagnostics.contains_key(&key) {
+            } else if cx.state.diagnostics.files().len() >= MAX_DECORATED_FILES && !cx.state.diagnostics.files().contains_key(&key) {
                 return Err(HostError::limit(crate::tr!("Too many files have diagnostics")));
             } else {
                 let bytes = diagnostics.iter().map(|d| 64 + d.message.len()).sum::<usize>()

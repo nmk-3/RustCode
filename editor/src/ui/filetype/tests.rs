@@ -283,7 +283,7 @@ fn every_folder_paints_open_and_closed_at_every_size() {
             for open in [false, true] {
                 for size in SIZES {
                     let rect = cell(size);
-                    let shapes = draw(|p| folder::paint(p, rect, kind, open, background(dark)));
+                    let shapes = draw(|p| folder::paint(p, rect, kind, open, background(dark), true));
                     let found = bounds(&shapes);
                     assert!(found.is_positive(), "{} は {size}px で何も描かない", kind.label());
                     assert!(rect.expand(size * 0.12 + 1.0).contains_rect(found), "{} は枠から出ている: {found:?}", kind.label());
@@ -295,8 +295,24 @@ fn every_folder_paints_open_and_closed_at_every_size() {
 }
 
 #[test]
+fn disabled_folder_colors_use_the_plain_base_but_keep_glyphs() {
+    for dark in [true, false] {
+        for open in [true, false] {
+            let render = |kind, colored| draw(|p| folder::paint(p, cell(24.0), kind, open, background(dark), colored));
+            let plain = render(FolderKind::Plain, false);
+            for &kind in FolderKind::ALL {
+                let off = render(kind, false);
+                assert_eq!(&off[..plain.len()], &plain[..], "{kind:?}");
+                assert_eq!(off.len(), render(kind, true).len());
+            }
+            assert_ne!(render(FolderKind::Src, true), render(FolderKind::Src, false));
+        }
+    }
+}
+
+#[test]
 fn folder_glyphs_add_shapes_only_when_there_is_room() {
-    let count = |kind, size| draw(|p| folder::paint(p, cell(size), kind, false, background(true))).len();
+    let count = |kind, size| draw(|p| folder::paint(p, cell(size), kind, false, background(true), true)).len();
     assert!(count(FolderKind::Src, 24.0) > count(FolderKind::Plain, 24.0));
     assert_eq!(count(FolderKind::Src, 12.0), count(FolderKind::Plain, 12.0));
 }

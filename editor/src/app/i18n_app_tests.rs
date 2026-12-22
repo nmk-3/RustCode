@@ -519,3 +519,40 @@ fn language_packs_in_the_extensions_view_are_labelled_and_have_no_permission_sec
     i18n::set_packs(vec![]);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// 同梱パックで名前と説明が翻訳され、言語の長さが違っても選択肢が画面内に残る。
+#[test]
+fn plugin_template_labels_and_plain_text_follow_all_bundled_languages() {
+    let mut h = Harness::new();
+    crate::theme::install_fonts(&h.ctx);
+    let packs = install_all_bundled();
+    let ctx = h.ctx.clone();
+    for (id, _) in &packs {
+        use_language(&mut h, id);
+        let shot = audit::settle(&mut h, NORMAL, 1.0);
+        let plain = i18n::t("Plain Text");
+        assert!(shot.find(&plain).is_some(), "[{id}] missing Plain Text label: {plain}");
+        h.app.run_command("plugins.create", Some(&ctx));
+        for (size, ppp) in [(NORMAL, 1.0), (SMALL, 1.0), (SMALL, 1.5)] {
+            let shot = audit::settle(&mut h, size, ppp);
+            for kind in crate::plugin::TemplateKind::ALL {
+                let label = i18n::t(kind.title());
+                let found = shot.find(&label).unwrap_or_else(|| panic!("[{id}] missing {label}"));
+                assert!(found.visible().is_positive(), "[{id}] clipped {label}");
+                assert!(found.visible().width() + 1.0 >= found.rect.width(), "[{id}] partly clipped {label}");
+            }
+            let default = crate::plugin::TemplateKind::default();
+            let description = i18n::t(default.description());
+            assert!(shot.find(&description).is_some(), "[{id}] missing description {description}");
+            for key in ["Create", "Cancel"] {
+                let label = i18n::t(key);
+                assert!(shot.find(&label).is_some_and(|i| i.visible().is_positive()), "[{id}] {label} unavailable");
+            }
+            assert!(shot.off_screen().is_empty(), "[{id}] off-screen controls");
+        }
+        h.app.dialog = None;
+        h.idle();
+    }
+    use_language(&mut h, "en");
+    i18n::set_packs(vec![]);
+}

@@ -63,9 +63,9 @@ pub fn show(
     let id = *layout.id.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed));
     egui::ScrollArea::vertical().id_salt(("preview", id)).auto_shrink(false).show(ui, |ui| {
         let width = (ui.available_width() - MARGIN * 2.0).clamp(100.0, MAX_WIDTH);
-        let key = (size.to_bits(), theme.name.clone());
-        if layout.key != key {
-            layout.key = key;
+        if layout.key.0 != size.to_bits() || layout.key.1 != theme.name {
+            layout.key.0 = size.to_bits();
+            layout.key.1.clone_from(&theme.name);
             layout.invalidate();
         }
         // 幅が変わっても、色付けはやり直さない。
@@ -100,9 +100,7 @@ pub fn show(
             );
             ui.add_space(gap_after(&block.kind, size));
             layout.heights[i] = Some(ui.cursor().top() - top);
-            if let Kind::Heading { inlines, .. } = &block.kind
-                && target.as_deref() == Some(anchor_of(inlines).as_str())
-            {
+            if matches_anchor(&block.kind, target.as_deref()) {
                 ui.scroll_to_rect(inner.response.rect, Some(egui::Align::Min));
             }
         }
@@ -121,6 +119,11 @@ fn gap_after(kind: &Kind, size: f32) -> f32 {
         Kind::Heading { .. } => size * 0.7,
         _ => size * 0.9,
     }
+}
+
+/// Only generate a heading ID when following an anchor link.
+fn matches_anchor(kind: &Kind, target: Option<&str>) -> bool {
+    matches!((target, kind), (Some(target), Kind::Heading { inlines, .. }) if target == anchor_of(inlines))
 }
 
 /// GitHub と同じ形の見出しのアンカー名。
@@ -437,5 +440,19 @@ impl Painter<'_> {
             FontId::proportional(self.size),
             theme.text_dim,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_targets_only_match_headings_when_requested() {
+        let blocks = crate::preview::parse::parse("# Hello, *World*!\n\nHello, World!");
+        assert!(!matches_anchor(&blocks[0].kind, None));
+        assert!(matches_anchor(&blocks[0].kind, Some("hello-world")));
+        assert!(!matches_anchor(&blocks[0].kind, Some("other")));
+        assert!(!matches_anchor(&blocks[1].kind, Some("hello-world")));
     }
 }

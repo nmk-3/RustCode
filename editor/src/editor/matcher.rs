@@ -73,30 +73,34 @@ impl Matcher {
         if captures.get(0)?.start() != at {
             return None;
         }
-        let replacement = if self.options.regex { normalize(replacement) } else { replacement.to_owned() };
+        if !self.options.regex {
+            return Some(replacement.to_owned());
+        }
         let mut out = String::new();
-        self.expand(&captures, &replacement, &mut out);
+        captures.expand(&normalize(replacement), &mut out);
         Some(out)
     }
 
     /// すべての一致を置き換える。一致がなければ None。
     pub fn replace_all(&self, text: &str, replacement: &str) -> Option<String> {
-        let replacement = if self.options.regex { normalize(replacement) } else { replacement.to_owned() };
-        let mut out = String::with_capacity(text.len());
+        let normalized = self.options.regex.then(|| normalize(replacement));
+        let replacement = normalized.as_deref().unwrap_or(replacement);
+        // A missing match (including whole-word rejections) needs no copy of the document.
+        let mut output = None;
         let mut last = 0;
-        let mut any = false;
         for captures in self.regex.captures_iter(text) {
             let Some(found) = captures.get(0) else { continue };
             if !self.accepts(text, found.start(), found.end()) {
                 continue;
             }
+            let out = output.get_or_insert_with(|| String::with_capacity(text.len()));
             out.push_str(&text[last..found.start()]);
-            self.expand(&captures, &replacement, &mut out);
+            self.expand(&captures, replacement, out);
             last = found.end();
-            any = true;
         }
+        let mut out = output?;
         out.push_str(&text[last..]);
-        any.then_some(out)
+        Some(out)
     }
 }
 
@@ -165,6 +169,16 @@ mod tests {
             "$1語ABC$1abc"
         );
         assert!(Matcher::new("", &Options::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn replace_all_preserves_rejected_matches_and_empty_result() {
+        let m = matcher("cat", true, true, false);
+        assert_eq!(m.replace_all("a file without a match", ""), None);
+        assert_eq!(m.replace_all("cats bobcat", ""), None);
+        assert_eq!(m.replace_all("cats cat bobcat", "$1"), Some("cats $1 bobcat".into()));
+        assert_eq!(m.replace_all("cat", ""), Some(String::new()));
+        assert_eq!(matcher("^", true, false, true).replace_all("nonempty", "x"), None);
     }
 
     #[test]

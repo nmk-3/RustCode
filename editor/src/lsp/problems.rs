@@ -99,29 +99,26 @@ fn merged<'a>(
 
 /// 絞り込んだ結果を、エラーのあるファイルから順に並べる。
 fn collect<'a>(
-    sources: &[(&'a Path, Vec<&'a Diagnostic>)],
+    sources: Vec<(&'a Path, Vec<&'a Diagnostic>)>,
     root: Option<&Path>,
     state: &PanelState,
 ) -> Vec<File<'a>> {
     let query = state.query.trim().to_lowercase();
     let mut files: Vec<File> = sources
-        .iter()
-        .filter_map(|(path, list)| {
-            let path = *path;
+        .into_iter()
+        .filter_map(|(path, mut list)| {
             let shown = root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(path);
             let shown = shown.to_string_lossy().into_owned();
-            let name_matches = shown.to_lowercase().contains(&query);
-            let list: Vec<&Diagnostic> = list
-                .iter()
-                .copied()
-                .filter(|d| !state.hidden(d.severity))
-                .filter(|d| {
-                    name_matches
-                        || d.message.to_lowercase().contains(&query)
-                        || d.code.to_lowercase().contains(&query)
-                        || d.source.to_lowercase().contains(&query)
-                })
-                .collect();
+            let name_matches = query.is_empty() || shown.to_lowercase().contains(&query);
+            if !name_matches || state.hide_errors || state.hide_warnings || state.hide_infos {
+                list.retain(|d| {
+                    !state.hidden(d.severity)
+                        && (name_matches
+                            || d.message.to_lowercase().contains(&query)
+                            || d.code.to_lowercase().contains(&query)
+                            || d.source.to_lowercase().contains(&query))
+                });
+            }
             let worst = list.iter().map(|d| d.severity).min()?;
             Some(File { path, shown, worst, list })
         })
@@ -205,7 +202,7 @@ pub fn problems_ui(
     });
     ui.add_space(2.0);
 
-    let files = collect(&sources, root, &state);
+    let files = collect(sources, root, &state);
     let mut rows = Vec::new();
     for (i, file) in files.iter().enumerate() {
         rows.push(Row::File(i));
@@ -331,4 +328,36 @@ fn item_row(painter: &egui::Painter, theme: &Theme, rect: Rect, diagnostic: &Dia
     one_line(&mut job, rect.width() - 64.0);
     let galley = painter.layout_job(job);
     painter.galley(pos2(rect.left() + 56.0, y - galley.size().y / 2.0), galley, theme.text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtering_keeps_diagnostic_order_and_sorts_files_by_visible_severity() {
+        let make = |severity, message: &str, code: &str| Diagnostic {
+            severity, message: message.into(), code: code.into(), source: "Rust".into(),
+            span: Default::default(), unnecessary: false,
+        };
+        let warning = make(Severity::Warning, "w", "C123");
+        let error = make(Severity::Error, "データ", "E");
+        let info = make(Severity::Info, "i", "");
+        let paths = [Path::new("b.rs"), Path::new("a.rs")];
+        let sources = || vec![(paths[0], vec![&warning, &error]), (paths[1], vec![&info])];
+        let mut state = PanelState::default();
+        let files = collect(sources(), None, &state);
+        assert_eq!(files.iter().map(|f| f.shown.as_str()).collect::<Vec<_>>(), ["b.rs", "a.rs"]);
+        assert_eq!(files[0].list, [&warning, &error]);
+        state.hide_errors = true;
+        for query in ["   ", "B.RS", "c123", " RUST "] {
+            state.query = query.into();
+            let files = collect(sources(), None, &state);
+            assert_eq!(files[0].list, [&warning]);
+            assert_eq!(files[0].worst, Severity::Warning);
+            assert_eq!(files.len(), if matches!(query, "B.RS" | "c123") { 1 } else { 2 });
+        }
+        state.query = "データ".into();
+        assert!(collect(sources(), None, &state).is_empty());
+    }
 }

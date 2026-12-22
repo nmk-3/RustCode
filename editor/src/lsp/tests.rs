@@ -224,7 +224,7 @@ fn poll_until(
 ) -> bool {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(seconds) {
-        let events = service.poll();
+        let events = service.poll(None);
         if done(service, &events) {
             return true;
         }
@@ -297,7 +297,7 @@ fn a_crashing_server_is_restarted_and_then_given_up() {
     assert!(messages.iter().any(|m| m.contains("Restart")), "{messages:?}");
     // 手動の再起動でやり直せる。
     service.restart();
-    service.poll();
+    service.poll(None);
     assert_eq!(service.generation, MAX_CRASHES as u64 + 1);
 }
 
@@ -314,7 +314,7 @@ fn a_silent_server_can_be_stopped() {
     let silent = fake("/bin/sh", &["-c", "cat > /dev/null"]);
     service.specs.found.insert(ServerKind::Rust, silent);
     service.did_open(&temp.0.join("main.rs"), 1, "fn main() {}");
-    service.poll();
+    service.poll(None);
     assert_eq!(service.status(), Some("fake: Starting…"));
     std::thread::sleep(Duration::from_millis(200));
     let started = Instant::now();
@@ -477,7 +477,7 @@ fn nothing_is_started_until_the_folder_is_trusted() {
     service.did_open(&file, 1, "fn main() {}");
     let frame = |service: &mut LanguageService| {
         let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
-            service.poll();
+            service.poll(None);
         });
         output.textures_delta.clear();
     };
@@ -489,7 +489,7 @@ fn nothing_is_started_until_the_folder_is_trusted() {
     service.trust = crate::trust::Trust::load(Some(store.clone()));
     service.trust.grant(&temp.0).unwrap();
     assert!(service.handles(&file));
-    service.poll();
+    service.poll(None);
     assert_eq!(service.servers.len(), 1);
     // 保存され、中のフォルダーも信頼される。ほかのフォルダーは信頼しない。
     let saved = crate::trust::Trust::load(Some(store));

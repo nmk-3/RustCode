@@ -1,0 +1,66 @@
+Language and file-type icons used by RustCode for identification only.
+Not affiliated with or endorsed by the respective trademark holders.
+
+Material Icon Theme
+https://github.com/material-extensions/vscode-material-icon-theme
+Revision: a13e818f353cf02ba5349ee7b371693e202781e8
+Original SVG paths: icons/rust.svg, python.svg, javascript.svg, typescript.svg,
+react.svg, html.svg, css.svg, c.svg, cpp.svg, csharp.svg, java.svg, kotlin.svg,
+ruby.svg, php.svg, swift.svg, powershell.svg, markdown.svg, json.svg, toml.svg,
+yaml.svg, console.svg, database.svg, docker.svg, makefile.svg.
+Each was rasterized, fitted proportionally to a transparent tile, and packed
+into a PNG atlas. The light-background TOML variant changes only the T fill
+from #cfd8dc to #526067. The light-background JavaScript and SQL variants use
+#AD7700 in place of #FFCA28, retaining the original alpha and geometry.
+Original icons remain subject to their trademark rights.
+
+Rust logo artwork: Rust Foundation, CC BY 4.0:
+https://creativecommons.org/licenses/by/4.0/
+https://rustfoundation.org/policy/rust-trademark-policy/
+The Material Icon Theme Rust icon is a simplified rendition; rasterized for identification.
+
+Go logo (Blue)
+https://go.dev/blog/go-brand/Go-Logo/PNG/Go-Logo_Blue.png
+Matched golang/website _content/blog/go-brand/Go-Logo/PNG/Go-Logo_Blue.png.
+Go logo is a trademark of Google. Used as file/language identification only;
+not RustCode branding. The original mark is resized proportionally to a transparent tile.
+https://go.dev/brand
+
+Material Icon Theme license:
+The MIT License (MIT)
+Copyright (c) 2025 Material Extensions
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Go website license:
+Copyright 2009 The Go Authors.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

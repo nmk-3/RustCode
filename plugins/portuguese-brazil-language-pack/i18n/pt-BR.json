@@ -1,4 +1,8 @@
 {
+  "Folder Colors": "Cores das pastas",
+  "Color folder icons by their names.": "Colorir ícones de pastas de acordo com seus nomes.",
+  "Plain Text": "Texto simples",
+  "OK": "OK",
   "//": "As chaves são o texto original em inglês. A lista completa está em docs/i18n-keys.json. Mantenha os campos como {name} com o mesmo nome do original.",
   " ({count} selected)": " ({count} selecionados)",
   "\".\" and \"..\" cannot be used": "\".\" e \"..\" não podem ser usados",

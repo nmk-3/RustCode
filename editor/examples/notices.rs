@@ -82,6 +82,8 @@ fn main() {
     for item in data.for_syntaxes().iter().chain(data.for_themes()) {
         texts.entry(item.text.trim().to_owned()).or_default().push(format!("two-face / {}", item.rel_path.display()));
     }
+    listing.push_str("\nEmbedded language and file-type logos\n");
+    listing.push_str(include_str!("../assets/language-icons/NOTICE.txt"));
     listing.push_str("\nLicense texts and notices included with the packages\n");
     for (text, sources) in texts {
         write!(

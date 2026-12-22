@@ -37,7 +37,7 @@ impl App {
                             self.explorer.plugin_menus = self.plugins.menus();
                             self.explorer.diagnostics = self.diagnostic_marks();
                             let git = &self.git;
-                            self.explorer.ui(ui, &self.theme, active.as_deref(), &|path| git.status_of(path))
+                            self.explorer.ui(ui, &self.theme, active.as_deref(), &|path| git.status_of(path), self.settings.colored_folders)
                         }
                         View::Search => self.search.ui(ui, &self.theme, self.explorer.root()),
                         View::Scm => self.git.sidebar_ui(ui, &self.theme),

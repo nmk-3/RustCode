@@ -1,4 +1,8 @@
 {
+  "Folder Colors": "文件夹颜色",
+  "Color folder icons by their names.": "根据文件夹名称为图标着色。",
+  "Plain Text": "纯文本",
+  "OK": "确定",
   "//": "键是英文原文。全部键的列表见 docs/i18n-keys.json。{name} 之类的占位符请与原文保持相同的名称。",
   " ({count} selected)": "（已选 {count} 个字符）",
   "\".\" and \"..\" cannot be used": "不能使用“.”和“..”",

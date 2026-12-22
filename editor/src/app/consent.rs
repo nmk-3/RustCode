@@ -3,10 +3,9 @@ use crate::i18n::{t, tf};
 use eframe::egui::{self, Align, Layout, vec2};
 
 use super::App;
-use super::dialogs::heading;
+use super::dialogs::compact_warning_heading;
 use crate::plugin::{self, ReviewRequest};
 use crate::theme::Theme;
-use crate::ui::icons::Icon;
 use crate::ui::widgets;
 
 /// 画面が出た瞬間のクリックで許可しないように、待つ時間(秒)。
@@ -24,16 +23,15 @@ impl App {
     ) -> bool {
         let unknown = t("Unknown");
         let author: &str = if request.author.is_empty() { &unknown } else { &request.author };
-        heading(
+        compact_warning_heading(
             ui,
             theme,
-            Icon::Warning,
             &tf("Allow permissions for plugin \"{name}\"?", &[("name", &request.name)]),
             &tf("ID: {id} · Author: {author}\nThis plugin will not run until you allow it.", &[("id", &request.id), ("author", &author)]),
         );
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         plugin::review_body(ui, theme, request);
-        ui.add_space(14.0);
+        ui.add_space(10.0);
         let waited = ctx.input(|i| i.time) - since;
         let ready = waited >= ALLOW_DELAY;
         if !ready {
@@ -41,10 +39,10 @@ impl App {
         }
         let mut allow = false;
         let mut deny = false;
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.add_enabled_ui(ready, |ui| allow = widgets::button(ui, theme, &t("Allow"), false).clicked());
-            deny = widgets::button(ui, theme, &t("Don't Allow"), true).clicked();
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_enabled_ui(ready, |ui| allow = widgets::compact_button_variant(ui, theme, &t("Allow"), widgets::Variant::Secondary).clicked());
+            deny = widgets::compact_button_variant(ui, theme, &t("Don't Allow"), widgets::Variant::Primary).clicked();
         });
         if deny {
             self.plugins.decline(&request.id);

@@ -143,6 +143,48 @@ impl PluginInfo {
     }
 }
 
+/// Read-only access to the per-file lists. All mutations invalidate the plugin's count.
+#[derive(Default)]
+pub(crate) struct DiagnosticStore {
+    files: BTreeMap<String, (PathBuf, Vec<PluginDiagnostic>)>,
+    counts: std::cell::Cell<Option<(usize, usize)>>,
+}
+
+impl DiagnosticStore {
+    pub(crate) fn files(&self) -> &BTreeMap<String, (PathBuf, Vec<PluginDiagnostic>)> {
+        &self.files
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.files.remove(key).is_some() {
+            self.counts.set(None);
+        }
+    }
+
+    fn insert(&mut self, key: String, value: (PathBuf, Vec<PluginDiagnostic>)) {
+        self.files.insert(key, value);
+        self.counts.set(None);
+    }
+
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        if let Some(counts) = self.counts.get() {
+            return counts;
+        }
+        let mut counts = (0, 0);
+        for (_, list) in self.files.values() {
+            for item in list {
+                match item.severity {
+                    super::contrib::Severity::Error => counts.0 += 1,
+                    super::contrib::Severity::Warning => counts.1 += 1,
+                    super::contrib::Severity::Info | super::contrib::Severity::Hint => {}
+                }
+            }
+        }
+        self.counts.set(Some(counts));
+        counts
+    }
+}
+
 /// プラグインごとの、画面に出す内容と保持する値。
 #[derive(Default)]
 pub(crate) struct PluginState {
@@ -152,7 +194,7 @@ pub(crate) struct PluginState {
     pub views: BTreeMap<String, ViewState>,
     /// ファイル(`lsp::path_key`)ごと。
     pub decorations: BTreeMap<String, Rc<Vec<Decoration>>>,
-    pub diagnostics: BTreeMap<String, (PathBuf, Vec<PluginDiagnostic>)>,
+    pub diagnostics: DiagnosticStore,
     /// 拡張子(か "*")ごと。
     pub completions: BTreeMap<String, Vec<CompletionItem>>,
     /// Rhai の store_value / load_value。

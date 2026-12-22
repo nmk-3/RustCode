@@ -125,6 +125,13 @@ const ROWS: &[Row] = &[
         "breadcrumbs",
         switch!(breadcrumbs),
     ),
+    row(
+        Category::Appearance,
+        mark("Folder Colors"),
+        mark("Color folder icons by their names."),
+        "colored_folders",
+        switch!(colored_folders),
+    ),
     row(Category::Editor, mark("Font Size"), mark("Size of the text in the editor (Ctrl+= / Ctrl+-)."), "font_size", Control::FontSize),
     row(Category::Editor, mark("Tab Size"), mark("Width of one indent step, in characters."), "tab_size", Control::TabSize),
     row(
@@ -647,10 +654,16 @@ pub(crate) fn preview(painter: &egui::Painter, rect: Rect, theme: &Theme) {
         painter.rect_filled(Rect::from_min_size(at(x, y), vec2(w, h)), 1.0, color);
     };
     let height = rect.height();
-    block(0.0, 0.0, rect.width(), 9.0, theme.title_bar);
+    // Use the outer rounded silhouette, clipped to each horizontal band.
+    // Rounding a short band by itself cannot reproduce the card's corners.
+    let band = |top: f32, bottom: f32, color| {
+        let clip = rect.with_min_y(rect.top() + top).with_max_y(rect.top() + bottom);
+        painter.with_clip_rect(clip).rect_filled(rect, 8.0, color);
+    };
+    band(0.0, 9.0, theme.title_bar);
     block(0.0, 9.0, 10.0, height - 16.0, theme.activity_bar);
     block(10.0, 9.0, 26.0, height - 16.0, theme.side_bar);
-    block(0.0, height - 7.0, rect.width(), 7.0, theme.status_bar);
+    band(height - 7.0, height, theme.status_bar);
     for (i, width) in [18.0, 14.0, 20.0, 12.0].into_iter().enumerate() {
         block(14.0, 16.0 + i as f32 * 8.0, width, 3.0, theme.text_dim);
     }
@@ -702,6 +715,31 @@ mod tests {
             assert!(row.modified(&settings), "{}", row.key);
             row.reset(&mut settings);
             assert!(!row.modified(&settings), "{}", row.key);
+        }
+    }
+
+    #[test]
+    fn preview_bands_follow_the_rounded_card_not_square_corner_strips() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(150.0, 92.0));
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 200.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| preview(ui.painter(), rect, &theme));
+            output.textures_delta.clear();
+            for (clip, color) in [
+                (rect.with_max_y(rect.top() + 9.0), theme.title_bar),
+                (rect.with_min_y(rect.bottom() - 7.0), theme.status_bar),
+            ] {
+                assert!(output.shapes.iter().any(|clipped| {
+                    clipped.clip_rect == clip
+                        && matches!(&clipped.shape, egui::Shape::Rect(shape)
+                            if shape.rect == rect && shape.corner_radius == egui::CornerRadius::same(8)
+                                && shape.fill == color)
+                }), "band must be clipped from the complete rounded card: {clip:?}");
+            }
         }
     }
 }

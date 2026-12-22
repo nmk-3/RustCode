@@ -306,11 +306,12 @@ impl LanguageService {
     }
 
     /// 扱うファイルが開かれていて、フォルダーがまだ信頼されていなければ、確認を出す。
-    fn ask_for_trust(&mut self) {
+    fn ask_for_trust(&mut self, prompt_theme: Option<&crate::theme::Theme>) {
         self.blocked = self.asked.take().filter(|_| !self.trusted());
         let (Some(kind), Some(root), Some(ctx)) = (self.blocked, &self.root, &self.ctx) else { return };
         let Some(spec) = self.specs.found.get(&kind).filter(|_| !self.trust_dismissed) else { return };
-        match trust::prompt(ctx, spec.name, root) {
+        let Some(theme) = prompt_theme else { return };
+        match trust::prompt(ctx, spec.name, root, theme) {
             Some(trust::Answer::Trust) => {
                 if let Err(e) = self.trust.grant(root) {
                     self.events.push(LspEvent::Message(e));
@@ -585,7 +586,7 @@ impl LanguageService {
     }
 
     /// 届いた結果を取り出す。
-    pub fn poll(&mut self) -> Vec<LspEvent> {
+    pub fn poll(&mut self, prompt_theme: Option<&crate::theme::Theme>) -> Vec<LspEvent> {
         if !self.servers.is_empty() {
             if !self.trusted() {
                 self.stop_all();
@@ -610,7 +611,7 @@ impl LanguageService {
                 server.link.kill();
             }
         }
-        self.ask_for_trust();
+        self.ask_for_trust(prompt_theme);
         self.ensure_servers();
         self.flush_due();
         self.update_status();

@@ -753,6 +753,11 @@ impl Theme {
         Shadow { offset: [0, offset], blur, spread, color: Color32::from_black_alpha(alpha) }
     }
 
+    /// All confirmation dialogs dim the workspace with the same theme-dependent opacity.
+    pub(crate) fn modal_backdrop(&self) -> Color32 {
+        Color32::from_black_alpha(if self.dark { 130 } else { 70 })
+    }
+
     /// パレット・メニュー・ダイアログの枠。
     pub fn popup_frame(&self) -> egui::Frame {
         self.overlay_frame(Elevation::High, tokens::radius::LG as u8)
@@ -1091,6 +1096,12 @@ fn has_face(bytes: &[u8], index: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modal_backdrop_matches_dark_and_light_confirmation_colors() {
+        assert_eq!(Theme::dark().modal_backdrop(), Color32::from_black_alpha(130));
+        assert_eq!(Theme::light().modal_backdrop(), Color32::from_black_alpha(70));
+    }
 
     #[test]
     fn builtin_themes_have_unique_names_and_readable_text() {

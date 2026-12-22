@@ -177,15 +177,35 @@ pub(crate) fn button_palette(theme: &Theme, variant: Variant, hover: f32, presse
         Variant::Secondary | Variant::Ghost => theme.text,
     };
     // どの状態でも、文字は塗りの上で読めるようにする。
-    // 枠なしの塗りは半透明なので、下の地に重ねた色で調べる(そのままだと黒に近い色とみなされる)。
-    let seen = if variant == Variant::Ghost { theme.editor_bg.blend(fill) } else { fill };
+    // 半透明の塗り(枠なしや、テーマの指定)は、下の地に重ねた色で調べる(そのままだと実際と違う色とみなされる)。
+    let under = if variant == Variant::Ghost { theme.editor_bg } else { theme.popup_bg };
+    let seen = under.blend(fill);
     (fill, stroke, theme::ensure_contrast(text, seen, 4.5))
 }
 
 pub(crate) fn button_variant(ui: &mut egui::Ui, theme: &Theme, text: &str, variant: Variant) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), Scale::Body.font(ui.ctx()), theme.text);
-    let size = vec2((galley.size().x + 28.0).max(80.0), 28.0);
+    button_variant_impl(ui, theme, text, variant, false)
+}
+
+pub(crate) fn compact_button_variant(ui: &mut egui::Ui, theme: &Theme, text: &str, variant: Variant) -> Response {
+    button_variant_impl(ui, theme, text, variant, true)
+}
+
+fn button_variant_impl(ui: &mut egui::Ui, theme: &Theme, text: &str, variant: Variant, compact: bool) -> Response {
+    // 選択中の言語の文字幅だけを測る。通常の英語ボタンの余白は維持し、
+    // 長い翻訳は親の幅に応じて折り返す。追加の言語別キャッシュは持たない。
+    let (padding, min_width, min_height) = if compact { (16.0, 60.0, 24.0) } else { (28.0, 80.0, 28.0) };
+    let available = ui.max_rect().width().max(1.0);
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(), Scale::Body.font(ui.ctx()), theme.text, (available - padding).max(1.0),
+    );
+    // 長大な外部パックの文字列でもダイアログ全体を押し出さない。
+    job.wrap.max_rows = 2;
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    let size = vec2((galley.size().x + padding).max(min_width).min(available), (galley.size().y + 4.0).max(min_height));
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
     let hover = ease(ui.ctx(), response.id.with("hover"), response.hovered());
     let pressed = response.is_pointer_button_down_on();
     let (fill, stroke, text_color) = button_palette(theme, variant, hover, pressed);
@@ -194,7 +214,8 @@ pub(crate) fn button_variant(ui: &mut egui::Ui, theme: &Theme, text: &str, varia
         focus_ring(ui.painter(), theme, rect, tokens::radius::SM);
     }
     ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, text_color);
-    response.on_hover_cursor(CursorIcon::PointingHand)
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    if elided { response.on_hover_text(text) } else { response }
 }
 
 /// オン/オフの切り替えスイッチ。
@@ -447,6 +468,48 @@ mod ghost_tests {
                 let ratio = theme::contrast(text, theme.editor_bg.blend(fill));
                 assert!(ratio >= 4.5, "{}: {ratio:.2} at hover {hover}", theme.name);
             }
+        }
+    }
+
+    /// テーマが半透明の塗りを指定しても、重ねて見える色の上で読める。
+    #[test]
+    fn translucent_primary_fill_keeps_the_label_readable() {
+        let mut theme = Theme::dark();
+        theme.button_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 0x20);
+        let (fill, _, text) = button_palette(&theme, Variant::Primary, 0.0, false);
+        let ratio = theme::contrast(text, theme.popup_bg.blend(fill));
+        assert!(ratio >= 4.5, "{ratio:.2}");
+    }
+}
+
+#[cfg(test)]
+mod adaptive_label_tests {
+    use super::*;
+
+    #[test]
+    fn translated_button_labels_wrap_inside_the_available_row() {
+        for compact in [false, true] {
+            let ctx = egui::Context::default();
+            let theme = Theme::dark();
+            theme.apply(&ctx);
+            let label = "Änderungen speichern und mit den ausgewählten Einstellungen fortfahren";
+            let mut rects = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                ..Default::default()
+            }, |ui| {
+                ui.allocate_ui_with_layout(vec2(220.0, 28.0), egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
+                    ui.set_width(220.0);
+                    for text in ["Abbrechen", label] {
+                        rects.push(button_variant_impl(ui, &theme, text, Variant::Secondary, compact).rect);
+                    }
+                });
+            });
+            output.textures_delta.clear();
+            assert_eq!(rects.len(), 2);
+            assert!(rects.iter().all(|r| r.width() <= 220.0 + 1.0));
+            assert!(!rects[0].intersects(rects[1]), "{rects:?}");
+            assert!(rects[1].height() > 28.0, "{rects:?}");
         }
     }
 }

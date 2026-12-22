@@ -212,7 +212,8 @@ impl App {
             position.push_str(&tf(" ({count} selected)", &[("count", &cursor.selection.len())]));
         }
         let indent = self.indent_label();
-        let language = filetype::display_language(&cursor.language).to_owned();
+        let name = filetype::display_language(&cursor.language);
+        let language = if name == "Plain Text" { t("Plain Text").into_owned() } else { name.to_owned() };
         let has_language = !cursor.language.is_empty();
         let file_width = active.map_or(0.0, |i| {
             let doc = &self.docs[i];

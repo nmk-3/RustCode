@@ -1,4 +1,8 @@
 {
+  "Folder Colors": "Couleurs des dossiers",
+  "Color folder icons by their names.": "Colorer les icônes des dossiers selon leur nom.",
+  "Plain Text": "Texte brut",
+  "OK": "OK",
   "//": "Les clés sont les textes anglais d'origine. La liste complète se trouve dans docs/i18n-keys.json. Conservez les variables comme {name} telles quelles.",
   " ({count} selected)": " ({count} sélectionnés)",
   "\".\" and \"..\" cannot be used": "« . » et « .. » ne peuvent pas être utilisés",

@@ -48,7 +48,13 @@ impl App {
         for (salt, doc, request) in requests {
             self.lsp_request(salt, doc, request);
         }
-        for event in self.lsp.poll() {
+        let other_modal = self.palette.is_open()
+            || self.dialog.is_some()
+            || self.git.dialog_open()
+            || self.plugins.has_dialog()
+            || ctx.memory(|m| m.top_modal_layer().is_some_and(|layer| layer != crate::trust::prompt_layer()));
+        let prompt_theme = (!other_modal).then_some(&self.theme);
+        for event in self.lsp.poll(prompt_theme) {
             match event {
                 LspEvent::Completion { id, items, incomplete, source } => {
                     self.lsp_reply(id, |p| IntelCommand::Completion { at: p.at, items, incomplete, source });

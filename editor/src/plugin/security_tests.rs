@@ -448,7 +448,7 @@ fn giant_or_multiline_texts_in_dialogs_decorations_and_logs_are_cut_down() {
     let decoration = &state.decorations.values().next().unwrap()[0];
     assert!(decoration.text.chars().count() <= 501 && decoration.hover.chars().count() <= 2_001);
     assert!(decoration.color.chars().count() <= 33);
-    assert!(state.diagnostics.values().next().unwrap().1[0].message.chars().count() <= 2_001);
+    assert!(state.diagnostics.files().values().next().unwrap().1[0].message.chars().count() <= 2_001);
     let completion = &state.completions["txt"][0];
     assert!(completion.label.chars().count() <= 201 && completion.insert.chars().count() <= 10_001);
     assert!(completion.detail.chars().count() <= 501);

@@ -1,4 +1,8 @@
 {
+  "Folder Colors": "Colores de carpetas",
+  "Color folder icons by their names.": "Colorear los iconos de carpetas según sus nombres.",
+  "Plain Text": "Texto sin formato",
+  "OK": "Aceptar",
   "//": "Las claves son el texto original en inglés. La lista completa está en docs/i18n-keys.json. Conserva los marcadores como {name} con el mismo nombre que en el original.",
   " ({count} selected)": " ({count} seleccionados)",
   "\".\" and \"..\" cannot be used": "No se pueden usar \".\" ni \"..\"",

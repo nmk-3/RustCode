@@ -73,10 +73,10 @@ folders! {
 }
 
 /// フォルダーを `rect` の正方形に描く。
-pub(super) fn paint(painter: &Painter, rect: Rect, kind: FolderKind, open: bool, bg: Color32) {
+pub(super) fn paint(painter: &Painter, rect: Rect, kind: FolderKind, open: bool, bg: Color32, colored: bool) {
     let cv = Canvas::on(painter, rect, bg);
     let dark = luminance(bg) < 0.4;
-    let front = cv.fill(kind.base());
+    let front = cv.fill(if colored { kind.base() } else { FolderKind::Plain.base() });
     let front = if open { theme::mix(front, if dark { Color32::WHITE } else { Color32::BLACK }, 0.06) } else { front };
     let back = theme::mix(front, Color32::BLACK, if dark { 0.34 } else { 0.22 });
     // 奥の面とつまみ。

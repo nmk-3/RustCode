@@ -150,6 +150,7 @@ impl App {
                 let response = ui.menu_button("≡", |ui| {
                     for (title, entries) in menus::MENUS {
                         SubMenuButton::new(t_dyn(title)).ui(ui, |ui| {
+                            menus::set_file_menu_height(ui, title);
                             menus::items_with(ui, &app.theme, entries, &checked, &enabled, actions);
                         });
                     }
@@ -160,6 +161,7 @@ impl App {
             for (title, entries) in menus::MENUS {
                 let response = ui.menu_button(t_dyn(title), |ui| {
                     ui.visuals_mut().override_text_color = Some(app.theme.text);
+                    menus::set_file_menu_height(ui, title);
                     menus::items_with(ui, &app.theme, entries, &checked, &enabled, actions);
                 });
                 right = response.response.rect.right();

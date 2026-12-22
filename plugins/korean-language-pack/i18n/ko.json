@@ -1,4 +1,8 @@
 {
+  "Folder Colors": "폴더 색상",
+  "Color folder icons by their names.": "폴더 이름에 따라 아이콘의 색상을 지정합니다.",
+  "Plain Text": "일반 텍스트",
+  "OK": "확인",
   "//": "키는 영어 원문입니다. 전체 키 목록은 docs/i18n-keys.json에 있습니다. {name} 같은 자리 표시자는 원문과 같은 이름으로 그대로 두세요.",
   " ({count} selected)": " ({count}개 선택됨)",
   "\".\" and \"..\" cannot be used": "\".\"과 \"..\"은 사용할 수 없습니다",

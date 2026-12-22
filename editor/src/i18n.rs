@@ -126,7 +126,7 @@ pub const LOCKED_KEYS: &[&str] = &[
     "{path}\nThis operation may run the following programs specified inside the repository.\nContinue only if you trust its author.",
     "Trusting a folder lets language servers (including build scripts and macros) and git hooks and filters run without asking. Only trust folders whose authors you trust.",
     // 言語サーバーの信頼の確認(trust.rs)。
-    "The language server ({server}) may run programs named in the project's build scripts, macros and settings to analyze your code. Enable it only for folders whose authors you trust.",
+    "The language server ({server}) may run project build scripts, macros and commands. Trusting this folder also lets Git run its hooks and filters without asking. Continue only if you trust its authors.",
     "Trust and Enable",
     "Not Now",
     // プラグインのダイアログが、どのプラグインのものかと、入力の行き先。
@@ -137,13 +137,17 @@ pub const LOCKED_KEYS: &[&str] = &[
     "Do you want to save the changes to {name}?",
     "Your changes will be lost if you don't save.",
     "Don't Save",
-    "You have unsaved changes. Save them before quitting?",
+    "Quit with unsaved changes?",
+    "1 unsaved file",
+    "{count} unsaved files",
+    "+{count} more",
     "Quit Without Saving",
     "{name} was changed outside the editor. Overwrite it?",
     "Overwriting discards the outside changes. If you reload instead, you can get your edits back with Undo (Ctrl+Z).",
     "Overwrite",
     "Reload from Disk",
-    "Move \"{name}\" to the Recycle Bin?",
+    "Delete file?",
+    "Delete folder?",
     "All files in the folder will be moved too.",
     "Move to Recycle Bin",
     // git の、変更・ブランチ・コミットを取り消す確認。

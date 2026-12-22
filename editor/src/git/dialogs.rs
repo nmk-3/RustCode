@@ -14,7 +14,8 @@ use super::status::Branch;
 use super::GitState;
 use crate::commands::AppAction;
 use crate::i18n::{mark, t, t_dyn, tf};
-use crate::theme::Theme;
+use crate::theme::{self, Theme, tokens};
+use crate::ui::{icons as ui_icons, widgets::{self, Variant}};
 
 /// 確認の一覧に出すファイルの数。
 const MAX_ITEMS: usize = 100;
@@ -33,6 +34,8 @@ pub struct Confirm {
     accept: Option<(&'static str, Op)>,
     /// 取り返しのつかない操作。
     danger: bool,
+    /// 新しく開いたときだけ警告文のスクロール位置を戻す。
+    scroll_reset: bool,
     /// 実行すると、このフォルダーを信頼する。
     trust: Option<(PathBuf, Option<Vec<u8>>)>,
 }
@@ -57,7 +60,7 @@ enum Picked {
 impl Dialog {
     /// `title` と `accept` のラベルは英語の原文(`mark`)。表示するときに訳す。
     fn confirm(title: &'static str, body: impl Into<String>, accept: Option<(&'static str, Op)>) -> Self {
-        Self::Confirm(Box::new(Confirm { title, body: body.into(), items: Vec::new(), accept, danger: false, trust: None }))
+        Self::Confirm(Box::new(Confirm { title, body: body.into(), items: Vec::new(), accept, danger: false, scroll_reset: true, trust: None }))
     }
 
     pub fn identity(then: Op) -> Self {
@@ -95,7 +98,7 @@ impl Dialog {
         }
         let items = targets.iter().map(|t| t.rel.clone()).collect();
         let accept = Some((mark("Discard Changes"), Op::Discard(targets)));
-        Self::Confirm(Box::new(Confirm { title: mark("Discard Changes"), body, items, accept, danger: true, trust: None }))
+        Self::Confirm(Box::new(Confirm { title: mark("Discard Changes"), body, items, accept, danger: true, scroll_reset: true, trust: None }))
     }
 
     pub fn undo_commit(id: String, subject: String, pushed: bool) -> Self {
@@ -126,6 +129,7 @@ impl Dialog {
             items: programs,
             accept,
             danger: false,
+            scroll_reset: true,
             trust: Some((top, git_dir)),
         }))
     }
@@ -181,6 +185,7 @@ impl Dialog {
             items: Vec::new(),
             accept: Some((mark("Delete Branch"), Op::DeleteBranch(name))),
             danger: true,
+            scroll_reset: true,
             trust: None,
         }))
     }
@@ -207,47 +212,74 @@ impl GitState {
         let mut picked = None;
         let mut trusted = None;
         let branches = self.snapshot().map(|s| s.branches.clone()).unwrap_or_default();
-        let frame = Frame::popup(&ctx.global_style())
-            .fill(theme.popup_bg)
-            .inner_margin(16.0)
-            .corner_radius(8);
-        let modal = egui::Modal::new(Id::unique("git-dialog")).frame(frame).show(ctx, |ui| match &mut dialog {
+        // ブランチの一覧は「選ぶだけ」の小さな画面なので、ほかの確認画面より余白を詰める。
+        let padding = if matches!(dialog, Dialog::Branches(_)) { tokens::space::MD } else { tokens::space::XL };
+        let frame = theme.popup_frame().inner_margin(padding);
+        let width = (ctx.content_rect().width() - 64.0).clamp(240.0, 420.0);
+        // Keep the footer reachable even for long warnings and tiny windows.
+        let body_height = (ctx.content_rect().height() - 168.0).max(80.0);
+        let modal = egui::Modal::new(Id::unique("git-dialog")).frame(frame).backdrop_color(theme.modal_backdrop()).show(ctx, |ui| match &mut dialog {
             Dialog::Confirm(confirm) => {
-                ui.set_width(400.0);
-                heading(ui, &t_dyn(confirm.title));
-                ui.add(egui::Label::new(&confirm.body).wrap());
-                if !confirm.items.is_empty() {
-                    item_list(ui, theme, &confirm.items);
+                let compact_width = if confirm.trust.is_some() { 380.0 } else { 340.0 };
+                ui.set_width(width.min(compact_width));
+                // The yellow warning triangle signals an explicit confirmation, not success.
+                let caution = confirm.accept.is_some();
+                let tint = if confirm.danger { theme.error } else if caution { theme.warning } else { theme.accent };
+                confirm_heading(ui, theme, &t_dyn(confirm.title), caution, tint);
+                let mut scroll = egui::ScrollArea::vertical().max_height(body_height);
+                if std::mem::take(&mut confirm.scroll_reset) {
+                    scroll = scroll.vertical_scroll_offset(0.0);
                 }
-                ui.add_space(14.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &confirm.accept {
+                Frame::new().inner_margin(egui::Margin { left: 32, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
+                    scroll.show(ui, |ui| {
+                        let mut body = confirm.body.as_str();
+                        if let Some((top, _)) = &confirm.trust {
+                            // This is the actual consent target, independent of language-pack text.
+                            let path = top.display().to_string();
+                            Frame::new().fill(theme.widget_bg).stroke(egui::Stroke::new(1.0, theme.border_soft()))
+                                .corner_radius(tokens::radius::SM).inner_margin(tokens::space::MD).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(egui::Label::new(RichText::new(&path).monospace().color(theme.text)).wrap());
+                            });
+                            ui.add_space(tokens::space::MD);
+                            // Avoid repeating the path if the original localized text starts with it;
+                            // do not remove or rewrite any other warning text.
+                            body = trust_body(body, &path);
+                        }
+                        ui.add(egui::Label::new(RichText::new(body)
+                            .size(tokens::text_size::BODY).color(theme.text)).wrap());
+                        if !confirm.items.is_empty() {
+                            item_list(ui, theme, &confirm.items);
+                        }
+                    });
+                });
+                ui.add_space(tokens::space::LG);
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| match &confirm.accept {
                     Some((label, op)) => {
-                        let fill = if confirm.danger { theme.error } else { theme.button_bg };
-                        let color = if confirm.danger { Color32::WHITE } else { theme.button_fg };
-                        let button = egui::Button::new(RichText::new(t_dyn(label)).color(color)).fill(fill);
-                        if ui.add(button).clicked() {
+                        let variant = if confirm.danger { Variant::Danger } else { Variant::Primary };
+                        if dialog_button(ui, theme, &t_dyn(label), variant, true).clicked() {
                             trusted.clone_from(&confirm.trust);
                             run = Some(op.clone());
                             keep = false;
                         }
-                        if ui.button(t("Cancel")).clicked() {
+                        if dialog_button(ui, theme, &t("Cancel"), Variant::Secondary, true).clicked() {
                             keep = false;
                         }
                     }
                     None => {
-                        if ui.button(t("Close")).clicked() {
+                        if dialog_button(ui, theme, &t("Close"), Variant::Secondary, true).clicked() {
                             keep = false;
                         }
                     }
                 });
             }
             Dialog::Branches(picker) => {
-                ui.set_width(420.0);
+                ui.set_width(width);
                 picked = picker.ui(ui, theme, &branches);
             }
             Dialog::Identity { name, email, then } => {
-                ui.set_width(380.0);
-                heading(ui, &t("Set Author"));
+                ui.set_width(width);
+                heading(ui, theme, &t("Set Author"), false, theme.accent);
                 ui.label(t("Enter the name and email address to record in commits."));
                 ui.label(RichText::new(t("This applies to this repository only.")).small().color(theme.text_dim));
                 ui.add_space(8.0);
@@ -257,10 +289,10 @@ impl GitState {
                 };
                 field(ui, &t("Name"), name);
                 field(ui, &t("Email address"), email);
-                ui.add_space(14.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                footer_rule(ui, theme);
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                     let ready = !name.trim().is_empty() && !email.trim().is_empty();
-                    if ui.add_enabled(ready, egui::Button::new(t("Save and Commit"))).clicked() {
+                    if dialog_button(ui, theme, &t("Save and Commit"), Variant::Primary, ready).clicked() {
                         run = Some(Op::Identity {
                             name: name.trim().to_owned(),
                             email: email.trim().to_owned(),
@@ -268,7 +300,7 @@ impl GitState {
                         });
                         keep = false;
                     }
-                    if ui.button(t("Cancel")).clicked() {
+                    if dialog_button(ui, theme, &t("Cancel"), Variant::Secondary, true).clicked() {
                         keep = false;
                     }
                 });
@@ -323,29 +355,120 @@ impl GitState {
     }
 }
 
-fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(15.0).strong());
-    ui.add_space(8.0);
+fn trust_body<'a>(body: &'a str, path: &str) -> &'a str {
+    body.strip_prefix(path).and_then(|rest| rest.strip_prefix('\n')).unwrap_or(body)
+}
+
+fn confirm_heading(ui: &mut egui::Ui, theme: &Theme, text: &str, caution: bool, tint: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = tokens::space::MD;
+        let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+        let center = rect.center();
+        if caution {
+            let triangle = theme::ensure_contrast(tint, theme.popup_bg, 3.0);
+            ui.painter().add(egui::Shape::convex_polygon(vec![
+                center + vec2(0.0, -9.0), center + vec2(-10.0, 8.0),
+                center + vec2(10.0, 8.0),
+            ], triangle, egui::Stroke::NONE));
+            let ink = theme::ensure_contrast(Color32::BLACK, triangle, 4.5);
+            ui.painter().line_segment([center + vec2(0.0, -3.0), center + vec2(0.0, 2.0)], egui::Stroke::new(1.8, ink));
+            ui.painter().circle_filled(center + vec2(0.0, 5.0), 1.0, ink);
+        } else {
+            ui_icons::paint(ui.painter(), ui_icons::Icon::SourceControl, center, theme::ensure_contrast(tint, theme.popup_bg, 3.0), 1.0);
+        }
+        ui.add(egui::Label::new(RichText::new(text).size(tokens::text_size::TITLE)
+            .strong().color(theme.text)).wrap());
+    });
+    ui.add_space(tokens::space::SM);
+}
+
+fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str, caution: bool, tint: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = tokens::space::LG;
+        let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+        let bg = theme::mix(theme.popup_bg, tint, 0.13);
+        ui.painter().rect_filled(rect, tokens::radius::SM, bg);
+        let center = rect.center();
+        if caution {
+            let triangle = theme::ensure_contrast(tint, bg, 3.0);
+            ui.painter().add(egui::Shape::convex_polygon(vec![
+                center + vec2(0.0, -9.0), center + vec2(-10.0, 9.0),
+                center + vec2(10.0, 9.0),
+            ], triangle, egui::Stroke::NONE));
+            let ink = theme::ensure_contrast(Color32::BLACK, triangle, 4.5);
+            ui.painter().line_segment([center + vec2(0.0, -3.0), center + vec2(0.0, 3.0)], egui::Stroke::new(1.8, ink));
+            ui.painter().circle_filled(center + vec2(0.0, 6.0), 1.0, ink);
+        } else {
+            ui_icons::paint(ui.painter(), ui_icons::Icon::SourceControl, center, theme::ensure_contrast(tint, bg, 3.0), 1.0);
+        }
+        ui.add(egui::Label::new(RichText::new(text).size(tokens::text_size::TITLE)
+            .strong().color(theme.text)).wrap());
+    });
+    ui.add_space(tokens::space::LG);
+}
+
+/// 控えめな1行の説明。一覧の行の印と左端をそろえる。
+fn caption(ui: &mut egui::Ui, theme: &Theme, text: &str) {
+    Frame::new().inner_margin(egui::Margin { left: 6, right: 6, top: 0, bottom: 0 }).show(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(text).size(tokens::text_size::SMALL).color(theme.text_dim)).wrap());
+    });
+}
+
+fn footer_rule(ui: &mut egui::Ui, theme: &Theme) {
+    ui.add_space(tokens::space::LG);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0, theme.border_soft()));
+    ui.add_space(tokens::space::MD);
+}
+
+fn dialog_button(ui: &mut egui::Ui, theme: &Theme, text: &str, variant: Variant, enabled: bool) -> egui::Response {
+    // 押せないときは控えめな配色にする(主ボタンの配色を薄くすると、明るいテーマで文字が読めない)。
+    let variant = if enabled { variant } else { Variant::Secondary };
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(12.0, 5.0);
+        // Native buttons retain keyboard navigation, focus and accessible text.
+        // Match the app's existing button palette for each interaction state.
+        // テーマ全体の文字色の上書きが残ると、下の文字色(fg_stroke)が使われない。
+        ui.visuals_mut().override_text_color = None;
+        let visuals = &mut ui.visuals_mut().widgets;
+        for (visual, hover, pressed) in [
+            (&mut visuals.inactive, 0.0, false),
+            (&mut visuals.hovered, 1.0, false),
+            (&mut visuals.active, 1.0, true),
+        ] {
+            let (fill, stroke, fg) = widgets::button_palette(theme, variant, hover, pressed);
+            visual.bg_fill = fill;
+            visual.weak_bg_fill = fill;
+            visual.bg_stroke = stroke;
+            visual.fg_stroke.color = fg;
+        }
+        ui.add_enabled(enabled, egui::Button::new(RichText::new(text).size(tokens::text_size::BODY))
+            .min_size(vec2(76.0, 26.0))
+            .corner_radius(tokens::radius::SM))
+    }).inner
 }
 
 fn item_list(ui: &mut egui::Ui, theme: &Theme, items: &[String]) {
     ui.add_space(8.0);
-    Frame::new().fill(theme.editor_bg).corner_radius(4).inner_margin(8.0).show(ui, |ui| {
+    Frame::new().fill(theme.editor_bg).stroke(egui::Stroke::new(1.0, theme.border_soft()))
+        .corner_radius(tokens::radius::MD).inner_margin(tokens::space::MD).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-            for item in items.iter().take(MAX_ITEMS) {
-                ui.add(egui::Label::new(RichText::new(item).monospace().small()).truncate());
-            }
-            if items.len() > MAX_ITEMS {
-                ui.label(RichText::new(tf("and {count} more", &[("count", &(items.len() - MAX_ITEMS))])).small());
-            }
-        });
+        ui.spacing_mut().item_spacing.y = tokens::space::SM;
+        for item in items.iter().take(MAX_ITEMS) {
+            ui.add(egui::Label::new(RichText::new(item).monospace().small()).wrap());
+        }
+        if items.len() > MAX_ITEMS {
+            ui.label(RichText::new(tf("and {count} more", &[("count", &(items.len() - MAX_ITEMS))])).small());
+        }
     });
 }
 
 impl Picker {
     fn ui(&mut self, ui: &mut egui::Ui, theme: &Theme, branches: &[Branch]) -> Option<Picked> {
-        heading(ui, &if self.from.is_some() { t("Create Branch from Commit") } else { t("Switch Branch") });
+        // 見出しは小さな1行にして、入力欄と一覧を主役にする。
+        let title = if self.from.is_some() { t("Create Branch from Commit") } else { t("Switch Branch") };
+        caption(ui, theme, &title);
+        ui.add_space(tokens::space::SM);
 
         let mut ime = false;
         ui.input(|i| {
@@ -377,7 +500,7 @@ impl Picker {
         if edit.changed() {
             self.selected = 0;
         }
-        ui.add_space(6.0);
+        ui.add_space(tokens::space::SM);
 
         let typed = self.filter.trim();
         let wanted = typed.to_lowercase();
@@ -419,7 +542,7 @@ impl Picker {
         if enter && rows > 0 {
             picked = choose(self.selected);
         }
-        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 140.0).clamp(80.0, 280.0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             for i in 0..rows {
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
@@ -476,7 +599,7 @@ impl Picker {
             }
             if rows == 0 {
                 let note = if exists { t("A branch with that name already exists") } else { t("Enter a branch name") };
-                ui.label(RichText::new(note.as_ref()).color(theme.text_dim));
+                caption(ui, theme, &note);
             }
         });
         picked
@@ -504,5 +627,131 @@ impl GitState {
             panic!("no confirmation to accept");
         };
         self.start_checked(op, ctx, trust);
+    }
+}
+
+#[cfg(test)]
+mod dialog_design_tests {
+    use super::*;
+
+    #[test]
+    fn trust_text_only_separates_an_exact_path_prefix() {
+        assert_eq!(trust_body("日本語/path\nwarning", "日本語/path"), "warning");
+        assert_eq!(trust_body("/path\nwith newline\nwarning", "/path\nwith newline"), "warning");
+        assert_eq!(trust_body("warning\n/path", "/path"), "warning\n/path");
+        assert_eq!(trust_body("/path2\nwarning", "/path"), "/path2\nwarning");
+    }
+
+    fn text_bounds(shape: &egui::Shape, label: &str, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == label => out.push(t.visual_bounding_rect()),
+            egui::Shape::Vec(items) => items.iter().for_each(|item| text_bounds(item, label, out)),
+            _ => {}
+        }
+    }
+
+    /// `label` と同じ文字の、実際に塗られる色を、描いた順に集める。
+    fn text_colors(shape: &egui::Shape, label: &str, out: &mut Vec<egui::Color32>) {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                let own = t.galley.job.sections.first().map(|s| s.format.color);
+                out.push(t.override_text_color
+                    .or(own.filter(|c| *c != egui::Color32::PLACEHOLDER))
+                    .unwrap_or(t.fallback_color));
+            }
+            egui::Shape::Vec(items) => items.iter().for_each(|item| text_colors(item, label, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn dialog_buttons_draw_labels_in_their_palette_colors() {
+        for theme in Theme::builtin() {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let mut state = GitState::default();
+            state.open_dialog(&ctx, Dialog::commit_all(Op::Stage(Vec::new())));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+            let mut shapes = Vec::new();
+            // 出始めの半透明が終わるまで描く。
+            for step in 1..=20 {
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(step) * 0.05), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| { state.overlay_ui(ui.ctx(), &theme); });
+                output.textures_delta.clear();
+                shapes = output.shapes;
+            }
+            // 見出しも "Commit All" なので、後に描くボタンの方を見る。
+            for (label, variant) in [("Commit All", Variant::Primary), ("Cancel", Variant::Secondary)] {
+                let mut drawn = Vec::new();
+                shapes.iter().for_each(|s| text_colors(&s.shape, label, &mut drawn));
+                let drawn = *drawn.last().expect("button label drawn");
+                let (_, _, expected) = widgets::button_palette(&theme, variant, 0.0, false);
+                assert_eq!(drawn, expected, "{}: {label}", theme.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_disabled_primary_button_uses_the_neutral_colors() {
+        for theme in Theme::builtin() {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let mut state = GitState::default();
+            // 名前とメールが空なので、「保存してコミット」は押せない。
+            state.open_dialog(&ctx, Dialog::identity(Op::Init));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+            let mut shapes = Vec::new();
+            for step in 1..=20 {
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(step) * 0.05), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| { state.overlay_ui(ui.ctx(), &theme); });
+                output.textures_delta.clear();
+                shapes = output.shapes;
+            }
+            let mut drawn = Vec::new();
+            shapes.iter().for_each(|s| text_colors(&s.shape, "Save and Commit", &mut drawn));
+            let (_, _, neutral) = widgets::button_palette(&theme, Variant::Secondary, 0.0, false);
+            let faded = neutral.gamma_multiply(egui::Visuals::dark().disabled_alpha());
+            assert_eq!(*drawn.last().expect("button label drawn"), faded, "{}", theme.name);
+        }
+    }
+
+    #[test]
+    fn confirm_actions_stay_visible_on_small_and_scaled_windows() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for (size, scale) in [(vec2(640.0, 400.0), 1.0), (vec2(640.0, 400.0), 2.0), (vec2(1280.0, 800.0), 1.0)] {
+                let ctx = egui::Context::default();
+                theme.apply(&ctx);
+                ctx.set_pixels_per_point(scale);
+                let mut state = GitState::default();
+                let long_items = (0..100).map(|i| format!("folder/{i}/{}", "file.txt".repeat(12))).collect();
+                for (dialog, label) in [
+                    (Dialog::commit_all(Op::Stage(Vec::new())), "Commit All"),
+                    (Dialog::trust(PathBuf::from("/tmp/project"), None, long_items, Op::Init), "Trust and Run"),
+                ] {
+                    state.open_dialog(&ctx, dialog);
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                    let mut cancel = Vec::new();
+                    let mut accept = Vec::new();
+                    for _ in 0..3 {
+                        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                        let mut output = ctx.run_ui(input, |ui| { state.overlay_ui(ui.ctx(), &theme); });
+                        output.textures_delta.clear();
+                        cancel.clear();
+                        accept.clear();
+                        for clipped in &output.shapes {
+                            text_bounds(&clipped.shape, "Cancel", &mut cancel);
+                            text_bounds(&clipped.shape, label, &mut accept);
+                        }
+                    }
+                    let cancel = *cancel.last().expect("cancel button drawn");
+                    let accept = *accept.last().expect("accept button drawn");
+                    assert!(screen.contains_rect(cancel) && screen.contains_rect(accept), "{size:?} x{scale}: {cancel:?} {accept:?}");
+                    assert!(cancel.right() <= accept.left() + 1.0 && (cancel.center().y - accept.center().y).abs() < 5.0);
+                    assert!(state.dialog_open());
+                    // Do not execute any Git operation in this visual test.
+                    state.dialog = None;
+                }
+            }
+        }
     }
 }

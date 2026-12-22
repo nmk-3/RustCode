@@ -56,17 +56,14 @@ pub(crate) struct SettingsSection {
 impl PluginHost {
     /// ステータスバーに出す区画。
     pub fn status_entries(&self) -> Vec<StatusEntry> {
-        self.plugins
-            .iter()
-            .flat_map(|p| {
-                let state = p.state.borrow();
-                state
-                    .status
-                    .values()
-                    .map(|item| StatusEntry { plugin: p.id.clone(), item: item.clone() })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+        let mut entries = Vec::new();
+        for plugin in &self.plugins {
+            entries.extend(plugin.state.borrow().status.values().map(|item| StatusEntry {
+                plugin: plugin.id.clone(),
+                item: item.clone(),
+            }));
+        }
+        entries
     }
 
     /// ステータスバーの文字列だけ。
@@ -184,7 +181,7 @@ impl PluginHost {
         let key = lsp::path_key(path);
         let mut all = Vec::new();
         for plugin in &self.plugins {
-            if let Some((_, list)) = plugin.state.borrow().diagnostics.get(&key) {
+            if let Some((_, list)) = plugin.state.borrow().diagnostics.files().get(&key) {
                 all.extend(list.iter().map(|d| as_diagnostic(&plugin.name, d)));
             }
         }
@@ -195,7 +192,7 @@ impl PluginHost {
     pub fn all_file_diagnostics(&self) -> Vec<(PathBuf, Vec<lsp::Diagnostic>)> {
         let mut files: std::collections::BTreeMap<String, (PathBuf, Vec<lsp::Diagnostic>)> = Default::default();
         for plugin in &self.plugins {
-            for (key, (path, list)) in &plugin.state.borrow().diagnostics {
+            for (key, (path, list)) in plugin.state.borrow().diagnostics.files() {
                 let file = files.entry(key.clone()).or_insert_with(|| (path.clone(), Vec::new()));
                 file.1.extend(list.iter().map(|d| as_diagnostic(&plugin.name, d)));
             }
@@ -207,10 +204,9 @@ impl PluginHost {
     pub fn diagnostic_counts(&self) -> (usize, usize) {
         let mut counts = (0, 0);
         for plugin in &self.plugins {
-            for (_, list) in plugin.state.borrow().diagnostics.values() {
-                counts.0 += list.iter().filter(|d| d.severity == Severity::Error).count();
-                counts.1 += list.iter().filter(|d| d.severity == Severity::Warning).count();
-            }
+            let (errors, warnings) = plugin.state.borrow().diagnostics.counts();
+            counts.0 += errors;
+            counts.1 += warnings;
         }
         counts
     }
@@ -220,7 +216,7 @@ impl PluginHost {
     pub fn diagnostics(&self) -> Vec<(std::path::PathBuf, String, PluginDiagnostic)> {
         let mut all = Vec::new();
         for plugin in &self.plugins {
-            for (path, list) in plugin.state.borrow().diagnostics.values() {
+            for (path, list) in plugin.state.borrow().diagnostics.files().values() {
                 all.extend(list.iter().map(|d| (path.clone(), plugin.name.clone(), d.clone())));
             }
         }

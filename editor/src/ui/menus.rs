@@ -192,6 +192,17 @@ pub(crate) fn items(ui: &mut egui::Ui, theme: &Theme, entries: &[Entry], actions
     items_with(ui, theme, entries, &|_| None, &|_| true, actions);
 }
 
+fn screen_menu_height(ui: &egui::Ui) -> f32 {
+    (ui.ctx().content_rect().height() - 60.0).max(120.0)
+}
+
+/// Only File opts out of the popup's default height. Other menus keep their original budget.
+pub(crate) fn set_file_menu_height(ui: &mut egui::Ui, title_key: &str) {
+    if title_key == "File" {
+        ui.set_max_height(screen_menu_height(ui));
+    }
+}
+
 /// `checked` が Some を返す項目は切り替え。`enabled` が false の項目は押せない。
 pub(crate) fn items_with(
     ui: &mut egui::Ui,
@@ -205,7 +216,7 @@ pub(crate) fn items_with(
     ui.set_width(width);
     ui.spacing_mut().item_spacing.y = 0.0;
     // 画面が低いときは、メニューの中をスクロールする。
-    let height = (ui.ctx().content_rect().height() - 60.0).max(120.0);
+    let height = screen_menu_height(ui);
     egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
         for entry in entries {
             match *entry {
@@ -320,5 +331,54 @@ mod tests {
             }
         }
         assert_eq!(MENUS.len(), 8);
+    }
+
+    #[test]
+    fn file_menu_uses_available_height_and_scrolls_when_needed() {
+        for (height, menu, last, initially_visible) in [
+            (800.0, "File", "Exit", true),
+            (400.0, "File", "Exit", false),
+            (800.0, "Edit", "Trim Trailing Whitespace", false),
+            (800.0, "View", "Reset Zoom", false),
+        ] {
+            let (_, entries) = MENUS.iter().find(|(title, _)| *title == menu).unwrap();
+            let ctx = egui::Context::default();
+            let theme = Theme::dark_modern();
+            theme.apply(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, height));
+            let mut time = 0.0;
+            let mut draw = |events| {
+                time += 0.05;
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), focused: true, events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::Area::new(egui::Id::unique("file-menu-height"))
+                        .fixed_pos(pos2(10.0, 35.0))
+                        .default_height(400.0)
+                        .show(ui.ctx(), |ui| {
+                            set_file_menu_height(ui, menu);
+                            items(ui, &theme, entries, &mut Vec::new());
+                        });
+                });
+                output.textures_delta.clear();
+                output.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(t)
+                    if t.galley.text() == last && clipped.clip_rect.contains_rect(t.visual_bounding_rect())
+                    && screen.contains_rect(t.visual_bounding_rect())))
+            };
+            for _ in 0..4 { draw(Vec::new()); }
+            let last_visible = draw(Vec::new());
+            if initially_visible {
+                assert!(last_visible, "{menu}: {last} should fit without scrolling");
+            } else {
+                assert!(!last_visible, "{menu}: {last} should initially be below the scroll area");
+                let position = pos2(120.0, 150.0);
+                draw(vec![egui::Event::PointerMoved(position)]);
+                draw(vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -600.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE,
+                }]);
+                let mut visible = false;
+                for _ in 0..20 { visible |= draw(Vec::new()); }
+                assert!(visible, "{menu}: {last} should be accessible after scrolling");
+            }
+        }
     }
 }

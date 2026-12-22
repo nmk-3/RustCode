@@ -168,7 +168,7 @@ impl App {
             let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned();
             let parent = folder.parent().map(|p| p.display().to_string()).unwrap_or_default();
             let kinds = project_kinds_cached(ui.ctx(), folder);
-            if recent_row(ui, &self.theme, &name, &parent, &kinds).on_hover_text(folder.display().to_string()).clicked() {
+            if recent_row(ui, &self.theme, &name, &parent, &kinds, self.settings.colored_folders).on_hover_text(folder.display().to_string()).clicked() {
                 chosen = Some(folder.clone());
             }
         }
@@ -284,14 +284,14 @@ fn action_card(
 }
 
 /// 最近のフォルダーの 1 行: フォルダーの絵、名前、場所、言語の絵。
-fn recent_row(ui: &mut egui::Ui, theme: &Theme, name: &str, parent: &str, kinds: &[Kind]) -> egui::Response {
+fn recent_row(ui: &mut egui::Ui, theme: &Theme, name: &str, parent: &str, kinds: &[Kind], colored_folders: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     let hover = widgets::ease(ui.ctx(), response.id.with("hover"), response.hovered() || response.has_focus());
     let painter = ui.painter();
     if hover > 0.0 {
         painter.rect_filled(rect, tokens::radius::MD, theme.hover.gamma_multiply(hover));
     }
-    super::filetype::paint_folder(painter, pos2(rect.left() + 22.0, rect.center().y), 22.0, name, false);
+    super::filetype::paint_folder(painter, pos2(rect.left() + 22.0, rect.center().y), 22.0, name, false, colored_folders);
     // 右端の言語の絵。
     let mut right = rect.right() - 12.0;
     let bg = filetype::background(theme.dark);

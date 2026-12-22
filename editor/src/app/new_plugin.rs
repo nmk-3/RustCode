@@ -65,25 +65,38 @@ impl App {
         ui.add_space(10.0);
         ui.label(RichText::new(t("Template type")).small().color(theme.text_dim));
         ui.add_space(2.0);
+        let max_width = ui.available_width().max(1.0);
         ui.horizontal_wrapped(|ui| {
             for kind in TemplateKind::ALL {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                let emblem = match kind {
-                    TemplateKind::Command | TemplateKind::View => Kind::Rhai,
-                    TemplateKind::Python => Kind::Python,
-                    TemplateKind::JavaScript => Kind::JavaScript,
-                    TemplateKind::Theme => Kind::Scss,
-                    TemplateKind::Language => Kind::Text,
-                };
-                filetype::paint_kind(ui.painter(), rect, emblem, filetype::background(theme.dark));
-                if ui.radio_value(&mut form.kind, kind, kind.title()).clicked() {
-                    form.focused = false;
-                    ui.ctx().request_repaint();
-                }
+                let label = t(kind.title());
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let text_width = ui.painter().layout_no_wrap(label.to_string(), font, theme.text).size().x;
+                let spacing = ui.spacing();
+                // アイコンとラジオボタンを一つの要素として先に必要な幅を決める。
+                // 余白を含むまとまりで次の行へ送るため、訳文が長くてもアイコンだけが残らない。
+                let width = (16.0 + spacing.item_spacing.x + spacing.icon_width
+                    + spacing.icon_spacing + 2.0 * spacing.button_padding.x + text_width + 4.0).min(max_width);
+                let height = spacing.interact_size.y.max(16.0);
+                ui.allocate_ui_with_layout(vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                    let emblem = match kind {
+                        TemplateKind::Command | TemplateKind::View => Kind::Rhai,
+                        TemplateKind::Python => Kind::Python,
+                        TemplateKind::JavaScript => Kind::JavaScript,
+                        TemplateKind::Theme => Kind::Scss,
+                        TemplateKind::Language => Kind::Text,
+                    };
+                    filetype::paint_kind(ui.painter(), rect, emblem, filetype::background(theme.dark));
+                    if ui.radio_value(&mut form.kind, kind, label).clicked() {
+                        form.focused = false;
+                        ui.ctx().request_repaint();
+                    }
+                });
             }
         });
         ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(form.kind.description()).color(theme.text_dim)).wrap());
+        ui.add(egui::Label::new(RichText::new(t(form.kind.description())).color(theme.text_dim)).wrap());
         if let Some(program) = form.missing_program() {
             let text = tf("{program} was not found on this computer. Install it before using this template.", &[("program", &program)]);
             ui.add(egui::Label::new(RichText::new(text).color(theme.warning)).wrap());

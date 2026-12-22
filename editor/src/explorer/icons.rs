@@ -74,12 +74,12 @@ pub fn chevron(painter: &egui::Painter, c: Pos2, open: bool, color: Color32) {
 
 /// フォルダーのアイコン(`folder_named` の名前なし版)。
 pub fn folder(painter: &egui::Painter, c: Pos2, open: bool) {
-    folder_named(painter, c, open, "");
+    folder_named(painter, c, open, "", false);
 }
 
 /// よく使うフォルダーは名前で色と印を変える。`c` を中心に約 16px。
-pub fn folder_named(painter: &egui::Painter, c: Pos2, open: bool, name: &str) {
-    filetype::paint_folder(painter, c, filetype::DEFAULT_SIZE, name, open);
+pub fn folder_named(painter: &egui::Painter, c: Pos2, open: bool, name: &str, colored: bool) {
+    filetype::paint_folder(painter, c, filetype::DEFAULT_SIZE, name, open, colored);
 }
 
 /// ファイル名から種類を選んでアイコンを描く。`c` を中心に約 16px。
@@ -93,6 +93,6 @@ pub fn file_on(painter: &egui::Painter, c: Pos2, name: &str, bg: Color32) {
 }
 
 /// `folder_named` の、行の背景に合わせる版。
-pub fn folder_named_on(painter: &egui::Painter, c: Pos2, open: bool, name: &str, bg: Color32) {
-    filetype::paint_folder_on(painter, c, filetype::DEFAULT_SIZE, name, open, bg);
+pub fn folder_named_on(painter: &egui::Painter, c: Pos2, open: bool, name: &str, bg: Color32, colored: bool) {
+    filetype::paint_folder_on(painter, c, filetype::DEFAULT_SIZE, name, open, bg, colored);
 }

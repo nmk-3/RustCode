@@ -250,6 +250,37 @@ fn decorations_and_diagnostics_are_per_file_and_per_plugin() {
 }
 
 #[test]
+fn diagnostic_counts_follow_replacements_removals_and_multiple_plugins() {
+    let temp = TempDir::with_plugins();
+    let manifest = format!("{ACT}\n[[commands]]\nid='replace'\ntitle='replace'\n[[commands]]\nid='clear'\ntitle='clear'\n");
+    temp.plugin("p", &manifest, r#"
+    fn act() {
+        set_diagnostics("a.rs", [#{ line: 1, message: "entry", severity: "error" }]);
+    }
+    fn replace() {
+        set_diagnostics("a.rs", [#{ line: 1, message: "entry", severity: "warning" }, #{ line: 1, message: "entry", severity: "hint" }]);
+        set_diagnostics("b.rs", [#{ line: 1, message: "entry", severity: "error" }]);
+    }
+    fn clear() {
+        set_diagnostics("b.rs", []);
+    }"#);
+    temp.plugin("q", ACT, r#"fn act() {
+        set_diagnostics("a.rs", [#{ line: 1, message: "entry", severity: "error" }, #{ line: 1, message: "entry", severity: "info" }]);
+    }"#);
+    let mut host = temp.host();
+    assert_eq!(host.diagnostic_counts(), (0, 0));
+    host.run_command("plugin.p.act", &ctx());
+    assert_eq!(host.diagnostic_counts(), (1, 0));
+    host.run_command("plugin.p.replace", &ctx());
+    assert_eq!(host.diagnostic_counts(), (1, 1));
+    host.run_command("plugin.p.clear", &ctx());
+    assert_eq!(host.diagnostic_counts(), (0, 1));
+    host.run_command("plugin.q.act", &ctx());
+    assert_eq!(host.diagnostic_counts(), (1, 1));
+    assert_eq!(host.diagnostics().len(), 4);
+}
+
+#[test]
 fn decorations_are_replaced_and_cleared_by_an_empty_list() {
     let temp = TempDir::with_plugins();
     temp.plugin(

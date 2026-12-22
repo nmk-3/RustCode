@@ -304,8 +304,10 @@ rustcode.run()
     pump_until(&mut host, &ctx(), &mut effects, |h, _| logged(h, "標準出力は通信に使わない"));
 
     effects.extend(host.run_command("plugin.p.boom", &ctx()));
-    pump_until(&mut host, &ctx(), &mut effects, |_, e| notified(e, "ValueError: こわれた"));
-    assert!(logged(&host, "Traceback"), "{:?}", host.log_lines());
+    // The RPC error and the traceback arrive on separate reader threads.
+    pump_until(&mut host, &ctx(), &mut effects, |h, e| {
+        notified(e, "ValueError: こわれた") && logged(h, "Traceback")
+    });
     assert!(host.plugins[0].runtime.is_some(), "例外があっても動き続ける");
 }
 

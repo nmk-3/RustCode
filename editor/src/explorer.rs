@@ -419,6 +419,7 @@ impl Explorer {
         theme: &Theme,
         active: Option<&Path>,
         status: &dyn Fn(&Path) -> Option<FileStatus>,
+        colored_folders: bool,
     ) -> Vec<AppAction> {
         let mut actions = Vec::new();
         let Some(root) = self.root.clone() else {
@@ -442,7 +443,7 @@ impl Explorer {
         let mut ops = Vec::new();
         self.header(ui, theme, &root, &mut ops);
         if !self.collapsed || self.input.is_some() {
-            self.tree(ui, theme, &root, active, status, &mut ops, &mut actions);
+            self.tree(ui, theme, &root, active, status, &mut ops, &mut actions, colored_folders);
         }
         for op in ops {
             self.apply(op, &ctx, &mut actions);
@@ -684,6 +685,7 @@ impl Explorer {
         status: &dyn Fn(&Path) -> Option<FileStatus>,
         ops: &mut Vec<Op>,
         actions: &mut Vec<AppAction>,
+        colored_folders: bool,
     ) {
         let ctx = ui.ctx().clone();
         // 展開されていてまだ読んでいないフォルダーを読み込む。
@@ -807,7 +809,7 @@ impl Explorer {
                         let icon_painter = painter.with_clip_rect(icon_clip);
                         if entry.is_dir {
                             icons::chevron(&icon_painter, pos2(x + 6.0, y), *open, theme.text_dim);
-                            icons::folder_named_on(&icon_painter, pos2(x + 23.0, y), *open, &entry.name, row_bg);
+                            icons::folder_named_on(&icon_painter, pos2(x + 23.0, y), *open, &entry.name, row_bg, colored_folders);
                         } else {
                             icons::file_on(&icon_painter, pos2(x + 23.0, y), &entry.name, row_bg);
                         }
@@ -968,28 +970,7 @@ impl Explorer {
 
     fn delete_dialog(&mut self, ctx: &egui::Context, theme: &Theme, root: &Path) {
         let Some((path, is_dir)) = &self.confirm_delete else { return };
-        let mut answer = None;
-        let frame = theme.popup_frame().inner_margin(16.0);
-        let modal = egui::Modal::new(Id::unique("explorer_delete")).frame(frame).show(ctx, |ui| {
-            ui.set_width(360.0);
-            let shown = path.strip_prefix(root).unwrap_or(path).display();
-            ui.label(crate::i18n::tf("Move \"{name}\" to the Recycle Bin?", &[("name", &shown)]));
-            if *is_dir {
-                ui.label(egui::RichText::new(crate::i18n::t("All files in the folder will be moved too.")).color(theme.text_dim));
-            }
-            ui.add_space(14.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if crate::ui::widgets::button(ui, theme, &crate::i18n::t("Cancel"), false).clicked() {
-                    answer = Some(false);
-                }
-                if crate::ui::widgets::button(ui, theme, &crate::i18n::t("Move to Recycle Bin"), true).clicked() {
-                    answer = Some(true);
-                }
-            });
-        });
-        if answer.is_none() && modal.should_close() {
-            answer = Some(false);
-        }
+        let answer = delete_confirmation(ctx, theme, path, root, *is_dir);
         let Some(confirmed) = answer else { return };
         let Some((path, _)) = self.confirm_delete.take() else { return };
         if confirmed {
@@ -1002,6 +983,61 @@ impl Explorer {
             });
         }
     }
+}
+
+/// 削除確認だけを描き、実際の削除処理は呼び出し側で行う。
+fn delete_confirmation(ctx: &egui::Context, theme: &Theme, path: &Path, root: &Path, is_dir: bool) -> Option<bool> {
+    let mut answer = None;
+    let frame = theme.popup_frame().inner_margin(16.0);
+    let modal = egui::Modal::new(Id::unique("explorer_delete")).frame(frame).backdrop_color(theme.modal_backdrop()).show(ctx, |ui| {
+
+        ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 340.0));
+        let shown = path.strip_prefix(root).unwrap_or(path).display().to_string();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+            let c = rect.center();
+            let red = crate::theme::ensure_contrast(theme.error, theme.popup_bg, 3.0);
+            ui.painter().add(egui::Shape::convex_polygon(vec![
+                c + vec2(0.0, -9.0), c + vec2(-10.0, 8.0), c + vec2(10.0, 8.0)
+            ], red, egui::Stroke::NONE));
+            let ink = crate::theme::ensure_contrast(egui::Color32::BLACK, red, 4.5);
+            ui.painter().line_segment([c + vec2(0.0, -3.0), c + vec2(0.0, 2.0)], egui::Stroke::new(1.8, ink));
+            ui.painter().circle_filled(c + vec2(0.0, 5.0), 1.0, ink);
+            ui.add(egui::Label::new(egui::RichText::new(if is_dir { crate::i18n::t("Delete folder?") } else { crate::i18n::t("Delete file?") })
+                .size(crate::theme::tokens::text_size::TITLE).strong().color(theme.text)).wrap());
+        });
+        ui.add_space(4.0);
+        egui::Frame::new().inner_margin(egui::Margin { left: 32, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 168.0).max(80.0)).show(ui, |ui| {
+                egui::Frame::new().fill(theme.widget_bg)
+                    .stroke(egui::Stroke::new(1.0, theme.border_soft()))
+                    .corner_radius(crate::theme::tokens::radius::SM)
+                    .inner_margin(crate::theme::tokens::space::MD)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(egui::RichText::new(shown).monospace().color(theme.text)).wrap());
+                    });
+                if is_dir {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(egui::RichText::new(crate::i18n::t("All files in the folder will be moved too.")).color(theme.text_dim)).wrap());
+                }
+            });
+        });
+        ui.add_space(12.0);
+        ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+            if crate::ui::widgets::button_variant(ui, theme, &crate::i18n::t("Cancel"), crate::ui::widgets::Variant::Secondary).clicked() {
+                answer = Some(false);
+            }
+            if crate::ui::widgets::button_variant(ui, theme, &crate::i18n::t("Move to Recycle Bin"), crate::ui::widgets::Variant::Danger).clicked() {
+                answer = Some(true);
+            }
+        });
+    });
+    if answer.is_none() && modal.should_close() {
+        answer = Some(false);
+    }
+    answer
 }
 
 /// 名前入力欄を描く。Some(true) で確定、Some(false) で取り消し。
@@ -1070,6 +1106,55 @@ fn name_input_row(
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn delete_confirmation_shows_the_target_and_keeps_cancel_on_the_right() {
+        let root = PathBuf::from("workspace");
+        for is_dir in [false, true] {
+            for (label, expected) in [("Cancel", false), ("Move to Recycle Bin", true)] {
+                let ctx = egui::Context::default();
+                let theme = Theme::dark_modern();
+                theme.apply(&ctx);
+                let path = root.join("src").join(if is_dir { "generated" } else { "generated.rs" });
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 400.0));
+                let mut clock = 0.0;
+                let mut draw = |events: Vec<egui::Event>| {
+                    clock += 0.2;
+                    let mut answer = None;
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(clock), focused: true, events, ..Default::default()
+                    }, |ui| { answer = delete_confirmation(ui.ctx(), &theme, &path, &root, is_dir); });
+                    let mut texts = Vec::new();
+                    fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+                        match shape {
+                            egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
+                            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                            _ => {}
+                        }
+                    }
+                    for shape in &output.shapes { collect(&shape.shape, &mut texts); }
+                    output.textures_delta.clear();
+                    (answer, texts)
+                };
+                for _ in 0..4 { assert!(draw(Vec::new()).0.is_none()); }
+                let (_, texts) = draw(Vec::new());
+                assert!(texts.iter().any(|(text, _)| text == if is_dir { "Delete folder?" } else { "Delete file?" }));
+                assert!(texts.iter().any(|(text, _)| text == &path.strip_prefix(&root).unwrap().display().to_string()));
+                assert_eq!(texts.iter().any(|(text, _)| text == "All files in the folder will be moved too."), is_dir);
+                let delete = position(&texts, "Move to Recycle Bin");
+                let cancel = position(&texts, "Cancel");
+                assert!(screen.contains(delete) && screen.contains(cancel) && delete.x < cancel.x);
+                let at = position(&texts, label);
+                let pointer = |pressed| egui::Event::PointerButton {
+                    pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                assert!(draw(vec![egui::Event::PointerMoved(at)]).0.is_none());
+                assert!(draw(vec![pointer(true)]).0.is_none());
+                assert_eq!(draw(vec![pointer(false)]).0, Some(expected));
+            }
+        }
+    }
+
     fn entry(path: PathBuf, is_dir: bool) -> Entry {
         Entry { name: path.file_name().unwrap().to_string_lossy().into_owned(), path, is_dir }
     }
@@ -1123,7 +1208,7 @@ mod tests {
         let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 600.0)));
         let input = egui::RawInput { screen_rect, events, ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
-            explorer.ui(ui, &Theme::dark(), None, &|_| None);
+            explorer.ui(ui, &Theme::dark(), None, &|_| None, false);
         });
         let mut out = Vec::new();
         output.shapes.iter().for_each(|s| texts(&s.shape, &mut out));

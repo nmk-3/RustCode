@@ -68,6 +68,8 @@ pub struct App {
     updates: crate::update::Updater,
     pub(crate) theme: Theme,
     pub(crate) docs: Vec<Document>,
+    // New documents normally have increasing IDs; preserve first-match lookup if IDs ever wrap.
+    doc_ids_sorted: bool,
     /// 左右のエディターグループ(1 つか 2 つ)。
     pub(crate) groups: Vec<Group>,
     /// 操作中のグループ。
@@ -195,6 +197,7 @@ impl App {
             updates: crate::update::Updater::default(),
             theme: Theme::dark_modern(),
             docs: Vec::new(),
+            doc_ids_sorted: true,
             groups: vec![Group::new(0)],
             focused: 0,
             next_id: 1,

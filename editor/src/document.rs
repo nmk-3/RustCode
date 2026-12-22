@@ -212,6 +212,7 @@ impl Document {
                 t("The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.").into_owned()));
         }
         write_file(path, &bytes)?;
+        let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
         // 保存に失敗したときは元の対応を残す。別の文字コードに変えたら引き継がない。
         if self.encoding != Encoding::ShiftJis {
             self.original_lines.clear();
@@ -222,7 +223,7 @@ impl Document {
         update_snapshot(&mut self.saved_text, &self.text, &self.seen_text);
         self.saved_format = Some((self.encoding, self.crlf));
         self.disk_stamp = disk_stamp(path);
-        self.disk_digest = Some(ring::digest::digest(&ring::digest::SHA256, &bytes));
+        self.disk_digest = Some(digest);
         Ok(())
     }
 
@@ -237,7 +238,15 @@ impl Document {
         Ok(())
     }
 
-    fn to_bytes(&self) -> io::Result<Vec<u8>> {
+    fn to_bytes(&self) -> io::Result<Cow<'_, [u8]>> {
+        if self.encoding == Encoding::Utf8 {
+            // No transcoding: borrow the buffer for LF, or reuse the converted String allocation.
+            return Ok(if self.crlf {
+                Cow::Owned(self.text.replace('\n', "\r\n").into_bytes())
+            } else {
+                Cow::Borrowed(self.text.as_bytes())
+            });
+        }
         let eol = if self.crlf { "\r\n" } else { "\n" };
         // 元のバイト列は Shift_JIS のもの。文字コードを変えたら使わない。
         if self.original_lines.is_empty() || self.encoding != Encoding::ShiftJis {
@@ -245,7 +254,7 @@ impl Document {
                 encode(&self.text.replace('\n', eol), self.encoding)
             } else {
                 encode(&self.text, self.encoding)
-            };
+            }.map(Cow::Owned);
         }
         let preserved = self.preserved_lines();
         let mut bytes = Vec::with_capacity(self.text.len());
@@ -259,7 +268,7 @@ impl Document {
                 bytes.extend(encode(line, self.encoding)?);
             }
         }
-        Ok(bytes)
+        Ok(Cow::Owned(bytes))
     }
 
     /// 変更していない行の元のバイト列を、保存後の行番号に対応付ける。
@@ -749,6 +758,19 @@ mod tests {
         assert_eq!(read_limited(&b"123"[..], 4, || true).unwrap_err().kind(), io::ErrorKind::Interrupted);
         let dir = TempDir::new("document-regular");
         assert!(Document::open(1, &dir.0).is_err());
+    }
+
+    #[test]
+    fn utf8_save_bytes_borrow_lf_and_preserve_line_endings_and_bom() {
+        let mut doc = Document::untitled(1, 1);
+        doc.text = "a\r日本\n\nend\n".into();
+        doc.crlf = false;
+        assert!(matches!(doc.to_bytes().unwrap(), Cow::Borrowed(b) if std::ptr::eq(b, doc.text.as_bytes())));
+        doc.crlf = true;
+        let crlf = "a\r日本\r\n\r\nend\r\n";
+        assert_eq!(doc.to_bytes().unwrap().as_ref(), crlf.as_bytes());
+        doc.encoding = Encoding::Utf8Bom;
+        assert_eq!(doc.to_bytes().unwrap().as_ref(), [b"\xEF\xBB\xBF".as_slice(), crlf.as_bytes()].concat());
     }
 
     #[test]

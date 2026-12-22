@@ -141,12 +141,12 @@ fn header(ui: &mut egui::Ui, theme: &Theme, plugin: &str, id: &str, title: &str)
 fn ok_cancel(ui: &mut egui::Ui, theme: &Theme) -> Option<bool> {
     let mut pressed = None;
     ui.add_space(10.0);
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if widgets::button(ui, theme, &t("Cancel"), false).clicked() {
             pressed = Some(false);
         }
-        if widgets::button(ui, theme, "OK", true).clicked() {
+        if widgets::button(ui, theme, &t("OK"), true).clicked() {
             pressed = Some(true);
         }
     });
@@ -316,8 +316,12 @@ fn input_box(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Valu
     }
 }
 
+fn confirm_button_label(default_ok: bool, label: &str) -> std::borrow::Cow<'_, str> {
+    if default_ok { t("OK") } else { std::borrow::Cow::Borrowed(label) }
+}
+
 fn confirm(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Value> {
-    let DialogRequest::Confirm { message, buttons, .. } = &shown.dialog.request else { return None };
+    let DialogRequest::Confirm { message, buttons, default_ok, .. } = &shown.dialog.request else { return None };
     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
         ui.add(egui::Label::new(message).wrap().selectable(true));
     });
@@ -329,11 +333,12 @@ fn confirm(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Value>
     let mut answer = None;
     ui.add_space(14.0);
     let mut primary = None;
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.add_enabled_ui(ready, |ui| {
             for (i, label) in buttons.iter().enumerate().rev() {
-                let response = widgets::button(ui, theme, label, i == 0);
+                // Localize only the built-in caption, never the value returned to the plugin.
+                let response = widgets::button(ui, theme, &confirm_button_label(*default_ok, label), i == 0);
                 if i == 0 {
                     primary = Some(response.id);
                 }
@@ -403,7 +408,7 @@ impl App {
         let mut disable = false;
         let modal = egui::Modal::new(Id::unique("plugin-dialog"))
             .frame(theme.popup_frame().inner_margin(16.0))
-            .backdrop_color(egui::Color32::from_black_alpha(if theme.dark { 130 } else { 70 }))
+            .backdrop_color(theme.modal_backdrop())
             .show(ctx, |ui| {
                 ui.set_width(WIDTH.min(ui.ctx().content_rect().width() - 80.0).max(280.0));
                 let (title, fallback) = match &shown.dialog.request {
@@ -448,6 +453,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_default_confirm_caption_uses_the_display_language() {
+        let table = [("OK".to_owned(), "Aceptar".to_owned())].into_iter().collect();
+        crate::i18n::set_packs(vec![crate::i18n::Pack { language: "es".into(), name: "Español".into(), table }]);
+        crate::i18n::set_language("es");
+        assert_eq!(confirm_button_label(true, "OK"), "Aceptar");
+        assert_eq!(confirm_button_label(false, "OK"), "OK");
+        assert_eq!(confirm_button_label(false, "Custom"), "Custom");
+        crate::i18n::set_language("en");
+        crate::i18n::set_packs(vec![]);
+    }
 
     fn item(label: &str, description: &str, detail: &str) -> PickItem {
         PickItem {

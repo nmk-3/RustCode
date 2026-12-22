@@ -25,6 +25,12 @@ pub(crate) struct FileState {
     auto_save: HashMap<u64, AutoSave>,
 }
 
+impl FileState {
+    pub(super) fn forget_auto_save(&mut self, id: u64) {
+        self.auto_save.remove(&id);
+    }
+}
+
 struct AutoSave {
     revision: u64,
     since: Instant,
@@ -85,7 +91,7 @@ impl App {
                 if self.plugin_opening {
                     self.plugin_opened.insert(id);
                 }
-                self.docs.push(doc);
+                self.push_document(doc);
                 self.add_tab(TabContent::Text(id));
                 self.emit(PluginEvent::Open);
                 true
@@ -122,7 +128,7 @@ impl App {
         self.untitled += 1;
         let id = self.next_id;
         self.next_id += 1;
-        self.docs.push(Document::untitled(id, self.untitled));
+        self.push_document(Document::untitled(id, self.untitled));
         self.add_tab(TabContent::Text(id));
     }
 
@@ -303,7 +309,7 @@ impl App {
         let now = Instant::now();
         let mut due = Vec::new();
         for doc in &self.docs {
-            if !doc.is_dirty() || doc.path.is_none() {
+            if doc.path.is_none() || !doc.is_dirty() {
                 continue;
             }
             let entry = self.files.auto_save.entry(doc.id).or_insert(AutoSave {
@@ -356,6 +362,53 @@ impl App {
 #[cfg(test)]
 mod case_tests {
     use super::super::tests::Harness;
+
+    #[test]
+    fn auto_save_timer_lives_until_the_last_split_tab_closes() {
+        let dir = crate::paths::TempDir::new("auto-save-timer");
+        let file = dir.file("source.txt", "saved");
+        let mut h = Harness::new();
+        h.app.settings.auto_save = true;
+        assert!(h.app.open_file(&file));
+        let index = h.app.active_text_doc().unwrap();
+        let id = h.app.docs[index].id;
+        h.app.docs[index].text.push('!');
+        h.app.auto_save(&h.ctx);
+        assert!(h.app.files.auto_save.contains_key(&id));
+
+        h.app.split_editor();
+        h.app.request_close_tab(h.app.focused, h.app.group().active);
+        assert!(h.app.files.auto_save.contains_key(&id));
+        assert!(h.app.index_of(id).is_some());
+
+        h.app.close_doc(id);
+        assert!(!h.app.files.auto_save.contains_key(&id));
+        assert!(h.app.index_of(id).is_none());
+    }
+
+    #[test]
+    fn document_lookup_preserves_indices_across_open_close_and_id_wrap() {
+        let dir = crate::paths::TempDir::new("doc-index");
+        let path = dir.file("file.txt", "content");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&path));
+        let middle = h.app.docs[h.app.active_text_doc().unwrap()].id;
+        h.app.new_file();
+        let last = h.app.docs[h.app.active_text_doc().unwrap()].id;
+        h.app.close_doc(middle);
+        assert_eq!(h.app.index_of(middle), None);
+        assert_eq!(h.app.index_of(last), Some(1));
+        h.app.split_editor();
+        assert_eq!(h.app.index_of(last), Some(1));
+        assert!(h.app.doc_ids_sorted);
+
+        // A wrapped or duplicate ID must retain the old first-match behavior.
+        h.app.push_document(crate::document::Document::untitled(0, 100));
+        h.app.push_document(crate::document::Document::untitled(last, 101));
+        assert!(!h.app.doc_ids_sorted);
+        assert_eq!(h.app.index_of(0), Some(2));
+        assert_eq!(h.app.index_of(last), Some(1));
+    }
 
     #[test]
     fn save_as_refuses_another_open_dirty_tab_even_if_forced() {

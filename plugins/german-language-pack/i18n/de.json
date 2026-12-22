@@ -1,4 +1,8 @@
 {
+  "Folder Colors": "Ordnerfarben",
+  "Color folder icons by their names.": "Ordnersymbole anhand ihrer Namen einfärben.",
+  "Plain Text": "Nur Text",
+  "OK": "OK",
   "//": "Die Schlüssel sind die englischen Originaltexte. Eine Liste aller Schlüssel steht in docs/i18n-keys.json. Platzhalter wie {name} müssen genau wie im Original erhalten bleiben.",
   " ({count} selected)": " ({count} ausgewählt)",
   "\".\" and \"..\" cannot be used": "„.“ und „..“ können nicht verwendet werden",

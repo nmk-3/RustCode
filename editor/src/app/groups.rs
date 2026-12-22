@@ -98,8 +98,18 @@ impl App {
         &mut self.groups[self.focused]
     }
 
+    /// Tab moves never reorder this vector, and removing a document preserves its order.
+    pub(super) fn push_document(&mut self, doc: crate::document::Document) {
+        self.doc_ids_sorted &= self.docs.last().is_none_or(|last| last.id < doc.id);
+        self.docs.push(doc);
+    }
+
     pub(crate) fn index_of(&self, id: u64) -> Option<usize> {
-        self.docs.iter().position(|d| d.id == id)
+        if self.doc_ids_sorted {
+            self.docs.binary_search_by_key(&id, |doc| doc.id).ok()
+        } else {
+            self.docs.iter().position(|doc| doc.id == id)
+        }
     }
 
     /// 本文を編集中のドキュメントの番号(表示中のタブがテキストのとき)。
@@ -239,6 +249,7 @@ impl App {
         }
         if let Some(i) = self.index_of(id) {
             let doc = self.docs.remove(i);
+            self.files.forget_auto_save(id);
             // on_close は、閉じる処理が終わったあと(plugin_frame)で呼ぶ。
             self.plugin_closed.push(doc.path.clone());
             if let Some(path) = doc.path {

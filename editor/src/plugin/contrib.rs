@@ -705,7 +705,7 @@ pub enum DialogRequest {
     /// 回答: 入力した文字列。取り消しは null。
     InputBox { title: String, prompt: String, value: String, placeholder: String, password: bool },
     /// 回答: 押したボタンの文字列。取り消しは null。
-    Confirm { title: String, message: String, buttons: Vec<String> },
+    Confirm { title: String, message: String, buttons: Vec<String>, default_ok: bool },
 }
 
 #[derive(Clone, Debug)]

@@ -54,7 +54,7 @@ impl App {
     /// パレットを描いて、選ばれた項目を実行する。
     pub(crate) fn palette_frame(&mut self, ctx: &egui::Context) {
         let themes = if self.palette.choosing_theme() { self.themes() } else { Vec::new() };
-        let event = self.palette.ui(ctx, &self.theme, &themes);
+        let event = self.palette.ui(ctx, &self.theme, &themes, self.settings.colored_folders);
         match event {
             Some(PaletteEvent::Chosen(Mode::Commands, id)) => {
                 self.settings.remember_command(&id);
@@ -379,7 +379,7 @@ impl App {
         let auto = Item { label: t("Auto Detect").into_owned(), detail: String::new(), value: String::new() };
         let items = std::iter::once(auto)
             .chain(crate::editor::language_names().into_iter().map(|name| Item {
-                label: name.into(),
+                label: if name == "Plain Text" { t("Plain Text").into_owned() } else { name.into() },
                 detail: String::new(),
                 value: name.into(),
             }))
