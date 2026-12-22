@@ -1,64 +1,41 @@
 # Changelog
 
-## v0.1.3
+## v0.2.0
 
-**RustCode 0.1.3 adds its first Linux x86-64 preview.**
-
-- Edit and save files, browse a workspace, use the integrated terminal,
-  and connect Git and language servers on a Linux desktop.
-- Linux clipboard and file-manager features follow the desktop environment.
-  Wayland clipboard support depends on the compositor and its protocols.
-- Linux app data, preferences, and user plugins follow the XDG base directories.
+**RustCode 0.2.0 adds its first Linux x86-64 preview, improves workspace safety, refines the interface and language support, and reduces unnecessary work in the editor.**
 
 ### What's changed
 
-- **Linux startup and file dialogs:** Added a clear startup error when the X11
-  keyboard library is missing, and a notification when no file chooser is
-  available. Improved Linux terminal, path, and packaging behavior.
-- **Workspace safety:** Hardened workspace trust checks, Git operations in
-  untrusted repositories, file-saving safeguards, and plugin process handling.
-  Security-sensitive confirmation text remains intentionally fixed in English.
-- **Interface:** Refined commit, deletion, close/exit, permission and trust
-  dialogs with consistent warning icons, compact buttons and matching backdrop
-  dimming. Improved the File menu's visible capacity and theme previews.
-- **Localization:** Fixed missing translation calls and adapted labels, buttons
-  and dialogs to different text lengths across the nine bundled language packs.
-- **File and folder icons:** Added recognizable language and file-type logos,
-  including Docker and Makefile icons. Folder colors can now be enabled in
-  Settings under Appearance; the default is off.
-- **Performance:** Reduced unnecessary allocations and copies in file saving,
-  replacement, document lookup, the command palette, diagnostic counts,
-  the terminal and Markdown previews, while retaining existing behavior.
+- **Linux support**: Edit and save files, browse workspaces, use the integrated terminal, Git, language servers and plugins on Linux. Settings and data follow the XDG base directories. Improved startup and file chooser error messages when required desktop components are missing.
+- **Workspace safety**: Strengthened workspace trust and Git checks, file-saving safeguards, and plugin process handling. Security-sensitive confirmation text remains intentionally fixed in English.
+- **Interface**: Refined commit, deletion, close, exit, permission and trust dialogs with consistent warning icons, compact buttons and backdrop dimming. Improved the File menu and color theme previews.
+- **Localization**: Fixed missing translation calls and improved adaptive label, button and dialog layouts across the nine bundled language packs.
+- **File and folder icons**: Added recognizable language and file-type logos, including Docker and Makefile. Folder colors can be enabled from **Settings → Appearance → Folder Colors**; this is off by default.
+- **Performance**: Reduced unnecessary allocations and copies during file saving, replacement, document lookup, command palette filtering, diagnostic counting, terminal rendering and Markdown previews.
 
-### Install
+### Install or update on Windows 10 or 11 (x64)
 
-- **Linux x86-64 (preview):** Ubuntu Desktop 24.04, Debian 13, or another
-  x86-64 desktop with glibc 2.39 or later. Verify the matching SHA-256,
-  extract the entire RustCode-v0.1.3-linux-x86_64.tar.xz archive, and run
-  ./rustcode. Linux has no installer or automatic updates.
-- **Windows 10 or 11 (x64):** Run RustCode-v0.1.3-windows-x64-setup.exe,
-  or extract the portable ZIP and run rustcode.exe.
+If you installed v0.1.2 with automatic updates enabled, close all RustCode windows after the update downloads. You can also use **Help → Check for Updates**.
 
-### 日本語
+For a manual install, close RustCode and run **`RustCode-v0.2.0-windows-x64-setup.exe`** from **Assets**. Choose your existing installation folder to keep your settings and plugins. For the portable version, extract **`RustCode-v0.2.0-windows-x64.zip`** to a writable folder and run `rustcode.exe`.
 
-Linux x86_64 プレビューを追加しました。Ubuntu Desktop 24.04 や Debian 13
-では、ハッシュを確認して tar.xz を展開し、デスクトップの端末から
-./rustcode を実行してください。Linux の自動更新には対応していません。
-Windows は従来どおりセットアップ EXE またはポータブル ZIP が使えます。
+The installer and editor are unsigned, so Windows may show a SmartScreen warning. Each download has a matching `.sha256` file.
 
-- Linuxの起動時に必要なライブラリが不足している場合や、ファイル選択
-  ダイアログを開けない場合に案内を表示するようにしました。
-- ワークスペースの信頼確認、Git操作、ファイル保存、プラグインの
-  プロセス処理の安全性を改善しました。安全上固定されている英語文言は維持しています。
-- コミット、削除、終了、権限・信頼確認などのダイアログを改善し、
-  警告アイコン、コンパクトなボタン、背景の暗さを統一しました。
-  ファイルメニューの表示範囲やテーマのプレビューも改善しました。
-- 9言語パックの翻訳呼び出し漏れを修正し、翻訳の文字数に応じて
-  ラベルやボタン、ダイアログのサイズを調整するようにしました。
-- 主要言語、Docker、Makefileなどのファイルアイコンを刷新しました。
-  設定の外観からフォルダーの色分けをオン・オフできます（既定はオフ）。
-- 保存、置換、文書検索、コマンドパレット、診断、ターミナル、
-  Markdownプレビューの不要なメモリ確保やコピーを削減しました。
+### Install on Linux (x86-64 preview)
+
+Use Ubuntu Desktop 24.04, Debian 13, or another x86-64 Linux desktop with glibc 2.39 or later. Verify the matching SHA-256, extract the entire **`RustCode-v0.2.0-linux-x86_64.tar.xz`** archive, and run `./rustcode` from its directory.
+
+On X11, install `libxkbcommon-x11-0` on Ubuntu or Debian. File choosers need a desktop portal with a file chooser backend or `zenity`. Wayland clipboard support depends on the compositor and its protocols. Linux has no installer or automatic updates.
+
+### 日本語での更新方法
+
+v0.2.0 では Linux x86_64 プレビューを追加し、ワークスペースの安全性、確認ダイアログ、翻訳と表示サイズ、言語・ファイルアイコン、フォルダーの色分け設定（既定はオフ）を改善しました。保存・置換・文書検索・パレット・診断・ターミナルなどの不要な処理やメモリ確保も削減しています。
+
+v0.1.2 のインストーラー版で自動更新がオンの場合、ダウンロード後にすべてのウィンドウを閉じると更新されます。手動で更新する場合は RustCode を閉じ、**Assets** の **`RustCode-v0.2.0-windows-x64-setup.exe`** を今のインストール先に入れてください。ポータブル版は ZIP をすべて展開して使えます。
+
+Linux は Ubuntu Desktop 24.04 や Debian 13 などで、ハッシュを確認して **`RustCode-v0.2.0-linux-x86_64.tar.xz`** を展開し、デスクトップの端末から `./rustcode` を実行してください。X11 では `libxkbcommon-x11-0`、ファイル選択にはデスクトップポータルのバックエンドまたは `zenity` が必要です。Linux の自動更新には対応していません。
+
+[Full changelog](https://github.com/nmk-3/RustCode/compare/v0.1.2...v0.2.0) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v0.2.0/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
 
 ## v0.1.2
 
