@@ -10,6 +10,26 @@
   Wayland clipboard support depends on the compositor and its protocols.
 - Linux app data, preferences, and user plugins follow the XDG base directories.
 
+### What's changed
+
+- **Linux startup and file dialogs:** Added a clear startup error when the X11
+  keyboard library is missing, and a notification when no file chooser is
+  available. Improved Linux terminal, path, and packaging behavior.
+- **Workspace safety:** Hardened workspace trust checks, Git operations in
+  untrusted repositories, file-saving safeguards, and plugin process handling.
+  Security-sensitive confirmation text remains intentionally fixed in English.
+- **Interface:** Refined commit, deletion, close/exit, permission and trust
+  dialogs with consistent warning icons, compact buttons and matching backdrop
+  dimming. Improved the File menu's visible capacity and theme previews.
+- **Localization:** Fixed missing translation calls and adapted labels, buttons
+  and dialogs to different text lengths across the nine bundled language packs.
+- **File and folder icons:** Added recognizable language and file-type logos,
+  including Docker and Makefile icons. Folder colors can now be enabled in
+  Settings under Appearance; the default is off.
+- **Performance:** Reduced unnecessary allocations and copies in file saving,
+  replacement, document lookup, the command palette, diagnostic counts,
+  the terminal and Markdown previews, while retaining existing behavior.
+
 ### Install
 
 - **Linux x86-64 (preview):** Ubuntu Desktop 24.04, Debian 13, or another
@@ -25,6 +45,20 @@ Linux x86_64 プレビューを追加しました。Ubuntu Desktop 24.04 や Deb
 では、ハッシュを確認して tar.xz を展開し、デスクトップの端末から
 ./rustcode を実行してください。Linux の自動更新には対応していません。
 Windows は従来どおりセットアップ EXE またはポータブル ZIP が使えます。
+
+- Linuxの起動時に必要なライブラリが不足している場合や、ファイル選択
+  ダイアログを開けない場合に案内を表示するようにしました。
+- ワークスペースの信頼確認、Git操作、ファイル保存、プラグインの
+  プロセス処理の安全性を改善しました。安全上固定されている英語文言は維持しています。
+- コミット、削除、終了、権限・信頼確認などのダイアログを改善し、
+  警告アイコン、コンパクトなボタン、背景の暗さを統一しました。
+  ファイルメニューの表示範囲やテーマのプレビューも改善しました。
+- 9言語パックの翻訳呼び出し漏れを修正し、翻訳の文字数に応じて
+  ラベルやボタン、ダイアログのサイズを調整するようにしました。
+- 主要言語、Docker、Makefileなどのファイルアイコンを刷新しました。
+  設定の外観からフォルダーの色分けをオン・オフできます（既定はオフ）。
+- 保存、置換、文書検索、コマンドパレット、診断、ターミナル、
+  Markdownプレビューの不要なメモリ確保やコピーを削減しました。
 
 ## v0.1.2
 
