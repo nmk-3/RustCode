@@ -1,54 +1,7 @@
 //! `now(format)` のためのローカル時刻と書式化。
 
-#[derive(Clone, Copy, Default, Debug)]
-pub(super) struct DateTime {
-    pub year: u16,
-    pub month: u16,
-    /// 0 = 日曜日。
-    pub weekday: u16,
-    pub day: u16,
-    pub hour: u16,
-    pub minute: u16,
-    pub second: u16,
-}
-
-#[cfg(windows)]
-pub(super) fn local_now() -> DateTime {
-    /// Win32 の SYSTEMTIME と同じ並び。
-    #[repr(C)]
-    #[derive(Default)]
-    struct SystemTime {
-        year: u16,
-        month: u16,
-        day_of_week: u16,
-        day: u16,
-        hour: u16,
-        minute: u16,
-        second: u16,
-        milliseconds: u16,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLocalTime(out: *mut SystemTime);
-    }
-    let mut t = SystemTime::default();
-    // SAFETY: GetLocalTime は渡された SYSTEMTIME 1 個分を書き込むだけで失敗しない。
-    unsafe { GetLocalTime(&mut t) };
-    DateTime {
-        year: t.year,
-        month: t.month,
-        weekday: t.day_of_week,
-        day: t.day,
-        hour: t.hour,
-        minute: t.minute,
-        second: t.second,
-    }
-}
-
-#[cfg(not(windows))]
-pub(super) fn local_now() -> DateTime {
-    DateTime::default()
-}
+use crate::platform::plugin_system::DateTime;
+pub(super) use crate::platform::plugin_system::local_now;
 
 /// strftime 風の書式: %Y %y %m %d %H %M %S %a %A %%。それ以外はそのまま出す。
 pub(super) fn format(t: &DateTime, format: &str) -> String {

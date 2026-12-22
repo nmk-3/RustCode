@@ -7,9 +7,9 @@
 
 [![CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml/badge.svg)](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey)
+![Platform: Windows & Linux preview](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x86__64%20(preview)-lightgrey)
 
-**[Windows x64 版をダウンロード](https://github.com/nmk-3/RustCode/releases)** · [インストール](#インストール) · [プラグイン](#プラグイン) · [English](README.md)
+**[最新版をダウンロード](https://github.com/nmk-3/RustCode/releases)** · [インストール](#インストール) · [プラグイン](#プラグイン) · [English](README.md)
 
 <img src="docs/images/screenshot-ja.png" alt="RustCode のようこそ画面" width="900">
 
@@ -17,12 +17,13 @@
 
 ## インストール
 
-Windows 10 / 11（x64）向けです。[Releases](https://github.com/nmk-3/RustCode/releases) の **Assets** から、どちらか一方をダウンロードします。
+Windows 10 / 11（x64）および Linux x86_64（プレビュー）向けです。[Releases](https://github.com/nmk-3/RustCode/releases) の **Assets** から環境に合わせてダウンロードします。
 
 | 配布ファイル | 起動方法 |
 | --- | --- |
-| **インストーラー（推奨）** · `RustCode-v…-windows-x64-setup.exe` | セットアップを実行し、スタートメニューの **RustCode** を開きます。管理者権限は不要です。デスクトップのショートカットは任意で作成できます。 |
-| **ポータブル版** · `RustCode-v…-windows-x64.zip` | 書き込み可能なフォルダーにすべて展開し、`rustcode.exe` を実行します。`plugins` は exe の隣に置いてください。 |
+| **Windows インストーラー（推奨）** · `RustCode-v…-windows-x64-setup.exe` | セットアップを実行し、スタートメニューの **RustCode** を開きます。管理者権限は不要です。デスクトップのショートカットは任意で作成できます。 |
+| **Windows ポータブル版** · `RustCode-v…-windows-x64.zip` | 書き込み可能なフォルダーにすべて展開し、`rustcode.exe` を実行します。`plugins` は exe の隣に置いてください。 |
+| **Linux x86_64（プレビュー）** · `RustCode-v…-linux-x86_64.tar.xz` | Ubuntu Desktop 24.04 / Debian 13（glibc 2.39 以上）向け。フォルダーごと展開して `./rustcode` を実行します。インストーラー・自動更新はありません。 |
 
 インストーラーと本体にはコード署名がないため、Windows の SmartScreen が警告を表示することがあります。ダウンロードしたファイルの SHA-256 は、PowerShell の `Get-FileHash .\ファイル名.exe -Algorithm SHA256` で確認し、同名の `.sha256` と照合できます。**Source code** は[自分でビルドする方向け](#ソースからビルドする)です。
 
@@ -94,6 +95,8 @@ Windows 10 / 11（x64）向けです。[Releases](https://github.com/nmk-3/RustC
 詳しくは [PLUGINS.md](PLUGINS.md)、[外部プロセス型](docs/plugins-process.md)、[画面の部品](docs/plugins-ui.md)。
 
 ## ソースからビルドする
+
+Linux x86_64 向けのソースビルドや配布アーカイブ作成（`packaging/linux/package.sh`）は [Linux 開発ビルドの手順](docs/releasing.md#linux-開発ビルド) を参照してください。
 
 Rust(stable、MSVC ツールチェーン)、Visual Studio の C++ ビルドツール、Windows SDK が必要です。
 

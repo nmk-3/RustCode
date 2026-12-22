@@ -1,5 +1,7 @@
 //! エディターの読み取りと操作。
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::{Component, Prefix};
 
 use serde_json::{Value, json};
 
@@ -20,10 +22,12 @@ fn resolve_open_path(root: Option<&Path>, path: &str) -> Result<PathBuf, &'stati
     let path = Path::new(path);
     let full = root.map_or_else(|| path.to_path_buf(), |root| root.join(path));
     // "\??\UNC\…" は接頭辞とみなされないが、Windows はそのまま別の名前空間として開く。
+    #[cfg(windows)]
     if full.components().any(|c| matches!(c, Component::Normal(name) if name == "??")) {
         return Err(crate::i18n::mark("Network and device paths cannot be opened"));
     }
     // ネットワーク上やデバイスのパスは、存在を調べるだけで外部に接続してしまう。
+    #[cfg(windows)]
     if let Some(Component::Prefix(prefix)) = full.components().next()
         && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
         && !root.is_some_and(|root| full.starts_with(root))
@@ -44,7 +48,12 @@ fn resolve_open_path(root: Option<&Path>, path: &str) -> Result<PathBuf, &'stati
 /// フォルダーの外にあるファイルなら、その実際の場所(ローカルのドライブだけ)。
 fn outside_workspace(root: Option<&Path>, path: &Path) -> Option<PathBuf> {
     let full = root.map_or_else(|| path.to_path_buf(), |root| root.join(path));
+    #[cfg(windows)]
     if !matches!(full.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if !crate::plugin::guard::probe_is_safe(&full, root) {
         return None;
     }
     let real = full.canonicalize().ok()?;
@@ -150,7 +159,7 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod open_path_tests {
     use super::*;
 
@@ -162,6 +171,7 @@ mod open_path_tests {
         assert!(outside_workspace(None, &file).is_some(), "{}", file.display());
     }
 
+    #[cfg(windows)]
     #[test]
     fn network_and_device_spellings_are_refused_without_looking_at_them() {
         for path in [r"\\192.0.2.1\share\a", "//192.0.2.1/share/a", r"\\.\pipe\x", r"\\?\UNC\h\s", r"\??\UNC\h\s"] {

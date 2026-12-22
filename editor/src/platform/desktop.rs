@@ -1,0 +1,104 @@
+//! OS ごとのロケールとシステムフォント。
+
+/// 文字の系統ごとの CJK フォント。同じ漢字でも字形が言語で違うので、表示言語で順番を変える。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Cjk {
+    Japanese,
+    Korean,
+    SimplifiedChinese,
+    TraditionalChinese,
+}
+
+impl Cjk {
+    /// フォントファミリーの登録名。
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Cjk::Japanese => "japanese",
+            Cjk::Korean => "korean",
+            Cjk::SimplifiedChinese => "chinese-simplified",
+            Cjk::TraditionalChinese => "chinese-traditional",
+        }
+    }
+}
+
+/// システムのフォントディレクトリを基準とするファイル名とフェース番号。
+type FontCandidates = &'static [(&'static str, u32)];
+
+#[cfg(windows)]
+mod os {
+    use super::{Cjk, FontCandidates};
+    use std::path::PathBuf;
+
+    pub(crate) const UI: FontCandidates = &[("SegUIVar.ttf", 0), ("segoeui.ttf", 0)];
+    pub(crate) const SEMIBOLD: FontCandidates = &[("SegUIVar.ttf", 0), ("seguisb.ttf", 0)];
+    pub(crate) const MONO: FontCandidates = &[("CascadiaCode.ttf", 0), ("CascadiaMono.ttf", 0), ("consola.ttf", 0)];
+    pub(crate) const SYMBOLS: FontCandidates = &[("seguisym.ttf", 0)];
+
+    pub(crate) fn font_dir() -> PathBuf {
+        PathBuf::from(std::env::var_os("WINDIR").unwrap_or("C:\\Windows".into())).join("Fonts")
+    }
+
+    pub(crate) fn cjk(kind: Cjk, bold: bool) -> FontCandidates {
+        match (kind, bold) {
+            (Cjk::Japanese, false) => &[("YuGothM.ttc", 1), ("meiryo.ttc", 2), ("msgothic.ttc", 0)],
+            (Cjk::Japanese, true) => &[("YuGothB.ttc", 1), ("meiryob.ttc", 2)],
+            (Cjk::Korean, false) => &[("malgun.ttf", 0), ("malgunsl.ttf", 0)],
+            (Cjk::Korean, true) => &[("malgunbd.ttf", 0)],
+            (Cjk::SimplifiedChinese, false) => &[("msyh.ttc", 1), ("msyh.ttc", 0)],
+            (Cjk::SimplifiedChinese, true) => &[("msyhbd.ttc", 1), ("msyhbd.ttc", 0)],
+            (Cjk::TraditionalChinese, false) => &[("msjh.ttc", 1), ("msjh.ttc", 0)],
+            (Cjk::TraditionalChinese, true) => &[("msjhbd.ttc", 1), ("msjhbd.ttc", 0)],
+        }
+    }
+
+    pub(crate) fn system_locale() -> String {
+        unsafe extern "system" {
+            fn GetUserPreferredUILanguages(flags: u32, count: *mut u32, buffer: *mut u16, len: *mut u32) -> i32;
+            fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
+        }
+        // 表示言語(地域の形式とは別の設定)。一覧の先頭を使う。
+        const MUI_LANGUAGE_NAME: u32 = 0x8;
+        let mut list = [0u16; 512];
+        let (mut count, mut len) = (0u32, list.len() as u32);
+        // SAFETY: `len` は `list` の要素数。
+        let ok = unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, list.as_mut_ptr(), &mut len) };
+        if ok != 0 && count > 0 {
+            let first = list.split(|&c| c == 0).next().unwrap_or_default();
+            if !first.is_empty() {
+                return String::from_utf16_lossy(first);
+            }
+        }
+        // 取れないときは、地域の形式の言語を使う。
+        let mut buffer = [0u16; 85];
+        // SAFETY: 長さ 85 の領域を渡す(LOCALE_NAME_MAX_LENGTH)。
+        let written = unsafe { GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32) };
+        if written > 1 {
+            return String::from_utf16_lossy(&buffer[..(written as usize - 1)]);
+        }
+        String::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "desktop/linux.rs"]
+mod os;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod os {
+    use super::{Cjk, FontCandidates};
+    use std::path::PathBuf;
+
+    pub(crate) const UI: FontCandidates = &[];
+    pub(crate) const SEMIBOLD: FontCandidates = &[];
+    pub(crate) const MONO: FontCandidates = &[];
+    pub(crate) const SYMBOLS: FontCandidates = &[];
+
+    pub(crate) fn font_dir() -> PathBuf { PathBuf::new() }
+    pub(crate) fn cjk(_kind: Cjk, _bold: bool) -> FontCandidates { &[] }
+
+    pub(crate) fn system_locale() -> String {
+        std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).unwrap_or_default()
+    }
+}
+
+pub(crate) use os::{MONO, SEMIBOLD, SYMBOLS, UI, cjk, font_dir, system_locale};

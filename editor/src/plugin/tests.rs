@@ -36,15 +36,16 @@ fn sample_host() -> (TempDir, PluginHost) {
 }
 
 fn context(text: &str, selection: &str, line: usize, col: usize) -> EditorContext {
+    let root = PathBuf::from(if cfg!(windows) { r"C:\work" } else { "/work" });
     EditorContext {
         save_path: None,
-        file_path: Some("C:\\work\\メモ.txt".into()),
+        file_path: Some(root.join("メモ.txt")),
         language: "Plain Text".into(),
         text: text.into(),
         selection: selection.into(),
         line,
         col,
-        workspace_root: Some("C:\\work".into()),
+        workspace_root: Some(root),
         workspace_trusted: false,
         plugin_opened: false,
     }
@@ -271,13 +272,18 @@ fn script_api_reflects_edits_within_a_call() {
         }
     "#;
     let (script, sink) = compile(source);
-    let mut call = CallState::new(&context("本文", "", 1, 1));
+    let ctx = context("本文", "", 1, 1);
+    let mut call = CallState::new(&ctx);
     script.call("f", &mut call, Dynamic::UNIT, Duration::from_secs(2)).unwrap();
     assert_eq!(
         call.finish(),
         [
             PluginEffect::Notify("日本本文 1 3 メモ.txt Plain Text".into()),
-            PluginEffect::Notify("一\n二三C:\\workC:\\work\\メモ.txt".into()),
+            PluginEffect::Notify(format!(
+                "一\n二三{}{}",
+                ctx.workspace_root.as_ref().unwrap().display(),
+                ctx.file_path.as_ref().unwrap().display()
+            )),
             PluginEffect::SetText("零一\n二三".into()),
             PluginEffect::GotoPosition { line: 1, col: 2 },
         ]
@@ -588,10 +594,25 @@ fn open_file_uses_real_names_and_rejects_remote_paths() {
         script.call("f", &mut call, Dynamic::UNIT, Duration::from_secs(2)).map(|()| call.finish())
     };
     // 表記が違っても同じパスになる(別のファイルとして何度も開かれない)。
-    for spelling in ["note.txt", "NOTE.TXT", ".\\Note.Txt"] {
+    let existing = [
+        "Note.txt", "./Note.txt",
+        #[cfg(windows)]
+        "note.txt",
+        #[cfg(windows)]
+        r".\Note.Txt",
+    ];
+    for spelling in existing {
         assert_eq!(open(spelling).unwrap(), [PluginEffect::OpenFile(temp.0.join("Note.txt"))]);
     }
-    for remote in [r"\\server\share\a", "//server/share/a", r"\\?\UNC\server\share\a", r"\\.\pipe\a"] {
+    #[cfg(unix)]
+    assert_ne!(open("note.txt").unwrap_or_default(), [PluginEffect::OpenFile(temp.0.join("Note.txt"))]);
+    #[cfg(windows)]
+    for remote in [
+        "//server/share/a",
+        r"\\server\share\a",
+        r"\\?\UNC\server\share\a",
+        r"\\.\pipe\a",
+    ] {
         assert!(open(remote).is_err(), "{remote}");
     }
 }
@@ -823,7 +844,8 @@ fn workspace_functions_refuse_paths_outside_and_protected_places() {
             }
         }
     "#;
-    let mut rig = Rig::new(&["workspace.read", "workspace.write", "fs"], script);
+    let native = script.replace("C:/Windows/win.ini", "/outside-rustcode-test/not-in-workspace.txt");
+    let mut rig = Rig::new(&["workspace.read", "workspace.write", "fs"], if cfg!(windows) { script } else { &native });
     assert_eq!(Rig::notes(&rig.act()), ["refused", "refused", "refused"]);
     assert!(!rig.aux.0.join("x.txt").exists());
     // fs でも、設定フォルダーとほかのプラグインには書けない。
@@ -958,8 +980,6 @@ fn storage_settings_clipboard_and_editor_state_are_available() {
     let manifest_script = r#"
         fn act() {
             storage_set("n", #{ list: [1, 2], name: "名前" });
-            storage_set("gone", 1);
-            storage_remove("gone");
             let v = storage_get("n");
             notify(`${v.list.len}:${v.name}:${storage_keys()}`);
             set_clipboard("コピーした");
@@ -968,12 +988,13 @@ fn storage_settings_clipboard_and_editor_state_are_available() {
             notify(`${e.name}:${e.line}:${e.col}:${e.text}`);
             notify(`level=${get_setting("level")}`);
         }
+        fn remove() { storage_remove("n"); }
     "#;
     let temp = TempDir::new("plugin");
     temp.write_plugin(
         "p",
         &format!(
-            "id='p'\nname='p'\npermissions=['clipboard']\n{RIG_ACT}\n[[settings]]\nkey='level'\ntype='number'\ntitle='t'\ndefault=3\n"
+            "id='p'\nname='p'\npermissions=['clipboard']\n{RIG_ACT}\n[[settings]]\nkey='level'\ntype='number'\ntitle='t'\ndefault=3\n[[commands]]\nid='remove'\ntitle='Remove'\nfunction='remove'\n"
         ),
         manifest_script,
     );
@@ -993,7 +1014,14 @@ fn storage_settings_clipboard_and_editor_state_are_available() {
         .collect();
     assert_eq!(notes, ["2:名前:[\"n\"]", "コピーした", "メモ.txt:1:1:本文", "level=3"]);
     assert!(effects.contains(&PluginEffect::CopyText("コピーした".into())));
-    assert!(aux.0.join("data/plugin-storage/p.json").is_file());
+    let file = aux.0.join("data/plugin-storage/p.json");
+    assert!(file.is_file());
+    let allowed_at = host.services.borrow().storage_next["p"];
+    std::thread::sleep(allowed_at.saturating_duration_since(Instant::now()));
+    let removed = host.run_command("plugin.p.remove", &ctx);
+    assert!(removed.is_empty(), "{removed:?}");
+    let saved = std::fs::read_to_string(file).unwrap();
+    assert!(serde_json::from_str::<Value>(&saved).unwrap().get("n").is_none());
 }
 
 #[test]
@@ -1062,7 +1090,8 @@ fn text_helpers_json_regex_and_paths() {
             notify(lines("a\nb\r\nc").len.to_string());
         }
     "##;
-    let effects = run(source).unwrap();
+    let native = source.replace(r"C:\\a\\b.txt", "/a/b.txt").replace(r"C:\\a", "/a");
+    let effects = run(if cfg!(windows) { source } else { &native }).unwrap();
     let notes: Vec<_> = effects.iter().map(|e| if let PluginEffect::Notify(m) = e { m.clone() } else { String::new() }).collect();
     assert_eq!(
         notes,
@@ -1074,7 +1103,7 @@ fn text_helpers_json_regex_and_paths() {
             "02/01/2026",
             "true:[\"k=v\", \"k\", \"v\"]:",
             "a|b|c",
-            "C:\\a\\b.txt:b.txt:gz:b:C:\\a",
+            if cfg!(windows) { "C:\\a\\b.txt:b.txt:gz:b:C:\\a" } else { "/a/b.txt:b.txt:gz:b:/a" },
             "3",
         ]
     );

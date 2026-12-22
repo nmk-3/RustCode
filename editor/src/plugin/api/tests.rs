@@ -2,7 +2,9 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -46,7 +48,7 @@ impl Harness {
                 storage_dir: Some(root.join("data")),
                 plugins_dir: root.join("plugins"),
                 plugin_folders: vec![root.join("plugins/me"), root.join("plugins/other")],
-                protected: None,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -275,7 +277,15 @@ fn workspace_paths_cannot_leave_the_folder() {
     let mut h = Harness::new(&[Permission::WorkspaceRead, Permission::WorkspaceWrite]);
     std::fs::write(h.path("outside/secret.txt"), "s").unwrap();
     let outside = h.abs("outside/secret.txt");
-    for path in ["../outside/secret.txt", "sub/../../outside/secret.txt", outside.as_str(), "C:\\Windows\\win.ini", "\\\\server\\share\\a", "//server/share/a"] {
+    let paths = [
+        "../outside/secret.txt", "sub/../../outside/secret.txt", outside.as_str(),
+        #[cfg(windows)]
+        r"C:\Windows\win.ini",
+        #[cfg(windows)]
+        r"\\server\share\a",
+        "//server/share/a",
+    ];
+    for path in paths {
         assert!(h.call("workspace.readFile", json!({ "path": path })).is_err(), "{path}");
         assert!(h.call("workspace.writeFile", json!({ "path": path, "text": "x" })).is_err(), "{path}");
         assert!(h.call("workspace.stat", json!({ "path": path })).is_err(), "{path}");
@@ -316,8 +326,10 @@ fn the_data_folder_and_other_plugins_are_protected_from_every_permission() {
     h.call = CallState::new(&EditorContext { workspace_root: Some(root), line: 1, col: 1, ..Default::default() });
     let targets = [
         ("data/plugin-permissions.json", "ws を含む親が開かれていても、設定は書けない"),
+        #[cfg(windows)]
         ("DATA/plugin-permissions.json", "大文字小文字"),
         ("plugins/other/main.rhai", "ほかのプラグイン"),
+        #[cfg(windows)]
         ("plugins/OTHER/main.rhai", "ほかのプラグイン(大文字)"),
         ("ws/.git/hooks/pre-commit", ".git"),
     ];

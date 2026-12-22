@@ -1,6 +1,13 @@
 use std::path::PathBuf;
 
+/// 読み取り用の配布資材の場所。
+#[cfg(target_os = "linux")]
+pub fn app_root() -> PathBuf {
+    crate::platform::paths::linux::roots().assets.clone()
+}
+
 /// アプリのルート。`RUSTCODE_HOME`、なければ exe から親をたどって `plugins` を持つフォルダー。
+#[cfg(not(target_os = "linux"))]
 pub fn app_root() -> PathBuf {
     if let Some(home) = std::env::var_os("RUSTCODE_HOME") {
         return home.into();
@@ -14,11 +21,31 @@ pub fn app_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// ユーザーがプラグインを入れる場所。
 pub fn plugins_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    return crate::platform::paths::linux::roots().user_plugins.clone();
+    #[cfg(not(target_os = "linux"))]
     app_root().join("plugins")
 }
 
+/// 同梱されたプラグインの読み取り場所。
+pub fn bundled_plugins_dir() -> PathBuf {
+    app_root().join("plugins")
+}
+
+/// 設定ファイルを保存する場所。Windows の既存の場所は変えない。
+pub fn config_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    return crate::platform::paths::linux::roots().config.clone();
+    #[cfg(not(target_os = "linux"))]
+    data_dir()
+}
+
 pub fn data_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    return crate::platform::paths::linux::roots().data.clone();
+    #[cfg(not(target_os = "linux"))]
     app_root().join("data")
 }
 

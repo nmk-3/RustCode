@@ -5,13 +5,16 @@
 //! 変更できない。リンク、ジャンクション、大文字小文字、短い名前(8.3 形式)は、実際の場所に直して
 //! から比べる。入れ子になったプラグインのフォルダーは、いちばん内側の持ち主だけが書ける。
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::path::Prefix;
 
 const MAX_PATH_CHARS: usize = 4_096;
 
 /// WindowsApps の Python 起動用アプリを通すと、実行中の Python がジョブの外に残ることがある。
 /// 同じ PATH に Python 管理ツールの通常の起動ファイルがある場合に限り、そちらを使う。
 /// 明示したパスや先に見つかった仮想環境は変えない。
+#[cfg(windows)]
 pub(super) fn python_launcher(program: PathBuf, search: &std::ffi::OsStr, plugin: &Path) -> PathBuf {
     if !program.file_name().is_some_and(|f| f.eq_ignore_ascii_case("python.exe")) {
         return program;
@@ -36,8 +39,10 @@ pub(super) fn python_launcher(program: PathBuf, search: &std::ffi::OsStr, plugin
 }
 
 /// UNC の場所では、この名前のファイルがあるフォルダーの中は変更しない。
+#[cfg(windows)]
 const MARKERS: [&str; 3] = ["plugin-permissions.json", "trusted-folders.json", "plugin-settings.json"];
 
+#[cfg(windows)]
 fn plain_name(name: &str) -> Result<(), &'static str> {
     // "data." や "data " は Windows が "data" として扱い、":" は別のストリームを指す。
     if name.ends_with(['.', ' ']) || name.contains([':', '*', '?', '"', '<', '>', '|']) {
@@ -65,6 +70,7 @@ fn real_path(path: &Path) -> Result<PathBuf, &'static str> {
     for component in path.components() {
         match component {
             Component::ParentDir => return Err(crate::i18n::mark("Paths containing \"..\" cannot be used")),
+            #[cfg(windows)]
             Component::Normal(name) => plain_name(&name.to_string_lossy())?,
             _ => {}
         }
@@ -72,8 +78,10 @@ fn real_path(path: &Path) -> Result<PathBuf, &'static str> {
     let mut missing: Vec<OsString> = Vec::new();
     let mut existing = path;
     loop {
-        if existing.symlink_metadata().is_ok() {
-            break;
+        match existing.symlink_metadata() {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(crate::i18n::mark("Cannot resolve the path")),
         }
         let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
             return Err(crate::i18n::mark("Cannot resolve the path"));
@@ -87,12 +95,19 @@ fn real_path(path: &Path) -> Result<PathBuf, &'static str> {
     Ok(real)
 }
 
+#[cfg(windows)]
 fn is_local(path: &Path) -> bool {
     matches!(path.components().next(), Some(Component::Prefix(p))
         if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
 }
 
+#[cfg(not(windows))]
+fn is_local(path: &Path) -> bool {
+    path.is_absolute() && !["/dev", "/proc", "/sys"].iter().any(|dir| path.starts_with(dir))
+}
+
 /// ドライブ文字(大文字)。ドライブ文字のないパスは None。
+#[cfg(windows)]
 fn drive_of(path: &Path) -> Option<u8> {
     match path.components().next()? {
         Component::Prefix(p) => match p.kind() {
@@ -115,20 +130,21 @@ fn is_network_drive(letter: u8) -> bool {
     unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
 }
 
-#[cfg(not(windows))]
-fn is_network_drive(_: u8) -> bool {
-    false
-}
-
 /// `path` が、`root` とは別のネットワークドライブにあるか。
 ///
 /// 切断されたドライブを調べると、UI スレッドが何十秒も戻らない。開いているフォルダー自体が
 /// ネットワークドライブにあるときは、その同じドライブだけを許す。
+#[cfg(windows)]
 pub(crate) fn on_other_network_drive(path: &Path, root: Option<&Path>) -> bool {
     match drive_of(path) {
         Some(letter) => root.and_then(drive_of) != Some(letter) && is_network_drive(letter),
         None => false,
     }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn on_other_network_drive(_: &Path, _: Option<&Path>) -> bool {
+    false
 }
 
 /// 存在を調べても、UI スレッドが待たされない場所か(ローカルのドライブか、`anchor` と同じドライブ)。
@@ -139,6 +155,7 @@ pub(crate) fn probe_is_safe(path: &Path, anchor: Option<&Path>) -> bool {
     is_local(path) && !on_other_network_drive(path, anchor)
 }
 
+#[cfg(windows)]
 fn folded(path: &Path) -> Vec<String> {
     path.components()
         .map(|c| {
@@ -158,9 +175,19 @@ fn folded(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// `path` が `dir` 自身かその中か(大文字小文字を区別しない)。両方とも実際の場所にしておく。
+/// 両方とも実際の場所に直す。Linux では大小文字と非 UTF-8 の名前を区別する。
 pub(crate) fn inside(path: &Path, dir: &Path) -> bool {
-    folded(path).starts_with(&folded(dir))
+    #[cfg(windows)]
+    return folded(path).starts_with(&folded(dir));
+    #[cfg(not(windows))]
+    return path.starts_with(dir);
+}
+
+fn same(path: &Path, other: &Path) -> bool {
+    #[cfg(windows)]
+    return folded(path) == folded(other);
+    #[cfg(not(windows))]
+    return path == other;
 }
 
 /// `root` の中の場所にする。相対パスは `root` が基準。外に出る場合は失敗する。
@@ -182,6 +209,10 @@ pub(crate) fn within(root: &Path, path: &str) -> Result<PathBuf, &'static str> {
         return Err(crate::i18n::mark("Network drive paths cannot be used"));
     }
     let real = real_path(&full)?;
+    #[cfg(not(windows))]
+    if !is_local(&real) {
+        return Err(crate::i18n::mark("Network and device paths cannot be used"));
+    }
     if !inside(&real, &root) {
         return Err(crate::i18n::mark("Locations outside the open folder cannot be used"));
     }
@@ -219,20 +250,29 @@ impl Program {
     }
 
     fn contains(&self, real: &Path) -> bool {
-        if self.exe.as_deref().is_some_and(|exe| folded(exe) == folded(real)) {
+        if self.exe.as_deref().is_some_and(|exe| same(exe, real)) {
             return true;
         }
-        let program = real
-            .extension()
-            .is_some_and(|e| PROGRAM_EXTENSIONS.iter().any(|known| e.eq_ignore_ascii_case(known)));
-        program && real.parent().is_some_and(|dir| self.dirs.iter().any(|d| folded(d) == folded(dir)))
+        if !real.parent().is_some_and(|dir| self.dirs.iter().any(|d| same(d, dir))) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if real.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+                return true;
+            }
+        }
+        real.extension()
+            .is_some_and(|e| PROGRAM_EXTENSIONS.iter().any(|known| e.eq_ignore_ascii_case(known)))
     }
 }
 
 /// 実際の場所に直した、守る場所。プラグインを読み込むときに一度だけ作り、書き込みの確認のたびに使う
 /// (プラグインが多いと、毎回作るには重い)。
 pub(crate) struct Protected {
-    data: PathBuf,
+    private: Vec<PathBuf>,
+    bundled: Vec<PathBuf>,
     /// プラグインのフォルダーと、リンクの先にある各プラグインのフォルダー。
     /// プラグインのフォルダーの直下にある普通のフォルダーは、プラグインのフォルダーに含まれる。
     plugins: Vec<PathBuf>,
@@ -244,7 +284,9 @@ fn resolved(path: &Path) -> Option<PathBuf> {
 }
 
 impl Protected {
-    pub(crate) fn resolve(data_dir: &Path, plugins_dir: &Path, folders: &[PathBuf]) -> Self {
+    pub(crate) fn resolve(
+        private_dirs: &[&Path], plugins_dir: &Path, folders: &[PathBuf], bundled_dirs: &[PathBuf],
+    ) -> Self {
         let linked = |folder: &&PathBuf| {
             // フォルダー自体がリンクなら、実体は別の場所にある。
             let ordinary = folder.parent() == Some(plugins_dir)
@@ -256,8 +298,9 @@ impl Protected {
             .filter(|p| !p.as_os_str().is_empty())
             .filter_map(resolved)
             .collect();
-        let data = resolved(data_dir).unwrap_or_else(|| data_dir.to_path_buf());
-        Self { data, plugins }
+        let private = private_dirs.iter().copied().filter(|p| !p.as_os_str().is_empty()).filter_map(resolved).collect();
+        let bundled = bundled_dirs.iter().map(PathBuf::as_path).filter_map(resolved).collect();
+        Self { private, bundled, plugins }
     }
 }
 
@@ -271,7 +314,7 @@ impl PathGuard {
     /// 毎回すべてを調べ直す(テスト用。ふだんは `with` に、読み込み時に作った `Protected` を渡す)。
     #[cfg(test)]
     pub(crate) fn new(data_dir: &Path, plugins_dir: &Path, folders: &[PathBuf], own: &Path) -> Self {
-        Self::with(std::rc::Rc::new(Protected::resolve(data_dir, plugins_dir, folders)), own)
+        Self::with(std::rc::Rc::new(Protected::resolve(&[data_dir], plugins_dir, folders, &[])), own)
     }
 
     pub(crate) fn with(protected: std::rc::Rc<Protected>, own: &Path) -> Self {
@@ -280,10 +323,16 @@ impl PathGuard {
     }
 
     fn check(&self, real: &Path) -> Result<(), &'static str> {
-        let Protected { data, plugins } = &*self.protected;
-        // 空(テスト用の単体の実行環境)は、何にも一致させない。
-        if !data.as_os_str().is_empty() && inside(real, data) {
+        let Protected { private, bundled, plugins } = &*self.protected;
+        if private.iter().any(|dir| inside(real, dir)) {
             return Err(crate::i18n::mark("Plugins cannot change the RustCode settings folder"));
+        }
+        if bundled.iter().any(|dir| inside(real, dir)) {
+            return Err(crate::i18n::mark("Plugins cannot change the folders of other plugins"));
+        }
+        #[cfg(not(windows))]
+        if !is_local(real) {
+            return Err(crate::i18n::mark("Cannot write to network or device paths"));
         }
         // リンクで、プラグインのフォルダーが別のプラグインのフォルダーの中に実体を持つことがある。
         // いちばん内側のフォルダーで決める(外側のプラグインが、内側のプラグインを書き換えられない)。
@@ -293,7 +342,7 @@ impl PathGuard {
             .filter(|dir| inside(real, dir))
             .max_by_key(|dir| dir.components().count());
         if let Some(dir) = innermost
-            && !self.own.as_deref().is_some_and(|own| folded(own) == folded(dir))
+            && !self.own.as_deref().is_some_and(|own| same(own, dir))
         {
             return Err(crate::i18n::mark("Plugins cannot change the folders of other plugins"));
         }
@@ -309,21 +358,33 @@ impl PathGuard {
 
 
     /// RustCode の設定フォルダー(ほかのプラグインの保存領域や設定の値がある)。読み取りも許さない。
-    /// 空なら None。
-    pub(crate) fn private_dir(&self) -> Option<PathBuf> {
-        let data = &self.protected.data;
-        (!data.as_os_str().is_empty()).then(|| data.clone())
+    pub(crate) fn private_dirs(&self) -> Vec<PathBuf> {
+        #[cfg(windows)]
+        return self.protected.private.clone();
+        #[cfg(not(windows))]
+        return self.protected.private.iter().cloned().chain(["/dev", "/proc", "/sys"].map(PathBuf::from)).collect();
     }
 
     /// 読んでよいファイルか。設定フォルダーの中(ほかのプラグインの保存領域や設定の値、API キーなどの
     /// 入力を含む)は、開いているフォルダーに含まれていても、`workspace.read` や `fs` で読ませない。
     pub(crate) fn readable(&self, path: &Path) -> Result<(), &'static str> {
-        let Some(data) = self.private_dir() else { return Ok(()) };
-        // 存在しなければ、読む処理が失敗する。実際の場所に直して(リンクや短い名前を解いて)比べる。
-        match path.canonicalize() {
-            Ok(real) if inside(&real, &data) => Err(crate::i18n::mark("Plugins cannot read the RustCode settings folder")),
-            _ => Ok(()),
+        // 実際の場所に直して(リンクや短い名前を解いて)比べる。
+        let path = std::path::absolute(path).map_err(|_| crate::i18n::mark("Cannot resolve the path"))?;
+        #[cfg(not(windows))]
+        if !is_local(&path) {
+            return Err(crate::i18n::mark("Network and device paths cannot be used"));
         }
+        let real = real_path(&path)?;
+        #[cfg(not(windows))]
+        if !is_local(&real)
+            || real.metadata().is_ok_and(|meta| !meta.is_dir() && !meta.is_file())
+        {
+            return Err(crate::i18n::mark("Network and device paths cannot be used"));
+        }
+        if self.protected.private.iter().any(|dir| inside(&real, dir)) {
+            return Err(crate::i18n::mark("Plugins cannot read the RustCode settings folder"));
+        }
+        Ok(())
     }
 
     /// 作成・書き込みをしてよい場所なら、実際の場所を返す。操作には戻り値を使う。
@@ -343,14 +404,14 @@ impl PathGuard {
     /// リンクは、リンク自体ではなく行き先で判定する。
     pub(crate) fn removable(&self, path: &Path) -> Result<PathBuf, &'static str> {
         let real = self.writable(path)?;
-        let protected = std::iter::once(&self.protected.data).chain(&self.protected.plugins);
+        let mut protected = self.protected.private.iter().chain(&self.protected.bundled);
+        let mut plugins = self.protected.plugins.iter();
         let own = self.own.as_deref();
         // RustCode の実行ファイルや起動用のファイルがあるフォルダーも、中に含めて消させない。
         let program = self.program.dirs.iter().any(|dir| inside(dir, &real));
         if program
-            || protected
-                .into_iter()
-                .any(|dir| !dir.as_os_str().is_empty() && inside(dir, &real) && Some(dir.as_path()) != own)
+            || protected.any(|dir| inside(dir, &real))
+            || plugins.any(|dir| inside(dir, &real) && !own.is_some_and(|own| same(own, dir)))
         {
             return Err(crate::i18n::mark("Folders that contain RustCode or plugins cannot be deleted or moved"));
         }
@@ -372,6 +433,7 @@ impl PathGuard {
             return Ok(());
         }
         // 共有名からは実際の場所が分からないので、目印のファイルでも判定する。
+        #[cfg(windows)]
         if real.ancestors().skip(1).any(|dir| MARKERS.iter().any(|m| dir.join(m).is_file())) {
             return Err(crate::i18n::mark("Plugins cannot change the RustCode settings folder"));
         }
@@ -388,5 +450,34 @@ mod tests {
         assert!(inside(Path::new(r"\\?\C:\Data\x"), Path::new(r"c:\data")));
         assert!(inside(Path::new(r"\\h\s\a"), Path::new(r"\\?\UNC\H\S")));
         assert!(!inside(Path::new(r"D:\data\x"), Path::new(r"C:\data")));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn plugin_roots_have_distinct_access_and_unix_names() {
+        let temp = crate::paths::TempDir::with_plugins();
+        let config = temp.0.join("Config");
+        let workspace = temp.0.join("Workspace");
+        let own = temp.plugins().join("Me");
+        let other = temp.plugins().join("Other");
+        let bundled = temp.0.join("bundled");
+        for dir in [&config, &workspace, &own, &other, &bundled] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let data = temp.data();
+        let protected = Protected::resolve(&[&data, &config], &temp.plugins(), &[own.clone(), other.clone()], std::slice::from_ref(&bundled));
+        let guard = PathGuard::with(std::rc::Rc::new(protected), &own);
+        assert!(guard.writable(&own.join("notes.txt")).is_ok());
+        assert!(guard.writable(&other.join("notes.txt")).is_err());
+        assert!(guard.writable(&bundled.join("readme.txt")).is_err());
+        assert!(guard.readable(&config.join("preferences.json")).is_err());
+        assert!(guard.readable(&data.join("saved.json")).is_err());
+        assert!(guard.removable(&temp.0).is_err());
+        assert!(guard.writable(&workspace.join("notes.txt")).is_ok());
+        assert!(!inside(&workspace, &temp.0.join("workspace")));
     }
 }

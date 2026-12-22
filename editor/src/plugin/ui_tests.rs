@@ -210,13 +210,16 @@ const MARKS: &str = r##"
 #[test]
 fn decorations_and_diagnostics_are_per_file_and_per_plugin() {
     let temp = TempDir::with_plugins();
-    temp.plugin("p", ACT, MARKS);
+    let native = MARKS.replace(r"C:\\work\\a.rs", "/work/a.rs");
+    temp.plugin("p", ACT, if cfg!(windows) { MARKS } else { &native });
     let mut host = temp.host();
     host.run_command("plugin.p.act", &ctx());
 
-    let path = Path::new("c:\\WORK\\a.rs");
+    let path = Path::new(if cfg!(windows) { r"c:\WORK\a.rs" } else { "/work/a.rs" });
     let decorations = host.decorations(path);
-    assert_eq!(decorations.len(), 2, "パスは大文字小文字を区別しない");
+    assert_eq!(decorations.len(), 2);
+    #[cfg(unix)]
+    assert!(host.decorations(Path::new("/WORK/a.rs")).is_empty());
     assert_eq!(decorations[0].kind, DecorationKind::Underline);
     assert_eq!((decorations[0].line, decorations[0].col, decorations[0].end_col), (2, 3, 6));
     assert_eq!(host.decoration_lists(path).len(), 1, "プラグインごとの一覧(複製しない)");

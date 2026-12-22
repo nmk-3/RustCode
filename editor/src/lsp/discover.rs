@@ -1,8 +1,10 @@
 //! どのファイルをどの言語サーバーで扱うかと、実行ファイルの場所。
+#[cfg(windows)]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::process::Program;
+use crate::platform::vcs_lsp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ServerKind {
@@ -42,26 +44,37 @@ pub struct ServerSpec {
 
 /// ディスクを調べるので、別スレッドから呼ぶ。
 pub fn discover() -> Vec<ServerSpec> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path).filter(|d| d.is_absolute()).collect();
-    ServerKind::ALL.iter().filter_map(|&kind| find(kind, &crate::paths::app_root(), &dirs)).collect()
+    let dirs = vcs_lsp::tool_path();
+    #[cfg(windows)]
+    let app_root = crate::paths::app_root();
+    ServerKind::ALL
+        .iter()
+        .filter_map(|&kind| {
+            #[cfg(windows)]
+            let spec = find(kind, &dirs, &app_root);
+            #[cfg(not(windows))]
+            let spec = find(kind, &dirs);
+            spec
+        })
+        .collect()
 }
 
-fn find(kind: ServerKind, app_root: &Path, dirs: &[PathBuf]) -> Option<ServerSpec> {
+fn find(kind: ServerKind, dirs: &[PathBuf], #[cfg(windows)] app_root: &Path) -> Option<ServerSpec> {
     let spec = |name, program: PathBuf, args: &[&str]| ServerSpec {
         kind,
         name,
         program: Program { program, args: args.iter().map(|&a| a.to_owned()).collect(), env: Vec::new() },
     };
     match kind {
-        ServerKind::Rust => match bundled_toolchain(app_root) {
-            Some((root, bin)) => {
+        ServerKind::Rust => {
+            #[cfg(windows)]
+            if let Some((root, bin)) = bundled_toolchain(app_root) {
                 let mut found = spec("rust-analyzer", bin.join(exe("rust-analyzer")), &[]);
                 found.program.env = toolchain_env(&root, &bin);
-                Some(found)
+                return Some(found);
             }
-            None => Some(spec("rust-analyzer", on_path("rust-analyzer", dirs)?, &[])),
-        },
+            Some(spec("rust-analyzer", on_path("rust-analyzer", dirs)?, &[]))
+        }
         ServerKind::Python => on_path("pylsp", dirs)
             .map(|p| spec("pylsp", p, &[]))
             .or_else(|| Some(spec("pyright", on_path("pyright-langserver", dirs)?, &["--stdio"]))),
@@ -72,19 +85,18 @@ fn find(kind: ServerKind, app_root: &Path, dirs: &[PathBuf]) -> Option<ServerSpe
     }
 }
 
+#[cfg(windows)]
 fn exe(name: &str) -> String {
-    if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() }
+    format!("{name}.exe")
 }
 
 fn on_path(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     // npm で入れたものは .cmd。
-    let extensions: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
-    dirs.iter()
-        .flat_map(|dir| extensions.iter().map(move |ext| dir.join(format!("{name}{ext}"))))
-        .find(|p| p.is_file())
+    vcs_lsp::executables_on_path(dirs, name, &[".exe", ".cmd", ".bat"]).next()
 }
 
 /// アプリと同じ場所にある Rust ツールチェーン: (`rustup` を含むフォルダー, ツールチェーンの bin)。
+#[cfg(windows)]
 fn bundled_toolchain(app_root: &Path) -> Option<(PathBuf, PathBuf)> {
     app_root.ancestors().find_map(|root| {
         let toolchains = std::fs::read_dir(root.join("rustup").join("toolchains")).ok()?;
@@ -99,6 +111,7 @@ fn bundled_toolchain(app_root: &Path) -> Option<(PathBuf, PathBuf)> {
     })
 }
 
+#[cfg(windows)]
 fn toolchain_env(root: &Path, bin: &Path) -> Vec<(String, OsString)> {
     let mut path = vec![bin.to_path_buf()];
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));

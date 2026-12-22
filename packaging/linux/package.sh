@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+cd "$root"
+if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
+    echo 'Build the Linux archive on a Linux x86_64 machine.' >&2
+    exit 1
+fi
+version=$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' editor/Cargo.toml)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected one stable Cargo version.' >&2; exit 1; }
+if [[ -n ${RUSTCODE_RELEASE_TAG:-} && $RUSTCODE_RELEASE_TAG != "v$version" ]]; then
+    echo "Tag does not match editor/Cargo.toml (expected v$version)." >&2
+    exit 1
+fi
+target=x86_64-unknown-linux-gnu
+out=${1:-dist}
+mkdir -p -- "$out"
+out="$(cd -- "$out" && pwd -P)"
+stage=$(mktemp -d "$out/.rustcode-linux.XXXXXXXX")
+trap 'rm -r -- "$stage"' EXIT
+name="RustCode-v$version-linux-x86_64"
+dir="$stage/$name"
+mkdir -- "$dir"
+target_dir=$(realpath -m -- "${CARGO_TARGET_DIR:-$root/editor/target}")
+export CARGO_TARGET_DIR="$target_dir"
+export CARGO_PROFILE_RELEASE_STRIP=symbols
+export RUSTFLAGS="--remap-path-prefix=$root=/rustcode ${RUSTFLAGS:-}"
+cargo build --release --locked --manifest-path editor/Cargo.toml --target "$target" --bin rustcode
+install -m 0755 -- "$target_dir/$target/release/rustcode" "$dir/rustcode"
+versions=$(readelf --version-info "$dir/rustcode")
+glibc=$(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' <<<"$versions" | sort -Vu | tail -n 1)
+if [[ $(printf '%s\n' "$glibc" GLIBC_2.39 | sort -Vu | tail -n 1) != GLIBC_2.39 ]]; then
+    echo "Binary requires $glibc; build on Ubuntu 24.04 or a compatible Linux toolchain." >&2
+    exit 1
+fi
+declare -A packs=(
+    [chinese-simplified]=zh-CN [chinese-traditional]=zh-TW
+    [french]=fr [german]=de [japanese]=ja [korean]=ko
+    [portuguese-brazil]=pt-BR [russian]=ru [spanish]=es
+)
+for pack in "${!packs[@]}"; do
+    src="plugins/$pack-language-pack"
+    dst="$dir/$src"
+    install -d -m 0755 -- "$dst/i18n"
+    install -m 0644 -- "$src/README.md" "$src/plugin.toml" "$dst/"
+    install -m 0644 -- "$src/i18n/${packs[$pack]}.json" "$dst/i18n/"
+done
+install -m 0644 -- LICENSE PLUGINS.md "$dir/"
+install -m 0644 -- packaging/linux/README.md "$dir/README.md"
+(cd editor && cargo run --quiet --release --locked --target "$target" --example notices -- "$dir/THIRD-PARTY-NOTICES.txt" "$target")
+tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner -cf - "$name" |
+    xz -6 -T1 > "$stage/$name.tar.xz"
+xz -t "$stage/$name.tar.xz"
+(cd "$stage" && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
+mv -- "$stage/$name.tar.xz" "$stage/$name.tar.xz.sha256" "$out/"
+printf '%s\n' "$out/$name.tar.xz"

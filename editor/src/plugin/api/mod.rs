@@ -166,6 +166,8 @@ pub(crate) struct PluginState {
 pub(crate) struct Env {
     /// プラグインから変更できないフォルダー。
     pub data_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub bundled_dirs: Vec<PathBuf>,
     /// 承認や設定を保存するフォルダー。None なら保存しない(テストなど)。
     pub storage_dir: Option<PathBuf>,
     pub plugins_dir: PathBuf,
@@ -214,7 +216,7 @@ impl CallCx<'_> {
     pub(crate) fn guard(&self) -> PathGuard {
         let env = &self.services.env;
         let protected = env.protected.clone().unwrap_or_else(|| {
-            std::rc::Rc::new(Protected::resolve(&env.data_dir, &env.plugins_dir, &env.plugin_folders))
+            std::rc::Rc::new(Protected::resolve(&[&env.data_dir, &env.config_dir], &env.plugins_dir, &env.plugin_folders, &env.bundled_dirs))
         });
         PathGuard::with(protected, &self.info.dir)
     }

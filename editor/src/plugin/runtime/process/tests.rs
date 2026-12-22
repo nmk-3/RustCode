@@ -1,5 +1,6 @@
 //! 外部プロセス型と、ひな形・例のテスト。Python や Node がない PC では、その分を飛ばす。
 use std::collections::BTreeSet;
+#[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -117,6 +118,7 @@ fn logged(host: &PluginHost, text: &str) -> bool {
     host.log_lines().iter().any(|l| l.contains(text))
 }
 
+#[cfg(windows)]
 #[test]
 fn programs_are_never_picked_from_the_plugin_folder_by_name() {
     let temp = Temp::new();
@@ -138,6 +140,29 @@ fn programs_are_never_picked_from_the_plugin_folder_by_name() {
     assert!(find("C:tool").is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_program_lookup_requires_an_absolute_path_entry_and_executable_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = Temp::new();
+    let plugin = temp.0.join("plugins/p");
+    let bin = temp.0.join("bin");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    for file in [plugin.join("tool"), bin.join("tool"), bin.join("python3")] {
+        std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(bin.join("document"), "not a program").unwrap();
+    let search = std::env::join_paths([Path::new(""), Path::new("."), &plugin, &bin]).unwrap();
+    let find = |name: &str| resolve::program(name, &plugin, Some(&search));
+    assert_eq!(find("tool").unwrap(), bin.canonicalize().unwrap().join("tool"));
+    assert_eq!(find("./tool").unwrap(), plugin.canonicalize().unwrap().join("tool"));
+    assert_eq!(find("python").unwrap(), bin.canonicalize().unwrap().join("python3"));
+    assert!(find("document").is_err());
+}
+
 fn run_hello_template(kind: TemplateKind) {
     let temp = Temp::new();
     let opened = create_template_of(&temp.plugins(), "hello-ext", kind).unwrap();
@@ -145,7 +170,7 @@ fn run_hello_template(kind: TemplateKind) {
     let mut host = temp.host();
     assert_eq!(host.awaiting().len(), 1, "ひな形は自動で許可しない");
     let context = EditorContext {
-        file_path: Some("C:\\work\\メモ.txt".into()),
+        file_path: Some(temp.0.join("メモ.txt")),
         text: "世界".into(),
         selection: "世界".into(),
         col: 3,
@@ -399,6 +424,7 @@ fn an_oversized_line_stops_the_plugin() {
 }
 
 // 並列テストで別のプログラムに PID が再利用されても、起動した親子だけを待てるようにする。
+#[cfg(windows)]
 fn observe(pid: u32) -> OwnedHandle {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
@@ -414,6 +440,7 @@ fn observe(pid: u32) -> OwnedHandle {
     }
 }
 
+#[cfg(windows)]
 fn exited(handle: &OwnedHandle, milliseconds: u32) -> bool {
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -427,6 +454,7 @@ fn exited(handle: &OwnedHandle, milliseconds: u32) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn wait_for_exit(processes: &[(u32, OwnedHandle)]) {
     let deadline = Instant::now() + Duration::from_secs(10);
     for (pid, handle) in processes {
@@ -436,6 +464,7 @@ fn wait_for_exit(processes: &[(u32, OwnedHandle)]) {
 }
 
 /// 孫プロセスを作るプラグインを起動して、両方の番号とハンドルを返す。
+#[cfg(windows)]
 fn start_with_grandchild(temp: &Temp, last: &str) -> (PluginHost, Vec<(u32, OwnedHandle)>) {
     temp.python(
         "",
@@ -472,6 +501,7 @@ send({{"method": "window.notify", "params": {{"message": f"pids {{os.getpid()}} 
     (host, processes)
 }
 
+#[cfg(windows)]
 #[test]
 fn no_process_is_left_after_disable_drop_or_exit() {
     if !have("python") {
@@ -898,7 +928,11 @@ import rustcode
 def act(context, arg):
     names = [os.environ.get(f"GIT_CONFIG_KEY_{i}") for i in range(int(os.environ.get("GIT_CONFIG_COUNT", "0")))]
     required = [key for key in names if key in ('core.fsmonitor', 'core.hooksPath')]
-    rustcode.window.notify(f"env {os.environ.get('NoDefaultCurrentDirectoryInExePath')} {required}")
+    if os.name == "nt":
+        info = os.environ.get("NoDefaultCurrentDirectoryInExePath")
+    else:
+        info = "1" if all(os.path.isabs(entry) for entry in os.environ["PATH"].split(os.pathsep)) else "0"
+    rustcode.window.notify(f"env {info} {required}")
 
 rustcode.run()
 "#,

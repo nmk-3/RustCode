@@ -1,11 +1,14 @@
 ﻿//! 定義(v2)、権限の承認、書き込み先の制限、依頼の権限確認のテスト。
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 use super::api::{HostCall, HostError};
 use super::contrib::{MenuContext, MenuLocation, UiEventKind, Widget};
+#[cfg(windows)]
 use super::guard::{PathGuard, within};
 use super::manifest::{Manifest, RuntimeKind};
 use super::permission::{Approval, Grant, Permission, PermissionStore};
@@ -252,6 +255,7 @@ fn plugins_cannot_edit_or_save_rustcode_data_and_other_plugins() {
         temp.data().join("plugin-permissions.json"),
         temp.data().join("trusted-folders.json"),
         temp.plugins().join("other/main.rhai"),
+        #[cfg(windows)]
         temp.0.join("DATA/settings.json"),
     ] {
         let context = EditorContext { file_path: Some(protected.clone()), ..ctx() };
@@ -264,6 +268,7 @@ fn plugins_cannot_edit_or_save_rustcode_data_and_other_plugins() {
     assert_eq!(host.run_command("plugin.p.act", &own)[0], PluginEffect::SetText("x".into()));
 }
 
+#[cfg(windows)]
 fn junction(link: &Path, target: &Path) -> bool {
     std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
@@ -273,6 +278,7 @@ fn junction(link: &Path, target: &Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+#[cfg(windows)]
 #[test]
 fn the_path_guard_resolves_links_and_spellings() {
     let temp = TempDir::with_plugins();

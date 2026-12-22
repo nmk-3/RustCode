@@ -5,13 +5,16 @@
 #[cfg(windows)]
 pub use windows::Job;
 
+#[cfg(target_os = "linux")]
+pub use crate::platform::process::Job;
+
 #[cfg(windows)]
 mod windows {
     use std::ffi::c_void;
     use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
-    use std::process::{Child, Command};
+    use std::process::{Child, Command, ExitStatus};
 
     #[repr(C)]
     #[derive(Default)]
@@ -156,6 +159,20 @@ mod windows {
         }
     }
 
+    impl Job {
+        pub fn wait(&self, child: &mut Child) -> io::Result<ExitStatus> {
+            child.wait()
+        }
+
+        pub fn try_wait(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
+            child.try_wait()
+        }
+
+        pub fn wait_releasing_on_success(&self, child: &mut Child) -> io::Result<ExitStatus> {
+            self.wait(child)
+        }
+    }
+
     impl Drop for Job {
         fn drop(&mut self) {
             // SAFETY: このハンドルはここでだけ閉じる。
@@ -164,10 +181,10 @@ mod windows {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct Job;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl Job {
     pub fn new() -> Option<Self> {
         None
@@ -184,4 +201,19 @@ impl Job {
     pub fn terminate(&self) {}
 
     pub fn release(&self) {}
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl Job {
+    pub fn wait(&self, child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+        child.wait()
+    }
+
+    pub fn try_wait(&self, child: &mut std::process::Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+        child.try_wait()
+    }
+
+    pub fn wait_releasing_on_success(&self, child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+        self.wait(child)
+    }
 }

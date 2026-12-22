@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.1.3
+
+**RustCode 0.1.3 adds its first Linux x86-64 preview.**
+
+- Edit and save files, browse a workspace, use the integrated terminal,
+  and connect Git and language servers on a Linux desktop.
+- Linux clipboard and file-manager features follow the desktop environment.
+  Wayland clipboard support depends on the compositor and its protocols.
+- Linux app data, preferences, and user plugins follow the XDG base directories.
+
+### Install
+
+- **Linux x86-64 (preview):** Ubuntu Desktop 24.04, Debian 13, or another
+  x86-64 desktop with glibc 2.39 or later. Verify the matching SHA-256,
+  extract the entire RustCode-v0.1.3-linux-x86_64.tar.xz archive, and run
+  ./rustcode. Linux has no installer or automatic updates.
+- **Windows 10 or 11 (x64):** Run RustCode-v0.1.3-windows-x64-setup.exe,
+  or extract the portable ZIP and run rustcode.exe.
+
+### 日本語
+
+Linux x86_64 プレビューを追加しました。Ubuntu Desktop 24.04 や Debian 13
+では、ハッシュを確認して tar.xz を展開し、デスクトップの端末から
+./rustcode を実行してください。Linux の自動更新には対応していません。
+Windows は従来どおりセットアップ EXE またはポータブル ZIP が使えます。
+
 ## v0.1.2
 
 **RustCode 0.1.2 makes file saving, Git diffs and language-server handling safer, while speeding up Quick Open, shortcuts and code completions.**

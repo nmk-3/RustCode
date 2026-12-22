@@ -7,9 +7,9 @@ Edit side by side, run commands in PowerShell and review Git changes in one wind
 
 [![CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml/badge.svg)](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey)
+![Platform: Windows & Linux preview](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x86__64%20(preview)-lightgrey)
 
-**[Download for Windows x64](https://github.com/nmk-3/RustCode/releases)** · [Install](#install) · [Keyboard shortcuts](#keyboard-shortcuts) · [Plugins](#plugins) · [日本語](README.ja.md)
+**[Download latest release](https://github.com/nmk-3/RustCode/releases)** · [Install](#install) · [Keyboard shortcuts](#keyboard-shortcuts) · [Plugins](#plugins) · [日本語](README.ja.md)
 
 <img src="docs/images/screenshot-en.png" alt="RustCode welcome screen" width="900">
 
@@ -17,12 +17,13 @@ Edit side by side, run commands in PowerShell and review Git changes in one wind
 
 ## Install
 
-Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose one download under **Assets** for Windows 10 or 11 (x64).
+Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a download under **Assets** for Windows 10/11 (x64) or Linux x86-64 (preview).
 
 | Download | First launch |
 | --- | --- |
-| **Installer** · `RustCode-v…-windows-x64-setup.exe` | Run Setup and open **RustCode** from Start. Installs for your account without administrator access. The desktop shortcut is optional. |
-| **Portable** · `RustCode-v…-windows-x64.zip` | Extract the entire ZIP to a writable folder and run `rustcode.exe`. Keep `plugins` next to the executable. |
+| **Windows Installer** · `RustCode-v…-windows-x64-setup.exe` | Run Setup and open **RustCode** from Start. Installs for your account without administrator access. The desktop shortcut is optional. |
+| **Windows Portable** · `RustCode-v…-windows-x64.zip` | Extract the entire ZIP to a writable folder and run `rustcode.exe`. Keep `plugins` next to the executable. |
+| **Linux x86-64 (preview)** · `RustCode-v…-linux-x86_64.tar.xz` | For Ubuntu Desktop 24.04 / Debian 13 (glibc 2.39+). Extract the archive and run `./rustcode`. No installer or automatic updates yet. |
 
 The installer and editor are unsigned. Windows SmartScreen may show a warning. Use `Get-FileHash .\filename.exe -Algorithm SHA256` in PowerShell to compare a download with its `.sha256` file. GitHub’s **Source code** archives require [building from source](#building-from-source).
 
@@ -94,6 +95,8 @@ Plugins that need files, the network, the clipboard or external programs must de
 Guides: [PLUGINS.md](PLUGINS.md) · [Process plugins](docs/plugins-process.md) · [Plugin UI](docs/plugins-ui.md) (in Japanese, except the language pack chapter)
 
 ## Building from source
+
+For Linux x86_64 source builds and packaging (`packaging/linux/package.sh`), see the [Linux build and verification notes](docs/releasing.md#linux-開発ビルド).
 
 You need Rust (stable, MSVC toolchain), the Visual Studio C++ build tools and the Windows SDK.
 

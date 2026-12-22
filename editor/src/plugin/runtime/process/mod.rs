@@ -7,7 +7,7 @@
 //! - 子や孫まで `crate::job::Job` に入れ、`shutdown` と `Drop` で必ず止める。
 //! - 依頼は `Message::Request` で返すだけ。型への変換と権限の確認はホストが行う。
 mod io;
-mod resolve;
+pub(in crate::plugin) mod resolve;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};

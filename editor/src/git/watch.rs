@@ -75,11 +75,14 @@ impl Watch {
 
 /// `canonicalize` が付ける `\\?\` を外す。
 fn without_prefix(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy();
-    match text.strip_prefix(r"\\?\").filter(|rest| rest.as_bytes().get(1) == Some(&b':')) {
-        Some(rest) => rest.into(),
-        None => path,
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\").filter(|rest| rest.as_bytes().get(1) == Some(&b':')) {
+            return rest.into();
+        }
     }
+    path
 }
 
 /// `.git` の中は、状態が変わるファイルだけを見る。
@@ -100,27 +103,29 @@ mod tests {
 
     #[test]
     fn only_meaningful_git_files_trigger() {
-        let git = [PathBuf::from("C:\\repo\\.git")];
+        let repo = Path::new("repo");
+        let git = [repo.join(".git")];
         for (path, expected) in [
-            ("C:\\repo\\a.txt", true),
-            ("C:\\repo\\.git\\index", true),
-            ("C:\\repo\\.git\\index.lock", false),
-            ("C:\\repo\\.git\\HEAD", true),
-            ("C:\\repo\\.git\\refs\\heads\\main", true),
-            ("C:\\repo\\.git\\objects\\ab\\cd", false),
-            ("C:\\repo\\.git", false),
+            ("a.txt", true),
+            (".git/index", true),
+            (".git/index.lock", false),
+            (".git/HEAD", true),
+            (".git/refs/heads/main", true),
+            (".git/objects/ab/cd", false),
+            (".git", false),
         ] {
-            assert_eq!(matters(&git, Path::new(path)), expected, "{path}");
+            assert_eq!(matters(&git, &repo.join(path)), expected, "{path}");
         }
         // 分けた作業ツリー: 専用のフォルダーは共有のフォルダーの中にある。
-        let linked = [PathBuf::from("C:\\m\\.git\\worktrees\\w"), PathBuf::from("C:\\m\\.git")];
+        let repo = Path::new("main");
+        let linked = [repo.join(".git/worktrees/w"), repo.join(".git")];
         for (path, expected) in [
-            ("C:\\m\\.git\\worktrees\\w\\index", true),
-            ("C:\\m\\.git\\worktrees\\w\\index.lock", false),
-            ("C:\\m\\.git\\refs\\heads\\w", true),
-            ("C:\\m\\.git\\objects\\ab", false),
+            (".git/worktrees/w/index", true),
+            (".git/worktrees/w/index.lock", false),
+            (".git/refs/heads/w", true),
+            (".git/objects/ab", false),
         ] {
-            assert_eq!(matters(&linked, Path::new(path)), expected, "{path}");
+            assert_eq!(matters(&linked, &repo.join(path)), expected, "{path}");
         }
     }
 }

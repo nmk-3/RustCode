@@ -14,10 +14,16 @@ pub(crate) enum RunKind {
 
 /// この拡張子(小文字)のファイルは、そのまま実行できる(タブに実行ボタンを出す)。
 pub(crate) fn runnable(extension: &str) -> bool {
-    matches!(extension, "rs" | "py" | "pyw" | "js" | "mjs" | "cjs" | "ps1" | "bat" | "cmd" | "go" | "html" | "htm")
+    matches!(extension, "rs" | "py" | "pyw" | "js" | "mjs" | "cjs" | "go" | "html" | "htm")
+        || if cfg!(target_os = "linux") {
+            extension == "sh"
+        } else {
+            matches!(extension, "ps1" | "bat" | "cmd")
+        }
 }
 
 /// PowerShell の単一引用符の文字列にする。曲がった引用符も区切りとして扱われるので重ねる。
+#[cfg(not(target_os = "linux"))]
 fn quote(text: &str) -> String {
     let mut quoted = String::from("'");
     for c in text.chars() {
@@ -49,6 +55,7 @@ fn find_upward(name: &str, file: Option<&Path>, root: Option<&Path>) -> Option<P
 }
 
 /// ターミナルに入力する 1 行を作る。
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Path>) -> Result<String, String> {
     let cargo = find_upward("Cargo.toml", file, root);
     let npm = find_upward("package.json", file, root);
@@ -100,6 +107,59 @@ pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Pat
     }
 }
 
+// Linux の実行タブは /bin/sh を使う。PTY が制御キーと解釈するパスは入力しない。
+#[cfg(target_os = "linux")]
+fn posix_path(path: &Path) -> Result<String, String> {
+    let path = path.to_str().filter(|p| p.starts_with('/') && !p.chars().any(char::is_control))
+        .ok_or_else(|| t("This path cannot be entered in the terminal").into_owned())?;
+    Ok(format!("'{}'", path.replace('\'', "'\\''")))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Path>) -> Result<String, String> {
+    let cargo = find_upward("Cargo.toml", file, root);
+    let npm = find_upward("package.json", file, root);
+    let go = find_upward("go.mod", file, root);
+    let in_dir = |dir: &Path, command: &str| {
+        Ok(format!("CDPATH='' cd -- {} && {command}", posix_path(dir)?))
+    };
+    let project = |cargo_command: &str, npm_command: &str, go_command: &str| {
+        cargo.as_deref().map(|d| in_dir(d, cargo_command))
+            .or_else(|| npm.as_deref().map(|d| in_dir(d, npm_command)))
+            .or_else(|| go.as_deref().map(|d| in_dir(d, go_command)))
+    };
+    match kind {
+        RunKind::Build => project("cargo build", "npm run build", "go build ./...")
+            .unwrap_or_else(|| Err(t("No buildable project (such as Cargo.toml) was found").into_owned())),
+        RunKind::Test => project("cargo test", "npm test", "go test ./...")
+            .unwrap_or_else(|| Err(t("No testable project (such as Cargo.toml) was found").into_owned())),
+        RunKind::Active => {
+            if let Some(file) = file {
+                let extension = file.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
+                if runnable(&extension) && (extension != "rs" || cargo.is_none()) {
+                    let path = posix_path(file)?;
+                    let command = match extension.as_str() {
+                        "py" | "pyw" => format!("python3 {path}"),
+                        "js" | "mjs" | "cjs" => format!("node {path}"),
+                        "sh" => format!("sh {path}"),
+                        "go" => format!("go run {path}"),
+                        "html" | "htm" => format!("xdg-open {path}"),
+                        // 一時ディレクトリ内の、このコマンドだけが作る実行ファイルを片付ける。
+                        // 終了・中断は subshell 内で処理して、実行タブ自体は使い回す。
+                        "rs" => format!(
+                            r#"( umask 077; d=''; trap 'if [ -n "$d" ]; then rm -f -- "$d/run"; rmdir -- "$d"; fi' 0; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; d=$(mktemp -d -- "${{TMPDIR:-/tmp}}/rustcode-run.XXXXXXXX") && rustc {path} -o "$d/run" && "$d/run" )"#
+                        ),
+                        _ => unreachable!(),
+                    };
+                    return in_dir(file.parent().unwrap_or(file), &command);
+                }
+            }
+            project("cargo run", "npm start", "go run .")
+                .unwrap_or_else(|| Err(t("Open a runnable file (.py, .js, .sh, .rs, etc.)").into_owned()))
+        }
+    }
+}
+
 impl App {
     pub(crate) fn run_project(&mut self, kind: RunKind) {
         let file = self.active_path().map(Path::to_path_buf);
@@ -130,7 +190,7 @@ impl App {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 mod tests {
     use super::*;
 
@@ -171,5 +231,28 @@ mod tests {
             assert!(runnable(extension) && command_line(RunKind::Active, Some(&file), None).is_ok(), "{extension}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn quotes_a_utf8_filename_and_rejects_pty_controls() {
+        assert_eq!(posix_path(Path::new("/tmp/a' 日本.sh")).unwrap(), "'/tmp/a'\\'' 日本.sh'");
+        assert!(posix_path(Path::new("/tmp/a\r.sh")).is_err());
+        assert!(posix_path(Path::new("/tmp/a\x1b.sh")).is_err());
+        assert!(posix_path(Path::new("relative.sh")).is_err());
+    }
+
+    #[test]
+    fn selects_commands_for_the_posix_runner() {
+        let line = command_line(RunKind::Active, Some(Path::new("/tmp/テスト's.sh")), None).unwrap();
+        assert_eq!(line, "CDPATH='' cd -- '/tmp' && sh '/tmp/テスト'\\''s.sh'");
+        let line = command_line(RunKind::Active, Some(Path::new("/not-a-project/one.rs")), None).unwrap();
+        assert!(line.contains("mktemp -d --"));
+        assert!(line.contains("rm -f -- \"$d/run\"; rmdir -- \"$d\""));
+        assert!(!runnable("bat") && !runnable("ps1"));
     }
 }

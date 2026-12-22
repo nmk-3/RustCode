@@ -239,6 +239,7 @@ fn click(h: &mut Harness, pos: Pos2) {
     h.idle();
 }
 
+#[cfg(windows)]
 #[test]
 fn automatic_updates_can_be_switched_off_and_back_on_in_settings() {
     let mut h = Harness::new();

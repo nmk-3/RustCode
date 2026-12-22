@@ -2,11 +2,15 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use crate::plugin::guard::{inside, probe_is_safe, python_launcher};
+use crate::plugin::guard::{inside, probe_is_safe};
+#[cfg(windows)]
+use crate::plugin::guard::python_launcher;
 
 /// 拡張子を省略したときに、順に試すもの。
+#[cfg(windows)]
 const EXTENSIONS: [&str; 4] = ["exe", "com", "cmd", "bat"];
 
+#[cfg(windows)]
 fn existing_file(path: &Path) -> Option<PathBuf> {
     let has_extension = path
         .extension()
@@ -30,6 +34,7 @@ fn existing_file(path: &Path) -> Option<PathBuf> {
 ///
 /// 起動は UI スレッドで行うので、ネットワークの場所(`\\サーバー\共有` や、プラグインと別の
 /// ネットワークドライブ)は調べも起動もしない。つながらないと、アプリ全体が何十秒も止まる。
+#[cfg(windows)]
 pub(super) fn program(name: &str, dir: &Path, search: Option<&OsStr>) -> Result<PathBuf, String> {
     let dir = std::path::absolute(dir).map_err(|e| crate::tr!("Cannot resolve the plugin folder: {error}", error = e))?;
     if name.contains(['/', '\\']) {
@@ -57,4 +62,65 @@ pub(super) fn program(name: &str, dir: &Path, search: Option<&OsStr>) -> Result<
         .find_map(|entry| existing_file(&entry.join(name)))
         .map(|program| python_launcher(program, search, &dir))
         .ok_or_else(missing)
+}
+
+#[cfg(not(windows))]
+pub(super) fn program(name: &str, dir: &Path, search: Option<&OsStr>) -> Result<PathBuf, String> {
+    if name.contains('/') {
+        return linux_program(name, dir, search, None)
+            .ok_or_else(|| crate::tr!("The program does not exist: {path}", path = name));
+    }
+    linux_program(name, dir, search, None).ok_or_else(|| {
+        crate::tr!("The program \"{name}\" was not found in PATH (check that it is installed)", name = name)
+    })
+}
+
+#[cfg(not(windows))]
+pub(in crate::plugin) fn linux_program(
+    name: &str, dir: &Path, search: Option<&OsStr>, workspace: Option<&Path>,
+) -> Option<PathBuf> {
+    let dir = dir.canonicalize().ok();
+    let workspace = workspace.and_then(|path| path.canonicalize().ok());
+    let name_path = Path::new(name);
+    if name.contains('/') {
+        let target = if name_path.is_absolute() { name_path.to_path_buf() } else { dir?.join(name_path) };
+        return executable(&target, &[]);
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    let forbidden = [dir.as_deref(), workspace.as_deref()].into_iter().flatten().collect::<Vec<_>>();
+    let search = search?;
+    // Linux の標準的な Python 3 の名前も、同じ条件で探す。
+    let names = [Some(name), (name == "python").then_some("python3")];
+    for program in names.into_iter().flatten() {
+        for entry in std::env::split_paths(search).filter(|p| probe_is_safe(p, None)) {
+            let Ok(entry) = entry.canonicalize() else { continue };
+            if !probe_is_safe(&entry, None) || forbidden.iter().any(|root| inside(&entry, root)) {
+                continue;
+            }
+            if let Some(found) = executable(&entry.join(program), &forbidden) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn executable(path: &Path, forbidden: &[&Path]) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !probe_is_safe(path, None) {
+        return None;
+    }
+    let parent = path.parent()?.canonicalize().ok()?;
+    let candidate = parent.join(path.file_name()?);
+    let real = candidate.canonicalize().ok()?;
+    if !probe_is_safe(&real, None) || forbidden.iter().any(|root| inside(&real, root)) {
+        return None;
+    }
+    let meta = real.metadata().ok()?;
+    // 仮想環境の Python などは、実体だけでなく起動時のリンク名も必要とする。
+    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(candidate)
 }

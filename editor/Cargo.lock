@@ -3323,11 +3323,13 @@ dependencies = [
 
 [[package]]
 name = "rustcode"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
+ "arboard",
  "eframe",
  "encoding_rs",
  "ignore",
+ "libc",
  "notify",
  "portable-pty",
  "pulldown-cmark",

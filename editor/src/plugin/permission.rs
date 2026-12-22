@@ -138,11 +138,11 @@ impl PermissionStore {
         self.save()
     }
 
-    /// フォルダーがもう存在しない承認を捨てる(`folders` は、いまあるフォルダーの名前を小文字にしたもの)。
+    /// フォルダーがもう存在しない承認を捨てる(`folders` は、OS に合わせて正規化した名前)。
     /// 消したプラグインの承認が残っていると、あとで同じ名前・同じ宣言の別のものが、確認なしで動いてしまう。
     pub fn retain_folders(&mut self, folders: &BTreeSet<String>) -> Result<(), String> {
         let before = self.grants.len();
-        self.grants.retain(|_, grant| folders.contains(&grant.folder.to_lowercase()));
+        self.grants.retain(|_, grant| folders.contains(&super::normalize_folder(&grant.folder)));
         if self.grants.len() == before { Ok(()) } else { self.save() }
     }
 
@@ -159,10 +159,8 @@ impl PermissionStore {
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            // 途中で失敗しても、壊れたファイルを残さない。
-            let temporary = file.with_extension("json.tmp");
-            std::fs::write(&temporary, serde_json::to_vec_pretty(&self.grants)?)?;
-            std::fs::rename(&temporary, file)
+            // 原子的入れ替えと所有者のみの権限(Unix では 0o600)で保存する。
+            crate::document::write_file(file, &serde_json::to_vec_pretty(&self.grants)?)
         };
         write().map_err(|e| crate::tr!("Cannot save the permission approval: {error}", error = e))
     }

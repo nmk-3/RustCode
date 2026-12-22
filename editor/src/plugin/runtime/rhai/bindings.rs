@@ -400,12 +400,18 @@ fn values(engine: &mut Engine, shared: &Rc<Shared>) {
 
 fn helpers
 (engine: &mut Engine) {
-    engine.register_fn("now", || datetime::format(&datetime::local_now(), "%Y-%m-%d %H:%M:%S"));
-    engine.register_fn("now", |format: &str| -> ScriptResult<String> {
+    let formatted_now = |format: &str| -> ScriptResult<String> {
+        match datetime::local_now() {
+            Some(now) => Ok(datetime::format(&now, format)),
+            None => fail(crate::tr!("Cannot read the current local time")),
+        }
+    };
+    engine.register_fn("now", move || formatted_now("%Y-%m-%d %H:%M:%S"));
+    engine.register_fn("now", move |format: &str| -> ScriptResult<String> {
         if format.len() > 1_000 {
             return fail(crate::tr!("The format passed to now is too long"));
         }
-        Ok(datetime::format(&datetime::local_now(), format))
+        formatted_now(format)
     });
     engine.register_fn("join", |items: &mut Array, separator: &str| -> ScriptResult<String> {
         let mut out = String::new();

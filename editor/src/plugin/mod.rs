@@ -154,6 +154,7 @@ struct Command {
 /// 一覧に出る 1 フォルダーぶんの情報。
 struct Plugin {
     folder: String,
+    bundled: bool,
     dir: PathBuf,
     /// 定義が読めなかった場合は空。
     id: String,
@@ -183,6 +184,7 @@ impl Plugin {
     fn new(folder: String, dir: PathBuf, name: String) -> Self {
         Self {
             folder,
+            bundled: false,
             dir,
             id: String::new(),
             name,
@@ -204,11 +206,15 @@ impl Plugin {
         }
     }
 
+    fn folder_identity(&self) -> String {
+        if self.bundled { format!("bundled/{}", self.folder) } else { self.folder.clone() }
+    }
+
     /// 承認の対象。
     fn grant(&self) -> Option<Grant> {
         let manifest = self.manifest.as_ref()?;
         Some(Grant {
-            folder: self.folder.clone(),
+            folder: self.folder_identity(),
             runtime: manifest.runtime,
             command: manifest.command.clone(),
             permissions: manifest.permissions.clone(),
@@ -267,7 +273,11 @@ impl Default for PluginHost {
     /// 承認や設定を保存しない。
     fn default() -> Self {
         let services = Services {
-            env: api::Env { data_dir: crate::paths::data_dir(), ..Default::default() },
+            env: api::Env {
+                data_dir: crate::paths::data_dir(),
+                config_dir: crate::paths::config_dir(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         Self {
@@ -292,12 +302,18 @@ impl Default for PluginHost {
 
 impl PluginHost {
     /// 承認や設定を `dir` に保存し、`dir` をプラグインから守る。`load` の前に呼ぶ。
+    #[cfg(test)]
     pub fn set_data_dir(&mut self, dir: &Path) {
-        self.permissions = PermissionStore::load(dir.join(PERMISSIONS_FILE));
+        self.set_paths(dir, dir);
+    }
+
+    pub fn set_paths(&mut self, config: &Path, data: &Path) {
+        self.permissions = PermissionStore::load(config.join(PERMISSIONS_FILE));
         let mut services = self.services.borrow_mut();
-        services.settings = PluginSettings::load(dir.join(SETTINGS_FILE));
-        services.env.data_dir = dir.to_path_buf();
-        services.env.storage_dir = Some(dir.to_path_buf());
+        services.settings = PluginSettings::load(config.join(SETTINGS_FILE));
+        services.env.config_dir = config.to_path_buf();
+        services.env.data_dir = data.to_path_buf();
+        services.env.storage_dir = Some(data.to_path_buf());
         refresh_protection(&mut services.env);
     }
 
@@ -307,7 +323,7 @@ impl PluginHost {
         let protected = self.services.borrow().env.protected.clone();
         let protected = protected.unwrap_or_else(|| {
             let env = &self.services.borrow().env;
-            Rc::new(guard::Protected::resolve(&env.data_dir, &env.plugins_dir, &env.plugin_folders))
+            Rc::new(guard::Protected::resolve(&[&env.data_dir, &env.config_dir], &env.plugins_dir, &env.plugin_folders, &env.bundled_dirs))
         });
         guard::PathGuard::with(protected, Path::new("")).editable(path)
     }
@@ -318,43 +334,59 @@ impl PluginHost {
     }
 
     /// `plugins_dir` 直下の各フォルダーを読み直す。`disabled` のプラグインは実行しない。
+    #[cfg(test)]
     pub fn load(&mut self, plugins_dir: &Path, disabled: &BTreeSet<String>) {
+        self.load_with_bundled(plugins_dir, plugins_dir, disabled);
+    }
+
+    pub fn load_with_bundled(&mut self, plugins_dir: &Path, bundled_dir: &Path, disabled: &BTreeSet<String>) {
         // store_value の内容は再読み込みしても残す。ID だけでなくフォルダーも同じものだけに引き継ぐ
         // (消したプラグインと同じ ID を名乗る別のフォルダーに、前の値を見せない)。
         let mut stores: BTreeMap<(String, String), _> = BTreeMap::new();
         for index in 0..self.plugins.len() {
             self.stop(index);
             let plugin = &self.plugins[index];
-            stores.insert((plugin.id.clone(), plugin.folder.clone()), std::mem::take(&mut plugin.state.borrow_mut().memory));
+            stores.insert((plugin.id.clone(), plugin.folder_identity()), std::mem::take(&mut plugin.state.borrow_mut().memory));
         }
         self.plugins.clear();
 
-        let mut listed = false;
-        let mut folders: Vec<PathBuf> = match std::fs::read_dir(plugins_dir) {
-            Ok(entries) => {
-                listed = true;
-                entries
-                    // 途中で読めなかったら、一覧は不完全なので、承認を捨てない。
-                    .filter_map(|e| e.inspect_err(|_| listed = false).ok())
-                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-                    .map(|e| e.path())
-                    .filter(|p| p.is_dir())
-                    .collect()
-            }
-            // フォルダー自体がない(外付けのドライブが外れているときなど)間は、承認を捨てない。
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => {
-                self.log_line(&crate::tr!("Cannot read the plugins folder: {error}", error = e));
-                Vec::new()
-            }
+        let list = |root: &Path| {
+            let mut listed = false;
+            let folders: Vec<PathBuf> = match std::fs::read_dir(root) {
+                Ok(entries) => {
+                    listed = true;
+                    entries
+                        // 途中で読めなかったら、一覧は不完全なので、承認を捨てない。
+                        .filter_map(|e| e.inspect_err(|_| listed = false).ok())
+                        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect()
+                }
+                // フォルダー自体がない(外付けのドライブが外れているときなど)間は、承認を捨てない。
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => {
+                    self.log_line(&crate::tr!("Cannot read the plugins folder: {error}", error = e));
+                    Vec::new()
+                }
+            };
+            (folders, listed)
         };
-        folders.sort();
+        let same_root = plugins_dir == bundled_dir
+            || matches!((plugins_dir.canonicalize(), bundled_dir.canonicalize()), (Ok(left), Ok(right)) if guard::inside(&left, &right) && guard::inside(&right, &left));
+        let (mut user, user_listed) = list(plugins_dir);
+        let (mut bundled, bundled_listed) = if same_root { (Vec::new(), true) } else { list(bundled_dir) };
+        user.sort();
+        bundled.sort();
+        let mut folders: Vec<_> = user.into_iter().map(|dir| (dir, false))
+            .chain(bundled.iter().cloned().map(|dir| (dir, true))).collect();
         // 一覧を読めたときだけ、消えたフォルダーの承認を捨てる(読めないときに、承認を失わないように)。
-        if listed {
-            let present: BTreeSet<String> = folders
-                .iter()
-                .map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase())
-                .collect();
+        if user_listed && bundled_listed {
+            let present: BTreeSet<String> = folders.iter().filter_map(|(p, bundled)| {
+                let name = plugin_folder_name(p)?;
+                let key = if *bundled { format!("bundled/{name}") } else { name.into_owned() };
+                Some(normalize_folder(&key))
+            }).collect();
             if let Err(e) = self.permissions.retain_folders(&present) {
                 self.log_line(&e);
             }
@@ -366,14 +398,21 @@ impl PluginHost {
             // 読み込まないものも、ほかのプラグインから守る。
             let env = &mut self.services.borrow_mut().env;
             env.plugins_dir = plugins_dir.to_path_buf();
-            env.plugin_folders.clone_from(&folders);
+            env.plugin_folders = folders.iter().map(|(dir, _)| dir.clone()).collect();
+            env.bundled_dirs = if same_root {
+                Vec::new()
+            } else {
+                bundled.push(bundled_dir.to_path_buf());
+                bundled
+            };
             refresh_protection(env);
         }
+        folders.retain(|(dir, _)| plugin_folder_name(dir).is_some());
         folders.truncate(MAX_PLUGINS);
         let mut claimed = BTreeSet::new();
 
-        for dir in folders {
-            let folder = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        for (dir, bundled) in folders {
+            let Some(folder) = plugin_folder_name(&dir).map(std::borrow::Cow::into_owned) else { continue };
             let manifest = Manifest::load(&dir).and_then(|manifest| {
                 match self.plugins.iter().find(|p| p.id == manifest.id) {
                     Some(other) => Err(crate::tr!(
@@ -389,12 +428,14 @@ impl PluginHost {
                 Err(e) => {
                     self.log_line(&crate::tr!("[{id}] Load error: {error}", id = folder, error = e));
                     let mut plugin = Plugin::new(folder.clone(), dir, folder);
+                    plugin.bundled = bundled;
                     plugin.error = Some(e);
                     self.plugins.push(plugin);
                     continue;
                 }
             };
             let mut plugin = Plugin::new(folder, dir, manifest.name.clone());
+            plugin.bundled = bundled;
             plugin.id = manifest.id.clone();
             plugin.version = manifest.version.clone();
             plugin.description = manifest.description.clone();
@@ -403,12 +444,12 @@ impl PluginHost {
             plugin.manifest = Some(manifest.clone());
             // 同じ ID を名乗る別のフォルダーに、設定と保存した値を引き継がせない。
             if claimed.insert(plugin.id.clone()) {
-                let replaced = self.services.borrow_mut().settings.claim(&plugin.id, &plugin.folder);
+                let replaced = self.services.borrow_mut().settings.claim(&plugin.id, &plugin.folder_identity());
                 if replaced {
                     self.retire_values(vec![plugin.id.clone()]);
                 }
             }
-            if let Some(store) = stores.remove(&(plugin.id.clone(), plugin.folder.clone())) {
+            if let Some(store) = stores.remove(&(plugin.id.clone(), plugin.folder_identity())) {
                 plugin.state.borrow_mut().memory = store;
             }
             if let Some(grant) = plugin.grant() {
@@ -697,9 +738,26 @@ fn load_script(
     Ok(Some(Box::new(script)))
 }
 
+fn plugin_folder_name(dir: &Path) -> Option<std::borrow::Cow<'_, str>> {
+    let name = dir.file_name()?;
+    #[cfg(windows)]
+    return Some(name.to_string_lossy());
+    // 表示用の置換文字で、別の場所の承認や保存した値を受け継がない。
+    #[cfg(not(windows))]
+    return name.to_str().map(std::borrow::Cow::Borrowed);
+}
+
+// Windows の既存の扱いは保持し、Linux では大文字小文字が異なる別フォルダーを区別する。
+fn normalize_folder(folder: &str) -> String {
+    #[cfg(windows)]
+    return folder.to_lowercase();
+    #[cfg(not(windows))]
+    return folder.to_owned();
+}
+
 /// 守る場所(データフォルダー、プラグインのフォルダー)を、実際の場所に直して覚える。
 fn refresh_protection(env: &mut api::Env) {
-    let protected = guard::Protected::resolve(&env.data_dir, &env.plugins_dir, &env.plugin_folders);
+    let protected = guard::Protected::resolve(&[&env.data_dir, &env.config_dir], &env.plugins_dir, &env.plugin_folders, &env.bundled_dirs);
     env.protected = Some(Rc::new(protected));
 }
 

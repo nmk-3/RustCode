@@ -329,12 +329,37 @@ pub(super) struct Pipes {
     pub exited: Receiver<()>,
 }
 
-/// 読み書きと、終了を待つスレッドを起こす。失敗したら、呼び出し側がジョブを閉じて止める。
-pub(super) fn connect(mut child: Child, job: &Arc<Job>, waker: Waker) -> std::io::Result<Pipes> {
+// 入出力の接続や待機スレッドの作成に失敗しても、起動済みのプロセスを回収する。
+struct StartingProcess {
+    child: Child,
+    job: Arc<Job>,
+    waited: bool,
+}
+
+impl StartingProcess {
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.job.wait(&mut self.child);
+        self.waited = status.is_ok();
+        status
+    }
+}
+
+impl Drop for StartingProcess {
+    fn drop(&mut self) {
+        if !self.waited {
+            self.job.terminate();
+            let _ = self.job.wait(&mut self.child);
+        }
+    }
+}
+
+/// 読み書きと、終了を待つスレッドを起こす。
+pub(super) fn connect(child: Child, job: &Arc<Job>, waker: Waker) -> std::io::Result<Pipes> {
+    let mut process = StartingProcess { child, job: job.clone(), waited: false };
     let missing = || std::io::Error::other(crate::tr!("Cannot connect standard input and output").into_owned());
-    let stdin = child.stdin.take().ok_or_else(missing)?;
-    let stdout = child.stdout.take().ok_or_else(missing)?;
-    let stderr = child.stderr.take().ok_or_else(missing)?;
+    let stdin = process.child.stdin.take().ok_or_else(missing)?;
+    let stdout = process.child.stdout.take().ok_or_else(missing)?;
+    let stderr = process.child.stderr.take().ok_or_else(missing)?;
     let (lines, outgoing) = channel();
     let (sender, incoming) = sync_channel(QUEUE);
     let (finished, exited) = channel();
@@ -355,7 +380,7 @@ pub(super) fn connect(mut child: Child, job: &Arc<Job>, waker: Waker) -> std::io
     let errors = thread("plugin-errors", move || read_errors(stderr, errors, errors_last))?;
     let job = job.clone();
     thread("plugin-wait", move || {
-        let status = child.wait();
+        let status = process.wait();
         let _ = finished.send(());
         // 孫プロセスが残っていると出力が閉じないので、まとめて止める。
         job.terminate();

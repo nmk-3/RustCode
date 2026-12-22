@@ -376,7 +376,9 @@ fn overwrites_ignored(dir: &Path) -> Result<bool, Failure> {
             continue;
         }
         if let Some(parent) = blocker(dir, path)? {
-            let parent = parent.strip_prefix(dir).unwrap_or(&parent).to_string_lossy().replace('\\', "/");
+            let parent = parent.strip_prefix(dir).unwrap_or(&parent).to_string_lossy();
+            #[cfg(windows)]
+            let parent = parent.replace('\\', "/");
             if !tracked(&parent) {
                 return Ok(true);
             }

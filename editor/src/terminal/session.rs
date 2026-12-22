@@ -1,11 +1,17 @@
 //! 疑似コンソール(ConPTY)上のシェル 1 つ分(egui に依存しない部分)。
+#[cfg(not(target_os = "linux"))]
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(not(target_os = "linux"))]
+use portable_pty::ChildKiller;
+#[cfg(target_os = "linux")]
+mod linux;
+
 
 const SCROLLBACK_LINES: usize = 3000;
 
@@ -119,6 +125,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// 親から「Ctrl+C を無視する」設定を引き継いでいると、子のシェルでも Ctrl+C が
 /// 効かなくなるので、起動前に通常の状態へ戻す。
+#[cfg(windows)]
 fn restore_ctrl_c() {
     #[cfg(windows)]
     {
@@ -135,19 +142,28 @@ fn restore_ctrl_c() {
 }
 
 /// 起動するシェル。
-pub fn shell_command(cwd: Option<&Path>) -> CommandBuilder {
-    let mut command = CommandBuilder::new("powershell.exe");
-    command.arg("-NoLogo");
+pub fn shell_command(cwd: Option<&Path>, runner: bool) -> CommandBuilder {
+    #[cfg(target_os = "linux")]
+    let mut command = linux::shell(runner);
+    #[cfg(not(target_os = "linux"))]
+    let mut command = {
+        let _ = runner;
+        let mut command = CommandBuilder::new("powershell.exe");
+        command.arg("-NoLogo");
+        command
+    };
     if let Some(cwd) = cwd.filter(|p| p.is_dir()) {
         command.cwd(cwd);
     }
     command.env("TERM_PROGRAM", "RustCode");
     command.env("COLORTERM", "truecolor");
+    #[cfg(windows)]
     add_bundled_toolchain(&mut command, &crate::paths::app_root());
     command
 }
 
 /// PATH に cargo がなければ、アプリと同じ場所にある Rust の環境を使えるようにする。
+#[cfg(windows)]
 fn add_bundled_toolchain(command: &mut CommandBuilder, app_root: &Path) {
     let path = std::env::var_os("PATH").unwrap_or_default();
     if std::env::split_paths(&path).any(|dir| dir.join("cargo.exe").is_file()) {
@@ -167,11 +183,18 @@ fn add_bundled_toolchain(command: &mut CommandBuilder, app_root: &Path) {
     }
 }
 
+pub fn shell_label() -> &'static str {
+    if cfg!(target_os = "linux") { "Shell" } else { "PowerShell" }
+}
+
 pub struct Session {
     parser: Arc<Mutex<Parser>>,
     input: Sender<Vec<u8>>,
     master: Option<Box<dyn MasterPty + Send>>,
+    #[cfg(not(target_os = "linux"))]
     killer: Box<dyn ChildKiller + Send + Sync>,
+    #[cfg(target_os = "linux")]
+    control: Option<linux::Control>,
     exit: Arc<Mutex<Option<u32>>>,
     size: (u16, u16),
 }
@@ -187,56 +210,79 @@ impl Session {
         let text = |e: &dyn std::fmt::Display| e.to_string();
         let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
         let pair = native_pty_system().openpty(size).map_err(|e| text(&e))?;
-        let mut reader = pair.master.try_clone_reader().map_err(|e| text(&e))?;
-        let mut writer = pair.master.take_writer().map_err(|e| text(&e))?;
+        #[cfg(target_os = "linux")]
+        let fd = linux::nonblocking(pair.master.as_ref()).map_err(|e| text(&e))?;
+        #[cfg(target_os = "linux")]
+        let (control, listener) = linux::control().map_err(|e| text(&e))?;
+        let reader = pair.master.try_clone_reader().map_err(|e| text(&e))?;
+        let writer = pair.master.take_writer().map_err(|e| text(&e))?;
+        #[cfg(windows)]
         restore_ctrl_c();
-        let mut child = pair.slave.spawn_command(command).map_err(|e| text(&e))?;
+        let child = pair.slave.spawn_command(command).map_err(|e| text(&e))?;
         drop(pair.slave);
-        let killer = child.clone_killer();
 
         let parser = Arc::new(Mutex::new(new_parser(rows, cols)));
         let exit = Arc::new(Mutex::new(None));
         let wake = Arc::new(wake);
         let (input, queue) = channel::<Vec<u8>>();
 
-        // 書き込みはパイプが詰まると止まるので、専用のスレッドで行う。
-        std::thread::spawn(move || {
-            for bytes in queue {
-                if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
-                    break;
-                }
-            }
-        });
+        #[cfg(target_os = "linux")]
+        {
+            let worker = linux::Worker {
+                reader, writer, child, queue, parser: parser.clone(), exit: exit.clone(),
+                closing: control.closing(), fd, listener,
+            };
+            std::thread::spawn(move || worker.run(wake.as_ref()));
+            Ok(Self { parser, input, master: Some(pair.master), exit, control: Some(control), size: (rows, cols) })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (mut reader, mut writer, mut child) = (reader, writer, child);
+            let killer = child.clone_killer();
 
-        let (shared, replies, notify) = (parser.clone(), input.clone(), wake.clone());
-        std::thread::spawn(move || {
-            let mut buffer = [0u8; 8192];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let reply = feed(&mut lock(&shared), &buffer[..n]);
-                        if !reply.is_empty() {
-                            let _ = replies.send(reply);
-                        }
-                        notify();
+            // 書き込みはパイプが詰まると止まるので、専用のスレッドで行う。
+            std::thread::spawn(move || {
+                for bytes in queue {
+                    if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
+                        break;
                     }
                 }
-            }
-        });
+            });
 
-        let status = exit.clone();
-        std::thread::spawn(move || {
-            let code = child.wait().map_or(1, |s| s.exit_code());
-            *lock(&status) = Some(code);
-            wake();
-        });
+            let (shared, replies, notify) = (parser.clone(), input.clone(), wake.clone());
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let reply = feed(&mut lock(&shared), &buffer[..n]);
+                            if !reply.is_empty() {
+                                let _ = replies.send(reply);
+                            }
+                            notify();
+                        }
+                    }
+                }
+            });
 
-        Ok(Self { parser, input, master: Some(pair.master), killer, exit, size: (rows, cols) })
+            let status = exit.clone();
+            std::thread::spawn(move || {
+                let code = child.wait().map_or(1, |s| s.exit_code());
+                *lock(&status) = Some(code);
+                wake();
+            });
+
+            Ok(Self { parser, input, master: Some(pair.master), killer, exit, size: (rows, cols) })
+        }
     }
 
     pub fn send(&self, bytes: impl Into<Vec<u8>>) {
         let _ = self.input.send(bytes.into());
+        #[cfg(target_os = "linux")]
+        if let Some(control) = &self.control {
+            control.wake();
+        }
     }
 
     pub fn parser(&self) -> MutexGuard<'_, Parser> {
@@ -267,10 +313,19 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        #[cfg(not(target_os = "linux"))]
         if self.exit_code().is_none() {
             let _ = self.killer.kill();
         }
+        #[cfg(target_os = "linux")]
+        {
+            drop(self.master.take());
+            if let Some(control) = &self.control {
+                control.close();
+            }
+        }
         // ClosePseudoConsole は出力が読み切られるまで戻らないことがあるので、UI では待たない。
+        #[cfg(not(target_os = "linux"))]
         if let Some(master) = self.master.take() {
             std::thread::spawn(move || drop(master));
         }
@@ -281,8 +336,10 @@ impl Drop for Session {
 impl Session {
     /// 疑似コンソールを起動せず、プロンプトを表示した状態の画面を使う。
     pub(super) fn idle_for_test() -> Self {
+        #[cfg(not(target_os = "linux"))]
         #[derive(Debug)]
         struct NoChild;
+        #[cfg(not(target_os = "linux"))]
         impl ChildKiller for NoChild {
             fn kill(&mut self) -> std::io::Result<()> {
                 Ok(())
@@ -300,7 +357,10 @@ impl Session {
             parser: Arc::new(Mutex::new(parser)),
             input: channel().0,
             master: None,
+            #[cfg(not(target_os = "linux"))]
             killer: Box::new(NoChild),
+            #[cfg(target_os = "linux")]
+            control: None,
             exit: Arc::new(Mutex::new(None)),
             size,
         }
@@ -386,8 +446,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn powershell_starts_and_echoes_japanese() {
-        let mut command = shell_command(Some(&std::env::temp_dir()));
+        let mut command = shell_command(Some(&std::env::temp_dir()), false);
         command.arg("-NoProfile");
         let mut session = Session::spawn(command, 30, 100, || {}).expect("シェルを起動できません");
         wait_for(&session, "プロンプト", |s| screen_contains(s, "PS "));
@@ -407,8 +468,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn ctrl_c_interrupts_a_running_command() {
-        let mut command = shell_command(None);
+        let mut command = shell_command(None, false);
         command.arg("-NoProfile");
         let session = Session::spawn(command, 30, 100, || {}).expect("シェルを起動できません");
         wait_for(&session, "プロンプト", |s| screen_contains(s, "PS "));
@@ -421,5 +483,43 @@ mod tests {
         });
         session.send("Write-Output ('BACK' + 'AGAIN')\r".as_bytes());
         wait_for(&session, "中断", |s| screen_contains(s, "BACKAGAIN"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn posix_terminal_echoes_utf8_resizes_interrupts_and_exits() {
+        let mut command = shell_command(Some(&std::env::temp_dir()), true);
+        assert_eq!(command.get_argv()[0], "/bin/sh");
+        command.env("PS1", "RUN> ");
+        let mut session = Session::spawn(command, 30, 100, || {}).expect("シェルを起動できません");
+        wait_for(&session, "プロンプト", |s| screen_contains(s, "RUN>"));
+        session.send("printf 'RC%sOK\\n' '日本語'\r".as_bytes());
+        wait_for(&session, "日本語の出力", |s| screen_contains(s, "RC日本語OK"));
+        session.resize(20, 70);
+        session.send("stty size\r".as_bytes());
+        wait_for(&session, "サイズ変更", |s| screen_contains(s, "20 70"));
+        session.send("sh -c 'printf \"TEST%s\\\\n\" RUNNING; exec sleep 5' && printf 'MISSED%s\\n' INT\r".as_bytes());
+        wait_for(&session, "開始", |s| screen_contains(s, "TESTRUNNING"));
+        session.send(vec![0x03]);
+        wait_for(&session, "中断", |s| {
+            let screen = s.parser().screen().contents();
+            // Linux の PTY は Ctrl+C を ^C として同一行に出すため、末尾一致でプロンプト復帰を見る。
+            screen.lines().last().is_some_and(|line| line.trim_end().ends_with("RUN>"))
+        });
+        assert!(!screen_contains(&session, "MISSEDINT"));
+        session.send("exit 7\r".as_bytes());
+        wait_for(&session, "終了", |s| s.exit_code().is_some());
+        assert_eq!(session.exit_code(), Some(7));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn posix_terminal_keeps_the_tail_of_a_command_that_exits() {
+        let mut command = shell_command(None, true);
+        command.args(["-c", "i=0; while [ \"$i\" -lt 800 ]; do printf '%0128d' 0; i=$((i + 1)); done; printf '\\nTAIL%s\\n' RECEIVED; exit 3"]);
+        let session = Session::spawn(command, 30, 100, || {}).expect("シェルを起動できません");
+        wait_for(&session, "終了", |s| s.exit_code().is_some());
+        assert_eq!(session.exit_code(), Some(3));
+        assert!(screen_contains(&session, "TAILRECEIVED"));
     }
 }

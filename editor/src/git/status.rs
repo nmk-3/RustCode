@@ -81,20 +81,28 @@ impl Snapshot {
 pub type Load = Option<Box<Snapshot>>;
 
 /// Windows では大文字と小文字を区別せずに探す。
+#[cfg(windows)]
 pub fn key(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
-    if cfg!(windows) { text.to_lowercase() } else { text }
+    path.to_string_lossy().replace('\\', "/").to_lowercase()
 }
+
+#[cfg(unix)]
+pub(crate) use crate::platform::vcs_lsp::native_path_key as key;
 
 /// 実際の場所(長い名前)。調べられないときと、ネットワークの先は、そのまま返す。
 fn long_path(path: &Path) -> std::path::PathBuf {
     let Ok(real) = std::fs::canonicalize(path) else { return path.to_path_buf() };
-    let text = real.to_string_lossy();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
-        Some(_) => path.to_path_buf(),
-        None => real,
+    #[cfg(windows)]
+    {
+        let text = real.to_string_lossy();
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+            Some(_) => path.to_path_buf(),
+            None => real,
+        }
     }
+    #[cfg(unix)]
+    real
 }
 
 pub fn load(root: &Path, trust: &Trust) -> Result<Load, String> {
@@ -151,7 +159,7 @@ pub fn load(root: &Path, trust: &Trust) -> Result<Load, String> {
         let message = exec::read(&top, &["rev-parse", "--git-path", "MERGE_MSG"])
             .ok()
             .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-            .filter(|p| !p.starts_with('/'))
+            .filter(|p| cfg!(unix) || !p.starts_with('/'))
             .and_then(|p| std::fs::read_to_string(top.join(p)).ok())
             .unwrap_or_default();
         message.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n").trim().to_owned()
@@ -259,10 +267,9 @@ fn marks(top: &Path, entries: &[Entry]) -> HashMap<String, FileStatus> {
     let mut marks = HashMap::new();
     for entry in entries {
         let Some(status) = entry.work.or(entry.index) else { continue };
-        let mut path = format!("{top_key}/{}", entry.rel.trim_end_matches('/'));
-        if cfg!(windows) {
-            path = path.to_lowercase();
-        }
+        // Lookups and inserted keys must use the same OS-specific encoding.
+        let rel_key = key(Path::new(entry.rel.trim_end_matches('/')));
+        let path = format!("{top_key}/{rel_key}");
         let folder = if status == FileStatus::Deleted { FileStatus::Modified } else { status };
         let mut parent = path.as_str();
         while let Some((dir, _)) = parent.rsplit_once('/') {
@@ -398,7 +405,11 @@ mod tests {
         let marks = marks(&top, &[entry("あ/い/新.txt", FileStatus::Untracked), entry("あ/旧.txt", FileStatus::Deleted)]);
         let at = |p: &str| marks.get(&key(&top.join(p))).copied();
         assert_eq!(at("あ/い/新.txt"), Some(FileStatus::Untracked));
+        assert_eq!(at("あ/い"), Some(FileStatus::Untracked));
+        #[cfg(windows)]
         assert_eq!(at("あ\\い"), Some(FileStatus::Untracked));
+        #[cfg(unix)]
+        assert_ne!(key(&top.join("あ\\い")), key(&top.join("あ/い")));
         assert_eq!(at("あ"), Some(FileStatus::Modified));
         assert_eq!(marks.get(&key(&top)), None);
     }

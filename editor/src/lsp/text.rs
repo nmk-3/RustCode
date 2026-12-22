@@ -103,6 +103,7 @@ impl LineShift {
 }
 
 /// `\\?\` を外し、ドライブ文字を大文字にする。
+#[cfg(windows)]
 pub fn normalize(path: &Path) -> PathBuf {
     let Some(text) = path.to_str() else { return path.to_path_buf() };
     let text = match text.strip_prefix(r"\\?\UNC\") {
@@ -119,11 +120,22 @@ pub fn normalize(path: &Path) -> PathBuf {
 }
 
 /// 同じファイルかを調べるための鍵。Windows は大文字と小文字を区別しない。
+#[cfg(windows)]
 pub fn key(path: &Path) -> String {
-    let text = normalize(path).to_string_lossy().into_owned();
-    if cfg!(windows) { text.replace('/', "\\").to_lowercase() } else { text }
+    normalize(path).to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
+#[cfg(unix)]
+pub fn normalize(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(unix)]
+pub(crate) use crate::platform::vcs_lsp::{path_to_uri, uri_to_path};
+#[cfg(unix)]
+pub(crate) use crate::platform::vcs_lsp::native_path_key as key;
+
+#[cfg(windows)]
 pub fn path_to_uri(path: &Path) -> String {
     let text = normalize(path).to_string_lossy().replace('\\', "/");
     let mut uri = String::from("file://");
@@ -148,6 +160,7 @@ pub fn path_to_uri(path: &Path) -> String {
 }
 
 /// file: 以外の URI は None。
+#[cfg(windows)]
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);

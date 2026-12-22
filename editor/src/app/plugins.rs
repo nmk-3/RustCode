@@ -48,9 +48,9 @@ impl App {
         }
     }
 
-    /// 起動時の準備。承認や設定はデータフォルダーに保存する。
+    /// 起動時の準備。承認と実行時データの保存先をそれぞれ渡す。
     pub(crate) fn start_plugins(&mut self, ctx: &egui::Context) {
-        self.plugins.set_data_dir(&paths::data_dir());
+        self.plugins.set_paths(&paths::config_dir(), &paths::data_dir());
         let waker = ctx.clone();
         self.plugins.set_waker(Arc::new(move || waker.request_repaint()));
         self.load_plugins();
@@ -61,7 +61,11 @@ impl App {
     }
 
     pub(crate) fn load_plugins(&mut self) {
-        self.plugins.load(&paths::plugins_dir(), &self.settings.disabled_plugins);
+        self.plugins.load_with_bundled(
+            &paths::plugins_dir(),
+            &paths::bundled_plugins_dir(),
+            &self.settings.disabled_plugins,
+        );
     }
 
     pub(crate) fn reload_plugins(&mut self, ctx: &egui::Context) {

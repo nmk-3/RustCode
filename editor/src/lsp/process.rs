@@ -53,10 +53,22 @@ struct Proc {
 impl Proc {
     fn kill(&mut self) {
         self.killed = true;
-        self.job = None;
         if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Some(job) = self.job.take() {
+                job.terminate();
+                let _ = job.wait(child);
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        let Some(child) = &mut self.child else { return Ok(None) };
+        match &self.job {
+            Some(job) => job.try_wait(child),
+            None => child.try_wait(),
         }
     }
 }
@@ -100,10 +112,7 @@ impl Link {
         loop {
             {
                 let mut proc = lock(&self.proc);
-                let running = match &mut proc.child {
-                    Some(child) => matches!(child.try_wait(), Ok(None)),
-                    None => false,
-                };
+                let running = proc.child.is_some() && matches!(proc.try_wait(), Ok(None));
                 if !running || Instant::now() >= deadline {
                     proc.kill();
                     return;
@@ -164,20 +173,15 @@ impl Session {
         let mut command = Command::new(&program.program);
         command
             .args(&program.args)
-            // npm の .cmd などが、開いているフォルダーの中の `node` などを先に実行しないように。
-            .env("NoDefaultCurrentDirectoryInExePath", "1")
             .envs(program.env.iter().map(|(k, v)| (k, v)))
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // `.cmd` などはすぐに次のプロセスを起動するので、Windows では最初からジョブに入れる。
-        let spawned = if cfg!(windows) {
-            Job::spawn(&mut command).map(|(child, job)| (child, Some(job)))
-        } else {
-            command.spawn().map(|child| (child, None))
-        };
-        let (mut child, job) = match spawned {
+        // npm の .cmd などが、作業フォルダーの node を起動しないようにする。
+        #[cfg(windows)]
+        command.env("NoDefaultCurrentDirectoryInExePath", "1");
+        let (mut child, job) = match Job::spawn(&mut command) {
             Ok(spawned) => spawned,
             Err(e) => {
                 return self.emit(failed(crate::i18n::tf("Cannot start {program}: {error}", &[("program", &program.program.display()), ("error", &e)])));
@@ -187,7 +191,7 @@ impl Session {
         {
             let mut proc = lock(&self.proc);
             proc.child = Some(child);
-            proc.job = job;
+            proc.job = Some(job);
             if proc.killed {
                 proc.kill();
                 drop(proc);
@@ -250,7 +254,7 @@ impl Session {
         let deadline = Instant::now() + Duration::from_millis(500);
         let status = loop {
             let mut proc = lock(&self.proc);
-            let status = proc.child.as_mut().and_then(|c| c.try_wait().ok().flatten());
+            let status = proc.try_wait().ok().flatten();
             if status.is_some() || proc.killed || Instant::now() >= deadline {
                 proc.kill();
                 break status;

@@ -708,7 +708,13 @@ fn load(top: &Path, rel: &str, entry: Option<&Entry>, source: &Source, wanted: &
         blobs.next().flatten()
     } else if link {
         match std::fs::read_link(top.join(rel)) {
+            #[cfg(windows)]
             Ok(target) => Some(target.to_string_lossy().replace('\\', "/").into_bytes()),
+            #[cfg(unix)]
+            Ok(target) => {
+                use std::os::unix::ffi::OsStrExt;
+                Some(target.as_os_str().as_bytes().to_vec())
+            }
             Err(e) => return problem(&tf("Cannot read: {error}", &[("error", &e)])),
         }
     } else {

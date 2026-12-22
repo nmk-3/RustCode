@@ -33,7 +33,7 @@ impl PluginSettings {
     /// 値を捨てて true(同じ ID を名乗るだけの別のプラグインに、API キーなどを読ませない)。
     /// 持ち主の記録がない値(前の版で保存したもの)は、そのまま引き継ぐ。
     pub fn claim(&mut self, id: &str, folder: &str) -> bool {
-        let folder = folder.to_lowercase();
+        let folder = super::normalize_folder(folder);
         let owners = self.values.entry(OWNERS.to_owned()).or_default();
         let previous = owners.insert(id.to_owned(), Value::from(folder.clone()));
         let previous = previous.as_ref().and_then(Value::as_str);
@@ -48,7 +48,7 @@ impl PluginSettings {
         replaced
     }
 
-    /// なくなったフォルダー(`present` は小文字の名前)の値を捨て、その ID を返す。
+    /// なくなったフォルダーの値を捨て、その ID を返す(`present` は OS に合わせて正規化した名前)。
     pub fn retain_folders(&mut self, present: &BTreeSet<String>) -> Vec<String> {
         let Some(owners) = self.values.get_mut(OWNERS) else { return Vec::new() };
         let gone: Vec<String> = owners

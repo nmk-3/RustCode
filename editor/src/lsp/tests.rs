@@ -68,6 +68,28 @@ fn line_shifts_follow_edits() {
     assert_eq!(repeated.apply(at(3)), at(4));
 }
 
+#[cfg(unix)]
+#[test]
+fn native_paths_round_trip_through_uris() {
+    use std::os::unix::ffi::OsStringExt;
+    for path in [
+        PathBuf::from("/work/src/Main.rs"),
+        PathBuf::from(r"/home/日本語/a #1%\name.rs"),
+        PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/name\xff.rs".to_vec())),
+    ] {
+        let uri = path_to_uri(&path);
+        assert!(uri.starts_with("file:///") && !uri.contains(' ') && !uri.contains('\\'), "{uri}");
+        assert_eq!(uri_to_path(&uri), Some(path));
+    }
+    assert_eq!(uri_to_path("file://localhost/tmp/a.rs"), Some(PathBuf::from("/tmp/a.rs")));
+    assert!(uri_to_path("file://other-host/tmp/a.rs").is_none());
+    assert!(uri_to_path("file:///tmp/a%f.rs").is_none());
+    assert_ne!(key(Path::new("/src/Main.rs")), key(Path::new("/src/main.rs")));
+    assert_ne!(key(Path::new("/src/a%20.rs")), key(Path::new("/src/a .rs")));
+    assert_ne!(key(Path::new(r"/src/a\b.rs")), key(Path::new("/src/a/b.rs")));
+}
+
+#[cfg(windows)]
 #[test]
 fn paths_round_trip_through_uris() {
     for path in [r"C:\work\src\main.rs", r"D:\日本語 フォルダー\a b#1%.rs", r"\\server\share\x.rs"] {
@@ -215,14 +237,16 @@ fn poll_until(
 fn without_discovery_or_a_folder_nothing_is_started() {
     let ctx = egui::Context::default();
     let mut service = LanguageService::default();
-    let file = Path::new(r"C:\no\main.rs");
-    service.configure(true, Some(Path::new(r"C:\no")), &ctx);
+    let temp = TempDir::new("disabled");
+    let file = temp.0.join("main.rs");
+    let file = file.as_path();
+    service.configure(true, Some(&temp.0), &ctx);
     assert!(!service.handles(file));
     service.specs.found.insert(ServerKind::Rust, fake("no-such-program", &[]));
     assert!(service.handles(file));
     service.configure(true, None, &ctx);
     assert!(!service.handles(file), "フォルダーを開いていなければ扱わない");
-    service.configure(false, Some(Path::new(r"C:\no")), &ctx);
+    service.configure(false, Some(&temp.0), &ctx);
     assert!(!service.handles(file));
     assert!(service.completion(file, Pos { line: 1, col: 1 }, None).is_none());
 }
@@ -254,7 +278,11 @@ fn a_crashing_server_is_restarted_and_then_given_up() {
     let ctx = egui::Context::default();
     let mut service = LanguageService::default();
     service.configure(true, Some(&temp.0), &ctx);
-    service.specs.found.insert(ServerKind::Rust, fake("cmd.exe", &["/c", "exit 3"]));
+    #[cfg(windows)]
+    let crashing = fake("cmd.exe", &["/c", "exit 3"]);
+    #[cfg(unix)]
+    let crashing = fake("/bin/sh", &["-c", "exit 3"]);
+    service.specs.found.insert(ServerKind::Rust, crashing);
     service.did_open(&temp.0.join("main.rs"), 1, "fn main() {}");
     let mut messages = Vec::new();
     let gave_up = poll_until(&mut service, 40, |service, events| {
@@ -280,7 +308,11 @@ fn a_silent_server_can_be_stopped() {
     let mut service = LanguageService::default();
     service.configure(true, Some(&temp.0), &ctx);
     // 返事をせず、入力を読み続けるだけのプログラム。
-    service.specs.found.insert(ServerKind::Rust, fake("cmd.exe", &["/c", "more > nul"]));
+    #[cfg(windows)]
+    let silent = fake("cmd.exe", &["/c", "more > nul"]);
+    #[cfg(unix)]
+    let silent = fake("/bin/sh", &["-c", "cat > /dev/null"]);
+    service.specs.found.insert(ServerKind::Rust, silent);
     service.did_open(&temp.0.join("main.rs"), 1, "fn main() {}");
     service.poll();
     assert_eq!(service.status(), Some("fake: Starting…"));
@@ -434,7 +466,11 @@ fn nothing_is_started_until_the_folder_is_trusted() {
     let mut service = LanguageService::default();
     service.require_trust();
     service.configure(true, Some(&temp.0), &ctx);
-    service.specs.found.insert(ServerKind::Rust, fake("cmd.exe", &["/c", "more > nul"]));
+    #[cfg(windows)]
+    let silent = fake("cmd.exe", &["/c", "more > nul"]);
+    #[cfg(unix)]
+    let silent = fake("/bin/sh", &["-c", "cat > /dev/null"]);
+    service.specs.found.insert(ServerKind::Rust, silent);
     let file = temp.0.join("main.rs");
     assert!(!service.handles(&file));
     // 通知を受けても、起動はしない。

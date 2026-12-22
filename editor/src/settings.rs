@@ -68,7 +68,7 @@ impl Default for Settings {
 
 impl Settings {
     pub fn path() -> PathBuf {
-        crate::paths::data_dir().join("settings.json")
+        crate::paths::config_dir().join("settings.json")
     }
 
     /// 読めなければ None。メモ帳などが付ける BOM は読み飛ばす。
@@ -123,7 +123,7 @@ impl Settings {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(crate::paths::data_dir())?;
+        std::fs::create_dir_all(crate::paths::config_dir())?;
         self.save_to(&Self::path())
     }
 

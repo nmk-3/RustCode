@@ -83,10 +83,8 @@ fn storage_set(cx: &mut CallCx, key: String, value: Value) -> Result<(), HostErr
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            // 途中で失敗しても、壊れたファイルを残さない。
-            let temporary = file.with_extension("json.tmp");
-            std::fs::write(&temporary, &bytes)?;
-            std::fs::rename(&temporary, &file)
+            // 原子的入れ替えと所有者のみの権限(Unix では 0o600)で保存する。
+            crate::document::write_file(&file, &bytes)
         };
         write().map_err(|e| HostError::io(crate::tr!("Cannot save the value: {error}", error = e)))?;
     }
@@ -230,7 +228,21 @@ mod clipboard {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod clipboard {
+    use super::HostError;
+
+    pub(super) fn read_text(max: usize) -> Result<String, HostError> {
+        use crate::platform::plugin_system::{ClipboardError, read_clipboard};
+
+        read_clipboard(max).map_err(|error| match error {
+            ClipboardError::TooLarge => HostError::limit(crate::tr!("The clipboard content is too large")),
+            ClipboardError::Unavailable => HostError::io(crate::tr!("Cannot open the clipboard")),
+        })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod clipboard {
     use super::HostError;
 

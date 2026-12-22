@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Id, RichText, vec2};
 
+#[cfg(not(unix))]
 use crate::lsp::{normalize_path as normalize, path_key};
 
 /// 実際の場所を覚えておく時間。画面は毎フレーム信頼を調べるので、そのたびにディスクを見ない。
@@ -32,7 +33,7 @@ pub struct Trust(Arc<Mutex<State>>);
 
 impl Default for Trust {
     fn default() -> Self {
-        let store = (!cfg!(test)).then(|| crate::paths::data_dir().join("trusted-folders.json"));
+        let store = (!cfg!(test)).then(|| crate::paths::config_dir().join("trusted-folders.json"));
         let trust = Self::load(store);
         trust.state().assume = cfg!(test);
         trust
@@ -69,8 +70,8 @@ impl Trust {
         let Some(real) = state.real_key(root) else { return false };
         // 一覧には実際の場所を保存しているので、そのまま比べる。一覧の側はディスクで調べ直さない
         // (届かない共有があると画面が止まり、あとでリンクに置き換えられると信頼が移ってしまう)。
-        let trusted: Vec<String> = state.folders.iter().map(|f| path_key(Path::new(f))).collect();
-        Path::new(&real).ancestors().any(|dir| trusted.contains(&path_key(dir)))
+        let trusted: Vec<String> = state.folders.iter().filter_map(|f| trust_key(Path::new(f))).collect();
+        Path::new(&real).ancestors().filter_map(trust_key).any(|dir| trusted.contains(&dir))
     }
 
     /// 信頼して保存する。保存できなくても、起動している間は有効。
@@ -78,9 +79,22 @@ impl Trust {
     pub fn grant(&self, root: &Path) -> Result<(), String> {
         let mut state = self.state();
         state.resolved.clear();
+        #[cfg(unix)]
+        let real = {
+            let path = root.canonicalize().map_err(save_error)?;
+            if !path.is_dir() {
+                return Err(save_error(std::io::Error::from(std::io::ErrorKind::NotADirectory)));
+            }
+            path
+        };
+        #[cfg(not(unix))]
         let real = resolve(root).unwrap_or_else(|| root.to_path_buf());
-        let key = path_key(&real);
-        if !state.folders.iter().any(|f| path_key(Path::new(f)) == key) {
+        let key = trust_key(&real)
+            .ok_or_else(|| save_error(std::io::Error::from(std::io::ErrorKind::InvalidData)))?;
+        if !state.folders.iter().any(|f| trust_key(Path::new(f)).as_ref() == Some(&key)) {
+            #[cfg(unix)]
+            state.folders.push(key);
+            #[cfg(not(unix))]
             state.folders.push(normalize(&real).to_string_lossy().into_owned());
         }
         save(&state)
@@ -90,11 +104,11 @@ impl Trust {
     pub fn revoke(&self, folder: &Path) -> Result<(), String> {
         let mut state = self.state();
         state.resolved.clear();
-        let key = path_key(folder);
-        let real = resolve(folder).map(|p| path_key(&p));
+        let key = trust_key(folder);
+        let real = resolve(folder).and_then(|p| trust_key(&p));
         state.folders.retain(|f| {
-            let f = path_key(Path::new(f));
-            f != key && Some(&f) != real.as_ref()
+            let Some(f) = trust_key(Path::new(f)) else { return true };
+            Some(&f) != key.as_ref() && Some(&f) != real.as_ref()
         });
         save(&state)
     }
@@ -115,10 +129,18 @@ impl State {
         {
             return key.clone();
         }
-        let key = resolve(path).map(|p| path_key(&p));
+        let key = resolve(path).and_then(|p| trust_key(&p));
         self.resolved.insert(path.to_path_buf(), (Instant::now(), key.clone()));
         key
     }
+}
+
+/// Linux では JSON にそのまま保存できる名前だけを比較する。文字の置換や大小文字の変換はしない。
+fn trust_key(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    return path.to_str().map(str::to_owned);
+    #[cfg(not(unix))]
+    Some(path_key(path))
 }
 
 /// 存在する部分はリンクをたどって実際の場所にし、まだない部分をつなげる。分からなければ None。
@@ -127,9 +149,16 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     let path = std::path::absolute(path).ok()?;
     let mut missing = Vec::new();
     let mut existing = path.as_path();
-    while existing.symlink_metadata().is_err() {
-        missing.push(existing.file_name()?);
-        existing = existing.parent()?;
+    loop {
+        match existing.symlink_metadata() {
+            Ok(_) => break,
+            #[cfg(unix)]
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return None,
+            Err(_) => {
+                missing.push(existing.file_name()?);
+                existing = existing.parent()?;
+            }
+        }
     }
     // 行き先のないリンクは、どこを指すことになるか分からないので失敗にする。
     let mut real = existing.canonicalize().ok()?;
@@ -143,9 +172,17 @@ fn save(state: &State) -> Result<(), String> {
         if let Some(dir) = store.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(store, serde_json::to_vec_pretty(&state.folders)?)
+        let bytes = serde_json::to_vec_pretty(&state.folders)?;
+        #[cfg(unix)]
+        return crate::document::write_file(store, &bytes);
+        #[cfg(not(unix))]
+        std::fs::write(store, bytes)
     };
-    write().map_err(|e| crate::i18n::tf("Cannot save trust settings: {error}", &[("error", &e)]))
+    write().map_err(save_error)
+}
+
+fn save_error(e: std::io::Error) -> String {
+    crate::i18n::tf("Cannot save trust settings: {error}", &[("error", &e)])
 }
 
 /// 確認の画面の答え。
@@ -228,6 +265,29 @@ mod tests {
         assert!(trust.trusted(&temp.0.join("trusted")));
         assert!(trust.trusted(&temp.0.join("trusted").join("not-yet-there")));
         assert!(!trust.trusted(&temp.0.join("trusted").join("..").join("outside")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_persists_the_real_folder_for_an_alias_and_preserves_case() {
+        use std::os::unix::fs::symlink;
+
+        let temp = crate::paths::TempDir::new("trust-unix");
+        let project = temp.0.join("Project");
+        let distinct = temp.0.join("project");
+        let alias = temp.0.join("alias");
+        let store = temp.0.join("config/trusted-folders.json");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&distinct).unwrap();
+        symlink("Project", &alias).unwrap();
+        let trust = Trust::load(Some(store.clone()));
+        trust.grant(&alias).unwrap();
+        let trust = Trust::load(Some(store));
+        assert!(trust.trusted(&project));
+        assert!(trust.trusted(&alias));
+        assert!(!trust.trusted(&distinct));
+        trust.revoke(&alias).unwrap();
+        assert!(!trust.trusted(&project));
     }
 
     #[cfg(windows)]

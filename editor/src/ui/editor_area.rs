@@ -72,7 +72,7 @@ impl App {
                 self.explorer.reveal(&path);
             }
             TabOp::RevealInWindows(path) => {
-                if let Err(e) = explorer::reveal_in_windows(&path) {
+                if let Err(e) = explorer::reveal_in_file_manager(&path) {
                     self.notify(tf("Cannot launch File Explorer: {error}", &[("error", &e)]));
                 }
             }

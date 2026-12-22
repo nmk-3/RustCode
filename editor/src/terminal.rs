@@ -65,9 +65,9 @@ pub fn view_id() -> Id {
     Id::unique("rustcode_terminal_view")
 }
 
-fn spawn(cwd: Option<&Path>, size: (u16, u16), ctx: &egui::Context) -> Result<Session, String> {
+fn spawn(cwd: Option<&Path>, size: (u16, u16), ctx: &egui::Context, runner: bool) -> Result<Session, String> {
     let ctx = ctx.clone();
-    Session::spawn(session::shell_command(cwd), size.0, size.1, move || ctx.request_repaint())
+    Session::spawn(session::shell_command(cwd, runner), size.0, size.1, move || ctx.request_repaint())
 }
 
 impl TerminalPanel {
@@ -124,12 +124,12 @@ impl TerminalPanel {
         if !self.started {
             self.started = true;
             if self.run.is_none() {
-                self.open_tab(cwd, cells, &ctx);
+                self.open_tab(cwd, cells, &ctx, false);
             }
         }
         match command {
             Some(TabCommand::New) => {
-                self.open_tab(cwd, cells, &ctx);
+                self.open_tab(cwd, cells, &ctx, false);
                 self.focus_requested = true;
             }
             Some(TabCommand::Close(index)) if index < self.tabs.len() => {
@@ -166,10 +166,7 @@ impl TerminalPanel {
                 }
             }
             None => {
-                self.open_tab(cwd, cells, ctx);
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    tab.runner = true;
-                }
+                self.open_tab(cwd, cells, ctx, true);
             }
         }
         if let Some(Ok(session)) = self.tabs.get(self.active).map(|t| &t.session) {
@@ -177,16 +174,16 @@ impl TerminalPanel {
         }
     }
 
-    fn open_tab(&mut self, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
+    fn open_tab(&mut self, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context, runner: bool) {
         self.created += 1;
-        self.tabs.push(Tab { number: self.created, runner: false, session: spawn(cwd, cells, ctx) });
+        self.tabs.push(Tab { number: self.created, runner, session: spawn(cwd, cells, ctx, runner) });
         self.active = self.tabs.len() - 1;
         self.reset_view();
     }
 
     fn restart(&mut self, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.session = spawn(cwd, cells, ctx);
+            tab.session = spawn(cwd, cells, ctx, tab.runner);
             self.reset_view();
             self.focus_requested = true;
         }
@@ -211,7 +208,7 @@ impl TerminalPanel {
         let mut width = 0.0;
         let mut labels = Vec::new();
         for (index, tab) in self.tabs.iter().enumerate() {
-            let kind = if tab.runner { t("Run") } else { std::borrow::Cow::Borrowed("PowerShell") };
+            let kind = if tab.runner { t("Run") } else { std::borrow::Cow::Borrowed(session::shell_label()) };
             let alive = tab.alive();
             let state = |base: String| if alive { base } else { tf("{label} (ended)", &[("label", &base)]) };
             let label = state(format!("{}: {kind}", tab.number));

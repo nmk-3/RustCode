@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 
 use super::{CallCx, HostCall, HostError, Outcome};
 use crate::job::Job;
-use crate::plugin::guard::{probe_is_safe, python_launcher, within};
+use crate::plugin::guard::{probe_is_safe, within};
+#[cfg(windows)]
+use crate::plugin::guard::python_launcher;
 use crate::plugin::tasks::{RELOAD_DOCUMENTS, TaskSink};
 
 const MAX_ARGS: usize = 256;
@@ -43,6 +45,7 @@ struct Spec {
 ///
 /// PATH の項目のうち、ネットワークの場所は調べない(つながらないと、UI スレッドが何十秒も止まる)。
 /// "D:tool" のようなドライブ名つきの名前は、その場所の「今のフォルダー」を指すので使わない。
+#[cfg(windows)]
 fn find_program(name: &str, plugin_dir: &Path, path: Option<std::ffi::OsString>) -> Option<PathBuf> {
     if drive_relative(Path::new(name)) {
         return None;
@@ -99,12 +102,19 @@ fn spec(cx: &CallCx, command: Vec<String>, cwd: Option<String>) -> Result<Spec, 
     if !cwd.is_dir() {
         return Err(missing_folder(&cwd));
     }
-    let found = find_program(&program, &cx.info.dir, std::env::var_os("PATH"))
-        .ok_or_else(|| HostError::failed(crate::tr!("Program not found: {program}", program = program)))?;
+    let path = std::env::var_os("PATH");
+    #[cfg(windows)]
+    let found = find_program(&program, &cx.info.dir, path);
+    #[cfg(not(windows))]
+    let found = crate::plugin::runtime::process::resolve::linux_program(&program, &cx.info.dir, path.as_deref(), anchor);
+    let found = found.ok_or_else(|| HostError::failed(crate::tr!("Program not found: {program}", program = program)))?;
     let in_plugin = found.starts_with(&cx.info.dir) && !found.components().any(|c| matches!(c, std::path::Component::ParentDir));
     if !probe_is_safe(&found, Some(&cx.info.dir)) && !in_plugin {
         return Err(HostError::failed(crate::tr!("Programs on network locations cannot be started: {path}", path = found.display())));
     }
+    #[cfg(not(windows))]
+    let cwd = cwd.canonicalize().ok().filter(|path| probe_is_safe(path, anchor))
+        .ok_or_else(|| missing_folder(&cwd))?;
     // 信頼は、開いているフォルダーの中だけのもの。外のリポジトリで git を動かすときは固める。
     let trusted_workspace = cx.call.workspace_trusted
         && anchor.is_some_and(|root| within(root, &cwd.to_string_lossy()).is_ok());
@@ -114,7 +124,7 @@ fn spec(cx: &CallCx, command: Vec<String>, cwd: Option<String>) -> Result<Spec, 
 /// 起動した子プロセス。破棄すると、子や孫まで止める。
 struct Running {
     child: Child,
-    job: Option<Arc<Job>>,
+    job: Arc<Job>,
 }
 
 /// 環境変数 `name` が、利用者の設定ですでに決まっていなければ設定する。
@@ -148,7 +158,15 @@ fn git_environment(existing: usize) -> Vec<(String, String)> {
 /// - 信頼していないフォルダーでは、リポジトリの設定が git に別のプログラム(`core.fsmonitor`)や
 ///   フックを動かさせないようにする。環境変数での設定は、リポジトリの設定より優先される。
 pub(crate) fn harden_environment(command: &mut Command, trusted_workspace: bool) {
+    #[cfg(windows)]
     command.env("NoDefaultCurrentDirectoryInExePath", "1");
+    #[cfg(not(windows))]
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let absolute: Vec<_> = std::env::split_paths(&path).filter(|p| probe_is_safe(p, None)).collect();
+        let filtered = std::env::join_paths(absolute).ok().filter(|p| !p.is_empty());
+        command.env("PATH", filtered.unwrap_or_else(|| "/usr/bin:/bin".into()));
+    }
     if trusted_workspace {
         return;
     }
@@ -178,21 +196,18 @@ impl Running {
         let job = Arc::new(job);
         let hook = job.clone();
         sink.on_cancel(move || hook.terminate());
-        Ok(Self { child, job: Some(job) })
+        Ok(Self { child, job })
     }
 
     fn kill(&mut self) {
-        if let Some(job) = &self.job {
-            job.terminate();
-        }
-        let _ = self.child.kill();
+        self.job.terminate();
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.kill();
-        let _ = self.child.wait();
+        let _ = self.job.wait(&mut self.child);
     }
 }
 
@@ -274,7 +289,7 @@ fn exec(spec: &Spec, stdin: Option<String>, timeout: Duration, sink: &TaskSink) 
     let stderr = collect(running.child.stderr.take());
     let deadline = Instant::now() + timeout;
     let status = loop {
-        match running.child.try_wait() {
+        match running.job.try_wait(&mut running.child) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => return Err(HostError::io(crate::tr!("Cannot check the process state: {error}", error = e))),
@@ -341,11 +356,15 @@ fn stream(spec: &Spec, input: Receiver<Vec<u8>>, sink: &TaskSink) -> Result<Valu
         if sink.cancelled() {
             return Err(HostError::failed(crate::tr!("Cancelled")));
         }
-        if exit.is_none()
-            && let Ok(Some(status)) = running.child.try_wait()
-        {
-            running.kill();
-            exit = Some((status.code().unwrap_or(-1), Instant::now() + DRAIN));
+        if exit.is_none() {
+            match running.job.try_wait(&mut running.child) {
+                Ok(Some(status)) => {
+                    running.kill();
+                    exit = Some((status.code().unwrap_or(-1), Instant::now() + DRAIN));
+                }
+                Ok(None) => {}
+                Err(e) => return Err(HostError::io(crate::tr!("Cannot check the process state: {error}", error = e))),
+            }
         }
         let received = match next.take() {
             Some(chunk) => Ok(chunk),
@@ -457,6 +476,7 @@ mod tests {
         assert_eq!(decode_output(&"日本語".as_bytes()[..7], true), "日本");
     }
 
+    #[cfg(windows)]
     #[test]
     fn programs_are_found_in_path_but_not_in_the_working_folder() {
         let dir = std::env::temp_dir().join(format!("rustcode-find-{}", std::process::id()));
@@ -501,6 +521,9 @@ mod hardening_tests {
         let mut command = Command::new("x");
         harden_environment(&mut command, true);
         let set: Vec<_> = command.get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        #[cfg(windows)]
         assert_eq!(set, ["NoDefaultCurrentDirectoryInExePath"], "git is not touched in trusted folders");
+        #[cfg(not(windows))]
+        assert_eq!(set, ["PATH"], "git is not touched in trusted folders");
     }
 }

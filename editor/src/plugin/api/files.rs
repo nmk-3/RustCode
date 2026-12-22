@@ -4,7 +4,9 @@
 //! `PathGuard::writable`、削除と名前の変更は `PathGuard::removable` を通し、戻り値を使う。
 //! 走査・検索・削除は別スレッドで行う。
 use std::io::Read;
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::{Component, Prefix};
 use std::time::UNIX_EPOCH;
 
 use ignore::WalkBuilder;
@@ -73,10 +75,16 @@ fn in_workspace(cx: &CallCx, path: &str) -> Result<(PathBuf, PathBuf), HostError
 /// `fs.*` のパス。ドライブ名で始まる絶対パスに限る(ネットワークは `network` の対象)。
 fn anywhere(cx: &CallCx, path: &str) -> Result<PathBuf, HostError> {
     let path = Path::new(path);
+    #[cfg(windows)]
     let local = matches!(path.components().next(), Some(Component::Prefix(p))
         if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+    #[cfg(windows)]
     if !(local && path.is_absolute()) {
         return Err(HostError::invalid(crate::tr!("fs paths must be absolute, like \"C:\\...\"")));
+    }
+    #[cfg(not(windows))]
+    if !crate::plugin::guard::probe_is_safe(path, None) {
+        return Err(HostError::invalid(crate::tr!("An absolute path is required")));
     }
     // つながらないネットワークドライブを調べると、UI が長い間止まる。
     if on_other_network_drive(path, cx.call.workspace_root.as_deref()) {
@@ -178,11 +186,11 @@ fn stat(path: &Path) -> Value {
 }
 
 /// `.gitignore` の対象と `.git` を除いてたどる。リンクはたどらない。
-fn walk(dir: &Path) -> impl Iterator<Item = ignore::DirEntry> {
+fn walk(dir: &Path, private: Vec<PathBuf>) -> impl Iterator<Item = ignore::DirEntry> {
     WalkBuilder::new(dir)
         .hidden(false)
         .require_git(false)
-        .filter_entry(|e| !e.file_name().eq_ignore_ascii_case(".git"))
+        .filter_entry(move |e| !e.file_name().eq_ignore_ascii_case(".git") && !private.iter().any(|dir| inside(e.path(), dir)))
         .sort_by_file_name(|a, b| a.cmp(b))
         .build()
         .filter_map(Result::ok)
@@ -213,11 +221,9 @@ fn list_directory(dir: &Path, path_of: impl Fn(&str) -> String) -> Result<Value,
     Ok(Value::Array(entries.into_iter().map(|e| e.2).collect()))
 }
 
-fn list_recursive(dir: &Path, root: &Path, private: Option<PathBuf>, sink: &TaskSink) -> Value {
-    let entries = walk(dir)
+fn list_recursive(dir: &Path, root: &Path, private: Vec<PathBuf>, sink: &TaskSink) -> Value {
+    let entries = walk(dir, private)
         .take_while(|_| !sink.cancelled())
-        // 設定フォルダーの中身は、見つからないことにする(フォルダー自体の名前は出る)。
-        .filter(|e| !private.as_ref().is_some_and(|p| e.path().parent().is_some_and(|d| inside(d, p))))
         .take(MAX_ENTRIES)
         .map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -241,11 +247,10 @@ fn glob(root: &Path, pattern: &str) -> Result<Override, HostError> {
 fn files<'a>(
     root: &'a Path,
     filter: Option<Override>,
-    private: Option<PathBuf>,
+    private: Vec<PathBuf>,
 ) -> impl Iterator<Item = (PathBuf, String)> + 'a {
-    walk(root)
+    walk(root, private)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-        .filter(move |e| !private.as_ref().is_some_and(|dir| inside(e.path(), dir)))
         .filter_map(move |e| {
             let path = relative(root, e.path());
             filter.as_ref().is_none_or(|f| f.matched(&path, false).is_whitelist()).then(|| (e.into_path(), path))
@@ -256,7 +261,7 @@ fn search(
     root: &Path,
     needle: &regex::Regex,
     include: Option<Override>,
-    private: Option<PathBuf>,
+    private: Vec<PathBuf>,
     limit: usize,
     sink: &TaskSink,
 ) -> Value {
@@ -355,7 +360,7 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
                 return Err(HostError::failed(crate::tr!("{path} is not a folder", path = display_path(&dir))));
             }
             cx.guard().readable(&dir)?;
-            let private = cx.guard().private_dir();
+            let private = cx.guard().private_dirs();
             spawn(cx, move |sink| {
                 let result = if recursive {
                     Ok(list_recursive(&dir, &root, private, &sink))
@@ -372,7 +377,7 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
             let (_, root) = in_workspace(cx, "")?;
             let filter = glob(&root, &pattern)?;
             let limit = limit.unwrap_or(DEFAULT_RESULTS).min(MAX_RESULTS);
-            let private = cx.guard().private_dir();
+            let private = cx.guard().private_dirs();
             spawn(cx, move |sink| {
                 let found = files(&root, Some(filter), private)
                     .take_while(|_| !sink.cancelled())
@@ -395,7 +400,7 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
                 .map_err(|e| HostError::invalid(crate::tr!("Invalid regular expression: {error}", error = e)))?;
             let include = include.filter(|i| !i.is_empty()).map(|i| glob(&root, &i)).transpose()?;
             let limit = limit.unwrap_or(DEFAULT_RESULTS).min(MAX_RESULTS);
-            let private = cx.guard().private_dir();
+            let private = cx.guard().private_dirs();
             spawn(cx, move |sink| {
                 let found = search(&root, &needle, include, private, limit, &sink);
                 sink.finish(Ok(found));

@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use crate::platform::desktop::{self, Cjk};
+
 use eframe::epaint::text::{Blob, VariationCoords};
 
 use eframe::egui::{
@@ -874,47 +876,6 @@ pub fn semibold(ctx: &egui::Context, size: f32) -> FontId {
     }
 }
 
-/// 文字の系統ごとの CJK フォント。同じ漢字でも字形が言語で違うので、表示言語で順番を変える。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Cjk {
-    Japanese,
-    Korean,
-    SimplifiedChinese,
-    TraditionalChinese,
-}
-
-impl Cjk {
-    /// フォントファミリーの登録名。
-    fn name(self) -> &'static str {
-        match self {
-            Cjk::Japanese => "japanese",
-            Cjk::Korean => "korean",
-            Cjk::SimplifiedChinese => "chinese-simplified",
-            Cjk::TraditionalChinese => "chinese-traditional",
-        }
-    }
-
-    /// (ファイル名, コレクション内の番号)の候補。先に読めたものを使う。
-    fn regular(self) -> &'static [(&'static str, u32)] {
-        match self {
-            Cjk::Japanese => &[("YuGothM.ttc", 1), ("meiryo.ttc", 2), ("msgothic.ttc", 0)],
-            Cjk::Korean => &[("malgun.ttf", 0), ("malgunsl.ttf", 0)],
-            Cjk::SimplifiedChinese => &[("msyh.ttc", 1), ("msyh.ttc", 0)],
-            Cjk::TraditionalChinese => &[("msjh.ttc", 1), ("msjh.ttc", 0)],
-        }
-    }
-
-    /// 見出し用の太い書体の候補。
-    fn bold(self) -> &'static [(&'static str, u32)] {
-        match self {
-            Cjk::Japanese => &[("YuGothB.ttc", 1), ("meiryob.ttc", 2)],
-            Cjk::Korean => &[("malgunbd.ttf", 0)],
-            Cjk::SimplifiedChinese => &[("msyhbd.ttc", 1), ("msyhbd.ttc", 0)],
-            Cjk::TraditionalChinese => &[("msjhbd.ttc", 1), ("msjhbd.ttc", 0)],
-        }
-    }
-}
-
 /// 表示言語に対する CJK フォールバックの順。先頭がその言語の字形になる。
 /// 必要なものだけを読み込むため、全部は並べない(ハングルは常に使えるよう含める)。
 fn cjk_fallback_order(language: &str) -> Vec<Cjk> {
@@ -923,8 +884,7 @@ fn cjk_fallback_order(language: &str) -> Vec<Cjk> {
     match parts.next().unwrap_or("") {
         "ko" => vec![Cjk::Korean, Cjk::Japanese],
         "zh" => {
-            let traditional = parts.any(|p| matches!(p, "hant" | "tw" | "hk" | "mo"));
-            if traditional {
+            if crate::i18n::is_traditional_chinese(&lower) {
                 vec![Cjk::TraditionalChinese, Cjk::Korean, Cjk::Japanese]
             } else {
                 vec![Cjk::SimplifiedChinese, Cjk::Korean, Cjk::Japanese]
@@ -942,7 +902,7 @@ fn pack_name_fonts() -> Vec<Cjk> {
         let lower = info.id.to_ascii_lowercase().replace('_', "-");
         let mut parts = lower.split('-');
         let kind = match parts.next().unwrap_or("") {
-            "zh" if parts.any(|p| matches!(p, "hant" | "tw" | "hk" | "mo")) => Cjk::TraditionalChinese,
+            "zh" if crate::i18n::is_traditional_chinese(&lower) => Cjk::TraditionalChinese,
             "zh" => Cjk::SimplifiedChinese,
             "ko" => Cjk::Korean,
             "ja" => Cjk::Japanese,
@@ -1020,17 +980,16 @@ fn build_fonts(cache: &mut FontCache, language: &str, extras: &[Cjk]) -> FontDef
         ..FontTweak::default()
     };
     let plain = FontTweak::default();
-    let ui = cache.add(&mut fonts, "ui", &[("SegUIVar.ttf", 0), ("segoeui.ttf", 0)], &variable(400.0));
-    let semibold = cache.add(&mut fonts, "ui-semibold", &[("SegUIVar.ttf", 0), ("seguisb.ttf", 0)], &variable(620.0));
-    let mono = cache.add(
-        &mut fonts,
-        "mono",
-        &[("CascadiaCode.ttf", 0), ("CascadiaMono.ttf", 0), ("consola.ttf", 0)],
-        &plain,
-    );
+    let ui = cache.add(&mut fonts, "ui", desktop::UI, &variable(400.0));
+    let semibold = cache.add(&mut fonts, "ui-semibold", desktop::SEMIBOLD, &variable(620.0));
+    let mono = cache.add(&mut fonts, "mono", desktop::MONO, &plain);
 
     // CJK の字は、欧文の x 高さの中心より少し上に乗るので、わずかに下げて行の中で揃える。
-    let cjk_tweak = FontTweak { y_offset_factor: 0.025, ..FontTweak::default() };
+    let cjk_tweak = |weight| {
+        let mut tweak = if cfg!(target_os = "linux") { variable(weight) } else { FontTweak::default() };
+        tweak.y_offset_factor = 0.025;
+        tweak
+    };
     let mut order = cjk_fallback_order(language);
     // 言語の選択肢には、各パックの自分の言語の名前(簡体字の「简体中文」など)が並ぶ。その字が出るように、後ろに足す。
     for kind in extras {
@@ -1040,17 +999,17 @@ fn build_fonts(cache: &mut FontCache, language: &str, extras: &[Cjk]) -> FontDef
     }
     let mut fallbacks: Vec<String> = Vec::new();
     for kind in &order {
-        if cache.add(&mut fonts, kind.name(), kind.regular(), &cjk_tweak) {
+        if cache.add(&mut fonts, kind.name(), desktop::cjk(*kind, false), &cjk_tweak(400.0)) {
             fallbacks.push(kind.name().to_owned());
         }
     }
     // 記号(あれば)。最後の砦。
-    if cache.add(&mut fonts, "symbols", &[("seguisym.ttf", 0)], &plain) {
+    if cache.add(&mut fonts, "symbols", desktop::SYMBOLS, &plain) {
         fallbacks.push("symbols".to_owned());
     }
     let bold = order.first().and_then(|kind| {
         let name = format!("{}-semibold", kind.name());
-        cache.add(&mut fonts, &name, kind.bold(), &cjk_tweak).then_some(name)
+        cache.add(&mut fonts, &name, desktop::cjk(*kind, true), &cjk_tweak(700.0)).then_some(name)
     });
 
     if ui {
@@ -1081,19 +1040,14 @@ struct FontState {
 
 static FONT_STATE: std::sync::Mutex<Option<FontState>> = std::sync::Mutex::new(None);
 
-fn windows_font_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or("C:\\Windows".into())).join("Fonts")
-}
-
-/// Windows のフォントを読み込む。UI は Segoe UI Variable(なければ Segoe UI)、
-/// 等幅は Cascadia Code / Cascadia Mono / Consolas、
-/// 日本語・韓国語・中国語が豆腐にならないよう、表示言語に合わせた順で CJK フォントをフォールバックにする。
+/// OS ごとの候補から UI、等幅、記号のフォントを読み込む。
+/// CJK は表示言語に合わせた順で足す。候補がなければ egui の既定のフォントを残す。
 pub fn install_fonts(ctx: &egui::Context) {
     let language = crate::i18n::effective_language();
     let revision = crate::i18n::revision();
     let mut guard = FONT_STATE.lock().unwrap_or_else(|p| p.into_inner());
     let state = guard.get_or_insert_with(|| FontState {
-        cache: FontCache::new(windows_font_dir()),
+        cache: FontCache::new(desktop::font_dir()),
         language: String::new(),
         revision: 0,
     });
@@ -1247,11 +1201,10 @@ mod tests {
     }
 
     /// Segoe UI Variable があれば、太さの軸を持ち、標準と太字の指定が別々に効く。
+    #[cfg(windows)]
     #[test]
     fn the_variable_ui_font_has_a_weight_axis() {
-        let path = std::path::Path::new(&std::env::var_os("WINDIR").unwrap_or("C:\\Windows".into()))
-            .join("Fonts")
-            .join("SegUIVar.ttf");
+        let path = desktop::font_dir().join("SegUIVar.ttf");
         let Ok(bytes) = std::fs::read(path) else { return };
         let data = FontData::from_owned(bytes);
         let axes = data.variation_axes();
@@ -1295,6 +1248,8 @@ mod tests {
         assert_eq!(cjk_fallback_order("zh-Hans")[0], Cjk::SimplifiedChinese);
         assert_eq!(cjk_fallback_order("zh-TW")[0], Cjk::TraditionalChinese);
         assert_eq!(cjk_fallback_order("zh_hant")[0], Cjk::TraditionalChinese);
+        assert_eq!(cjk_fallback_order("zh-HK")[0], Cjk::TraditionalChinese);
+        assert_eq!(cjk_fallback_order("zh-Hans-HK")[0], Cjk::SimplifiedChinese);
         assert_eq!(cjk_fallback_order("en")[0], Cjk::Japanese);
         assert_eq!(cjk_fallback_order("ru")[0], Cjk::Japanese);
         for lang in ["ja", "ko", "zh-CN", "zh-TW", "en", "fr"] {
@@ -1307,7 +1262,8 @@ mod tests {
 
     #[test]
     fn missing_font_files_are_skipped_silently() {
-        let mut cache = FontCache::new(std::path::PathBuf::from("Z:\\no-such-dir\\Fonts"));
+        let dir = crate::paths::TempDir::new("font-not-installed");
+        let mut cache = FontCache::new(dir.0.join("missing"));
         for lang in ["ja", "ko", "zh-CN", "zh-TW", "en"] {
             let fonts = build_fonts(&mut cache, lang, &[]);
             assert!(fonts.families.contains_key(&FontFamily::Name(SEMIBOLD.into())));
@@ -1319,7 +1275,7 @@ mod tests {
 
     #[test]
     fn fallback_order_is_applied_to_the_families() {
-        let mut cache = FontCache::new(windows_font_dir());
+        let mut cache = FontCache::new(desktop::font_dir());
         let pos = |fonts: &FontDefinitions, name: &str| {
             fonts.families[&FontFamily::Proportional].iter().position(|n| n == name)
         };

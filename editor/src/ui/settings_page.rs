@@ -33,13 +33,21 @@ enum Category {
     Editor,
     Files,
     Language,
+    #[cfg(windows)]
     Updates,
     /// プラグインが宣言した設定。
     Plugins,
 }
 
 impl Category {
-    const ALL: [Self; 5] = [Self::Appearance, Self::Editor, Self::Files, Self::Language, Self::Updates];
+    const ALL: &'static [Self] = &[
+        Self::Appearance,
+        Self::Editor,
+        Self::Files,
+        Self::Language,
+        #[cfg(windows)]
+        Self::Updates,
+    ];
 
     fn title(self) -> &'static str {
         match self {
@@ -47,6 +55,7 @@ impl Category {
             Self::Editor => mark("Editor"),
             Self::Files => mark("Files"),
             Self::Language => mark("Language Server"),
+            #[cfg(windows)]
             Self::Updates => mark("Updates"),
             Self::Plugins => mark("Plugins"),
         }
@@ -167,6 +176,7 @@ const ROWS: &[Row] = &[
         "lsp_enabled",
         switch!(lsp_enabled),
     ),
+    #[cfg(windows)]
     row(
         Category::Updates,
         mark("Automatic Updates"),
@@ -280,7 +290,7 @@ impl SettingsPage {
 
     fn navigation(&mut self, ui: &mut egui::Ui, theme: &Theme, plugins: bool) {
         let entries = std::iter::once((None, mark("All Settings")))
-            .chain(Category::ALL.map(|c| (Some(c), c.title())))
+            .chain(Category::ALL.iter().map(|&c| (Some(c), c.title())))
             .chain(plugins.then_some((Some(Category::Plugins), Category::Plugins.title())));
         for (category, title) in entries {
             let (rect, response) = ui.allocate_exact_size(vec2(NAV_WIDTH, 28.0), Sense::click());
@@ -322,7 +332,7 @@ impl SettingsPage {
         let mut shown = 0;
         let filter = self.category.filter(|_| !ignore_category && self.query.trim().is_empty());
         let only = self.only_plugin.as_ref().filter(|name| **name == self.query);
-        for category in Category::ALL {
+        for &category in Category::ALL {
             if only.is_some() {
                 break;
             }
@@ -671,7 +681,10 @@ mod tests {
     fn rows_can_be_searched_and_reset() {
         assert!(ROWS.iter().any(|r| r.matches("minimap")));
         assert!(ROWS.iter().any(|r| r.matches("wrap")));
+        #[cfg(windows)]
         assert!(ROWS.iter().any(|r| r.matches("auto_update") && r.category == Category::Updates));
+        #[cfg(not(windows))]
+        assert!(!ROWS.iter().any(|r| r.matches("auto_update")));
         assert!(!ROWS.iter().any(|r| r.matches("no such setting")));
         for row in ROWS {
             let mut settings = Settings::default();

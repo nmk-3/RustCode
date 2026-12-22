@@ -4,15 +4,16 @@
 //! 展開することがあるため(`MSYS=noglob` でも止めている)。
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output as ChildOutput, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 use crate::i18n::{t, tf};
 use crate::job::Job;
+use crate::platform::vcs_lsp;
 
 pub struct Output {
     pub ok: bool,
@@ -88,10 +89,15 @@ fn program() -> Option<&'static Path> {
     if let Some(found) = PROGRAM.get() {
         return Some(found);
     }
-    let found = ["git", r"C:\Program Files\Git\cmd\git.exe", r"C:\devkitPro\msys2\usr\bin\git.exe"]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|p| command(p).arg("--version").output().is_ok_and(|o| o.status.success()))?;
+    let dirs = vcs_lsp::tool_path();
+    let candidates = vcs_lsp::executables_on_path(&dirs, "git", &[".exe"]);
+    #[cfg(windows)]
+    let candidates = candidates.chain([
+        PathBuf::from(r"C:\Program Files\Git\cmd\git.exe"),
+        PathBuf::from(r"C:\devkitPro\msys2\usr\bin\git.exe"),
+    ]);
+    let mut candidates = candidates;
+    let found = candidates.find(|p| command(p).arg("--version").output().is_ok_and(|o| o.status.success()))?;
     Some(PROGRAM.get_or_init(|| found))
 }
 
@@ -101,9 +107,7 @@ fn command(program: &Path) -> Command {
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
         // エラーの文面で状況を見分けるので、英語にする。文字コードの設定は変えない。
-        .env("LANGUAGE", "C")
-        .env("MSYS", "noglob")
-        .env("CYGWIN", "noglob");
+        .env("LANGUAGE", "C");
     // 呼び出し元が git の中(フックなど)でも、開いているフォルダーを対象にする。
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_NAMESPACE"] {
         command.env_remove(name);
@@ -112,7 +116,7 @@ fn command(program: &Path) -> Command {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(CREATE_NO_WINDOW).env("MSYS", "noglob").env("CYGWIN", "noglob");
     }
     command
 }
@@ -160,7 +164,6 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
     // 中止できるようにする。アプリが終わったときに、フックが残らないようにもなる。
     // `cmd\git.exe` はすぐに本体を起動するので、最初からジョブに入れて起動する。
     let (mut child, job): (_, Option<Arc<Job>>) = match &cancel {
-        #[cfg(windows)]
         Some(cancel) => {
             let (child, job) = Job::spawn(&mut command).map_err(failed)?;
             let job = Arc::new(job);
@@ -179,18 +182,25 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
             let _ = stdin.write_all(&input);
         })
     });
-    let output = child.wait_with_output().map_err(|e| tf("Cannot run git: {error}", &[("error", &e)]))?;
+    let output = match &job {
+        Some(job) => capture_job(&mut child, job),
+        None => child.wait_with_output(),
+    };
+    if let Some(cancel) = &cancel {
+        cancel.hold(None);
+    }
     if let Some(writer) = writer {
         let _ = writer.join();
     }
-    if let Some(cancel) = &cancel {
-        cancel.hold(None);
-        if cancel.take() && !output.status.success() {
-            if args.first().is_some_and(|a| LOCKING.contains(a)) {
-                remove_stale_lock(dir, started);
-            }
-            return Err(cancelled());
+    let output = output.map_err(failed)?;
+    if let Some(cancel) = &cancel
+        && cancel.take()
+        && !output.status.success()
+    {
+        if args.first().is_some_and(|a| LOCKING.contains(a)) {
+            remove_stale_lock(dir, started);
         }
+        return Err(cancelled());
     }
     if output.status.success()
         && let Some(job) = &job
@@ -203,6 +213,32 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
         stderr = String::from_utf8_lossy(&output.stdout).into_owned();
     }
     Ok(Output { ok: output.status.success(), stdout: output.stdout, stderr })
+}
+
+/// ジョブで回収する間に、標準出力と標準エラーを並行して読み取る。
+fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
+    fn read_all(pipe: Option<impl Read>) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    std::thread::scope(|scope| {
+        let stdout = scope.spawn(move || read_all(stdout));
+        let stderr = scope.spawn(move || read_all(stderr));
+        let status = match job.wait_releasing_on_success(child) {
+            Ok(status) => status,
+            Err(error) => {
+                job.terminate();
+                return Err(error);
+            }
+        };
+        let stdout = stdout.join().map_err(|_| io::Error::other("git stdout reader stopped"))??;
+        let stderr = stderr.join().map_err(|_| io::Error::other("git stderr reader stopped"))??;
+        Ok(ChildOutput { status, stdout, stderr })
+    })
 }
 
 /// 信頼されたリポジトリの読み取り。
@@ -413,6 +449,7 @@ fn points_inside(top: &Path, url: &str) -> bool {
     let file = file.map(percent_decoded);
     let path = match file.as_deref() {
         // "file:///D:/x" は "D:/x"。
+        #[cfg(windows)]
         Some(rest) if rest.starts_with('/') && rest.as_bytes().get(2) == Some(&b':') => &rest[1..],
         Some(rest) => rest,
         // "https://…" や "host:path" の形は、ネットワークの先。
@@ -659,6 +696,7 @@ pub fn describe(stderr: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn settings_that_run_programs_are_listed() {
         let top = Path::new("C:\\作業\\repo");
@@ -694,6 +732,7 @@ mod tests {
         assert_eq!(list(&[("global", "core.hookspath\n~/hooks")]).1, Hooks::Own);
     }
 
+    #[cfg(windows)]
     #[test]
     fn disguised_ways_to_run_programs_are_listed() {
         let top = Path::new("C:\\作業\\repo");

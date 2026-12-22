@@ -105,6 +105,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     // ---- ヘルプ ---------------------------------------------------------
     ("help.shortcuts", mark("Help: Keyboard Shortcuts"), ""),
     ("help.plugins", mark("Help: How to Write Plugins"), ""),
+    #[cfg(windows)]
     ("help.checkUpdates", mark("Help: Check for Updates"), ""),
     ("help.about", mark("Help: About RustCode"), ""),
     // ---- メニューから使う標準の編集操作(キーは本文の入力欄が処理する)-----

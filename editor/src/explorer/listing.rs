@@ -1,5 +1,7 @@
 //! ディレクトリの読み取りと、ファイル名の検証(UI に依存しない部分)。
-use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -53,12 +55,19 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     if name == "." || name == ".." {
         return Err(crate::i18n::t("\".\" and \"..\" cannot be used").into_owned());
     }
-    if name.contains(['/', '\\']) {
+    if name.contains('/') || (cfg!(windows) && name.contains('\\')) {
         return Err(crate::i18n::t("A name cannot contain path separators (/ \\)").into_owned());
     }
-    if name.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c)) {
+    if name.chars().any(|c| c.is_control() || (cfg!(windows) && "<>:\"|?*".contains(c))) {
         return Err(crate::i18n::t("The name contains invalid characters (< > : \" | ? *)").into_owned());
     }
+    #[cfg(windows)]
+    validate_windows_name(name)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn validate_windows_name(name: &str) -> Result<(), String> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(crate::i18n::t("A name cannot end with a period or space").into_owned());
     }
@@ -74,6 +83,7 @@ pub fn validate_name(name: &str) -> Result<(), String> {
 }
 
 /// Windows は末尾のピリオドと空白を取り除くので、そういう名前を含むパスは別の項目を指してしまう。
+#[cfg(windows)]
 pub fn windows_would_trim(path: &Path) -> bool {
     path.components().any(|c| match c {
         Component::Normal(name) => {
@@ -84,28 +94,38 @@ pub fn windows_would_trim(path: &Path) -> bool {
     })
 }
 
+#[cfg(not(windows))]
+pub fn windows_would_trim(_path: &Path) -> bool {
+    false
+}
+
 /// `dir` の下に `name` を作る(または改名する)ときのパス。
 /// `renaming` は改名元。大文字小文字だけの変更は許可する。
 pub fn target_path(dir: &Path, name: &str, renaming: Option<&Path>) -> Result<PathBuf, String> {
     validate_name(name)?;
     // そういう名前を改名すると、別の項目が対象になる。
-    let source = renaming.and_then(Path::file_name);
     if renaming.is_some_and(windows_would_trim) {
         return Err(crate::i18n::t("Items ending in a period or space cannot be renamed here").into_owned());
     }
     let target = dir.join(name);
+    #[cfg(windows)]
+    let source = renaming.and_then(Path::file_name);
+    #[cfg(windows)]
     let same_file = renaming.is_some_and(|from| {
         from.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase()
             // 小文字化が同じでも別のファイルのことがある(区別するフォルダーや K と U+212A)。
             // 改名は上書きするので、指定どおりの名前が他にないことを確かめる。
             && (source == Some(name.as_ref()) || !has_exact_name(dir, name))
     });
+    #[cfg(not(windows))]
+    let same_file = renaming == Some(target.as_path());
     if !same_file && std::fs::symlink_metadata(&target).is_ok() {
         return Err(crate::i18n::tf("\"{name}\" already exists", &[("name", &name)]));
     }
     Ok(target)
 }
 
+#[cfg(windows)]
 fn has_exact_name(dir: &Path, name: &str) -> bool {
     std::fs::read_dir(dir).is_ok_and(|read| read.flatten().any(|item| item.file_name() == name))
 }
@@ -143,7 +163,8 @@ mod tests {
 
     #[test]
     fn missing_directory_is_an_error_not_a_panic() {
-        assert!(read_entries(Path::new("Z:\\does\\not\\exist\\rustcode")).is_err());
+        let dir = crate::paths::TempDir::new("explorer-missing");
+        assert!(read_entries(&dir.0.join("missing")).is_err());
     }
 
     #[test]
@@ -151,8 +172,11 @@ mod tests {
         for ok in ["main.rs", ".env", "a..b", "日本語 メモ.txt", "console.log", "COM10"] {
             assert!(validate_name(ok).is_ok(), "{ok}");
         }
-        for bad in ["", "  ", ".", "..", "a/b", "a\\b", "..\\x", "a:b", "x?", "end.", "end ", "nul", "con.txt", "Com1"] {
+        for bad in ["", "  ", ".", "..", "a/b", "a\0b"] {
             assert!(validate_name(bad).is_err(), "{bad:?}");
+        }
+        for name in ["a\\b", "..\\x", "a:b", "x?", "end.", "end ", "nul", "con.txt", "Com1"] {
+            assert_eq!(validate_name(name).is_err(), cfg!(windows), "{name:?}");
         }
     }
 
@@ -180,6 +204,19 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_names_are_not_trimmed_or_folded() {
+        let dir = crate::paths::TempDir::new("explorer-unix");
+        let source = dir.file("readme.", "first");
+        let target = dir.file("README.", "second");
+        assert!(!windows_would_trim(&source));
+        assert!(target_path(&dir.0, "README.", Some(&source)).is_err());
+        assert_eq!(target_path(&dir.0, "readme ", Some(&source)).unwrap(), dir.0.join("readme "));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second");
+    }
+
+    #[cfg(windows)]
     #[test]
     fn names_windows_would_trim_are_not_renamed() {
         let dir = temp("dotted");
@@ -197,10 +234,11 @@ mod tests {
 
     #[test]
     fn remap_follows_renamed_folders() {
-        let from = Path::new("C:\\w\\old");
-        let to = Path::new("C:\\w\\new");
-        assert_eq!(remap(&from.join("a\\b"), from, to), Some(to.join("a\\b")));
-        assert_eq!(remap(from, from, to), Some(to.to_path_buf()));
-        assert_eq!(remap(Path::new("C:\\w\\older"), from, to), None);
+        let base = Path::new("workspace");
+        let from = base.join("old");
+        let to = base.join("new");
+        assert_eq!(remap(&from.join("a").join("b"), &from, &to), Some(to.join("a").join("b")));
+        assert_eq!(remap(&from, &from, &to), Some(to.clone()));
+        assert_eq!(remap(&base.join("older"), &from, &to), None);
     }
 }

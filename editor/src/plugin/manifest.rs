@@ -274,6 +274,7 @@ fn check_relative(path: &str) -> Result<PathBuf, String> {
     let p = Path::new(path);
     let ok = !path.is_empty()
         && !path.contains(':')
+        && !path.starts_with('\\')
         && p.components().all(|c| matches!(c, Component::Normal(_)));
     if ok {
         Ok(p.to_path_buf())
@@ -588,10 +589,12 @@ impl Manifest {
                 let checked = path.and_then(|path| {
                     let real_dir = dir.canonicalize().map_err(|e| e.to_string())?;
                     let real = path.canonicalize().map_err(|e| format!("{}: {e}", spec.file))?;
-                    if real.starts_with(&real_dir) {
-                        Ok(path)
-                    } else {
+                    if !real.starts_with(&real_dir) {
                         Err(format!("{} points outside the plugin folder", spec.file))
+                    } else if !real.is_file() {
+                        Err(format!("{} is not a regular file", spec.file))
+                    } else {
+                        Ok(path)
                     }
                 });
                 (spec, checked)

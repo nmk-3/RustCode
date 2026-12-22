@@ -41,6 +41,7 @@ fn pump(
     effects
 }
 
+#[cfg(windows)]
 fn junction(link: &Path, target: &Path) -> bool {
     std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
@@ -52,6 +53,7 @@ fn junction(link: &Path, target: &Path) -> bool {
 
 // ---- 書き込み先の制限 ------------------------------------------------------------------
 
+#[cfg(windows)]
 #[test]
 fn a_plugin_cannot_write_into_another_plugin_folder_nested_inside_its_own_through_a_link() {
     let temp = TempDir::with_plugins();
@@ -268,7 +270,7 @@ fn checking_a_path_stays_cheap_with_the_maximum_number_of_plugins() {
     let work = temp.0.join("work");
     std::fs::create_dir_all(&work).unwrap();
     // 書き込みの依頼はどれも UI スレッドで確かめるので、重いと、依頼を続けて UI が遅くなる。
-    let protected = std::rc::Rc::new(Protected::resolve(&temp.data(), &temp.plugins(), &folders));
+    let protected = std::rc::Rc::new(Protected::resolve(&[&temp.data()], &temp.plugins(), &folders, &[]));
     let started = Instant::now();
     for _ in 0..20 {
         let guard = PathGuard::with(protected.clone(), &folders[0]);
@@ -461,6 +463,7 @@ fn giant_or_multiline_texts_in_dialogs_decorations_and_logs_are_cut_down() {
 // ---- 第三者の見直し(悪意のあるプラグインとフォルダーを想定した追加の確認)----------------------
 
 /// 別のスレッドで実行し、時間内に終わらなければ失敗にする(UI スレッドが止まらないことの確認)。
+#[cfg(windows)]
 fn finishes_within<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T + Send + 'static) -> T {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -985,6 +988,7 @@ fn a_file_the_plugin_opened_cannot_be_read_back_without_a_read_permission() {
     assert!(seen(&mut host, "plain", &users).contains("秘密の本文"));
 }
 
+#[cfg(windows)]
 #[test]
 fn a_junction_inside_the_open_folder_cannot_lead_workspace_functions_outside() {
     let temp = TempDir::with_plugins();

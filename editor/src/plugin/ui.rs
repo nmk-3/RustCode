@@ -64,7 +64,7 @@ impl PluginHost {
                     || [&p.name, &p.id, &p.description].iter().any(|s| s.to_lowercase().contains(&needle))
             });
             for plugin in matching {
-                ui.push_id(&plugin.folder, |ui| {
+                ui.push_id(&plugin.dir, |ui| {
                     card(ui, theme, plugin, &mut actions);
                 });
                 ui.add_space(8.0);
@@ -186,7 +186,7 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, actions: &mut Vec<App
                     actions.push(AppAction::OpenPluginSettings(plugin.id.clone()));
                 }
                 if ui.link(RichText::new(crate::tr!("Open Source")).small()).clicked() {
-                    let dir = crate::paths::plugins_dir().join(&plugin.folder);
+                    let dir = &plugin.dir;
                     // 後に開いたほうが前に出るので、定義を先にする。
                     for name in ["plugin.toml", "main.rhai", "main.py", "main.js", "main.mjs", "main.ts"] {
                         let file = dir.join(name);

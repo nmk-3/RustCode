@@ -306,17 +306,48 @@ fn entry_menu(ui: &mut egui::Ui, root: &Path, entry: &Entry, menus: &Menus, ops:
     }
 }
 
-pub(crate) fn reveal_in_windows(path: &Path) -> std::io::Result<()> {
-    let mut command = std::process::Command::new("explorer.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // Windows のパスに `"` は含まれないので、引用符で囲めば安全。
-        command.raw_arg(format!("/select,\"{}\"", path.display()));
+#[cfg(windows)]
+pub(crate) fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    // Windows のパスに `"` は含まれないので、引用符で囲めば安全。
+    std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn()
+        .map(drop)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+
+    // 一般的なデスクトップのフォルダー表示を使う。ファイル自体は起動しない。
+    let mut child = Command::new("xdg-open")
+        .arg(reveal_directory(path)?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // UI は待たず、終わった子プロセスだけ回収する。
+    std::thread::Builder::new().spawn(move || {
+        let _ = child.wait();
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn reveal_directory(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    if absolute.is_dir() {
+        return Ok(absolute);
     }
-    #[cfg(not(windows))]
-    command.arg(path);
-    command.spawn().map(drop)
+    absolute.parent().map(Path::to_path_buf)
+        .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn reveal_in_file_manager(_path: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 impl Explorer {
@@ -812,7 +843,7 @@ impl Explorer {
             }
             Op::CopyText(text) => ctx.copy_text(text),
             Op::Reveal(path) => {
-                if let Err(e) = reveal_in_windows(&path) {
+                if let Err(e) = reveal_in_file_manager(&path) {
                     actions.push(AppAction::Notify(crate::i18n::tf("Cannot launch File Explorer: {error}", &[("error", &e)])));
                 }
             }
@@ -984,8 +1015,7 @@ fn name_input_row(
 mod tests {
     use super::*;
 
-    fn entry(path: &str, is_dir: bool) -> Entry {
-        let path = PathBuf::from(path);
+    fn entry(path: PathBuf, is_dir: bool) -> Entry {
         Entry { name: path.file_name().unwrap().to_string_lossy().into_owned(), path, is_dir }
     }
 
@@ -1001,20 +1031,21 @@ mod tests {
 
     #[test]
     fn flatten_shows_only_expanded_folders_and_places_inputs() {
-        let root = Path::new("C:\\w");
+        let root = Path::new("workspace");
+        let src = root.join("src");
         let mut cache: HashMap<PathBuf, Listing> = HashMap::new();
-        cache.insert(root.into(), Ok(vec![entry("C:\\w\\src", true), entry("C:\\w\\a.txt", false)]));
-        cache.insert("C:\\w\\src".into(), Ok(vec![entry("C:\\w\\src\\main.rs", false)]));
+        cache.insert(root.into(), Ok(vec![entry(src.clone(), true), entry(root.join("a.txt"), false)]));
+        cache.insert(src.clone(), Ok(vec![entry(src.join("main.rs"), false)]));
         let mut expanded = HashSet::new();
 
         let mut rows = Vec::new();
         flatten(&mut rows, root, 0, &cache, &expanded, None);
         assert_eq!(names(&rows), ["0:src", "0:a.txt"]);
 
-        expanded.insert(PathBuf::from("C:\\w\\src"));
+        expanded.insert(src.clone());
         let input = NameInput {
             kind: InputKind::NewFile,
-            dir: "C:\\w\\src".into(),
+            dir: src,
             text: String::new(),
             folder: false,
             error: None,
@@ -1058,7 +1089,7 @@ mod tests {
 
     #[test]
     fn context_menu_stays_on_its_entry_when_the_list_changes() {
-        let root = PathBuf::from("C:\\rustcode-menu-test");
+        let root = PathBuf::from("rustcode-menu-test");
         let ctx = egui::Context::default();
         let mut explorer = Explorer::default();
         explorer.set_root(root.clone());
@@ -1066,7 +1097,7 @@ mod tests {
         explorer.watch_tried = true;
         explorer.listed = true;
         explorer.last_poll = Some(Instant::now());
-        let target = entry("C:\\rustcode-menu-test\\b.txt", false);
+        let target = entry(root.join("b.txt"), false);
         explorer.cache.insert(root.clone(), Ok(vec![target.clone()]));
 
         frame(&ctx, &mut explorer, Vec::new());
@@ -1074,7 +1105,7 @@ mod tests {
         click(&ctx, &mut explorer, row, egui::PointerButton::Secondary);
 
         // メニューを開いている間に、外部で作られたファイルが上に増える。
-        let added = entry("C:\\rustcode-menu-test\\a.txt", false);
+        let added = entry(root.join("a.txt"), false);
         explorer.cache.insert(root.clone(), Ok(vec![added, target.clone()]));
         frame(&ctx, &mut explorer, Vec::new());
         let delete = position(&frame(&ctx, &mut explorer, Vec::new()), "Delete");
@@ -1084,7 +1115,7 @@ mod tests {
 
     #[test]
     fn new_file_input_is_visible_inside_collapsed_folders() {
-        let root = PathBuf::from("C:\\rustcode-collapsed-test");
+        let root = PathBuf::from("rustcode-collapsed-test");
         let ctx = egui::Context::default();
         let mut explorer = Explorer::default();
         explorer.set_root(root.clone());
@@ -1093,6 +1124,16 @@ mod tests {
         assert!(explorer.expanded.contains(&sub));
         assert!(explorer.expanded.contains(&root.join("src")));
         assert!(!explorer.expanded.contains(&root));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reveal_uses_folder_or_file_parent_without_opening_the_file() {
+        let dir = crate::paths::TempDir::new("reveal");
+        let file = dir.file("folder with spaces/-example.txt", "");
+        let folder = file.parent().unwrap();
+        assert_eq!(reveal_directory(&file).unwrap(), folder);
+        assert_eq!(reveal_directory(folder).unwrap(), folder);
     }
 
     #[test]

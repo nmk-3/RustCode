@@ -1,4 +1,4 @@
-//! 配布用のライセンス一覧。package.ps1 から実行する。ソースの絶対パスは出力しない。
+//! 配布用のライセンス一覧。ソースの絶対パスは出力しない。
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
@@ -16,7 +16,12 @@ fn cargo(args: &[&str]) -> String {
 
 fn main() {
     let destination = std::env::args_os().nth(1).expect("output file");
-    let target = "x86_64-pc-windows-msvc";
+    let platform = std::env::args_os().nth(2);
+    let (target, platform_name) = match platform.as_deref().map(|arg| arg.to_str().expect("UTF-8 target triple")) {
+        None | Some("x86_64-pc-windows-msvc") => ("x86_64-pc-windows-msvc", "Windows x64"),
+        Some("x86_64-unknown-linux-gnu") => ("x86_64-unknown-linux-gnu", "Linux x86_64"),
+        Some(other) => panic!("Unsupported notices target: {other}"),
+    };
     // Cargo.lock には他の OS 専用のクレートもあるので、実際の依存ツリーと照合する。
     let tree = cargo(&["tree", "--target", target, "--edges", "normal", "--prefix", "none"]);
     let mut required: BTreeSet<_> = tree
@@ -28,7 +33,7 @@ fn main() {
         .collect();
     let json = cargo(&["metadata", "--format-version", "1", "--filter-platform", target]);
     let metadata: serde_json::Value = serde_json::from_str(&json).expect("cargo metadata");
-    let mut listing = String::from("Third-party notices for RustCode (Windows x64)\n\n");
+    let mut listing = format!("Third-party notices for RustCode ({platform_name})\n\n");
     listing.push_str("Package versions, declared licenses and links to the corresponding source code\n\n");
     // 同じ本文は一度だけ載せ、対象のパッケージを列挙する。
     let mut texts: BTreeMap<String, Vec<String>> = BTreeMap::new();

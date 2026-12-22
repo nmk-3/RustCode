@@ -762,10 +762,16 @@ fn undo_is_refused_when_another_commit_was_made_meanwhile() {
     assert!(f.notices.iter().any(|n| n.contains("changed")), "{:?}", f.notices);
 }
 
-/// MSYS の sh で動くフックを置く。
+/// sh で動くフックを一時リポジトリに置く。
 fn hook(f: &Fixture, name: &str, script: &str) {
     f.git(&["config", "core.hooksPath", "hooks"]);
-    f.write(&format!("hooks/{name}"), format!("#!/bin/sh\n{script}\n"));
+    let hook_path = format!("hooks/{name}");
+    f.write(&hook_path, format!("#!/bin/sh\n{script}\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(f.path(&hook_path), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     f.write(".git/info/exclude", "hooks/\n");
 }
 

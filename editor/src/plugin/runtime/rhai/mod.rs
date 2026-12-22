@@ -139,13 +139,11 @@ struct Limits {
 }
 
 impl Limits {
-    fn new(time: Duration) -> Self {
+    fn new(time: Duration) -> Result<Self, String> {
         let now = Instant::now();
-        Self {
-            deadline: now + time,
-            memory: memory::committed().saturating_add(MAX_MEMORY_GROWTH),
-            next_memory_check: now,
-        }
+        let memory = memory::committed().and_then(|base| base.checked_add(MAX_MEMORY_GROWTH))
+            .ok_or_else(|| crate::tr!("Cannot measure process memory").into_owned())?;
+        Ok(Self { deadline: now + time, memory, next_memory_check: now })
     }
 }
 
@@ -155,6 +153,9 @@ fn describe(mut error: Box<EvalAltResult>) -> String {
     let mut message = match &*error {
         EvalAltResult::ErrorTerminated(reason, _) if reason.to_string() == "memory" => {
             crate::tr!("Stopped because it used too much memory").into_owned()
+        }
+        EvalAltResult::ErrorTerminated(reason, _) if reason.to_string() == "memory-unavailable" => {
+            crate::tr!("Cannot measure process memory").into_owned()
         }
         EvalAltResult::ErrorTerminated(..) => crate::tr!("Stopped because it exceeded the time limit").into_owned(),
         EvalAltResult::ErrorTooManyOperations(..) => crate::tr!("Stopped because it exceeded the instruction limit").into_owned(),
@@ -213,12 +214,13 @@ fn build_engine(shared: &Rc<Shared>, limits: &Rc<Cell<Limits>>) -> Result<Engine
         let mut limits = cell.get();
         if now >= limits.next_memory_check {
             limits.next_memory_check = now + MEMORY_CHECK_INTERVAL;
-            if memory::committed() > limits.memory {
+            let current = memory::committed();
+            if current.is_none_or(|usage| usage > limits.memory) {
                 // sort のようにコールバックのエラーを握りつぶす関数があるので、以後も失敗させ続ける。
                 limits.memory = 0;
                 limits.next_memory_check = now;
                 cell.set(limits);
-                return Some(Dynamic::from("memory"));
+                return Some(Dynamic::from(if current.is_some() { "memory" } else { "memory-unavailable" }));
             }
             cell.set(limits);
         }
@@ -275,7 +277,7 @@ impl Script {
             callbacks: RefCell::new(HashMap::new()),
             functions: RefCell::default(),
         });
-        let limits = Rc::new(Cell::new(Limits::new(Duration::ZERO)));
+        let limits = Rc::new(Cell::new(Limits::new(Duration::ZERO)?));
         let mut engine = build_engine(&shared, &limits)?;
         let ast = catch_unwind(AssertUnwindSafe(|| engine.compile(source)))
             .map_err(|_| crate::tr!("An internal error occurred while parsing the script").into_owned())?
@@ -332,11 +334,18 @@ impl Script {
         origin: Origin,
         limit: Duration,
     ) -> Result<(), String> {
+        let limits = match Limits::new(limit) {
+            Ok(limits) => limits,
+            Err(error) => {
+                *self.shared.arg.borrow_mut() = Dynamic::UNIT;
+                return Err(error);
+            }
+        };
         let mut state = call.clone();
         state.begin_call();
         *self.shared.call.borrow_mut() = Some(state);
         self.shared.origin.set(origin);
-        self.limits.set(Limits::new(limit));
+        self.limits.set(limits);
         let result = catch_unwind(AssertUnwindSafe(|| {
             // トップレベルの文は実行しない。
             let options = CallFnOptions::new().eval_ast(false);

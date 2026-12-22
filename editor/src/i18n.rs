@@ -35,52 +35,22 @@ pub const DEFAULT_LANGUAGE: &str = "en";
 /// 英語に固定したいときだけ `en` を選ぶ。
 pub const AUTO_LANGUAGE: &str = "auto";
 
-/// OS の表示言語(`ja-JP` など)。分からなければ空。
-fn system_locale() -> String {
-    #[cfg(windows)]
-    {
-        unsafe extern "system" {
-            fn GetUserPreferredUILanguages(flags: u32, count: *mut u32, buffer: *mut u16, len: *mut u32) -> i32;
-            fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
-        }
-        // 表示言語(地域の形式とは別の設定)。一覧の先頭を使う。
-        const MUI_LANGUAGE_NAME: u32 = 0x8;
-        let mut list = [0u16; 512];
-        let (mut count, mut len) = (0u32, list.len() as u32);
-        // SAFETY: `len` は `list` の要素数。
-        let ok = unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, list.as_mut_ptr(), &mut len) };
-        if ok != 0 && count > 0 {
-            let first = list.split(|&c| c == 0).next().unwrap_or_default();
-            if !first.is_empty() {
-                return String::from_utf16_lossy(first);
-            }
-        }
-        // 取れないときは、地域の形式の言語を使う。
-        let mut buffer = [0u16; 85];
-        // SAFETY: 長さ 85 の領域を渡す(LOCALE_NAME_MAX_LENGTH)。
-        let written = unsafe { GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32) };
-        if written > 1 {
-            return String::from_utf16_lossy(&buffer[..(written as usize - 1)]);
-        }
-        String::new()
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).unwrap_or_default()
-    }
+/// 中国語のタグが繁体字向けか。地域より明示された文字体系を優先する。
+pub(crate) fn is_traditional_chinese(tag: &str) -> bool {
+    !tag.split('-').any(|p| p == "hans") && tag.split('-').any(|p| matches!(p, "hant" | "tw" | "hk" | "mo"))
 }
 
 /// 自動のとき、入っているパックから使うものを選ぶ。
 /// OS の言語に合うもの(`zh-TW` なら `zh-TW`、なければ `zh` 系)を使う。合うものがなく、
 /// パックが 1 つだけならそれを使う(入れたパックを優先する)。複数あって合うものがなければ英語。
 fn pick_auto(tables: &[(String, Arc<Table>)], locale: &str) -> Option<(String, Arc<Table>)> {
-    let locale = locale.to_ascii_lowercase().replace('_', "-");
-    let locale = locale.split('.').next().unwrap_or("").to_owned();
-    let primary = locale.split('-').next().unwrap_or("").to_owned();
-    // 中国語は、地域より文字(簡体字・繁体字)の違いが大きい。
-    let traditional = |tag: &str| {
-        !tag.split('-').any(|p| p == "hans") && tag.split('-').any(|p| matches!(p, "hant" | "tw" | "hk" | "mo"))
+    // POSIX のエンコーディングと修飾子は、言語 ID の照合には使わない。
+    let locale = locale.trim().split(['.', '@']).next().unwrap_or("").to_ascii_lowercase().replace('_', "-");
+    let locale = match locale.as_str() {
+        "c" | "posix" => DEFAULT_LANGUAGE,
+        other => other,
     };
+    let primary = locale.split('-').next().unwrap_or("");
     let score = |id: &str| -> u8 {
         let id = id.to_ascii_lowercase().replace('_', "-");
         if locale.is_empty() {
@@ -89,8 +59,8 @@ fn pick_auto(tables: &[(String, Arc<Table>)], locale: &str) -> Option<(String, A
             3
         } else if locale.starts_with(&format!("{id}-")) {
             2
-        } else if id.split('-').next() == Some(primary.as_str()) {
-            if primary == "zh" && traditional(&id) == traditional(&locale) { 2 } else { 1 }
+        } else if id.split('-').next() == Some(primary) {
+            if primary == "zh" && is_traditional_chinese(&id) == is_traditional_chinese(locale) { 2 } else { 1 }
         } else {
             0
         }
@@ -288,7 +258,7 @@ impl State {
         let found = if wanted.eq_ignore_ascii_case(DEFAULT_LANGUAGE) {
             None
         } else if wanted.eq_ignore_ascii_case(AUTO_LANGUAGE) {
-            pick_auto(&self.tables, &system_locale())
+            pick_auto(&self.tables, &crate::platform::desktop::system_locale())
         } else {
             self.tables.iter().find(|(id, _)| id.eq_ignore_ascii_case(&wanted)).map(|(id, t)| (id.clone(), t.clone()))
         };

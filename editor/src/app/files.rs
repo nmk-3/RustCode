@@ -345,7 +345,7 @@ impl App {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod case_tests {
     use super::super::tests::Harness;
 
@@ -372,6 +372,7 @@ mod case_tests {
         assert!(h.app.toasts.iter().any(|(text, _)| text.contains("destination.txt")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn renaming_and_deleting_ignore_the_case_of_paths() {
         let dir = std::env::temp_dir().join(format!("rustcode-case-{}", std::process::id()));
@@ -386,5 +387,22 @@ mod case_tests {
         h.app.file_deleted(&dir.join("NEW"));
         assert!(h.app.docs[i].is_dirty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn renaming_and_deleting_distinguish_case_of_paths() {
+        let dir = crate::paths::TempDir::new("distinct-case");
+        let original = dir.file("Sub/a.txt", "a");
+        let other = dir.file("SUB/a.txt", "b");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&original));
+        let i = h.app.active_text_doc().unwrap();
+        assert!(h.app.open_file(&other));
+        assert_ne!(h.app.active_text_doc(), Some(i));
+        h.app.file_renamed(&other, &dir.0.join("replacement.txt"));
+        h.app.file_deleted(&dir.0.join("SUB"));
+        assert_eq!(h.app.docs[i].path.as_deref(), Some(original.as_path()));
+        assert!(!h.app.docs[i].is_dirty());
     }
 }

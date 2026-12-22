@@ -365,11 +365,27 @@ fn write_file_with(
         Err(error) => return Err(error),
     };
     let path = existing.as_deref().unwrap_or(requested);
+    #[cfg(unix)]
+    let original = existing.as_deref().map(SaveTarget::open).transpose()?;
+    #[cfg(not(unix))]
     if existing.is_some() && std::fs::metadata(path)?.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let (temp, mut file) = create(path)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let written = (|| {
+        #[cfg(unix)]
+        if let Some(original) = &original {
+            original.check_owner(&file)?;
+            #[cfg(target_os = "linux")]
+            reject_access_acl(&file)?;
+        }
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        if let Some(original) = &original {
+            original.copy_mode(&file)?;
+        }
+        file.sync_all()
+    })();
     drop(file);
     if let Err(error) = written {
         let _ = std::fs::remove_file(&temp);
@@ -382,7 +398,14 @@ fn write_file_with(
     }
     // Do not fall back to truncating the original, even if replacement fails because another
     // program has the file open. Keep the complete pending copy if the OS did not consume it.
-    replace(path, &temp).map_err(|error| {
+    let replace_target = || {
+        #[cfg(unix)]
+        if let Some(original) = &original {
+            original.verify(requested, path)?;
+        }
+        replace(path, &temp)
+    };
+    replace_target().map_err(|error| {
         if temp.is_file() {
             io::Error::new(error.kind(), format!("{error} → {}", temp.display()))
         } else {
@@ -391,13 +414,116 @@ fn write_file_with(
     })
 }
 
+/// Linux では名前を入れ替える権限だけでなく、元のファイルを直接書けることも確かめる。
+#[cfg(unix)]
+struct SaveTarget {
+    handle: std::fs::File,
+    initial: std::fs::Metadata,
+}
+
+#[cfg(unix)]
+impl SaveTarget {
+    fn open(path: &Path) -> io::Result<Self> {
+        let before = path.symlink_metadata()?;
+        if !before.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // 書き込み用に開いて OS のアクセスチェックを通すが、中身は変更しない。
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).truncate(false);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // 先に確認した通常ファイルを開く。途中で別の種類になっていてもリンクをたどらず、待ち続けない。
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let handle = options.open(path)?;
+        let initial = handle.metadata()?;
+        if initial.permissions().readonly() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if !Self::same_file(&before, &initial) {
+            return Err(Self::changed_error());
+        }
+        #[cfg(target_os = "linux")]
+        reject_access_acl(&handle)?;
+        Ok(Self { handle, initial })
+    }
+
+    fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+    }
+
+    fn check_owner(&self, replacement: &std::fs::File) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let new = replacement.metadata()?;
+        // 一時ファイルが同じ所有者・グループにならなければ、権限の意味が変わるため置き換えない。
+        if (new.uid(), new.gid()) != (self.initial.uid(), self.initial.gid()) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, t("Cannot preserve file owner or group").into_owned()));
+        }
+        Ok(())
+    }
+
+    fn copy_mode(&self, replacement: &std::fs::File) -> io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // 通常の読み書き・実行ビットを引き継ぐ。特殊ビットやその他の拡張属性は複製しない。
+        replacement.set_permissions(std::fs::Permissions::from_mode(self.initial.mode() & 0o777))
+    }
+
+    fn verify(&self, requested: &Path, path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let visible = path.symlink_metadata()?;
+        let held = self.handle.metadata()?;
+        #[cfg(target_os = "linux")]
+        reject_access_acl(&self.handle)?;
+        if !Self::same_file(&visible, &held) || requested.canonicalize()? != path
+            || (held.uid(), held.gid(), held.mode()) != (self.initial.uid(), self.initial.gid(), self.initial.mode())
+        {
+            return Err(Self::changed_error());
+        }
+        Ok(())
+    }
+
+    fn changed_error() -> io::Error {
+        io::Error::other(t("The file changed during save").into_owned())
+    }
+}
+
+/// POSIX ACL を通常のモードに置き換えるとアクセスできる人が変わりうるので、置換保存を断る。
+#[cfg(target_os = "linux")]
+fn reject_access_acl(file: &std::fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: 有効なファイル記述子と NUL 終端の名前を渡す。NULL と長さ 0 はサイズだけの問い合わせ。
+    let len = unsafe {
+        libc::fgetxattr(file.as_raw_fd(), c"system.posix_acl_access".as_ptr(), std::ptr::null_mut(), 0)
+    };
+    if len >= 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(()),
+        _ => Err(error),
+    }
+}
+
 fn create_temp(target: &Path) -> io::Result<(PathBuf, std::fs::File)> {
     for n in 0..100 {
         let temp = target.with_file_name(format!(".rustcode-recovery-{}-{n}", std::process::id()));
         if temp == target {
             continue;
         }
-        match std::fs::File::create_new(&temp) {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // 書き込み途中の文書は同じユーザーだけが読める。
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -664,6 +790,53 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         std::fs::set_permissions(&path, permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_through_symlink_preserves_link_and_target_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let dir = TempDir::new("doc-link");
+        let path = dir.file("script.sh", "old");
+        let link = dir.0.join("alias.sh");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o751)).unwrap();
+        symlink("script.sh", &link).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+
+        write_file(&link, b"new").unwrap();
+
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("script.sh"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(after.mode() & 0o777, 0o751);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_newer_atomic_replacement_is_not_overwritten() {
+        let dir = TempDir::new("doc-concurrent-edit");
+        let path = dir.file("memo.txt", "original");
+        let newer = dir.file("other-edit.txt", "newer version");
+        let result = write_file_with(&path, b"my version", |target| {
+            let temp = create_temp(target)?;
+            std::fs::rename(newer, target)?;
+            Ok(temp)
+        }, |_, _| panic!("the original is no longer at the destination"));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "newer version");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_document_starts_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("doc-owner-only");
+        let path = dir.0.join("new.txt");
+        write_file(&path, b"private").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
     }
 
     #[test]

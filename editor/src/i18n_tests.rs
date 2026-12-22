@@ -488,6 +488,11 @@ fn auto_prefers_the_pack_matching_the_system_language() {
     let tables = make(&["fr", "ja", "de", "zh-CN", "zh-TW"]);
     assert_eq!(pick_auto(&tables, "ja-JP").unwrap().0, "ja");
     assert_eq!(pick_auto(&tables, "de_DE.UTF-8").unwrap().0, "de");
+    assert_eq!(pick_auto(&tables, "ja_JP.UTF-8@calendar").unwrap().0, "ja");
+    assert_eq!(pick_auto(&tables, "zh_HK.UTF-8@calendar").unwrap().0, "zh-TW");
+    assert_eq!(pick_auto(&tables, "zh-Hans-HK").unwrap().0, "zh-CN");
+    assert!(pick_auto(&tables, "C.UTF-8").is_none());
+    assert!(pick_auto(&tables, "POSIX").is_none());
     assert_eq!(pick_auto(&tables, "zh-TW").unwrap().0, "zh-TW");
     assert_eq!(pick_auto(&tables, "zh-CN").unwrap().0, "zh-CN");
     // 合うものがなく、パックが複数あるなら英語(勝手に別の言語を選ばない)。
