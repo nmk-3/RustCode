@@ -40,8 +40,8 @@ Rhai 版と同じ機能(エディターの操作、フォルダーの読み書�
 | 例 | 内容 |
 |---|---|
 | `python-todo` | フォルダー全体の TODO / FIXME を探して木で表示し、押した行を開く(サイドバーの画面、ステータス、問題パネル、エクスプローラーの右クリック) |
-| `js-json-tools` | JSON の整形・圧縮・キーの並べ替え。壊れた JSON を「問題」パネルに出す(設定、右クリック、クイックピック) |
-| `python-web-tools` | URL の内容を挿入、パスやテキストのクリップボードへのコピー、外部プログラム(git)の実行(`network` / `clipboard` / `process`) |
+| `js-json-tools` | JSON の整形・圧縮・キーの並べ替え結果を新しいタブに表示。壊れた JSON を「問題」パネルに出す(設定、右クリック、クイックピック) |
+| `python-web-tools` | URL の内容を新しいタブで表示、パスやテキストのクリップボードへのコピー、外部プログラム(git)の実行(`network` / `clipboard` / `process`) |
 
 ## 2. plugin.toml
 
@@ -110,6 +110,8 @@ resource = "file"                    # any | file | folder(explorer/context)
 
 `sdk\python\rustcode.py` と `sdk\javascript\rustcode.js` は、通信の部分を引き受ける 1 ファイルのライブラリです。標準ライブラリだけで動き、プラグインのフォルダーにコピーして使います(ひな形には入っています)。
 
+外部呼び出しは非同期です。送信時の選択位置と、editor.replaceSelection が実際に変更する選択位置は一致するとは限りません。path の指定は同一ファイル内の選択変更を検出しません。以下の外部ひな形では結果だけを新しいタブに開きます。以前作成したひな形・第三者プラグインは自動更新されません。Linux のファイル名のうち UTF-8 で可逆に表現できないものはファイル一覧・検索に含めません。
+
 ### Python
 
 ```python
@@ -117,9 +119,11 @@ import rustcode
 
 @rustcode.command("hello")                    # plugin.toml の [[commands]] の id
 def hello(context, arg):
+    if context.get("selectionTruncated", True):
+        rustcode.window.notify("選択内容が省略されたため、新しいタブは作成しません")
+        return
     name = context["selection"] or "世界"
-    rustcode.editor.replace_selection(f"こんにちは、{name}!")
-    rustcode.window.notify("挿入しました")
+    rustcode.editor.new_document(f"こんにちは、{name}!")
 
 @rustcode.on("save")                          # イベント
 def on_save(context, data):
@@ -144,9 +148,12 @@ rustcode.run()                                # 最後に呼ぶ
 const rustcode = require("./rustcode");
 
 rustcode.command("hello", async (context, arg) => {
+  if (context.selectionTruncated !== false) {
+    await rustcode.window.notify("選択内容が省略されたため、新しいタブは作成しません");
+    return;
+  }
   const name = context.selection || "世界";
-  await rustcode.editor.replaceSelection(`こんにちは、${name}!`);
-  await rustcode.window.notify("挿入しました");
+  await rustcode.editor.newDocument(`こんにちは、${name}!`);
 });
 
 rustcode.on("save", async (context, data) => {

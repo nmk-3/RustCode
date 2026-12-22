@@ -46,8 +46,9 @@ impl Fixture {
         let _ = std::fs::remove_dir_all(&base);
         let dir = base.join(WORK);
         std::fs::create_dir_all(&dir).unwrap();
-        // 信頼していないフォルダーとして扱う(実際の使い始めと同じ)。
+        // Ordinary workflow tests exercise an explicitly trusted workspace.
         let trust = crate::trust::Trust::load(None);
+        trust.grant(&dir).unwrap();
         let state = GitState { trash: Some(fake_trash), trust, ..GitState::default() };
         Self { base, dir, state, ctx: egui::Context::default(), notices: Vec::new() }
     }
@@ -398,6 +399,7 @@ fn single_hunks_can_be_staged_and_unstaged() {
 #[test]
 fn not_a_repository_until_initialized() {
     let mut f = Fixture::empty("init");
+    f.state.trust.revoke(&f.dir).unwrap();
     let ctx = f.ctx.clone();
     // フォルダーがなくても、コマンドは通知を返すだけ。
     assert!(matches!(f.state.command("git.commit", None, &ctx)[..], [AppAction::Notify(_)]));
@@ -406,8 +408,52 @@ fn not_a_repository_until_initialized() {
     assert_eq!(f.state.branch(), None);
     assert!(matches!(f.state.command("git.stageAll", None, &ctx)[..], [AppAction::Notify(_)]));
     f.run(GitAction::Init);
+    assert_eq!(f.state.dialog_title(), Some("Do you trust this repository?"));
+    assert!(!f.path(".git").exists());
+    f.accept();
     assert!(matches!(f.state.repo, Repo::Ready(_)), "{:?}", f.notices);
     assert!(f.path(".git").is_dir());
+}
+
+#[test]
+fn ordinary_untrusted_stage_waits_for_consent_even_with_no_named_programs() {
+    let mut f = Fixture::new("plain-consent");
+    f.state.trust.revoke(&f.dir).unwrap();
+    f.write("pending.txt", "pending");
+    f.open(&f.dir.clone());
+    f.run(GitAction::StageAll);
+    assert_eq!(f.state.dialog_title(), Some("Do you trust this repository?"));
+    assert!(f.git(&["ls-files"]).is_empty());
+    f.accept();
+    assert_eq!(f.git(&["ls-files"]).trim(), "pending.txt");
+}
+
+#[test]
+fn stale_consent_neither_grants_trust_nor_stages() {
+    let mut f = Fixture::new("outdated-consent");
+    f.state.trust.revoke(&f.dir).unwrap();
+    f.write("note", "unchanged");
+    f.open(&f.dir.clone());
+    let ctx = f.ctx.clone();
+    let consent = (f.snapshot().top.clone(), Some(b"previous repository".to_vec()));
+    f.state.start_checked(Op::Stage(vec!["note".into()]), &ctx, Some(consent));
+    f.settle();
+    assert!(!f.state.trust.trusted_now(&f.dir));
+    assert!(f.git(&["ls-files"]).is_empty());
+    assert!(f.notices.iter().any(|n| n.contains("cancelled")), "{:?}", f.notices);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_subfolder_uses_the_real_repository_top() {
+    let mut f = Fixture::new("alias-subfolder");
+    f.write("sub/note", "note");
+    let alias = f.base.join("alias");
+    std::os::unix::fs::symlink(f.path("sub"), &alias).unwrap();
+    f.open(&alias);
+    assert_eq!(f.snapshot().top, f.dir.canonicalize().unwrap());
+    f.run(GitAction::Stage(vec![alias.join("note")]));
+    assert_eq!(f.git(&["ls-files"]).trim(), "sub/note");
 }
 
 #[test]
@@ -594,6 +640,7 @@ fn age(f: &Fixture, rel: &str, seconds: u64) {
 #[test]
 fn opening_a_folder_does_not_run_filters_from_the_repository() {
     let mut f = Fixture::new("filter");
+    f.state.trust.revoke(&f.dir).unwrap();
     f.write(".gitattributes", "*.txt filter=a=b\n");
     f.write("a.txt", "中身\n");
     f.commit_all("最初");
@@ -778,6 +825,7 @@ fn hook(f: &Fixture, name: &str, script: &str) {
 #[test]
 fn hooks_in_an_untrusted_repository_run_only_after_confirmation() {
     let mut f = Fixture::new("trust-hook");
+    f.state.trust.revoke(&f.dir).unwrap();
     f.write("a.txt", "一\n");
     f.commit_all("最初");
     hook(&f, "pre-commit", "echo ran >> ../ran");

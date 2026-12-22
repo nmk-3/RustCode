@@ -38,6 +38,7 @@ impl App {
     pub(crate) fn revoke_trust(&mut self, folder: &Path, ctx: &egui::Context) {
         if let Err(e) = self.trust.revoke(folder) {
             self.notify(e);
+            return;
         }
         // 動いている言語サーバーは、いったん止める。
         self.restart_lsp();

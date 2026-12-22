@@ -178,8 +178,16 @@ fn run_hello_template(kind: TemplateKind) {
     };
     let mut effects = approve(&mut host, "hello-ext", &context);
     effects.extend(host.run_command("plugin.hello-ext.hello", &context));
-    pump_until(&mut host, &context, &mut effects, |_, e| notified(e, "Inserted a greeting"));
-    assert!(effects.contains(&PluginEffect::ReplaceSelection("Hello, 世界!".into())), "{effects:?}");
+    // Deliver the reply after the user has switched to a different buffer.
+    let other = EditorContext { text: "untouched".into(), ..ctx() };
+    pump_until(&mut host, &other, &mut effects, |_, e| notified(e, "Created a greeting in a new tab"));
+    assert!(effects.contains(&PluginEffect::NewDocument { text: "Hello, 世界!".into(), language: None }), "{effects:?}");
+    assert!(!effects.iter().any(|e| matches!(e, PluginEffect::ReplaceSelection(_) | PluginEffect::SetText(_))));
+    let big = "x".repeat(1024 * 1024 + 1);
+    let large = EditorContext { text: big.clone(), selection: big, ..ctx() };
+    let mut declined = host.run_command("plugin.hello-ext.hello", &large);
+    pump_until(&mut host, &other, &mut declined, |_, e| notified(e, "Selection preview is incomplete; no greeting created"));
+    assert!(!declined.iter().any(|e| matches!(e, PluginEffect::NewDocument { .. } | PluginEffect::ReplaceSelection(_) | PluginEffect::SetText(_))));
     effects.extend(host.emit(PluginEvent::Save, &context));
     pump_until(&mut host, &context, &mut effects, |h, _| logged(h, "Saved: メモ.txt"));
     // 受け取らないイベントは送らない。
@@ -613,15 +621,15 @@ fn the_javascript_json_example_works() {
     let mut host = temp.host();
     let mut effects = approve(&mut host, "js-json-tools", &context);
     effects.extend(host.run_command("plugin.js-json-tools.format", &context));
-    pump_until(&mut host, &context, &mut effects, |_, e| e.iter().any(|e| matches!(e, PluginEffect::SetText(_))));
+    pump_until(&mut host, &context, &mut effects, |_, e| e.iter().any(|e| matches!(e, PluginEffect::NewDocument { .. })));
     let formatted = "{\n  \"b\": 12345678901234567890,\n  \"a\": \"\u{2028}\"\n}\n";
-    assert!(effects.contains(&PluginEffect::SetText(formatted.into())), "{effects:?}");
+    assert!(effects.contains(&PluginEffect::NewDocument { text: formatted.into(), language: Some("json".into()) }), "{effects:?}");
 
     effects.clear();
     effects.extend(host.run_command("plugin.js-json-tools.choose", &context));
     pump_until(&mut host, &context, &mut effects, |h, _| h.has_dialog());
     host.answer_dialog(json!("minify"));
-    pump_until(&mut host, &context, &mut effects, |_, e| e.iter().any(|e| matches!(e, PluginEffect::SetText(_))));
+    pump_until(&mut host, &context, &mut effects, |_, e| e.iter().any(|e| matches!(e, PluginEffect::NewDocument { .. })));
 
     let broken = EditorContext { text: "{\n  \"a\": ,\n}".into(), ..context.clone() };
     effects.extend(host.emit(PluginEvent::Save, &broken));
@@ -665,12 +673,12 @@ fn the_python_web_example_uses_network_clipboard_and_process() {
     let mut host = temp.host();
     assert_eq!(host.awaiting().len(), 1);
     // 許可する前は、何も動かない。
-    assert!(host.run_command("plugin.python-web-tools.fetch", &context).iter().all(|e| !matches!(e, PluginEffect::ReplaceSelection(_))));
+    assert!(host.run_command("plugin.python-web-tools.fetch", &context).iter().all(|e| !matches!(e, PluginEffect::NewDocument { .. } | PluginEffect::ReplaceSelection(_))));
     let mut effects = approve(&mut host, "python-web-tools", &context);
     effects.extend(host.run_command("plugin.python-web-tools.fetch", &context));
-    pump_until(&mut host, &context, &mut effects, |_, e| notified(e, "文字を挿入しました"));
+    pump_until(&mut host, &context, &mut effects, |_, e| notified(e, "文字を新しいタブに表示しました"));
     server.join().unwrap();
-    assert!(effects.contains(&PluginEffect::ReplaceSelection("取得した本文\n".into())), "{effects:?}");
+    assert!(effects.contains(&PluginEffect::NewDocument { text: "取得した本文\n".into(), language: None }), "{effects:?}");
 
     effects.clear();
     effects.extend(host.run_command("plugin.python-web-tools.copy-path", &context));

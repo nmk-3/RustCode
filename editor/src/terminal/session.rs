@@ -215,6 +215,7 @@ impl Session {
         #[cfg(target_os = "linux")]
         let (control, listener) = linux::control().map_err(|e| text(&e))?;
         let reader = pair.master.try_clone_reader().map_err(|e| text(&e))?;
+        #[cfg(not(target_os = "linux"))]
         let writer = pair.master.take_writer().map_err(|e| text(&e))?;
         #[cfg(windows)]
         restore_ctrl_c();
@@ -229,7 +230,7 @@ impl Session {
         #[cfg(target_os = "linux")]
         {
             let worker = linux::Worker {
-                reader, writer, child, queue, parser: parser.clone(), exit: exit.clone(),
+                reader, child, queue, parser: parser.clone(), exit: exit.clone(),
                 closing: control.closing(), fd, listener,
             };
             std::thread::spawn(move || worker.run(wake.as_ref()));

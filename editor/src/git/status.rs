@@ -57,6 +57,9 @@ pub struct Commit {
 pub struct Snapshot {
     /// 作業ツリーの先頭。
     pub top: PathBuf,
+    pub(super) opened: PathBuf,
+    pub(super) canonical_opened: PathBuf,
+    pub(super) git_dir: Vec<u8>,
     pub head: Head,
     pub entries: Vec<Entry>,
     /// ファイルとフォルダーの状態。キーは `key`。
@@ -71,6 +74,20 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Map the selected workspace alias, not the leaf: missing files and tracked symlinks remain selectable.
+    pub(super) fn mapped<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
+        if self.opened != self.canonical_opened
+            && let Ok(rel) = path.strip_prefix(&self.opened)
+        {
+            return std::borrow::Cow::Owned(self.canonical_opened.join(rel));
+        }
+        std::borrow::Cow::Borrowed(path)
+    }
+
+    pub(super) fn relative(&self, path: &Path) -> Option<String> {
+        super::relative(&self.top, &self.mapped(path))
+    }
+
     /// 修正の対象を特定できないときと、マージの途中では、修正を選べない。
     pub(super) fn amendable_head(&self) -> Option<&Commit> {
         self.history.first().filter(|_| !self.head.unborn && self.merging.is_none())
@@ -89,27 +106,31 @@ pub fn key(path: &Path) -> String {
 #[cfg(unix)]
 pub(crate) use crate::platform::vcs_lsp::native_path_key as key;
 
-/// 実際の場所(長い名前)。調べられないときと、ネットワークの先は、そのまま返す。
-fn long_path(path: &Path) -> std::path::PathBuf {
-    let Ok(real) = std::fs::canonicalize(path) else { return path.to_path_buf() };
-    #[cfg(windows)]
-    {
-        let text = real.to_string_lossy();
-        match text.strip_prefix(r"\\?\") {
-            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
-            Some(_) => path.to_path_buf(),
-            None => real,
-        }
+/// Use the same native, canonical location for Git discovery and operation targeting.
+pub(super) fn real_root(path: &Path) -> Result<PathBuf, String> {
+    path.canonicalize().map(|p| crate::lsp::normalize_path(&p)).map_err(|e| e.to_string())
+}
+
+fn wrong_root() -> String {
+    t("The folder does not have .git at its top, so it is not handled (check the core.worktree setting)").into_owned()
+}
+
+pub(super) fn verify_top(top: &Path, expected_git_dir: &[u8]) -> Result<(), String> {
+    if !top.join(".git").exists() || real_root(top)? != top {
+        return Err(wrong_root());
     }
-    #[cfg(unix)]
-    real
+    let out = exec::read(top, &["rev-parse", "--is-inside-work-tree", "--show-cdup", "--absolute-git-dir"])?;
+    let actual = out.strip_prefix(b"true\n\n").or_else(|| out.strip_prefix(b"true\r\n\r\n"));
+    if actual == Some(expected_git_dir) { Ok(()) } else { Err(wrong_root()) }
 }
 
 pub fn load(root: &Path, trust: &Trust) -> Result<Load, String> {
     // 絶対パスは MSYS 版の git だと "/d/..." になるので、相対パスで受け取る。
     // 判定は、短い名前(`RUNNER~1` など)を長い名前に直した場所で行う。短い名前のままだと、git が
     // 作業ツリーとの位置関係を取り違え、上のフォルダーを指す設定を見落とす。
-    let out = exec::run(&long_path(root), &["rev-parse", "--is-inside-work-tree", "--show-cdup"], None, false)?;
+    let opened = root.to_path_buf();
+    let root = real_root(root)?;
+    let out = exec::run(&root, &["rev-parse", "--is-inside-work-tree", "--show-cdup"], None, false)?;
     if !out.ok {
         if out.stderr.contains("not a git repository") {
             return Ok(None);
@@ -121,21 +142,25 @@ pub fn load(root: &Path, trust: &Trust) -> Result<Load, String> {
     if lines.next() != Some("true") {
         return Ok(None);
     }
-    let top = go_up(root, lines.next().unwrap_or(""));
+    let top = go_up(&root, lines.next().ok_or_else(wrong_root)?).ok_or_else(wrong_root)?;
+    let git_dir = exec::read(&root, &["rev-parse", "--absolute-git-dir"])?;
     // 設定(core.worktree)で上のフォルダーが作業ツリーにされていると、関係のないファイルまで
     // 一覧に出て、破棄の対象になってしまう。
-    if !top.join(".git").exists() {
-        return Err(t("The folder does not have .git at its top, so it is not handled (check the core.worktree setting)").into_owned());
+    if !top.join(".git").exists() { return Err(wrong_root()); }
+    if top != root {
+        verify_top(&top, &git_dir)?;
     }
 
     // 信頼されていなければ、サブモジュールの中は調べない。調べると、その中の設定のプログラムが動くことがある。
     let mut args = vec!["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"];
-    let status = if trust.trusted(&top) {
+    let status = if trust.trusted_now(&top) {
         exec::read_trusted(&top, &args)?
     } else {
         args.push("--ignore-submodules=dirty");
         exec::read(&top, &args)?
     };
+    // Pathspecs are UTF-8 strings. Never use a lossy display name as a write target.
+    std::str::from_utf8(&status).map_err(|_| t("Git operations are unavailable because the repository contains a name that is not valid UTF-8.").into_owned())?;
     let (mut head, entries) = parse_status(&status);
     let marks = marks(&top, &entries);
 
@@ -167,18 +192,16 @@ pub fn load(root: &Path, trust: &Trust) -> Result<Load, String> {
 
     let remotes = exec::read(&top, &["remote"]).is_ok_and(|names| !names.is_empty());
 
-    Ok(Some(Box::new(Snapshot { top, head, entries, marks, branches, history, stashes, remotes, merging })))
+    Ok(Some(Box::new(Snapshot { top, opened, canonical_opened: root, git_dir, head, entries, marks, branches, history, stashes, remotes, merging })))
 }
 
 /// `cdup`("../../" の形)の分だけ上のフォルダー。
-fn go_up(root: &Path, cdup: &str) -> PathBuf {
+fn go_up(root: &Path, cdup: &str) -> Option<PathBuf> {
     let mut top = root.to_path_buf();
     for part in Path::new(cdup).components() {
-        if part == Component::ParentDir {
-            top.pop();
-        }
+        if part != Component::ParentDir || !top.pop() { return None; }
     }
-    top
+    Some(top)
 }
 
 fn status_letter(c: u8) -> Option<FileStatus> {

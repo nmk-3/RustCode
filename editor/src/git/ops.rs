@@ -91,7 +91,7 @@ pub enum Failure {
     /// 切り替えると作業中の変更が失われるので、git が断った。
     Blocked,
     /// 信頼していないリポジトリで、中のプログラムが動く操作をしようとした。
-    Untrusted(Vec<String>),
+    Untrusted(std::path::PathBuf, Option<Vec<u8>>, Vec<String>),
     /// こちらと送信先の両方にコミットがある。
     Diverged,
     /// 追跡先がないので、公開してよいか確かめる。
@@ -251,12 +251,11 @@ pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
 }
 
 /// 信頼されていないリポジトリで、中のプログラムが動く操作は、先に確認する。
-pub fn check_trust(dir: &Path, trust: &Trust) -> Result<(), Failure> {
-    if trust.trusted(dir) {
-        return Ok(());
-    }
-    let programs = exec::repo_programs(dir)?;
-    if programs.is_empty() { Ok(()) } else { Err(Failure::Untrusted(programs)) }
+pub fn check_trust(dir: &Path, trust: &Trust, git_dir: Option<&[u8]>) -> Result<(), Failure> {
+    if trust.trusted_now(dir) { return Ok(()); }
+    // The list is explanatory, never authority to write. Unknown or empty is still untrusted.
+    let programs = exec::repo_programs(dir).unwrap_or_default();
+    Err(Failure::Untrusted(dir.to_path_buf(), git_dir.map(<[u8]>::to_vec), programs))
 }
 
 /// ネットワークを使うコマンド。よくある失敗は、直し方が分かる文にする。
@@ -481,20 +480,76 @@ fn discard(dir: &Path, targets: &[Target], trash: Trash) -> Result<(), Failure> 
     let result = discard_files(dir, targets, trash, &mut backups);
     if result.is_err() {
         // 途中で失敗したら、戻せなかったファイルは元の内容を書き直す。
-        for (path, bytes) in backups {
-            if !path.exists() {
-                let _ = std::fs::write(path, bytes);
+        let mut errors = Vec::new();
+        for backup in backups {
+            if std::fs::symlink_metadata(&backup.path).is_ok() { continue; }
+            if let Err(error) = backup.restore(dir) {
+                errors.push(format!("{}: {error}", backup.path.display()));
             }
+        }
+        if !errors.is_empty() {
+            let detail = errors.join("; ");
+            return Err(match result {
+                Err(Failure::Other(reason)) => Failure::Other(format!("{reason}: {detail}")),
+                _ => Failure::Other(detail),
+            });
         }
     }
     result
+}
+
+struct Backup {
+    path: std::path::PathBuf,
+    rel: String,
+    bytes: Vec<u8>,
+    permissions: std::fs::Permissions,
+}
+
+impl Backup {
+    fn restore(&self, dir: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        if !matches!(blocker(dir, &self.rel), Ok(None)) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let parent = self.path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(&self.bytes)?;
+        #[cfg(unix)]
+        let permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::Permissions::from_mode(self.permissions.mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let permissions = self.permissions.clone();
+        temp.as_file().set_permissions(permissions)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&self.path).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_preserves_ordinary_mode_and_never_overwrites() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("original");
+    let backup = Backup {
+        path: path.clone(), rel: "original".into(), bytes: b"before".to_vec(),
+        permissions: std::fs::Permissions::from_mode(0o750),
+    };
+    backup.restore(root.path()).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o750);
+    std::fs::write(&path, b"concurrent").unwrap();
+    assert!(backup.restore(root.path()).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"concurrent");
 }
 
 fn discard_files(
     dir: &Path,
     targets: &[Target],
     trash: Trash,
-    backups: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
+    backups: &mut Vec<Backup>,
 ) -> Result<(), Failure> {
     let to_trash = |path: &Path| {
         trash(path).map_err(|e| Failure::Other(tf("Cancelled because it could not be moved to the Recycle Bin: {error}", &[("error", &e)])))
@@ -538,7 +593,7 @@ fn discard_files(
                 .transpose()
                 .map_err(|e| Failure::Other(tf("Cannot read {path}: {error}", &[("path", &target.rel), ("error", &e)])))?;
             to_trash(&path)?;
-            backups.extend(bytes.map(|bytes| (path, bytes)));
+            backups.extend(bytes.map(|bytes| Backup { path, rel: rel.to_owned(), bytes, permissions: meta.permissions() }));
         }
         restore.push(target.rel.clone());
     }

@@ -34,8 +34,9 @@ pub(super) fn shell(runner: bool) -> CommandBuilder {
     if runner {
         command.env_remove("ENV");
     }
-    if std::env::var_os("TERM").is_none_or(|term| term == "dumb" || term.is_empty()) {
-        command.env("TERM", "xterm-256color");
+    command.env("TERM", "xterm-256color");
+    for inherited in ["TMUX", "TMUX_PANE", "STY", "WINDOW"] {
+        command.env_remove(inherited);
     }
     command
 }
@@ -82,7 +83,6 @@ impl Control {
 
 pub(super) struct Worker {
     pub(super) reader: Box<dyn Read + Send>,
-    pub(super) writer: Box<dyn Write + Send>,
     pub(super) child: Box<dyn Child + Send + Sync>,
     pub(super) queue: Receiver<Vec<u8>>,
     pub(super) parser: Arc<Mutex<Parser>>,
@@ -120,7 +120,9 @@ fn read_burst(
 
 impl Worker {
     pub(super) fn run(self, wake: &dyn Fn()) {
-        let Self { mut reader, mut writer, mut child, queue, parser, exit, closing, fd, mut listener } = self;
+        let Self { mut reader, mut child, queue, parser, exit, closing, fd, mut listener } = self;
+        // A plain file has no write-on-drop behavior. Use the same nonblocking fd for writes and poll.
+        let mut fd = std::fs::File::from(fd);
         let mut pending = VecDeque::new();
         let mut signal = [0u8; 256];
         let status = 'running: loop {
@@ -161,7 +163,7 @@ impl Worker {
                 if pending.is_empty() {
                     break;
                 }
-                match writer.write(pending.as_slices().0) {
+                match fd.write(pending.as_slices().0) {
                     Ok(0) => break 'running None,
                     Ok(n) => drop(pending.drain(..n)),
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -188,7 +190,7 @@ impl Worker {
 
         // master の全複製を閉じれば、カーネルが端末の通常のハングアップを行う。
         // 端末由来でない別グループの PID を探して停止することはしない。
-        drop((reader, writer, fd));
+        drop((reader, fd));
         let status = status.or_else(|| {
             let deadline = Instant::now() + Duration::from_millis(300);
             loop {

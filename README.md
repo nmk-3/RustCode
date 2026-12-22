@@ -29,7 +29,7 @@ The installer and editor are unsigned. Windows SmartScreen may show a warning. U
 
 **First project** · Press `Ctrl+Shift+O` to open a folder. Use `Ctrl+P` to find a file or `Ctrl+Shift+P` to browse commands. Only trust folders whose contents you know.
 
-**Updates and removal** · Installer builds check GitHub for stable updates automatically (verified with SHA-256) and apply them when you close the last RustCode window; turn this off in **Settings → Updates** or check manually via **Help → Check for Updates**. You can also close RustCode and run a new installer over the existing installation. Uninstall from **Settings → Apps**. Settings in `data` and your own plugin folders in `plugins` stay in the installation folder, normally `%LOCALAPPDATA%\Programs\RustCode`. A portable copy does not auto-update and keeps its own settings alongside its executable.
+**Updates and removal** · Installer builds check GitHub for stable updates automatically (verified with SHA-256) and apply them when you close the last RustCode window; turn this off in **Settings → Updates** or check manually via **Help → Check for Updates**. You can also close RustCode and run a new installer over the existing installation. Uninstall from **Settings → Apps**. Settings in `data` and your own plugin folders in `plugins` stay in the installation folder, normally `%LOCALAPPDATA%\Programs\RustCode`. The Windows portable copy keeps its settings alongside the executable. The Linux preview uses XDG settings and data directories. Neither auto-updates. On X11 install libxkbcommon-x11-0; the file chooser requires a desktop portal backend or zenity.
 
 ## Features
 

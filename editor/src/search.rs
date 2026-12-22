@@ -5,7 +5,7 @@ pub(crate) use engine::{fold, is_generated};
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
@@ -41,6 +41,7 @@ pub struct SearchPanel {
     /// 今の結果がどのフォルダーのものか。
     root: Option<PathBuf>,
     job: Option<Job>,
+    workers: Arc<Mutex<Workers>>,
     results: Vec<FileResult>,
     total: usize,
     capped: bool,
@@ -49,7 +50,29 @@ pub struct SearchPanel {
     selected: Option<(usize, usize)>,
 }
 
-/// 実行中の検索。破棄するとスレッドも止まる。
+/// Coalesce superseded requests instead of spawning unbounded readers on slow mounts.
+#[derive(Default)]
+struct Workers {
+    active: usize,
+    latest: Option<Box<dyn FnOnce() + Send>>,
+}
+
+fn schedule_search(workers: &Arc<Mutex<Workers>>, work: impl FnOnce() + Send + 'static) {
+    let mut state = workers.lock().unwrap_or_else(|e| e.into_inner());
+    state.latest = Some(Box::new(work));
+    if state.active >= 2 { return; }
+    state.active += 1;
+    drop(state);
+    let workers = Arc::clone(workers);
+    std::thread::spawn(move || loop {
+        let mut state = workers.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = state.latest.take() else { state.active -= 1; break };
+        drop(state);
+        work();
+    });
+}
+
+/// 実行中の検索。破棄するとスレッドにキャンセルを伝える。
 struct Job {
     cancel: Arc<AtomicBool>,
     rx: Receiver<Msg>,
@@ -197,7 +220,7 @@ impl SearchPanel {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         let (flag, ctx) = (cancel.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        schedule_search(&self.workers, move || {
             engine::run(&root, &needle, &flag, |msg| {
                 let sent = tx.send(msg).is_ok();
                 ctx.request_repaint();
@@ -370,4 +393,32 @@ impl SearchPanel {
 
 fn format(font: FontId, color: egui::Color32) -> TextFormat {
     TextFormat { font_id: font, color, ..Default::default() }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn saturated_readers_keep_only_the_latest_pending_search() {
+        let workers = Arc::new(Mutex::new(Workers::default()));
+        let (ready_tx, ready_rx) = channel();
+        let mut release = Vec::new();
+        for _ in 0..2 {
+            let (tx, rx) = channel::<()>();
+            release.push(tx);
+            let ready = ready_tx.clone();
+            schedule_search(&workers, move || { ready.send(()).unwrap(); let _ = rx.recv(); });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        let (done_tx, done_rx) = channel();
+        for generation in 0..10 {
+            let done = done_tx.clone();
+            schedule_search(&workers, move || { done.send(generation).unwrap(); });
+        }
+        drop(done_tx);
+        drop(release);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 9);
+        assert!(matches!(done_rx.recv_timeout(Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)));
+    }
 }

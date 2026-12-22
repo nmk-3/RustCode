@@ -21,6 +21,7 @@ struct State {
     /// 信頼したフォルダーの一覧の保存先。テストでは保存しない。
     store: Option<PathBuf>,
     folders: Vec<String>,
+    checked: Instant,
     /// テストで、確認を省く。
     assume: bool,
     /// 調べたフォルダーの実際の場所(`resolve` の結果)。
@@ -43,12 +44,8 @@ impl Default for Trust {
 impl Trust {
     pub fn load(store: Option<PathBuf>) -> Self {
         // 読めなければ、何も信頼していないことにする。
-        let folders = store
-            .as_ref()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        Self(Arc::new(Mutex::new(State { store, folders, assume: false, resolved: HashMap::new() })))
+        let folders = store.as_deref().and_then(|p| read_store(p).ok()).unwrap_or_default();
+        Self(Arc::new(Mutex::new(State { store, folders, checked: Instant::now(), assume: false, resolved: HashMap::new() })))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -60,10 +57,21 @@ impl Trust {
     /// 文字のままではなく、実際の場所で比べる。信頼したフォルダーに置かれたジャンクションや ".." で、
     /// 外のフォルダーが信頼を引き継がないようにするため。実際の場所が分からなければ、信頼しない。
     pub fn trusted(&self, root: &Path) -> bool {
+        self.check(root, false)
+    }
+
+    /// Read the authoritative store and re-resolve the path immediately before privileged work.
+    pub fn trusted_now(&self, root: &Path) -> bool {
+        self.check(root, true)
+    }
+
+    fn check(&self, root: &Path, fresh: bool) -> bool {
         let mut state = self.state();
         if state.assume {
             return true;
         }
+        state.refresh(fresh);
+        if fresh { state.resolved.remove(root); }
         if state.folders.is_empty() {
             return false;
         }
@@ -74,12 +82,11 @@ impl Trust {
         Path::new(&real).ancestors().filter_map(trust_key).any(|dir| trusted.contains(&dir))
     }
 
-    /// 信頼して保存する。保存できなくても、起動している間は有効。
+    /// The grant takes effect only after a successful write.
     /// 保存するのは実際の場所(あとでリンクの行き先が変わっても、信頼は移らない)。
     pub fn grant(&self, root: &Path) -> Result<(), String> {
         let mut state = self.state();
         state.resolved.clear();
-        #[cfg(unix)]
         let real = {
             let path = root.canonicalize().map_err(save_error)?;
             if !path.is_dir() {
@@ -87,17 +94,16 @@ impl Trust {
             }
             path
         };
-        #[cfg(not(unix))]
-        let real = resolve(root).unwrap_or_else(|| root.to_path_buf());
         let key = trust_key(&real)
             .ok_or_else(|| save_error(std::io::Error::from(std::io::ErrorKind::InvalidData)))?;
-        if !state.folders.iter().any(|f| trust_key(Path::new(f)).as_ref() == Some(&key)) {
-            #[cfg(unix)]
-            state.folders.push(key);
-            #[cfg(not(unix))]
-            state.folders.push(normalize(&real).to_string_lossy().into_owned());
-        }
-        save(&state)
+        state.change(move |folders| {
+            if !folders.iter().any(|f| trust_key(Path::new(f)).as_ref() == Some(&key)) {
+                #[cfg(unix)]
+                folders.push(key);
+                #[cfg(not(unix))]
+                folders.push(normalize(&real).to_string_lossy().into_owned());
+            }
+        })
     }
 
     /// 一覧から外す。上のフォルダーの信頼が残っていれば、引き続き信頼される。
@@ -106,20 +112,52 @@ impl Trust {
         state.resolved.clear();
         let key = trust_key(folder);
         let real = resolve(folder).and_then(|p| trust_key(&p));
-        state.folders.retain(|f| {
+        state.change(|folders| folders.retain(|f| {
             let Some(f) = trust_key(Path::new(f)) else { return true };
             Some(&f) != key.as_ref() && Some(&f) != real.as_ref()
-        });
-        save(&state)
+        }))
     }
 
     /// 信頼したフォルダーの一覧。
     pub fn folders(&self) -> Vec<String> {
-        self.state().folders.clone()
+        let mut state = self.state();
+        state.refresh(true);
+        state.folders.clone()
     }
 }
 
 impl State {
+    fn refresh(&mut self, force: bool) {
+        if let Some(store) = &self.store
+            && (force || self.checked.elapsed() >= RESOLVE_TTL)
+        {
+            self.folders = read_store(store).unwrap_or_default();
+            self.checked = Instant::now();
+        }
+    }
+
+    fn change(&mut self, update: impl FnOnce(&mut Vec<String>)) -> Result<(), String> {
+        let Some(store) = &self.store else {
+            update(&mut self.folders);
+            return Ok(());
+        };
+        let result = (|| -> std::io::Result<Vec<String>> {
+            if let Some(dir) = store.parent() { std::fs::create_dir_all(dir)?; }
+            // Keep the sidecar stable: replacing or unlinking it would split the lock domain.
+            let lock = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+                .open(store.with_extension("json.lock"))?;
+            lock.try_lock().map_err(std::io::Error::other)?;
+            let mut folders = read_store(store)?;
+            update(&mut folders);
+            crate::document::write_file(store, &serde_json::to_vec_pretty(&folders)?)?;
+            Ok(folders)
+        })();
+        match result {
+            Ok(folders) => { self.folders = folders; self.checked = Instant::now(); Ok(()) }
+            Err(error) => { self.refresh(true); Err(save_error(error)) }
+        }
+    }
+
     /// 実際の場所の鍵。短い間は覚えた結果を使う。
     fn real_key(&mut self, path: &Path) -> Option<String> {
         // ネットワーク上の場所を調べるのは時間がかかるので、長く覚える。
@@ -166,19 +204,12 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     Some(real)
 }
 
-fn save(state: &State) -> Result<(), String> {
-    let Some(store) = &state.store else { return Ok(()) };
-    let write = || -> std::io::Result<()> {
-        if let Some(dir) = store.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let bytes = serde_json::to_vec_pretty(&state.folders)?;
-        #[cfg(unix)]
-        return crate::document::write_file(store, &bytes);
-        #[cfg(not(unix))]
-        std::fs::write(store, bytes)
-    };
-    write().map_err(save_error)
+fn read_store(store: &Path) -> std::io::Result<Vec<String>> {
+    match std::fs::read(store) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 fn save_error(e: std::io::Error) -> String {
@@ -244,6 +275,25 @@ mod tests {
             let _ = std::fs::remove_dir(self.0.join("alias"));
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn separate_instances_do_not_restore_revoked_grants() {
+        let temp = Temp::new("instances");
+        let store = temp.0.join("trust.json");
+        let (one, two) = (Trust::load(Some(store.clone())), Trust::load(Some(store.clone())));
+        let (a, b) = (temp.0.join("trusted"), temp.0.join("outside"));
+        one.grant(&a).unwrap();
+        assert!(two.trusted_now(&a));
+        one.revoke(&a).unwrap();
+        assert!(!two.trusted_now(&a));
+        two.grant(&b).unwrap();
+        assert!(!one.trusted_now(&a));
+        assert!(one.trusted_now(&b));
+        std::fs::write(store, b"not json").unwrap();
+        assert!(!two.trusted_now(&b));
+        assert!(two.grant(&a).is_err());
+        assert!(!two.trusted_now(&a));
     }
 
     #[cfg(windows)]

@@ -269,7 +269,8 @@ fn read_output(stdout: ChildStdout, inbox: Inbox, job: Arc<Job>) {
 fn decode(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
-        Err(_) => encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned(),
+        Err(_) if cfg!(windows) => encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
@@ -384,8 +385,13 @@ pub(super) fn connect(child: Child, job: &Arc<Job>, waker: Waker) -> std::io::Re
         let _ = finished.send(());
         // 孫プロセスが残っていると出力が閉じないので、まとめて止める。
         job.terminate();
-        let _ = output.join();
-        let _ = errors.join();
+        // A detached descendant can retain a pipe after the plugin itself exits.
+        // Let normal output arrive first, but never postpone Exited indefinitely.
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        while !(output.is_finished() && errors.is_finished()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop((output, errors));
         let mut reason = match status.ok().and_then(|s| s.code()) {
             Some(code) => crate::tr!("The plugin process exited (exit code {code})", code = code),
             None => crate::tr!("The plugin process exited").into_owned(),

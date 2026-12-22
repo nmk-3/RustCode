@@ -662,6 +662,8 @@ permissions = ["process"]           # 必須。ほかに必要なものも書く
 
 `sdk\python\rustcode.py` と `sdk\javascript\rustcode.js` は、通信を引き受ける 1 ファイルのライブラリです(標準ライブラリだけで動き、プラグインのフォルダーにコピーして使います。ひな形には入っています)。
 
+呼び出し後にタブや選択範囲が変わるため、外部ひな形の例は元の文書を編集せず、結果を新しいタブに開きます。作成済みのひな形は自動更新されません。
+
 Python:
 
 ```python
@@ -669,9 +671,11 @@ import rustcode
 
 @rustcode.command("hello")                    # plugin.toml の [[commands]] の id
 def hello(context, arg):
+    if context.get("selectionTruncated", True):
+        rustcode.window.notify("選択内容が省略されたため、新しいタブは作成しません")
+        return
     name = context["selection"] or "世界"
-    rustcode.editor.replace_selection(f"こんにちは、{name}!")
-    rustcode.window.notify("挿入しました")
+    rustcode.editor.new_document(f"こんにちは、{name}!")
 
 @rustcode.on("save")                          # イベント(startup open save change close activeEditor config workspace)
 def on_save(context, data):
@@ -690,9 +694,12 @@ JavaScript(Node.js):
 const rustcode = require("./rustcode");
 
 rustcode.command("hello", async (context, arg) => {
+  if (context.selectionTruncated !== false) {
+    await rustcode.window.notify("選択内容が省略されたため、新しいタブは作成しません");
+    return;
+  }
   const name = context.selection || "世界";
-  await rustcode.editor.replaceSelection(`こんにちは、${name}!`);
-  await rustcode.window.notify("挿入しました");
+  await rustcode.editor.newDocument(`こんにちは、${name}!`);
 });
 
 rustcode.on("save", async (context, data) => {

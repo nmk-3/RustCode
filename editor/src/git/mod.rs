@@ -180,6 +180,8 @@ struct Marker {
 struct Job {
     generation: u64,
     dir: PathBuf,
+    identity: Option<(PathBuf, PathBuf, Vec<u8>)>,
+    consent: Option<(PathBuf, Option<Vec<u8>>)>,
     op: Op,
     ctx: egui::Context,
 }
@@ -389,10 +391,8 @@ impl GitState {
                     t("Cancelled because your uncommitted changes would be lost. Commit or stash them first.").into_owned(),
                 )),
             },
-            Err(Failure::Untrusted(programs)) => {
-                if let Some(top) = self.snapshot().map(|s| s.top.clone()) {
-                    self.open_dialog(ctx, dialogs::Dialog::trust(top, programs, op.clone()));
-                }
+            Err(Failure::Untrusted(top, git_dir, programs)) => {
+                self.open_dialog(ctx, dialogs::Dialog::trust(top, git_dir, programs, op.clone()));
             }
             Err(Failure::Diverged) => self.open_dialog(ctx, dialogs::Dialog::diverged()),
             Err(Failure::Publish { remote, branch }) => {
@@ -409,12 +409,17 @@ impl GitState {
 
     /// 書き換えの操作を順番に実行する。
     fn start(&mut self, op: Op, ctx: &egui::Context) {
+        self.start_checked(op, ctx, None);
+    }
+
+    fn start_checked(&mut self, op: Op, ctx: &egui::Context, consent: Option<(PathBuf, Option<Vec<u8>>)>) {
         let dir = match (&op, self.snapshot()) {
             (Op::Init, _) => self.root.clone(),
             (_, Some(snapshot)) => Some(snapshot.top.clone()),
             (_, None) => None,
         };
         let Some(dir) = dir else { return };
+        let identity = self.snapshot().map(|s| (s.opened.clone(), s.canonical_opened.clone(), s.git_dir.clone()));
         let results = self.sender();
         let trash = self.trash.unwrap_or(ops::system_trash);
         let (trust, cancel) = (self.trust.clone(), self.cancel.clone());
@@ -424,14 +429,36 @@ impl GitState {
                 exec::cancellable(cancel.clone());
                 for job in jobs {
                     cancel.reset();
-                    let result = ops::check_trust(&job.dir, &trust).and_then(|()| ops::run(&job.dir, &job.op, trash));
+                    let result = (|| {
+                        let dir = if matches!(job.op, Op::Init) {
+                            status::real_root(&job.dir)?
+                        } else {
+                            let (opened, real, git_dir) = job.identity.as_ref().ok_or_else(|| t("Operation cancelled").into_owned())?;
+                            if status::real_root(opened)? != *real { return Err(Failure::Other(t("Operation cancelled").into_owned())); }
+                            status::verify_top(&job.dir, git_dir)?;
+                            job.dir.clone()
+                        };
+                        let actual = job.identity.as_ref().map(|(_, _, id)| id.as_slice());
+                        if let Some((top, expected)) = &job.consent {
+                            // The approved endpoint must still match the current snapshot AND the
+                            // on-disk identity verified above, before the grant becomes persistent.
+                            if top != &dir || expected.as_deref() != actual
+                                || (matches!(job.op, Op::Init) && dir.join(".git").exists())
+                            {
+                                return Err(Failure::Other(t("Operation cancelled").into_owned()));
+                            }
+                            trust.grant(&dir)?;
+                        }
+                        ops::check_trust(&dir, &trust, actual)?;
+                        ops::run(&dir, &job.op, trash)
+                    })();
                     let _ = results.send(Msg::Done(job.generation, job.op, result));
                     job.ctx.request_repaint();
                 }
             });
             sender
         });
-        if worker.send(Job { generation: self.generation, dir, op, ctx: ctx.clone() }).is_ok() {
+        if worker.send(Job { generation: self.generation, dir, identity, consent, op, ctx: ctx.clone() }).is_ok() {
             if self.busy == 0 {
                 self.busy_since = Some(Instant::now());
             }
@@ -498,7 +525,7 @@ impl GitState {
         if snapshot.marks.is_empty() {
             return None;
         }
-        snapshot.marks.get(&status::key(path)).copied()
+        snapshot.marks.get(&status::key(&snapshot.mapped(path))).copied()
     }
 
     /// 編集中の本文と HEAD(またはインデックス)の違い。`revision` が同じなら同じ本文。
@@ -515,7 +542,7 @@ impl GitState {
         if text.len() > MAX_MARKER_BYTES {
             return none();
         }
-        let Some(rel) = relative(&snapshot.top, path) else { return none() };
+        let Some(rel) = snapshot.relative(path) else { return none() };
         let (epoch, generation) = (self.epoch, self.generation);
         let key = status::key(path);
         let marker = self.markers.entry(key.clone()).or_default();
@@ -567,7 +594,7 @@ impl GitState {
     /// ステージした変更だけがある(差分はそちらを開く)。
     pub(crate) fn only_staged(&self, path: &Path) -> bool {
         self.snapshot()
-            .and_then(|s| entry_of(s, &relative(&s.top, path)?))
+            .and_then(|s| entry_of(s, &s.relative(path)?))
             .is_some_and(|e| e.index.is_some() && e.work.is_none())
     }
 
@@ -634,7 +661,7 @@ impl GitState {
         // 対象の変更。`None` は「すべて」。
         let chosen = |paths: Option<&[PathBuf]>, pick: fn(&Entry) -> bool| -> Vec<&Entry> {
             let Some(paths) = paths else { return snapshot.entries.iter().filter(|e| pick(e)).collect() };
-            let wanted = paths.iter().filter_map(|p| relative(&snapshot.top, p)).collect();
+            let wanted = paths.iter().filter_map(|p| snapshot.relative(p)).collect();
             chosen_entries(&snapshot.entries, &wanted, pick)
         };
         let conflicted = |e: &Entry| e.work == Some(FileStatus::Conflicted);
@@ -710,7 +737,7 @@ impl GitState {
             GitAction::Push => self.start(Op::Push { publish: false }, ctx),
             GitAction::Cancel => self.cancel(),
             GitAction::Hunk { path, old, new, seen, stage } => {
-                if let Some(rel) = relative(&snapshot.top, &path) {
+                if let Some(rel) = snapshot.relative(&path) {
                     let entry = entry_of(&snapshot, &rel);
                     let rel = entry.map_or(rel, |e| e.rel.clone());
                     let orig = entry.and_then(|e| e.orig.clone());
@@ -789,7 +816,7 @@ impl GitState {
         if let GitAction::Stage(paths) | GitAction::Unstage(paths) | GitAction::Discard(paths) = &action {
             let entry = self
                 .snapshot()
-                .and_then(|s| entry_of(s, &relative(&s.top, paths.first()?)?));
+                .and_then(|s| entry_of(s, &s.relative(paths.first()?)?));
             let applies = entry.is_some_and(|e| match action {
                 GitAction::Unstage(_) => e.index.is_some(),
                 _ => e.work.is_some(),
@@ -836,7 +863,10 @@ fn relative(top: &Path, path: &Path) -> Option<String> {
             return None;
         }
     }
-    let rest: Vec<String> = parts.map(|p| p.as_os_str().to_string_lossy().into_owned()).collect();
+    let rest: Vec<&str> = parts.map(|p| match p {
+        std::path::Component::Normal(name) => name.to_str(),
+        _ => None,
+    }).collect::<Option<_>>()?;
     (!rest.is_empty()).then(|| rest.join("/"))
 }
 

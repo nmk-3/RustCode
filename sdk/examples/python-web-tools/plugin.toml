@@ -3,7 +3,7 @@
 id = "python-web-tools"
 name = "Web とクリップボードのツール(Python)"
 version = "1.0.0"
-description = "URL の内容を挿入、ファイルのパスをコピー、git の状態を表示します。"
+description = "URL の内容を新しいタブで表示、ファイルのパスをコピー、git の状態を表示します。"
 author = "RustCode"
 runtime = "process"
 command = ["python", "main.py"]
@@ -21,7 +21,7 @@ max = 120
 
 [[commands]]
 id = "fetch"
-title = "Web: URL の内容を挿入"
+title = "Web: URL の内容を新しいタブで表示"
 
 [[commands]]
 id = "copy-path"

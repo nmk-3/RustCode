@@ -176,13 +176,20 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
         _ => (command.spawn().map_err(failed)?, None),
     };
     // 大きな入力と出力が互いに待ち合わないように、書き込みは別スレッドで行う。
-    let writer = child.stdin.take().map(|mut stdin| {
+    #[cfg(target_os = "linux")]
+    let bounded = job.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let bounded = false;
+    let writer = (!bounded).then(|| child.stdin.take()).flatten().map(|mut stdin| {
         let input = input.unwrap_or_default().to_vec();
         std::thread::spawn(move || {
             let _ = stdin.write_all(&input);
         })
     });
     let output = match &job {
+        #[cfg(target_os = "linux")]
+        Some(job) => capture_linux_job(&mut child, job, input.unwrap_or_default()),
+        #[cfg(not(target_os = "linux"))]
         Some(job) => capture_job(&mut child, job),
         None => child.wait_with_output(),
     };
@@ -216,6 +223,7 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
 }
 
 /// ジョブで回収する間に、標準出力と標準エラーを並行して読み取る。
+#[cfg(not(target_os = "linux"))]
 fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
     fn read_all(pipe: Option<impl Read>) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -238,6 +246,93 @@ fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
         let stdout = stdout.join().map_err(|_| io::Error::other("git stdout reader stopped"))??;
         let stderr = stderr.join().map_err(|_| io::Error::other("git stderr reader stopped"))??;
         Ok(ChildOutput { status, stdout, stderr })
+    })
+}
+
+/// On Linux successful jobs release their process group. A surviving process may keep a pipe
+/// open. Stop draining after the direct child exits; never signal an already reaped PID.
+#[cfg(target_os = "linux")]
+fn capture_linux_job(child: &mut Child, job: &Job, input: &[u8]) -> io::Result<ChildOutput> {
+    use std::os::fd::{AsRawFd, BorrowedFd, AsFd};
+    use std::time::{Duration, Instant};
+
+    fn nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
+        // SAFETY: the borrowed pipe remains open for both fcntl calls.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn ready(pipe: &impl AsFd, interest: i16) -> io::Result<()> {
+        let mut item = libc::pollfd { fd: pipe.as_fd().as_raw_fd(), events: interest, revents: 0 };
+        // Bounded wait: an idle descendant cannot keep the reader alive indefinitely.
+        if unsafe { libc::poll(&mut item, 1, 100) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted { return Err(e); }
+        }
+        Ok(())
+    }
+
+    fn drain(mut pipe: impl Read + AsFd, finished: &AtomicBool) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 16384];
+        let mut ended = None;
+        loop {
+            let done = finished.load(Ordering::Acquire);
+            if done && ended.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(250) { break; }
+            match pipe.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // Output from mutation commands is diagnostic, not document content.
+                    let take = n.min((16 * 1024 * 1024usize).saturating_sub(bytes.len()));
+                    bytes.extend_from_slice(&buffer[..take]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if done { break; }
+                    ready(&pipe, libc::POLLIN)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(bytes)
+    }
+
+    let stdout = child.stdout.take().ok_or_else(|| io::Error::other("missing stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| io::Error::other("missing stderr"))?;
+    let stdin = child.stdin.take();
+    let setup = nonblocking(stdout.as_fd()).and_then(|()| nonblocking(stderr.as_fd()))
+        .and_then(|()| stdin.as_ref().map_or(Ok(()), |p| nonblocking(p.as_fd())));
+    if let Err(err) = setup { job.terminate(); let _ = job.wait(child); return Err(err); }
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let output = scope.spawn(|| drain(stdout, &finished));
+        let errors = scope.spawn(|| drain(stderr, &finished));
+        if let Some(mut pipe) = stdin {
+            let finished = &finished;
+            scope.spawn(move || {
+                let mut rest = input;
+                while !rest.is_empty() && !finished.load(Ordering::Acquire) {
+                    match pipe.write(rest) {
+                        Ok(0) => break,
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            if ready(&pipe, libc::POLLOUT).is_err() { break; }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        let status = job.wait_releasing_on_success(child);
+        finished.store(true, Ordering::Release);
+        if status.is_err() { job.terminate(); }
+        let stdout = output.join().map_err(|_| io::Error::other("git stdout reader stopped"))??;
+        let stderr = errors.join().map_err(|_| io::Error::other("git stderr reader stopped"))??;
+        Ok(ChildOutput { status: status?, stdout, stderr })
     })
 }
 
@@ -695,6 +790,19 @@ pub fn describe(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_job_pipes_round_trip_normal_large_input() {
+        let mut command = Command::new("/bin/cat");
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (mut child, job) = Job::spawn(&mut command).unwrap();
+        let data = vec![b'x'; 512 * 1024];
+        let out = capture_linux_job(&mut child, &job, &data).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, data);
+        assert!(out.stderr.is_empty());
+    }
 
     #[cfg(windows)]
     #[test]

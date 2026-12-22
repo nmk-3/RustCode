@@ -210,11 +210,12 @@ fn list_directory(dir: &Path, path_of: impl Fn(&str) -> String) -> Result<Value,
     let mut entries: Vec<(bool, String, Value)> = read
         .filter_map(Result::ok)
         .take(MAX_ENTRIES)
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
+        .filter_map(|e| {
+            // JSON paths must be reversible. Do not hand out a different sibling's name.
+            let name = e.file_name().into_string().ok()?;
             let meta = e.metadata().ok();
             let is_file = !meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
-            (is_file, name.to_lowercase(), entry(name.clone(), path_of(&name), meta))
+            Some((is_file, name.to_lowercase(), entry(name.clone(), path_of(&name), meta)))
         })
         .collect();
     entries.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
@@ -225,9 +226,10 @@ fn list_recursive(dir: &Path, root: &Path, private: Vec<PathBuf>, sink: &TaskSin
     let entries = walk(dir, private)
         .take_while(|_| !sink.cancelled())
         .take(MAX_ENTRIES)
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            entry(name, relative(root, e.path()), e.metadata().ok())
+        .filter_map(|e| {
+            e.path().strip_prefix(root).ok()?.to_str()?;
+            let name = e.file_name().to_str()?.to_owned();
+            Some(entry(name, relative(root, e.path()), e.metadata().ok()))
         })
         .collect();
     Value::Array(entries)
@@ -252,6 +254,7 @@ fn files<'a>(
     walk(root, private)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .filter_map(move |e| {
+            e.path().strip_prefix(root).ok()?.to_str()?;
             let path = relative(root, e.path());
             filter.as_ref().is_none_or(|f| f.matched(&path, false).is_whitelist()).then(|| (e.into_path(), path))
         })
@@ -356,6 +359,9 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
     match request {
         C::WorkspaceList { path, recursive } => {
             let (dir, root) = in_workspace(cx, &path)?;
+            if !dir.strip_prefix(&root).ok().is_some_and(|p| p.to_str().is_some()) {
+                return Err(HostError::failed(crate::tr!("Cannot resolve the folder")));
+            }
             if !dir.is_dir() {
                 return Err(HostError::failed(crate::tr!("{path} is not a folder", path = display_path(&dir))));
             }

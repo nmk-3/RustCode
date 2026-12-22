@@ -24,7 +24,15 @@ mkdir -- "$dir"
 target_dir=$(realpath -m -- "${CARGO_TARGET_DIR:-$root/editor/target}")
 export CARGO_TARGET_DIR="$target_dir"
 export CARGO_PROFILE_RELEASE_STRIP=symbols
-export RUSTFLAGS="--remap-path-prefix=$root=/rustcode ${RUSTFLAGS:-}"
+# Keep the checkout path (including spaces) in one rustc argument. Cargo gives
+# the already-encoded setting precedence over the whitespace-delimited one.
+if [[ ! -v CARGO_ENCODED_RUSTFLAGS ]]; then
+    prior_flags=()
+    read -r -a prior_flags <<< "${RUSTFLAGS:-}"
+    printf -v old_flags '%s\x1f' "${prior_flags[@]}"
+    CARGO_ENCODED_RUSTFLAGS=${old_flags%$'\x1f'}
+fi
+export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+${CARGO_ENCODED_RUSTFLAGS}$'\x1f'}--remap-path-prefix=$root=/rustcode"
 cargo build --release --locked --manifest-path editor/Cargo.toml --target "$target" --bin rustcode
 install -m 0755 -- "$target_dir/$target/release/rustcode" "$dir/rustcode"
 versions=$(readelf --version-info "$dir/rustcode")
@@ -46,6 +54,8 @@ for pack in "${!packs[@]}"; do
     install -m 0644 -- "$src/i18n/${packs[$pack]}.json" "$dst/i18n/"
 done
 install -m 0644 -- LICENSE PLUGINS.md "$dir/"
+install -d -m 0755 -- "$dir/docs"
+install -m 0644 -- docs/plugins-ui.md docs/plugins-process.md "$dir/docs/"
 install -m 0644 -- packaging/linux/README.md "$dir/README.md"
 (cd editor && cargo run --quiet --release --locked --target "$target" --example notices -- "$dir/THIRD-PARTY-NOTICES.txt" "$target")
 tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner -cf - "$name" |

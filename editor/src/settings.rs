@@ -20,6 +20,7 @@ pub struct Settings {
     #[serde(rename = "display_language")]
     pub language: String,
     pub disabled_plugins: BTreeSet<String>,
+    #[serde(serialize_with = "stored_paths::serialize_one", deserialize_with = "stored_paths::deserialize_one")]
     pub last_folder: Option<PathBuf>,
     /// 1〜16。
     pub tab_size: usize,
@@ -35,9 +36,43 @@ pub struct Settings {
     /// インストーラー版の更新を取得し、最後のウィンドウを閉じたときに適用する。
     pub auto_update: bool,
     /// 新しい順。
+    #[serde(serialize_with = "stored_paths::serialize_many", deserialize_with = "stored_paths::deserialize_many")]
     pub recent_folders: Vec<PathBuf>,
     /// コマンドパレットで使ったコマンド(新しい順)。
     pub recent_commands: Vec<String>,
+}
+
+/// UI labels may be lossy but actionable file identities must round trip. Ordinary
+/// paths stay human readable. NUL cannot start a real filename on either OS.
+pub(crate) fn encode_path(path: &Path) -> String {
+    path.to_str().map(str::to_owned).unwrap_or_else(|| {
+        format!("\0{}", serde_json::to_string(path.as_os_str()).expect("OsStr always serializes to JSON"))
+    })
+}
+
+pub(crate) fn decode_path(value: &str) -> Result<PathBuf, serde_json::Error> {
+    match value.strip_prefix('\0') {
+        Some(encoded) => serde_json::from_str::<std::ffi::OsString>(encoded).map(PathBuf::from),
+        None => Ok(PathBuf::from(value)),
+    }
+}
+
+mod stored_paths {
+    use super::*;
+    use serde::{Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize_one<S: Serializer>(p: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+        p.as_deref().map(encode_path).serialize(s)
+    }
+    pub(super) fn deserialize_one<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
+        Option::<String>::deserialize(d)?.as_deref().map(decode_path).transpose().map_err(D::Error::custom)
+    }
+    pub(super) fn serialize_many<S: Serializer>(paths: &[PathBuf], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(paths.iter().map(|p| encode_path(p)))
+    }
+    pub(super) fn deserialize_many<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
+        Vec::<String>::deserialize(d)?.into_iter().map(|s| decode_path(&s).map_err(D::Error::custom)).collect()
+    }
 }
 
 impl Default for Settings {
@@ -159,6 +194,21 @@ pub fn auto_language_label() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn recent_paths_preserve_non_utf8_and_do_not_alias_display_names() {
+        use std::os::unix::ffi::OsStringExt;
+        let p = PathBuf::from(std::ffi::OsString::from_vec(vec![b'f', 0xff]));
+        let other = PathBuf::from(p.to_string_lossy().as_ref());
+        assert_ne!(encode_path(&p), encode_path(&other));
+        let mut s = Settings::default();
+        s.remember_folder(&p);
+        let raw = serde_json::to_string(&s).unwrap();
+        let back = Settings::parse(&raw).unwrap();
+        assert_eq!(back.last_folder.as_deref(), Some(p.as_path()));
+        assert_eq!(back.recent_folders, vec![p]);
+    }
 
     #[test]
     fn settings_save_creates_and_replaces_complete_json() {

@@ -370,6 +370,22 @@ fn editing_the_open_document_is_refused_for_protected_files() {
 
 // ---- 検索 ------------------------------------------------------------------------------
 
+#[cfg(unix)]
+#[test]
+fn list_and_find_omit_paths_that_cannot_round_trip_through_json() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut h = Harness::new(&[Permission::WorkspaceRead]);
+    let root = h.path("ws");
+    let invalid = std::ffi::OsStr::from_bytes(b"a\xff.rs");
+    std::fs::write(root.join(invalid), "invalid").unwrap();
+    std::fs::write(root.join("a�.rs"), "valid").unwrap();
+    for recursive in [false, true] {
+        let list = h.value("workspace.list", json!({ "recursive": recursive }));
+        assert_eq!(list.as_array().unwrap().iter().filter(|e| e["path"] == "a�.rs").count(), 1);
+    }
+    assert_eq!(h.value("workspace.findFiles", json!({ "pattern": "*.rs" })), json!(["a�.rs"]));
+}
+
 #[test]
 fn find_files_and_search_use_glob_regex_and_gitignore() {
     let mut h = Harness::new(&[Permission::WorkspaceRead]);

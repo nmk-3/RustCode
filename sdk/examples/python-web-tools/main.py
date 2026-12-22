@@ -9,9 +9,9 @@ import rustcode
 
 @rustcode.command("fetch")
 def fetch(context, arg):
-    url = context["selection"].strip()
+    url = "" if context.get("selectionTruncated", True) else context["selection"].strip()
     if not url.startswith(("http://", "https://")):
-        url = rustcode.window.input_box(title="URL の内容を挿入", prompt="http:// か https:// で始まる URL", value=url)
+        url = rustcode.window.input_box(title="URL の内容を新しいタブで表示", prompt="http:// か https:// で始まる URL", value=url)
     if not url:
         return
     timeout = int(rustcode.config.get("timeout")) * 1000
@@ -24,13 +24,9 @@ def fetch(context, arg):
         rustcode.window.notify(f"取得できません: HTTP {response['status']}")
         return
     suffix = "(途中まで)" if response["truncated"] else ""
-    # 待っている間に別のファイルへ切り替わっても、書き換えないように path を付ける。
-    if context["path"]:
-        rustcode.editor.replace_selection(response["body"], path=context["path"])
-    else:
-        # 無題のタブは path で区別できないので、書き換えずに新しいタブへ出す。
-        rustcode.editor.new_document(response["body"])
-    rustcode.window.notify(f"{len(response['body'])} 文字を挿入しました{suffix}")
+    # 選択範囲は応答を待つ間に変わり得るので、元の文書には書き込まない。
+    rustcode.editor.new_document(response["body"])
+    rustcode.window.notify(f"{len(response['body'])} 文字を新しいタブに表示しました{suffix}")
 
 
 @rustcode.command("copy-path")

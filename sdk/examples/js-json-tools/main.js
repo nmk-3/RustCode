@@ -35,10 +35,23 @@ async function indent() {
   return setting === "tab" ? "\t" : Number(setting);
 }
 
-// 選択中の文字列(なければ全体)を変換して書き戻す。
+// 非同期処理の間に表示中の文書や選択は変わり得るため、変換結果だけを新しいタブへ。
 async function convert(context, change) {
   const selected = context.selection !== "";
-  const source = selected ? await rustcode.editor.getSelection() : await rustcode.editor.getText();
+  if (selected && context.selectionTruncated !== false) {
+    await rustcode.window.notify("選択内容が省略されたため、変換しません");
+    return;
+  }
+  if (!selected && !context.path) {
+    await rustcode.window.notify("無題の文書は選択範囲を指定するか、保存してから変換してください");
+    return;
+  }
+  const current = selected ? null : await rustcode.editor.get();
+  if (current && current.path !== context.path) {
+    await rustcode.window.notify("表示中の文書が変わったため、変換しません");
+    return;
+  }
+  const source = selected ? context.selection : current.text;
   let value;
   try {
     value = parse(source);
@@ -47,12 +60,8 @@ async function convert(context, change) {
     return;
   }
   let result = await change(value);
-  if (selected) {
-    await rustcode.editor.replaceSelection(result, context.path || undefined);
-  } else {
-    if (source.endsWith("\n")) result += "\n";
-    await rustcode.editor.setText(result, context.path || undefined);
-  }
+  if (!selected && source.endsWith("\n")) result += "\n";
+  await rustcode.editor.newDocument(result, "json");
 }
 
 const pretty = async (value) => JSON.stringify(value, null, await indent());

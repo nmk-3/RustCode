@@ -981,5 +981,9 @@
   "↑ Publish Branch": "↑ 发布分支",
   "↑ Push ({count})": "↑ 推送 ({count})",
   "↓ Pull ({count})": "↓ 拉取 ({count})",
-  "Language Pack": "语言包"
+  "Language Pack": "语言包",
+  "Git operations are unavailable because the repository contains a name that is not valid UTF-8.": "存储库包含无效 UTF-8 的名称，无法进行 Git 操作。",
+  "{path}\nGit write operations require a trusted folder. Continue only if you trust its author.": "{path}\nGit 写入操作需要受信任的文件夹。仅在信任其作者时继续。",
+  "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "编码后的文档超过 8 MiB。请使用“另存为”将副本导出到新文件。",
+  "Exported {path}. The document remains open with unsaved changes.": "已导出 {path}。文档仍处于打开状态，且含有未保存的更改。"
 }

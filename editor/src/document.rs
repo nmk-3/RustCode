@@ -31,6 +31,52 @@ impl Encoding {
 /// 開けないサイズのファイルはワークスペース検索からも除く。
 pub(crate) const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Open without waiting on a Linux FIFO, then validate the actual file descriptor.
+/// Following links to ordinary documents is intentional.
+fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    if !path.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+fn size_error() -> io::Error {
+    io::Error::other(t("Files larger than 8 MB cannot be opened").into_owned())
+}
+
+fn read_limited(mut input: impl Read, limit: u64, mut cancel: impl FnMut() -> bool) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if cancel() { return Err(io::ErrorKind::Interrupted.into()); }
+        let count = (limit - bytes.len() as u64).saturating_add(1).min(chunk.len() as u64) as usize;
+        match input.read(&mut chunk[..count]) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) if bytes.len() as u64 + n as u64 > limit => return Err(size_error()),
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub(crate) fn read_regular(path: &Path, cancel: impl FnMut() -> bool) -> io::Result<Vec<u8>> {
+    let file = open_regular(path)?;
+    if file.metadata()?.len() > MAX_FILE_BYTES { return Err(size_error()); }
+    read_limited(file, MAX_FILE_BYTES, cancel)
+}
+
 /// 本文の版。アプリ全体で一意なので、同じ番号なら同じ内容。
 fn next_revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -100,10 +146,7 @@ impl Document {
     }
 
     pub fn open(id: u64, path: &Path) -> io::Result<Self> {
-        if std::fs::metadata(path)?.len() > MAX_FILE_BYTES {
-            return Err(io::Error::other(t("Files larger than 8 MB cannot be opened").into_owned()));
-        }
-        let bytes = std::fs::read(path)?;
+        let bytes = read_regular(path, || false)?;
         let (raw, encoding) = decode(&bytes)
             .ok_or_else(|| io::Error::other(t("Binary files cannot be opened").into_owned()))?;
         let crlf = uses_crlf(&raw);
@@ -163,6 +206,11 @@ impl Document {
 
     pub fn save_to(&mut self, path: &Path) -> io::Result<()> {
         let bytes = self.to_bytes()?;
+        // Keep the original and the dirty buffer intact if the encoded file could not be reopened.
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge,
+                t("The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.").into_owned()));
+        }
         write_file(path, &bytes)?;
         // 保存に失敗したときは元の対応を残す。別の文字コードに変えたら引き継がない。
         if self.encoding != Encoding::ShiftJis {
@@ -175,6 +223,17 @@ impl Document {
         self.saved_format = Some((self.encoding, self.crlf));
         self.disk_stamp = disk_stamp(path);
         self.disk_digest = Some(ring::digest::digest(&ring::digest::SHA256, &bytes));
+        Ok(())
+    }
+
+    /// Export recovery bytes only to a new destination, without marking the buffer saved.
+    pub(crate) fn export_copy(&self, path: &Path) -> io::Result<()> {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let bytes = self.to_bytes()?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -273,7 +332,7 @@ impl Document {
         }
         let Some(expected) = self.disk_digest.as_ref() else { return true };
         let compare = || -> io::Result<bool> {
-            let mut file = std::fs::File::open(path)?.take(metadata.len().saturating_add(1));
+            let mut file = open_regular(path)?.take(metadata.len().min(MAX_FILE_BYTES).saturating_add(1));
             let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
             let mut buffer = [0u8; 16 * 1024];
             loop {
@@ -682,6 +741,33 @@ pub fn decode_lf(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::paths::TempDir;
+
+    #[test]
+    fn actual_read_limit_and_cancel_are_enforced() {
+        assert_eq!(read_limited(&b"1234"[..], 4, || false).unwrap(), b"1234");
+        assert!(read_limited(&b"12345"[..], 4, || false).is_err());
+        assert_eq!(read_limited(&b"123"[..], 4, || true).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let dir = TempDir::new("document-regular");
+        assert!(Document::open(1, &dir.0).is_err());
+    }
+
+    #[test]
+    fn oversized_encoded_save_preserves_original_and_dirty_state() {
+        let dir = TempDir::new("saved-limit");
+        let path = dir.file("doc.txt", "before");
+        let mut doc = Document::open(1, &path).unwrap();
+        doc.text = "x".repeat(MAX_FILE_BYTES as usize);
+        doc.set_encoding(Encoding::Utf8Bom);
+        assert!(doc.save_to(&path).is_err());
+        assert!(doc.is_dirty());
+        assert!(doc.export_copy(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"before");
+        let copy = dir.0.join("recovered.txt");
+        doc.export_copy(&copy).unwrap();
+        assert_eq!(std::fs::metadata(&copy).unwrap().len(), MAX_FILE_BYTES + 3);
+        assert_eq!(doc.path.as_deref(), Some(path.as_path()));
+        assert!(doc.is_dirty());
+    }
 
     #[test]
     fn utf8_is_borrowed_and_only_crlf_is_normalized() {

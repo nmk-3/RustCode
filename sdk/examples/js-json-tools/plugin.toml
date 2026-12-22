@@ -2,7 +2,7 @@
 id = "js-json-tools"
 name = "JSON ツール(JavaScript)"
 version = "1.0.0"
-description = "JSON の整形と圧縮、キーの並べ替え。壊れた JSON は「問題」パネルに出します。"
+description = "JSON の整形・圧縮・キーの並べ替え結果を新しいタブに表示。壊れた JSON は「問題」パネルに出します。"
 author = "RustCode"
 runtime = "process"
 command = ["node", "main.js"]

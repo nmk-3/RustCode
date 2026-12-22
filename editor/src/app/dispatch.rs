@@ -62,7 +62,7 @@ impl App {
                 self.run_command(&id, Some(ctx));
             }
             Some(PaletteEvent::Chosen(Mode::Files, path)) => {
-                self.open_file(std::path::Path::new(&path));
+                if let Ok(path) = crate::settings::decode_path(&path) { self.open_file(&path); }
             }
             Some(PaletteEvent::Chosen(Mode::Themes, name)) => {
                 self.settings.theme = name;
@@ -70,7 +70,9 @@ impl App {
                 self.apply_theme(ctx);
                 self.save_settings();
             }
-            Some(PaletteEvent::Chosen(Mode::Recent, folder)) => self.open_recent(folder.into()),
+            Some(PaletteEvent::Chosen(Mode::Recent, folder)) => {
+                if let Ok(path) = crate::settings::decode_path(&folder) { self.open_recent(path); }
+            }
             Some(PaletteEvent::Chosen(Mode::Trusted, folder)) => self.revoke_trust(std::path::Path::new(&folder), ctx),
             Some(PaletteEvent::Chosen(Mode::Languages, name)) => self.set_language(name),
             Some(PaletteEvent::Chosen(Mode::DisplayLanguages, id)) => self.set_display_language(&id, ctx),
@@ -248,7 +250,7 @@ impl App {
                     .map(|p| Item {
                         label: p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned(),
                         detail: p.display().to_string(),
-                        value: p.to_string_lossy().into_owned(),
+                        value: crate::settings::encode_path(p),
                     })
                     .collect();
                 if items.is_empty() {

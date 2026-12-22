@@ -142,10 +142,10 @@ impl App {
                 }
             }
         };
-        self.save_at(index, path, force)
+        self.save_at(index, path, force, save_as)
     }
 
-    fn save_at(&mut self, index: usize, path: PathBuf, force: bool) -> bool {
+    fn save_at(&mut self, index: usize, path: PathBuf, force: bool, export_if_oversize: bool) -> bool {
         let doc = &self.docs[index];
         let id = doc.id;
         // "Overwrite" only confirms an external edit. It cannot authorize replacing an
@@ -172,6 +172,14 @@ impl App {
                 self.git_after_save();
                 self.lsp_after_save(id);
                 true
+            }
+            Err(e) if export_if_oversize && e.kind() == std::io::ErrorKind::FileTooLarge => {
+                match self.docs[index].export_copy(&path) {
+                    Ok(()) => self.notify(tf("Exported {path}. The document remains open with unsaved changes.", &[("path", &path.display())])),
+                    Err(e) => self.notify(tf("Cannot save: {error}", &[("error", &e)])),
+                }
+                // This was a recovery copy, not a successful save of the open document.
+                false
             }
             Err(e) => {
                 self.notify(tf("Cannot save: {error}", &[("error", &e)]));
@@ -362,7 +370,7 @@ mod case_tests {
         let source = h.app.active_text_doc().unwrap();
         h.app.docs[source].text = "my unsaved changes".to_owned();
 
-        assert!(!h.app.save_at(source, target.clone(), true));
+        assert!(!h.app.save_at(source, target.clone(), true, true));
         assert_eq!(h.app.docs[source].path.as_deref(), Some(original.as_path()));
         assert_eq!(h.app.docs[source].text, "my unsaved changes");
         assert_eq!(h.app.docs[destination].text, "other unsaved changes");

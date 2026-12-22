@@ -20,6 +20,15 @@ const FONT_SIZE: f32 = 14.0;
 const PADDING: f32 = 6.0;
 
 #[derive(Default)]
+struct Preedit {
+    text: String,
+    active: Option<std::ops::Range<usize>>,
+}
+impl Preedit {
+    fn clear(&mut self) { self.text.clear(); self.active = None; }
+}
+
+#[derive(Default)]
 pub struct TerminalPanel {
     tabs: Vec<Tab>,
     active: usize,
@@ -29,7 +38,7 @@ pub struct TerminalPanel {
     focus_requested: bool,
     ctx: Option<egui::Context>,
     /// IME で変換中の文字列。
-    preedit: String,
+    preedit: Preedit,
     selection: Option<Selection>,
     /// 1 行に満たないホイール量の持ち越し。
     scroll_rest: f32,
@@ -155,6 +164,26 @@ impl TerminalPanel {
         self.terminal_view(ui, theme, cwd, area, grid, cells, &metrics);
     }
 
+    #[cfg(target_os = "linux")]
+    fn send_to_runner(&mut self, line: String, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
+        // Never submit a command as keystrokes into an existing shell or foreground program.
+        let mut command = session::shell_command(cwd, true);
+        command.arg("-c");
+        command.arg(line);
+        let ctx = ctx.clone();
+        let session = Session::spawn(command, cells.0, cells.1, move || ctx.request_repaint());
+        if let Some(index) = self.tabs.iter().position(|t| t.runner && !t.alive()) {
+            self.tabs[index].session = session;
+            self.active = index;
+        } else {
+            self.created += 1;
+            self.tabs.push(Tab { number: self.created, runner: true, session });
+            self.active = self.tabs.len() - 1;
+        }
+        self.reset_view();
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn send_to_runner(&mut self, line: String, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
         match self.tabs.iter().position(|t| t.runner && t.alive()) {
             Some(index) => {
@@ -366,7 +395,8 @@ impl TerminalPanel {
             metrics,
             selection: self.selection,
             focused,
-            preedit: &self.preedit,
+            preedit: &self.preedit.text,
+            active_range: self.preedit.active.as_ref(),
         };
         let cursor = view::paint(&ui.painter_at(area), grid, &snapshot, &options);
         if response.hovered() {
@@ -402,7 +432,7 @@ fn copy_selection(ctx: &egui::Context, session: &Session, selection: &mut Option
 }
 
 /// フォーカス中のキー入力をシェルへ送る。
-fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selection>, preedit: &mut String) {
+fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selection>, preedit: &mut Preedit) {
     let (events, modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
     let (app_cursor, bracketed, rows) = {
         let parser = session.parser();
@@ -418,8 +448,13 @@ fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selec
                 }
                 output.extend_from_slice(text.as_bytes());
             }
-            Event::Ime(ImeEvent::Preedit { text, .. }) => {
-                *preedit = if text == "\r" || text == "\n" { String::new() } else { text };
+            Event::Ime(ImeEvent::Preedit { text, active_range_chars }) => {
+                if text == "\r" || text == "\n" {
+                    preedit.clear();
+                } else {
+                    preedit.text = text;
+                    preedit.active = active_range_chars;
+                }
             }
             Event::Ime(ImeEvent::Commit(text)) => {
                 preedit.clear();
@@ -440,7 +475,7 @@ fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selec
             }
             Event::Cut => output.push(0x18),
             Event::Paste(text) => output.extend(keys::encode_paste(&text, bracketed)),
-            Event::Key { key, pressed: true, modifiers, .. } if preedit.is_empty() => {
+            Event::Key { key, pressed: true, modifiers, .. } if preedit.text.is_empty() => {
                 let shifted = modifiers.ctrl && modifiers.shift;
                 if shifted && key == Key::C {
                     copy_selection(ctx, session, selection);

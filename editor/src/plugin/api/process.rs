@@ -222,6 +222,7 @@ fn decode_output(mut bytes: &[u8], truncated: bool) -> String {
     }
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
+        Err(_) if !cfg!(windows) => String::from_utf8_lossy(bytes).into_owned(),
         Err(_) => {
             let (text, bad) = SHIFT_JIS.decode_without_bom_handling(bytes);
             if bad { String::from_utf8_lossy(bytes).into_owned() } else { text.into_owned() }
@@ -233,13 +234,13 @@ fn decode_output(mut bytes: &[u8], truncated: bool) -> String {
 #[derive(Default)]
 struct StreamDecoder {
     pending: Vec<u8>,
-    japanese: Option<Decoder>,
+    fallback: Option<Decoder>,
 }
 
 impl StreamDecoder {
     fn push(&mut self, bytes: &[u8], last: bool) -> String {
         self.pending.extend_from_slice(bytes);
-        if self.japanese.is_none() {
+        if self.fallback.is_none() {
             let valid = match std::str::from_utf8(&self.pending) {
                 Ok(_) => Some(self.pending.len()),
                 Err(e) if e.error_len().is_none() && !last => Some(e.valid_up_to()),
@@ -247,10 +248,13 @@ impl StreamDecoder {
             };
             match valid {
                 Some(end) => return String::from_utf8_lossy(&self.pending.drain(..end).collect::<Vec<_>>()).into(),
-                None => self.japanese = Some(SHIFT_JIS.new_decoder_without_bom_handling()),
+                None => {
+                    let encoding = if cfg!(windows) { SHIFT_JIS } else { encoding_rs::UTF_8 };
+                    self.fallback = Some(encoding.new_decoder_without_bom_handling());
+                }
             }
         }
-        let Some(decoder) = &mut self.japanese else { return String::new() };
+        let Some(decoder) = &mut self.fallback else { return String::new() };
         let input = std::mem::take(&mut self.pending);
         let mut out = String::with_capacity(decoder.max_utf8_buffer_length(input.len()).unwrap_or(input.len() * 3));
         let _ = decoder.decode_to_string(&input, &mut out, last);
@@ -466,6 +470,12 @@ mod tests {
         out += &decoder.push(&[], true);
         assert_eq!(out, "日本語");
 
+        assert_eq!(decode_output(&"日本語".as_bytes()[..7], true), "日本");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_console_output_falls_back_to_shift_jis() {
         let mut decoder = StreamDecoder::default();
         let bytes = SHIFT_JIS.encode("日本語の出力").0.into_owned();
         let mut out = decoder.push(&bytes[..3], false);
@@ -474,6 +484,16 @@ mod tests {
         assert_eq!(out, "日本語の出力");
         assert_eq!(decode_output(&bytes, false), "日本語の出力");
         assert_eq!(decode_output(&"日本語".as_bytes()[..7], true), "日本");
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn invalid_linux_output_does_not_switch_the_rest_of_the_stream_to_shift_jis() {
+        let mut decoder = StreamDecoder::default();
+        let mut out = decoder.push(&[0xb0, 0xe6], false);
+        out += &decoder.push(&[0x97, 0xa5], true);
+        assert_eq!(out, "�日");
+        assert_eq!(decode_output(&[0xb0], false), "�");
     }
 
     #[cfg(windows)]

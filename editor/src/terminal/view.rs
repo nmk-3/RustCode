@@ -213,11 +213,12 @@ pub struct PaintOptions<'a> {
     pub focused: bool,
     /// IME で変換中の文字列。
     pub preedit: &'a str,
+    pub active_range: Option<&'a std::ops::Range<usize>>,
 }
 
 /// 画面を描いて、カーソル位置の矩形(IME の候補ウィンドウ用)を返す。
 pub fn paint(painter: &egui::Painter, area: Rect, snap: &Snapshot, options: &PaintOptions<'_>) -> Rect {
-    let PaintOptions { theme, metrics, selection, focused, preedit } = *options;
+    let PaintOptions { theme, metrics, selection, focused, preedit, active_range } = *options;
     let cell = metrics.cell;
     let at = |row: u16, col: u16| area.min + vec2(f32::from(col) * cell.x, f32::from(row) * cell.y);
 
@@ -324,8 +325,20 @@ pub fn paint(painter: &egui::Painter, area: Rect, snap: &Snapshot, options: &Pai
         let rect = Rect::from_min_size(pos2(x, cursor.top()), vec2(galley.size().x, cell.y));
         painter.rect_filled(rect, 0.0, theme.line_highlight);
         painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, theme.text));
+        let mut anchor = rect.right();
+        if let Some(range) = active_range {
+            let count = preedit.chars().count();
+            let width_at = |index: usize| {
+                let cursor = egui::text::CCursor::new(egui::epaint::text::CharIndex(index.min(count)));
+                galley.pos_from_cursor(cursor).left()
+            };
+            let left = x + width_at(range.start);
+            let right = x + width_at(range.end).max(width_at(range.start));
+            painter.line_segment([pos2(left, rect.bottom()), pos2(right, rect.bottom())], Stroke::new(2.0, theme.accent));
+            anchor = left;
+        }
         painter.galley(rect.min, galley, theme.text);
-        cursor = Rect::from_min_size(rect.right_top(), vec2(cell.x, cell.y));
+        cursor = Rect::from_min_size(pos2(anchor.clamp(area.left(), area.right()), rect.top()), vec2(cell.x, cell.y));
     } else if !snap.cursor_hidden && snap.cursor_cell().is_some() {
         if focused {
             painter.rect_filled(cursor, 0.0, theme.text);

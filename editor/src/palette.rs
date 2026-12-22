@@ -62,6 +62,7 @@ struct Found {
 pub struct Palette {
     mode: Option<Mode>,
     query: String,
+    composing: bool,
     selected: usize,
     items: Vec<Item>,
     /// 別スレッドで作っている一覧。
@@ -99,7 +100,7 @@ pub fn workspace_files(root: &Path) -> Vec<Item> {
             Item {
                 label: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                 detail: rel,
-                value: path.to_string_lossy().into_owned(),
+                value: crate::settings::encode_path(&path),
             }
         })
         .collect()
@@ -170,6 +171,7 @@ impl Palette {
         self.current.clear();
         self.previewed.clear();
         self.query.clear();
+        self.composing = false;
         self.selected = 0;
         self.visible = 0..0;
         self.found_for = None;
@@ -277,7 +279,17 @@ impl Palette {
             ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique("palette_open_seeded")));
             return None;
         };
+        // Candidate navigation and confirmation belong to the IME, including a
+        // Commit/Disabled delivered in the same frame as the native key event.
+        let mut ime_keys = self.composing;
         let (up, down, page_up, page_down, enter, escape) = ctx.input_mut(|i| {
+            for event in &i.events {
+                if let egui::Event::Ime(ime) = event {
+                    ime_keys = true;
+                    self.composing = matches!(ime, egui::ImeEvent::Preedit { text, .. } if !text.is_empty());
+                }
+            }
+            if ime_keys { return (false, false, false, false, false, false); }
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowUp),
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
@@ -373,7 +385,7 @@ impl Palette {
                 });
             });
 
-        if mode == Mode::Files && changed && self.query.starts_with('>') {
+        if !ime_keys && mode == Mode::Files && changed && self.query.starts_with('>') {
             return Some(PaletteEvent::ShowCommands);
         }
         if let Some(line) = goto {
@@ -689,6 +701,20 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
+        // The same Enter that commits preedit text must not dispatch a command.
+        let mut ime_palette = Palette::default();
+        ime_palette.open(Mode::Commands, vec![item("日本")]);
+        frame(&mut ime_palette, vec![]);
+        frame(&mut ime_palette, vec![]);
+        frame(&mut ime_palette, vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "に".into(), active_range_chars: None })]);
+        assert!(frame(&mut ime_palette, vec![egui::Event::Ime(egui::ImeEvent::Commit("日本".into())), enter.clone()]).is_none());
+        assert!(ime_palette.is_open());
+        // Releasing the key and pressing Enter again must confirm normally.
+        frame(&mut ime_palette, vec![egui::Event::Key {
+            key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE,
+        }]);
+        assert!(matches!(frame(&mut ime_palette, vec![enter.clone()]), Some(PaletteEvent::Chosen(Mode::Commands, _))));
+
         for (typed, expected) in [("b", Some("beta")), (":42", None)] {
             let mut palette = Palette::default();
             palette.open(Mode::Files, vec![item("alpha"), item("beta")]);

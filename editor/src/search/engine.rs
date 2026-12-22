@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::document::{MAX_FILE_BYTES, decode};
+use crate::document::{decode, read_regular};
 use crate::i18n::t;
 
 /// 表示する一致の上限。
@@ -85,7 +85,7 @@ impl Needle {
     }
 
     /// 行内の一致を (開始文字位置, 文字数) で返す。重なる一致は数えない。
-    fn find(&self, line: &str, limit: usize, scratch: &mut Vec<char>) -> Vec<(usize, usize)> {
+    fn find(&self, line: &str, limit: usize, scratch: &mut Vec<char>, cancel: &AtomicBool) -> Vec<(usize, usize)> {
         let len = self.folded.len();
         let mut found = Vec::new();
         if len == 0 {
@@ -113,6 +113,7 @@ impl Needle {
             let (hay, needle) = (line.as_bytes(), self.text.as_bytes());
             let mut at = 0;
             while at + needle.len() <= hay.len() && found.len() < limit {
+                if at.is_multiple_of(4096) && cancel.load(Ordering::Relaxed) { break; }
                 if hay[at..at + needle.len()].eq_ignore_ascii_case(needle) {
                     found.push((at, len));
                     at += needle.len();
@@ -126,6 +127,7 @@ impl Needle {
             let hay = scratch.as_slice();
             let mut at = 0;
             while at + len <= hay.len() && found.len() < limit {
+                if at.is_multiple_of(4096) && cancel.load(Ordering::Relaxed) { break; }
                 if hay[at..at + len] == self.folded[..] {
                     found.push((at, len));
                     at += len;
@@ -185,7 +187,7 @@ pub fn search_text(text: &str, needle: &Needle, limit: usize, cancel: &AtomicBoo
         let line = line.strip_suffix('\r').unwrap_or(line);
         // 一致は前から順に並ぶので、バイト位置は前の一致から進めていく。
         let (mut byte, mut chars) = (0, 0);
-        let hits = needle.find(line, limit - matches.len(), &mut scratch);
+        let hits = needle.find(line, limit - matches.len(), &mut scratch, cancel);
         let Some(&(last_start, _)) = hits.last() else { continue };
         let indent = leading_indent(line, last_start);
         for (start, len) in hits {
@@ -223,12 +225,8 @@ pub fn run(root: &Path, needle: &Needle, cancel: &AtomicBool, mut send: impl FnM
             return;
         }
         let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_some_and(|t| t.is_file())
-            || entry.metadata().map_or(true, |m| m.len() > MAX_FILE_BYTES)
-        {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        if !entry.file_type().is_some_and(|t| t.is_file()) { continue; }
+        let Ok(bytes) = read_regular(entry.path(), || cancel.load(Ordering::Relaxed)) else { continue };
         let Some((text, _)) = decode(&bytes) else { continue };
         // 上限ちょうどと超過を区別するために、1 件多く探す。
         let mut matches = search_text(&text, needle, MAX_MATCHES - total + 1, cancel);

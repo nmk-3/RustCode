@@ -63,9 +63,14 @@ import rustcode
 # Register one function for each id in [[commands]] of plugin.toml.
 @rustcode.command("hello")
 def hello(context, arg):
+    if context.get("selectionTruncated", True):
+        rustcode.window.notify("Selection preview is incomplete; no greeting created")
+        return
+    # The active editor may have changed while this external command was queued.
+    # Create the result atomically in a new tab; never replace the current selection.
     name = context["selection"] or "world"
-    rustcode.editor.replace_selection(f"Hello, {name}!")
-    rustcode.window.notify("Inserted a greeting")
+    rustcode.editor.new_document(f"Hello, {name}!")
+    rustcode.window.notify("Created a greeting in a new tab")
 
 
 # Events: startup open save change close activeEditor config workspace
@@ -86,9 +91,14 @@ const rustcode = require("./rustcode");
 
 // Register one function for each id in [[commands]] of plugin.toml.
 rustcode.command("hello", async (context) => {
+  if (context.selectionTruncated !== false) {
+    await rustcode.window.notify("Selection preview is incomplete; no greeting created");
+    return;
+  }
+  // This command is asynchronous: the selected tab or range may already differ.
   const name = context.selection || "world";
-  await rustcode.editor.replaceSelection(`Hello, ${name}!`);
-  await rustcode.window.notify("Inserted a greeting");
+  await rustcode.editor.newDocument(`Hello, ${name}!`);
+  await rustcode.window.notify("Created a greeting in a new tab");
 });
 
 // Events: startup open save change close activeEditor config workspace
@@ -259,11 +269,12 @@ author = ""
 "#
             )
         };
+        let action = if matches!(self, Self::Python | Self::JavaScript) { "Open Greeting in New Tab" } else { "Insert Greeting" };
         let hello = format!(
             r#"
 [[commands]]
 id = "hello"
-title = "{id}: Insert Greeting"
+title = "{id}: {action}"
 function = "hello"
 # keybinding = "Ctrl+Alt+H"
 "#

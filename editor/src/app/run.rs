@@ -141,13 +141,15 @@ pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Pat
                     let command = match extension.as_str() {
                         "py" | "pyw" => format!("python3 {path}"),
                         "js" | "mjs" | "cjs" => format!("node {path}"),
-                        "sh" => format!("sh {path}"),
+                        // Let the kernel honor the shebang of an executable script. Keep the
+                        // documented /bin/sh fallback for ordinary, non-executable source files.
+                        "sh" => format!("if [ -x {path} ]; then {path}; else /bin/sh {path}; fi"),
                         "go" => format!("go run {path}"),
                         "html" | "htm" => format!("xdg-open {path}"),
                         // 一時ディレクトリ内の、このコマンドだけが作る実行ファイルを片付ける。
                         // 終了・中断は subshell 内で処理して、実行タブ自体は使い回す。
                         "rs" => format!(
-                            r#"( umask 077; d=''; trap 'if [ -n "$d" ]; then rm -f -- "$d/run"; rmdir -- "$d"; fi' 0; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; d=$(mktemp -d -- "${{TMPDIR:-/tmp}}/rustcode-run.XXXXXXXX") && rustc {path} -o "$d/run" && "$d/run" )"#
+                            r#"( d=''; trap 'if [ -n "$d" ]; then rm -f -- "$d/run"; rmdir -- "$d"; fi' 0; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; d=$(umask 077; mktemp -d -- "${{TMPDIR:-/tmp}}/rustcode-run.XXXXXXXX") && rustc {path} -o "$d/run" && "$d/run" )"#
                         ),
                         _ => unreachable!(),
                     };
@@ -249,7 +251,8 @@ mod linux_tests {
     #[test]
     fn selects_commands_for_the_posix_runner() {
         let line = command_line(RunKind::Active, Some(Path::new("/tmp/テスト's.sh")), None).unwrap();
-        assert_eq!(line, "CDPATH='' cd -- '/tmp' && sh '/tmp/テスト'\\''s.sh'");
+        let quoted = posix_path(Path::new("/tmp/テスト's.sh")).unwrap();
+        assert_eq!(line, format!("CDPATH='' cd -- '/tmp' && if [ -x {quoted} ]; then {quoted}; else /bin/sh {quoted}; fi"));
         let line = command_line(RunKind::Active, Some(Path::new("/not-a-project/one.rs")), None).unwrap();
         assert!(line.contains("mktemp -d --"));
         assert!(line.contains("rm -f -- \"$d/run\"; rmdir -- \"$d\""));

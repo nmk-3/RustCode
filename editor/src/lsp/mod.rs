@@ -502,6 +502,7 @@ impl LanguageService {
         else {
             return;
         };
+        if !self.trust.trusted_now(&root) { return; }
         let name = spec.name;
         let mut program = spec.program.clone();
         let mut options = Value::Null;
@@ -585,6 +586,14 @@ impl LanguageService {
 
     /// 届いた結果を取り出す。
     pub fn poll(&mut self) -> Vec<LspEvent> {
+        if !self.servers.is_empty() {
+            if !self.trusted() {
+                self.stop_all();
+                self.docs.clear();
+            } else {
+                self.repaint_after(Duration::from_secs(1));
+            }
+        }
         self.receive_specs();
         while let Ok((generation, incoming)) = self.inbox.try_recv() {
             // 止めたサーバーからの遅れた知らせは捨てる。

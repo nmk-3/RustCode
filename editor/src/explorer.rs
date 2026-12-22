@@ -44,6 +44,8 @@ pub struct Explorer {
     loader: Loader,
     watch: Option<Watch>,
     watch_tried: bool,
+    watch_pending: Option<Receiver<Option<Watch>>>,
+    last_file_poll: Option<Instant>,
     /// ルートの一覧を頼んだ。
     listed: bool,
     /// 開いているファイルと、書き換わったのに気づいた時刻。
@@ -129,11 +131,37 @@ struct Watch {
     dirty: Arc<Mutex<Dirty>>,
 }
 
+// One installer per process. A folder switch drops the old receiver/touched state;
+// stale queued installs are skipped and a late result cannot replace the new root.
+struct WatchRequest {
+    root: PathBuf,
+    ctx: egui::Context,
+    touched: std::sync::Weak<Mutex<Touched>>,
+    result: Sender<Option<Watch>>,
+}
+
+fn install_watch(request: WatchRequest) {
+    static INSTALLER: std::sync::OnceLock<Sender<WatchRequest>> = std::sync::OnceLock::new();
+    let tx = INSTALLER.get_or_init(|| {
+        let (tx, rx) = channel::<WatchRequest>();
+        std::thread::spawn(move || {
+            for request in rx {
+                if let Some(touched) = request.touched.upgrade() {
+                    let watch = Watch::start(&request.root, &request.ctx, touched);
+                    if request.result.send(watch).is_ok() { request.ctx.request_repaint(); }
+                }
+            }
+        });
+        tx
+    });
+    let _ = tx.send(request);
+}
+
 impl Watch {
     fn start(root: &Path, ctx: &egui::Context, touched: Arc<Mutex<Touched>>) -> Option<Self> {
         let dirty = Arc::new(Mutex::new(Dirty::default()));
         let (shared, ctx, base) = (dirty.clone(), ctx.clone(), root.to_path_buf());
-        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let mut watcher = notify::RecommendedWatcher::new(move |event: notify::Result<notify::Event>| {
             // 開いているファイルの中身の変化は、一覧とは別に覚える。
             if let Ok(event) = &event
                 && !matches!(event.kind, EventKind::Access(_))
@@ -178,8 +206,7 @@ impl Watch {
             if dirty.all || !dirty.dirs.is_empty() {
                 ctx.request_repaint_after(Duration::from_millis(150));
             }
-        })
-        .ok()?;
+        }, notify::Config::default().with_follow_symlinks(false)).ok()?;
         watcher.watch(root, RecursiveMode::Recursive).ok()?;
         Some(Self { _watcher: watcher, dirty })
     }
@@ -427,7 +454,24 @@ impl Explorer {
     fn start_watch(&mut self, root: &Path, ctx: &egui::Context) {
         if !self.watch_tried {
             self.watch_tried = true;
-            self.watch = Watch::start(root, ctx, self.touched.clone());
+            let (result, rx) = channel();
+            self.watch_pending = Some(rx);
+            install_watch(WatchRequest { root: root.to_path_buf(), ctx: ctx.clone(), touched: Arc::downgrade(&self.touched), result });
+        }
+        if let Some(rx) = &self.watch_pending {
+            match rx.try_recv() {
+                Ok(watch) => {
+                    // Cover changes between the first listing and callback registration.
+                    if let Some(watch) = &watch {
+                        watch.dirty.lock().unwrap_or_else(|e| e.into_inner()).all = true;
+                        self.touched.lock().unwrap_or_else(|e| e.into_inner()).at = Some(Instant::now());
+                    }
+                    self.watch = watch;
+                    self.watch_pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.watch_pending = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
     }
 
@@ -448,6 +492,13 @@ impl Explorer {
     /// 開いているファイルが書き換わって、書き込みが落ち着いた。
     pub fn files_touched(&mut self, ctx: &egui::Context) -> bool {
         let Ok(mut touched) = self.touched.lock() else { return false };
+        if self.watch.is_none() && !touched.files.is_empty() {
+            ctx.request_repaint_after(POLL_INTERVAL);
+            if self.last_file_poll.get_or_insert_with(Instant::now).elapsed() >= POLL_INTERVAL {
+                self.last_file_poll = Some(Instant::now());
+                return true;
+            }
+        }
         let Some(at) = touched.at else { return false };
         let mut wait = SETTLE.saturating_sub(at.elapsed());
         // 書き込まれ続けるファイル(ログなど)を、何度も読み直さない。
@@ -883,6 +934,10 @@ impl Explorer {
             InputKind::Rename(from) => Some(from.as_path()),
             _ => None,
         };
+        // Accepting the default label must never rewrite an unrepresentable filename.
+        if renaming.and_then(Path::file_name).is_some_and(|n| n.to_string_lossy() == input.text) {
+            return Ok(());
+        }
         let target = listing::target_path(&input.dir, &input.text, renaming)?;
         match &input.kind {
             InputKind::NewFile => {
@@ -1167,6 +1222,23 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn confirming_lossy_rename_label_without_edit_keeps_native_name() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = crate::paths::TempDir::new("keep-native-name");
+        let name = std::ffi::OsString::from_vec(vec![b'n', 0xff]);
+        let from = dir.0.join(&name);
+        std::fs::write(&from, "value").unwrap();
+        let input = NameInput { kind: InputKind::Rename(from.clone()), dir: dir.0.clone(),
+            text: name.to_string_lossy().into_owned(), folder: false, error: None, just_opened: false };
+        let mut actions = Vec::new();
+        Explorer::default().perform(&input, &mut actions).unwrap();
+        assert!(actions.is_empty());
+        assert!(from.is_file());
+        assert!(!dir.0.join(input.text).exists());
+    }
+
     #[test]
     fn watcher_refreshes_listing_and_keeps_folders_renamable() {
         let dir = std::env::temp_dir().join(format!("rustcode-explorer-watch-{}", std::process::id()));
@@ -1192,7 +1264,12 @@ mod tests {
             }
         };
         wait(&mut explorer, &dir, "sub");
-        assert!(explorer.watch.is_some());
+        let start = Instant::now();
+        while explorer.watch.is_none() {
+            explorer.update(&dir, &ctx, &mut Vec::new());
+            assert!(start.elapsed() < Duration::from_secs(10), "watcher did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         std::fs::write(dir.join("sub").join("外部で作成.txt"), "").unwrap();
         wait(&mut explorer, &dir.join("sub"), "外部で作成.txt");

@@ -20,7 +20,7 @@ use crate::theme::Theme;
 const MAX_ITEMS: usize = 100;
 
 pub enum Dialog {
-    Confirm(Confirm),
+    Confirm(Box<Confirm>),
     Branches(Picker),
     Identity { name: String, email: String, then: Box<Op> },
 }
@@ -34,7 +34,7 @@ pub struct Confirm {
     /// 取り返しのつかない操作。
     danger: bool,
     /// 実行すると、このフォルダーを信頼する。
-    trust: Option<PathBuf>,
+    trust: Option<(PathBuf, Option<Vec<u8>>)>,
 }
 
 #[derive(Default)]
@@ -57,7 +57,7 @@ enum Picked {
 impl Dialog {
     /// `title` と `accept` のラベルは英語の原文(`mark`)。表示するときに訳す。
     fn confirm(title: &'static str, body: impl Into<String>, accept: Option<(&'static str, Op)>) -> Self {
-        Self::Confirm(Confirm { title, body: body.into(), items: Vec::new(), accept, danger: false, trust: None })
+        Self::Confirm(Box::new(Confirm { title, body: body.into(), items: Vec::new(), accept, danger: false, trust: None }))
     }
 
     pub fn identity(then: Op) -> Self {
@@ -95,7 +95,7 @@ impl Dialog {
         }
         let items = targets.iter().map(|t| t.rel.clone()).collect();
         let accept = Some((mark("Discard Changes"), Op::Discard(targets)));
-        Self::Confirm(Confirm { title: mark("Discard Changes"), body, items, accept, danger: true, trust: None })
+        Self::Confirm(Box::new(Confirm { title: mark("Discard Changes"), body, items, accept, danger: true, trust: None }))
     }
 
     pub fn undo_commit(id: String, subject: String, pushed: bool) -> Self {
@@ -112,21 +112,22 @@ impl Dialog {
     }
 
     /// `top` のリポジトリにあるプログラムを実行してよいか確かめる。
-    pub fn trust(top: PathBuf, programs: Vec<String>, then: Op) -> Self {
+    pub fn trust(top: PathBuf, git_dir: Option<Vec<u8>>, programs: Vec<String>, then: Op) -> Self {
         let top_display = top.display();
-        let body = tf(
-            "{path}\nThis operation may run the following programs specified inside the repository.\nContinue only if you trust its author.",
-            &[("path", &top_display)],
-        );
+        let body = if programs.is_empty() {
+            tf("{path}\nGit write operations require a trusted folder. Continue only if you trust its author.", &[("path", &top_display)])
+        } else {
+            tf("{path}\nThis operation may run the following programs specified inside the repository.\nContinue only if you trust its author.", &[("path", &top_display)])
+        };
         let accept = Some((mark("Trust and Run"), then));
-        Self::Confirm(Confirm {
+        Self::Confirm(Box::new(Confirm {
             title: mark("Do you trust this repository?"),
             body,
             items: programs,
             accept,
             danger: false,
-            trust: Some(top),
-        })
+            trust: Some((top, git_dir)),
+        }))
     }
 
     pub fn diverged() -> Self {
@@ -174,14 +175,14 @@ impl Dialog {
             "Delete branch {name}?\nIt will not be deleted if it has unmerged commits.",
             &[("name", &name)],
         );
-        Self::Confirm(Confirm {
+        Self::Confirm(Box::new(Confirm {
             title: mark("Delete Branch"),
             body,
             items: Vec::new(),
             accept: Some((mark("Delete Branch"), Op::DeleteBranch(name))),
             danger: true,
             trust: None,
-        })
+        }))
     }
 }
 
@@ -315,16 +316,10 @@ impl GitState {
             }
             ctx.request_repaint();
         }
-        let mut actions = Vec::new();
-        if let Some(top) = trusted
-            && let Err(e) = self.trust.grant(&top)
-        {
-            actions.push(AppAction::Notify(e));
-        }
         if let Some(op) = run {
-            self.start(op, ctx);
+            self.start_checked(op, ctx, trusted);
         }
-        actions
+        Vec::new()
     }
 }
 
@@ -502,12 +497,12 @@ impl GitState {
 
     /// 確認ダイアログの実行ボタンを押したことにする。
     pub(super) fn accept(&mut self, ctx: &egui::Context) {
-        let Some(Dialog::Confirm(Confirm { accept: Some((_, op)), trust, .. })) = self.dialog.take() else {
+        let Some(Dialog::Confirm(confirm)) = self.dialog.take() else {
             panic!("no confirmation to accept");
         };
-        if let Some(top) = trust {
-            self.trust.grant(&top).unwrap();
-        }
-        self.start(op, ctx);
+        let Confirm { accept: Some((_, op)), trust, .. } = *confirm else {
+            panic!("no confirmation to accept");
+        };
+        self.start_checked(op, ctx, trust);
     }
 }

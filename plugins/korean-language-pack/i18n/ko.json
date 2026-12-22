@@ -981,5 +981,9 @@
   "↑ Publish Branch": "↑ 브랜치 게시",
   "↑ Push ({count})": "↑ 푸시({count})",
   "↓ Pull ({count})": "↓ 풀({count})",
-  "Language Pack": "언어 팩"
+  "Language Pack": "언어 팩",
+  "Git operations are unavailable because the repository contains a name that is not valid UTF-8.": "저장소에 유효한 UTF-8이 아닌 이름이 있어 Git 작업을 사용할 수 없습니다.",
+  "{path}\nGit write operations require a trusted folder. Continue only if you trust its author.": "{path}\nGit 쓰기 작업에는 신뢰할 수 있는 폴더가 필요합니다. 작성자를 신뢰하는 경우에만 계속하세요.",
+  "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "인코딩된 문서가 8 MiB를 초과합니다. 다른 이름으로 저장을 사용하여 새 파일에 복사본을 내보내세요.",
+  "Exported {path}. The document remains open with unsaved changes.": "{path}을(를) 내보냈습니다. 문서는 저장되지 않은 변경 사항이 있는 채로 열려 있습니다."
 }

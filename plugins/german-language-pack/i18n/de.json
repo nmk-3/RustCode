@@ -981,5 +981,9 @@
   "↑ Publish Branch": "↑ Branch veröffentlichen",
   "↑ Push ({count})": "↑ Push ({count})",
   "↓ Pull ({count})": "↓ Pull ({count})",
-  "Language Pack": "Sprachpaket"
+  "Language Pack": "Sprachpaket",
+  "Git operations are unavailable because the repository contains a name that is not valid UTF-8.": "Git-Vorgänge sind nicht verfügbar, da das Repository einen Namen enthält, der kein gültiges UTF-8 ist.",
+  "{path}\nGit write operations require a trusted folder. Continue only if you trust its author.": "{path}\nSchreibvorgänge mit Git erfordern einen vertrauenswürdigen Ordner. Fahren Sie nur fort, wenn Sie dessen Autor vertrauen.",
+  "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "Das kodierte Dokument überschreitet 8 MiB. Verwenden Sie „Speichern unter“, um eine Kopie in eine neue Datei zu exportieren.",
+  "Exported {path}. The document remains open with unsaved changes.": "{path} wurde exportiert. Das Dokument bleibt mit ungespeicherten Änderungen geöffnet."
 }

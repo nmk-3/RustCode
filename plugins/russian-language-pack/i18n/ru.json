@@ -981,5 +981,9 @@
   "Pull": "Извлечь",
   "Push": "Отправить",
   "{path} ({status})": "{path} ({status})",
-  "Language Pack": "Языковой пакет"
+  "Language Pack": "Языковой пакет",
+  "Git operations are unavailable because the repository contains a name that is not valid UTF-8.": "Операции Git недоступны, поскольку репозиторий содержит имя, не являющееся корректным UTF-8.",
+  "{path}\nGit write operations require a trusted folder. Continue only if you trust its author.": "{path}\nДля операций записи Git требуется доверенная папка. Продолжайте, только если доверяете её автору.",
+  "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "Размер закодированного документа превышает 8 МиБ. Выберите «Сохранить как», чтобы экспортировать копию в новый файл.",
+  "Exported {path}. The document remains open with unsaved changes.": "Файл {path} экспортирован. Документ остаётся открытым с несохранёнными изменениями."
 }

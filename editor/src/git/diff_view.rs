@@ -14,7 +14,7 @@ use syntect::easy::HighlightLines;
 use super::icons::{self, BUTTON_SIZE, Icon};
 use super::lines::{self, Hunk};
 use super::status::Entry;
-use super::{FileStatus, GitAction, GitState, Repo, entry_of, exec, relative};
+use super::{FileStatus, GitAction, GitState, Repo, entry_of, exec};
 use crate::commands::AppAction;
 use crate::i18n::{mark, t, t_dyn, tf};
 use crate::theme::Theme;
@@ -167,7 +167,7 @@ impl DiffView {
                 return Vec::new();
             }
         };
-        let Some(rel) = relative(&snapshot.top, &self.path) else {
+        let Some(rel) = snapshot.relative(&self.path) else {
             message(ui, &t("This file is outside the open repository."));
             return Vec::new();
         };

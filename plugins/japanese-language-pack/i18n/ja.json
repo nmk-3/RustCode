@@ -981,5 +981,9 @@
   "↑ Push ({count})": "↑ プッシュ ({count})",
   "↓ Pull ({count})": "↓ プル ({count})",
   "Install a language pack from Extensions to add more languages.": "言語を増やすには、拡張機能から言語パックをインストールしてください。",
-  "Language Pack": "言語パック"
+  "Language Pack": "言語パック",
+  "Git operations are unavailable because the repository contains a name that is not valid UTF-8.": "リポジトリに有効な UTF-8 ではない名前が含まれているため、Git 操作は使用できません。",
+  "{path}\nGit write operations require a trusted folder. Continue only if you trust its author.": "{path}\nGit の書き込み操作にはフォルダーへの信頼が必要です。作成者を信頼できる場合のみ続行してください。",
+  "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "エンコード後の文書が 8 MiB を超えています。「名前を付けて保存」で新しいファイルにコピーをエクスポートしてください。",
+  "Exported {path}. The document remains open with unsaved changes.": "{path} にエクスポートしました。文書は未保存の変更がある状態で開いたままです。"
 }
