@@ -5,6 +5,7 @@
 mod dialogs;
 mod dispatch;
 mod editing;
+mod file_picker;
 mod files;
 mod git_glue;
 mod groups;

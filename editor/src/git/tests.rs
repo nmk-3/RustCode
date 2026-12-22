@@ -464,7 +464,8 @@ fn a_subfolder_of_a_repository_and_line_markers() {
     f.write("下の階層/奥/ファイル.txt", "a\nB\nc\n");
     f.write("外.txt", "外\n");
     f.open(&f.path("下の階層"));
-    assert_eq!(f.snapshot().top, f.dir);
+    // Windows may spell TEMP with an 8.3 alias; compare resolved directories.
+    assert_eq!(f.snapshot().top.canonicalize().unwrap(), f.dir.canonicalize().unwrap());
     let file = f.path("下の階層").join("奥").join("ファイル.txt");
     assert_eq!(f.state.status_of(&file), Some(FileStatus::Modified));
 

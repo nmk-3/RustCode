@@ -10,6 +10,8 @@ mod git;
 #[allow(dead_code)]
 mod i18n;
 mod job;
+#[cfg(any(target_os = "linux", test))]
+mod linux_startup;
 mod lsp;
 mod palette;
 mod paths;
@@ -27,6 +29,12 @@ mod update;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    if let Err(message) = linux_startup::check() {
+        eprintln!("RustCode: {message}");
+        std::process::exit(1);
+    }
+
     // 引数にフォルダーやファイルを渡すと、それを開いて起動する。
     let initial: Option<std::path::PathBuf> = std::env::args_os().nth(1).map(Into::into);
     let options = eframe::NativeOptions {

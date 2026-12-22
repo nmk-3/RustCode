@@ -233,12 +233,12 @@ impl App {
             }
             "file.new" => self.new_file(),
             "file.open" => {
-                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                if let Some(path) = self.choose_path(|| rfd::FileDialog::new().pick_file()) {
                     self.open_file(&path);
                 }
             }
             "file.openFolder" => {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                if let Some(path) = self.choose_path(|| rfd::FileDialog::new().pick_folder()) {
                     self.open_folder(path);
                 }
             }
@@ -334,7 +334,7 @@ impl App {
             }
             "plugins.create" => self.dialog = Some(Dialog::NewPlugin(Default::default())),
             "plugins.install" => {
-                if let Some(source) = rfd::FileDialog::new().pick_folder() {
+                if let Some(source) = self.choose_path(|| rfd::FileDialog::new().pick_folder()) {
                     match plugin::install_from_folder(&paths::plugins_dir(), &source) {
                         Ok(name) => {
                             // 同じ ID に残っている承認は引き継がない。

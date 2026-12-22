@@ -3330,6 +3330,7 @@ dependencies = [
  "encoding_rs",
  "ignore",
  "libc",
+ "log",
  "notify",
  "portable-pty",
  "pulldown-cmark",

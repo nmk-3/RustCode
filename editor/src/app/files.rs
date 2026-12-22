@@ -136,7 +136,7 @@ impl App {
                 if let Some(root) = self.explorer.root() {
                     dialog = dialog.set_directory(root);
                 }
-                match dialog.save_file() {
+                match self.choose_path(|| dialog.save_file()) {
                     Some(p) => p,
                     None => return false,
                 }
