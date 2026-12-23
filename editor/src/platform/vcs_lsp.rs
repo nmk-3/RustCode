@@ -13,15 +13,26 @@ pub(crate) fn tool_path_env() -> Option<std::ffi::OsString> {
     #[cfg(target_os = "macos")]
     {
         let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let mut dirs: Vec<_> = std::env::split_paths(&inherited).filter(|p| p.is_absolute()).collect();
-        let cargo = std::env::home_dir().filter(|p| p.is_absolute()).map(|p| p.join(".cargo/bin"));
-        for dir in cargo.into_iter().chain(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from)) {
-            if !dirs.contains(&dir) { dirs.push(dir); }
-        }
-        std::env::join_paths(dirs).ok()
+        macos_tool_path(&inherited, std::env::home_dir().as_deref())
     }
     #[cfg(not(target_os = "macos"))]
     std::env::var_os("PATH")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_tool_path(inherited: &std::ffi::OsStr, home: Option<&Path>) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<_> = std::env::split_paths(inherited).filter(|dir| dir.is_absolute()).collect();
+    // A colon is legal in a home directory's name, but cannot represent a single PATH entry.
+    let cargo = home
+        .filter(|p| p.is_absolute() && !p.as_os_str().as_encoded_bytes().contains(&b':'))
+        .map(|p| p.join(".cargo/bin"));
+    let defaults = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+    for dir in cargo.into_iter().chain(defaults.map(PathBuf::from)) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).ok()
 }
 
 pub(crate) fn executables_on_path<'a>(
@@ -115,6 +126,25 @@ pub(crate) fn uri_to_path(uri: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_path_adds_absolute_tool_roots_but_not_workspace_relative_entries() {
+        let dir_list = |home: &str| {
+            let inherited = std::ffi::OsStr::new(":/usr/bin:.:tools:/bin:");
+            let path = macos_tool_path(inherited, Some(Path::new(home))).unwrap();
+            std::env::split_paths(&path).collect::<Vec<_>>()
+        };
+        let paths = dir_list("/Users/test");
+        let expected = ["/usr/bin", "/bin", "/Users/test/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/sbin", "/sbin"];
+        assert_eq!(paths, expected.map(PathBuf::from));
+        for home in ["relative", "/Users/a:b"] {
+            let paths = dir_list(home);
+            assert!(paths.iter().all(|p| p.is_absolute()));
+            assert!(!paths.iter().any(|p| p.ends_with(".cargo/bin")));
+            assert!(paths.contains(&PathBuf::from("/opt/homebrew/bin")));
+        }
+    }
 
     #[test]
     fn executable_discovery_skips_relative_and_non_executable_candidates() {

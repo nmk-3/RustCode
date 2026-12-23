@@ -625,7 +625,9 @@ fn each_plugin_has_its_own_effect_allowance() {
 #[test]
 fn open_file_uses_real_names_and_rejects_remote_paths() {
     let temp = TempDir::new("plugin");
-    std::fs::write(temp.0.join("Note.txt"), "x").unwrap();
+    let note = temp.file("Note.txt", "x");
+    #[cfg(unix)]
+    let note = note.canonicalize().unwrap();
     let ctx = EditorContext { workspace_root: Some(temp.0.clone()), ..Default::default() };
     let open = |path: &str| {
         let (script, _) = compile(&format!("fn f() {{ open_file(`{path}`); }}"));
@@ -641,10 +643,14 @@ fn open_file_uses_real_names_and_rejects_remote_paths() {
         r".\Note.Txt",
     ];
     for spelling in existing {
-        assert_eq!(open(spelling).unwrap(), [PluginEffect::OpenFile(temp.0.join("Note.txt"))]);
+        assert_eq!(open(spelling).unwrap(), [PluginEffect::OpenFile(note.clone())]);
     }
     #[cfg(unix)]
-    assert_ne!(open("note.txt").unwrap_or_default(), [PluginEffect::OpenFile(temp.0.join("Note.txt"))]);
+    {
+        // One file in a fresh directory: ask this volume whether both spellings resolve.
+        let alias_exists = temp.0.join("note.txt").try_exists().unwrap();
+        assert_eq!(open("note.txt").unwrap_or_default() == [PluginEffect::OpenFile(note)], alias_exists);
+    }
     #[cfg(windows)]
     for remote in [
         "//server/share/a",

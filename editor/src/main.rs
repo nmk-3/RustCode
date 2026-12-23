@@ -13,6 +13,8 @@ mod job;
 #[cfg(any(target_os = "linux", test))]
 mod linux_startup;
 mod lsp;
+#[cfg(target_os = "macos")]
+mod macos_quit;
 mod palette;
 mod paths;
 mod platform;
@@ -52,6 +54,13 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "RustCode",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, initial)))),
+        Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            let quit = macos_quit::QuitTarget::install(&cc.egui_ctx)?;
+            let app = app::App::new(cc, initial);
+            #[cfg(target_os = "macos")]
+            let app = app.with_quit_target(quit);
+            Ok(Box::new(app))
+        }),
     )
 }

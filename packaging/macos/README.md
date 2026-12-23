@@ -28,8 +28,13 @@ implementation cleans up owned process groups during normal shutdown but macOS
 does not have the Linux PR_SET_PDEATHSIG guarantee on forced app termination.
 Do not assume detached descendants are stopped.
 
-Existing files with extended attributes, file flags or nonempty ACLs are conservatively
-refused for replacement until metadata-preserving save has been tested.
+Existing files with extended attributes, file flags, special permission bits,
+or a non-plain ACL are conservatively refused for replacement until
+metadata-preserving save has been tested.
+Explorer rename uses an exclusive, non-overwriting operation on macOS.
+A volume that rejects an equivalent-name rename may still report an error;
+the editor does not fall back to an overwriting rename. Ambiguous hard-link
+aliases are not automatically remapped when an Explorer entry is moved.
 Mac-specific shortcut labels, native file-dialog behavior, font faces, IME,
 clipboard and app launch still require testing on macOS. The CI build checks
 source and packaging but does not establish physical desktop compatibility.

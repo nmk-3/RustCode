@@ -65,6 +65,8 @@ use crate::trust::Trust;
 use crate::ui::{BottomTab, ChromeState, PendingInput, PluginDialogs, View};
 
 pub struct App {
+    #[cfg(target_os = "macos")]
+    native_quit: Option<objc2::rc::Retained<crate::macos_quit::QuitTarget>>,
     pub(crate) settings: Settings,
     updates: crate::update::Updater,
     pub(crate) theme: Theme,
@@ -151,6 +153,37 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(any(target_os = "macos", test))]
+    fn request_native_menu_close(&self, ctx: &egui::Context) {
+        if !self.modal_open(ctx) && !self.explorer.delete_dialog_open() && !self.is_composing() {
+            // Use the File > Exit path so this frame's text input is applied before the dirty check.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_quit_target(mut self, target: objc2::rc::Retained<crate::macos_quit::QuitTarget>) -> Self {
+        self.native_quit = Some(target);
+        self
+    }
+
+    fn guard_dirty_window_close(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quit_confirmed
+            && (0..self.docs.len()).any(|i| self.changed_after_save(i))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+            if minimized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+            if minimized || cfg!(target_os = "macos") {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            self.dialog = Some(Dialog::Quit);
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
         let ctx = &cc.egui_ctx;
         theme::install_fonts(ctx);
@@ -197,6 +230,8 @@ impl App {
         lsp.set_trust(trust.clone());
         let (file_manager_errors_tx, file_manager_errors_rx) = std::sync::mpsc::sync_channel(8);
         Self {
+            #[cfg(target_os = "macos")]
+            native_quit: None,
             settings,
             updates: crate::update::Updater::default(),
             theme: Theme::dark_modern(),
@@ -373,18 +408,12 @@ impl App {
         crate::ui::filetype::sync_plugin_languages(&self.plugins.editor_contributions());
         let focus_before = ctx.memory(|m| m.focused());
 
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.quit_confirmed
-            && (0..self.docs.len()).any(|i| self.changed_after_save(i))
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            // タスクバーから閉じた場合も、確認が見えるようにする。
-            if ctx.input(|i| i.viewport().minimized == Some(true)) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
-            self.dialog = Some(Dialog::Quit);
-        }
+        #[cfg(not(target_os = "macos"))]
+        self.guard_dirty_window_close(&ctx);
+        // App::logic already guarded existing edits. Check again after drawing only when
+        // fresh input may create the first dirty document in this very same close frame.
+        #[cfg(target_os = "macos")]
+        let late_close = ctx.input(|i| i.viewport().close_requested()) && !matches!(self.dialog, Some(Dialog::Quit));
 
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
@@ -510,10 +539,23 @@ impl App {
             self.window_title.clone_from(&title);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
+        #[cfg(target_os = "macos")]
+        if late_close {
+            self.guard_dirty_window_close(&ctx);
+        }
     }
 }
 
 impl eframe::App for App {
+    #[cfg(target_os = "macos")]
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe calls only logic (not ui) for an occluded/minimized root window.
+        if self.native_quit.as_ref().is_some_and(|target| target.take_request()) {
+            self.request_native_menu_close(ctx);
+        }
+        self.guard_dirty_window_close(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         theme::sync_fonts(ui.ctx());
         self.draw(ui);

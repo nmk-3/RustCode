@@ -184,7 +184,10 @@ impl App {
                     "edit.redo" => Key::Y,
                     _ => Key::A,
                 };
-                let modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+                let modifiers = Modifiers {
+                    ctrl: !cfg!(target_os = "macos"), mac_cmd: cfg!(target_os = "macos"),
+                    command: true, ..Modifiers::NONE
+                };
                 let event =
                     egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
                 self.send_to_editor(PendingInput::Event(event), ctx);
@@ -518,6 +521,7 @@ impl App {
         let retired = |event: KeyboardShortcut| {
             !overrides.is_empty() && BUILTIN_SHORTCUTS.iter().any(|(key, id)| {
                 event.logical_key == key.logical_key
+                    && mac_command_control_match(event.modifiers, key.modifiers)
                     && event.modifiers.matches_exact(key.modifiers)
                     && overrides.contains_key(*id)
             })
@@ -551,19 +555,25 @@ fn is_typing(event: &egui::Event) -> bool {
 
 /// Use the same focus policy for both original and remapped shortcuts.
 fn shortcut_allowed(key: &KeyboardShortcut, id: &str, in_other_field: bool, in_terminal: bool) -> bool {
+    // Shell interrupt, literal input, and terminal copy/paste must take priority
+    // over remapped application commands while the macOS terminal has focus.
+    #[cfg(target_os = "macos")]
+    if in_terminal && key.modifiers.ctrl && !key.modifiers.command
+        && matches!(key.logical_key, Key::C | Key::X | Key::V)
+    {
+        return false;
+    }
+
     const TO_EDITOR: &[&str] =
         &["markdown.preview", "editor.showHover", "editor.previousProblem", "git.previousChange"];
     (!in_other_field || !EDITOR_KEY_COMMANDS.contains(&id))
         && (!in_terminal || id == "view.toggleTerminal" || (key.modifiers.shift && !TO_EDITOR.contains(&id)))
 }
 
-/// A printable Ctrl+Alt chord can mean AltGr. Leave the key and its text together for the widget.
-/// Stop at the next key press so an unrelated character cannot disable an earlier real shortcut.
-fn text_producing_chord(key: KeyboardShortcut, following: &[egui::Event]) -> bool {
-    key.modifiers.alt && (key.modifiers.ctrl || key.modifiers.command)
-        && following.iter()
-            .take_while(|e| !matches!(e, egui::Event::Key { pressed: true, .. }))
-            .any(|e| matches!(e, egui::Event::Text(s) | egui::Event::Ime(egui::ImeEvent::Commit(s)) if !s.is_empty()))
+/// egui intentionally lets Command patterns match Control+Command. On macOS they are
+/// independently assignable, so require both parts to match before applying egui's Shift/Alt policy.
+fn mac_command_control_match(pressed: Modifiers, binding: Modifiers) -> bool {
+    !cfg!(target_os = "macos") || (pressed.command == binding.command && pressed.ctrl == binding.ctrl)
 }
 
 /// Resolve each press in event order. Exact user bindings win; among defaults prefer the
@@ -580,10 +590,11 @@ fn take_shortcut<'a>(
         let egui::Event::Key { key, modifiers, pressed: true, .. } = event else { continue };
         let incoming = KeyboardShortcut::new(*modifiers, *key);
         let following = &input.events[at + 1..];
-        if text_producing_chord(incoming, following) {
+        if crate::shortcuts::text_producing_chord(*modifiers, following) {
             continue;
         }
-        let binding = custom.clone().find(|(k, _)| k.logical_key == *key && modifiers.matches_exact(k.modifiers))
+        let same_key = |k: &KeyboardShortcut| k.logical_key == *key && mac_command_control_match(*modifiers, k.modifiers);
+        let binding = custom.clone().find(|(k, _)| same_key(k) && modifiers.matches_exact(k.modifiers))
             .or_else(|| {
                 // Do not reinterpret a removed Ctrl+Shift+S as Ctrl+S. Leave the event
                 // untouched so native controls can still perform their own editing actions.
@@ -591,7 +602,7 @@ fn take_shortcut<'a>(
                     return None;
                 }
                 defaults.clone()
-                    .filter(|(k, _)| k.logical_key == *key && modifiers.matches_logically(k.modifiers))
+                    .filter(|(k, _)| same_key(k) && modifiers.matches_logically(k.modifiers))
                     .min_by_key(|(k, _)| std::cmp::Reverse(u8::from(k.modifiers.shift) + u8::from(k.modifiers.alt)))
             });
         let Some((binding, id)) = binding else { continue };
@@ -652,6 +663,41 @@ mod tests {
             input.events.push(key_event(Key::O, modifiers));
             assert_eq!(take_shortcut(&mut input, custom.into_iter(), defaults.into_iter(), |_| false),
                 Some(("custom".into(), true)));
+            assert_eq!(input.events.len(), 2);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_terminal_control_input_wins_over_custom_application_bindings() {
+        for text in ["Control+C", "Control+X", "Control+V", "Control+Shift+C", "Control+Shift+V"] {
+            let key = parse_shortcut(text).unwrap();
+            assert!(shortcut_allowed(&key, "view.toggleTerminal", false, false));
+            assert!(!shortcut_allowed(&key, "view.toggleTerminal", false, true));
+            assert!(!shortcut_allowed(&key, "workbench.commandPalette", false, true));
+        }
+        let toggle = parse_shortcut("Control+J").unwrap();
+        assert!(shortcut_allowed(&toggle, "view.toggleTerminal", false, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_command_control_and_printable_option_do_not_steal_each_others_input() {
+        let cmd = Modifiers::COMMAND | Modifiers::MAC_CMD;
+        let bindings = [("Ctrl+K", "cmd"), ("Control+K", "control")]
+            .map(|(text, id)| (parse_shortcut(text).unwrap(), id));
+        for (mods, expect) in [(cmd, Some("cmd")), (Modifiers::CTRL, Some("control")), (cmd | Modifiers::CTRL, None)] {
+            let mut input = egui::InputState::default();
+            input.events.push(key_event(Key::K, mods));
+            let result = take_shortcut(&mut input, bindings.into_iter(), bindings.into_iter(), |_| false);
+            assert_eq!(result.as_ref().map(|(id, _)| id.as_str()), expect);
+        }
+        let wrap = [(parse_shortcut("Alt+Z").unwrap(), "wrap")];
+        for text in [egui::Event::Text("Ω".into()),
+            egui::Event::Ime(egui::ImeEvent::Preedit { text: "´".into(), active_range_chars: None })] {
+            let mut input = egui::InputState::default();
+            input.events = vec![key_event(Key::Z, Modifiers::ALT), text];
+            assert_eq!(take_shortcut(&mut input, wrap.into_iter(), wrap.into_iter(), |_| false), None);
             assert_eq!(input.events.len(), 2);
         }
     }

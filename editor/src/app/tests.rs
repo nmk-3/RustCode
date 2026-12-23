@@ -45,6 +45,8 @@ impl Harness {
             if modal {
                 egui::Modal::new(egui::Id::unique("other-modal")).show(ui.ctx(), |ui| ui.label("?"));
             }
+            #[cfg(target_os = "macos")]
+            app.guard_dirty_window_close(ui.ctx());
             app.draw(ui);
         });
         output.textures_delta.clear();
@@ -104,7 +106,13 @@ pub(super) fn key_event(key: Key, modifiers: Modifiers) -> Event {
     Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
 }
 
-pub(super) const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+// Match winit's platform command event; physical Control is separate on macOS.
+pub(super) const CTRL: Modifiers = Modifiers {
+    ctrl: !cfg!(target_os = "macos"),
+    mac_cmd: cfg!(target_os = "macos"),
+    command: true,
+    ..Modifiers::NONE
+};
 
 /// コマンド c (関数 run) を持つプラグインを読み込む。
 fn load_plugin(h: &mut Harness, temp: &TempDir, script: &str) {
@@ -140,6 +148,48 @@ fn typing_under_a_dialog_does_not_change_the_document() {
     h.run(vec![Event::Text("y".into())], true, false);
     h.text("z");
     assert_eq!(h.doc(0), "a");
+}
+
+#[test]
+fn minimized_close_without_a_ui_pass_cancels_and_preserves_dirty_text() {
+    let mut h = Harness::new();
+    h.text("not saved");
+    let mut input = RawInput::default();
+    let root = input.viewports.entry(ViewportId::ROOT).or_default();
+    root.minimized = Some(true);
+    root.events.push(ViewportEvent::Close);
+    let output = h.ctx.run_logic(&input, |ctx| h.app.guard_dirty_window_close(ctx));
+    let commands = &output.viewport_commands[&ViewportId::ROOT];
+    assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
+    assert!(matches!(h.app.dialog, Some(Dialog::Quit)));
+    assert_eq!(h.doc(0), "not saved");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn first_edit_in_native_close_frame_still_prompts() {
+    let mut h = Harness::new();
+    assert!(!h.app.changed_after_save(0));
+    h.run(vec![Event::Text("last character".into())], true, false);
+    assert_eq!(h.doc(0), "last character");
+    assert!(matches!(h.app.dialog, Some(Dialog::Quit)));
+}
+
+#[test]
+fn native_menu_quit_enters_the_window_close_flow_and_does_not_repeat_over_a_modal() {
+    let mut h = Harness::new();
+    h.text("unsaved");
+    let close_requested = |h: &Harness| {
+        let mut output = h.ctx.run_ui(RawInput::default(), |ui| h.app.request_native_menu_close(ui.ctx()));
+        output.textures_delta.clear();
+        output.viewport_output[&ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close)
+    };
+    assert!(close_requested(&h));
+    h.run(Vec::new(), true, false);
+    assert!(matches!(h.app.dialog, Some(Dialog::Quit)));
+    assert!(!close_requested(&h));
+    assert_eq!(h.doc(0), "unsaved");
 }
 
 #[test]

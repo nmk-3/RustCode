@@ -204,6 +204,9 @@ pub fn shortcut_label(id: &str) -> &'static str {
         "edit.copy" => "Ctrl+C",
         "edit.paste" => "Ctrl+V",
         "edit.selectAll" => "Ctrl+A",
+        #[cfg(target_os = "macos")]
+        "workbench.quit" => "Cmd+Q",
+        #[cfg(not(target_os = "macos"))]
         "workbench.quit" => "Alt+F4",
         _ => BUILTIN_COMMANDS.iter().find(|c| c.0 == id).map_or("", |c| c.2),
     }
@@ -214,8 +217,11 @@ pub(crate) fn parse_shortcut(text: &str) -> Option<KeyboardShortcut> {
     let mut modifiers = Modifiers::NONE;
     let mut key = None;
     for part in text.split('+').map(str::trim).filter(|p| !p.is_empty()) {
-        if part.eq_ignore_ascii_case("ctrl") {
+        // Existing portable "Ctrl" labels mean the platform command modifier (Command on macOS).
+        if part.eq_ignore_ascii_case("ctrl") || (cfg!(target_os = "macos") && part.eq_ignore_ascii_case("cmd")) {
             modifiers |= Modifiers::COMMAND;
+        } else if cfg!(target_os = "macos") && part.eq_ignore_ascii_case("control") {
+            modifiers |= Modifiers::CTRL;
         } else if part.eq_ignore_ascii_case("shift") {
             modifiers |= Modifiers::SHIFT;
         } else if part.eq_ignore_ascii_case("alt") {
@@ -230,7 +236,7 @@ pub(crate) fn parse_shortcut(text: &str) -> Option<KeyboardShortcut> {
     let name = key.name();
     let is_function_key = name.len() > 1 && name.starts_with('F') && name[1..].parse::<u8>().is_ok();
     // 修飾キーなしの 1 文字は入力を妨げるので認めない。
-    (modifiers.command || modifiers.alt || is_function_key).then(|| KeyboardShortcut::new(modifiers, key))
+    (modifiers.command || modifiers.ctrl || modifiers.alt || is_function_key).then(|| KeyboardShortcut::new(modifiers, key))
 }
 
 /// 組み込みの割り当ては固定。プラグインとの衝突検査と入力処理で共有する。

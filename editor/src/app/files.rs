@@ -23,11 +23,56 @@ pub(crate) struct FileState {
     /// これから順に閉じるタブ(確認を 1 つずつ出すため)。
     close_queue: Vec<u64>,
     auto_save: HashMap<u64, AutoSave>,
+    // Some = different on-disk spelling; None = deleted, refresh after an explicit re-save.
+    // Ordinary paths use no map entry and do not need to be re-probed on each save.
+    #[cfg(target_os = "macos")]
+    spellings: HashMap<u64, Option<PathBuf>>,
 }
 
 impl FileState {
     pub(super) fn forget_auto_save(&mut self, id: u64) {
         self.auto_save.remove(&id);
+        #[cfg(target_os = "macos")]
+        self.spellings.remove(&id);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn remember_spelling(&mut self, id: u64, path: &Path) {
+        let spelling = disk_spelling(path);
+        if spelling != path {
+            self.spellings.insert(id, Some(spelling));
+        } else {
+            self.spellings.remove(&id);
+        }
+    }
+}
+
+// This key is for matching Explorer events only, never for opening or saving files.
+// Keep symlink components as links and never merge different hard-linked entries.
+// If the on-disk spelling is ambiguous leave that component as typed.
+#[cfg(target_os = "macos")]
+fn disk_spelling(path: &Path) -> PathBuf {
+    if path.canonicalize().is_ok_and(|real| real == path) { return path.to_owned(); }
+    let mut key = PathBuf::new();
+    for c in path.components() {
+        key.push(c.as_os_str());
+        if matches!(c, std::path::Component::Normal(_))
+            && let Ok(meta) = key.symlink_metadata()
+            && let Some(name) = crate::paths::mac_entry_name(&key, &meta)
+        {
+            key.set_file_name(name);
+        }
+    }
+    key
+}
+
+// The old entry itself may no longer exist. Its name was taken from read_dir;
+// only its still-existing parent may need its spelling resolved.
+#[cfg(target_os = "macos")]
+fn explorer_key(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => disk_spelling(parent).join(name),
+        _ => path.to_path_buf(),
     }
 }
 
@@ -88,6 +133,8 @@ impl App {
                 // on_open が本文を変えても undo で戻せるように、変わる前を覚えておく。
                 doc.undo.begin(&doc.text);
                 let id = doc.id;
+                #[cfg(target_os = "macos")]
+                self.files.remember_spelling(id, &path);
                 if self.plugin_opening {
                     self.plugin_opened.insert(id);
                 }
@@ -166,8 +213,13 @@ impl App {
             self.dialog = Some(Dialog::Overwrite { id, close: false });
             return false;
         }
+        #[cfg(target_os = "macos")]
+        let refresh_spelling = doc.path.as_deref() != Some(path.as_path())
+            || self.files.spellings.get(&id).is_some_and(Option::is_none);
         match self.docs[index].save_to(&path) {
             Ok(()) => {
+                #[cfg(target_os = "macos")]
+                if refresh_spelling { self.files.remember_spelling(id, &path); }
                 self.close_replaced(id);
                 if same_file(&path, &self.settings_file) {
                     self.settings_edited = true;
@@ -236,18 +288,36 @@ impl App {
     }
 
     pub(crate) fn file_renamed(&mut self, from: &Path, to: &Path) {
+        #[cfg(target_os = "macos")]
+        let from = explorer_key(from);
+        #[cfg(target_os = "macos")]
+        let from = from.as_path();
         for doc in &mut self.docs {
-            // Windows では、大文字と小文字が違っても同じ場所。
-            if let Some(path) = doc.path.as_ref().filter(|p| inside(p, from)) {
+            let Some(path) = doc.path.as_deref() else { continue };
+            #[cfg(target_os = "macos")]
+            let path = self.files.spellings.get(&doc.id).and_then(Option::as_deref).unwrap_or(path);
+            if inside(path, from) {
                 let rest: PathBuf = path.components().skip(from.components().count()).collect();
-                doc.path = Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) });
+                let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+                #[cfg(target_os = "macos")]
+                self.files.remember_spelling(doc.id, &new);
+                doc.path = Some(new);
             }
         }
     }
 
     pub(crate) fn file_deleted(&mut self, deleted: &Path) {
+        #[cfg(target_os = "macos")]
+        let deleted = explorer_key(deleted);
+        #[cfg(target_os = "macos")]
+        let deleted = deleted.as_path();
         for doc in &mut self.docs {
-            if doc.path.as_ref().is_some_and(|p| inside(p, deleted)) {
+            let Some(path) = doc.path.as_deref() else { continue };
+            #[cfg(target_os = "macos")]
+            let path = self.files.spellings.get(&doc.id).and_then(Option::as_deref).unwrap_or(path);
+            if inside(path, deleted) {
+                #[cfg(target_os = "macos")]
+                self.files.spellings.insert(doc.id, None);
                 doc.mark_unsaved();
             }
         }
@@ -448,6 +518,66 @@ mod case_tests {
         h.app.file_deleted(&dir.join("NEW"));
         assert!(h.app.docs[i].is_dirty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn explorer_events_follow_the_actual_directory_entry_after_it_is_gone() {
+        let dir = crate::paths::TempDir::new("mac-tab-path");
+        let source = dir.file("Note.txt", "first");
+        let alias = dir.0.join("note.txt");
+        let same = alias.try_exists().unwrap();
+        if !same { std::fs::write(&alias, "second").unwrap(); }
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&alias));
+        let i = h.app.active_text_doc().unwrap();
+        let target = dir.0.join("renamed.txt");
+        std::fs::rename(&source, &target).unwrap();
+        h.app.file_renamed(&source, &target);
+        assert_eq!(h.app.docs[i].path.as_deref(), Some(if same { target.as_path() } else { alias.as_path() }));
+        std::fs::remove_file(&target).unwrap();
+        h.app.file_deleted(&target);
+        assert_eq!(h.app.docs[i].is_dirty(), same);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recreating_a_deleted_tab_refreshes_its_stored_spelling() {
+        let dir = crate::paths::TempDir::new("mac-recreated-tab");
+        let original = dir.file("Original.txt", "original");
+        let alias = dir.0.join("original.txt");
+        let path = if alias.try_exists().unwrap() { &alias } else { &original };
+        let mut h = Harness::new();
+        assert!(h.app.open_file(path));
+        let i = h.app.active_text_doc().unwrap();
+        std::fs::remove_file(&original).unwrap();
+        h.app.file_deleted(&original);
+        assert!(h.app.docs[i].is_dirty());
+        assert!(h.app.save_at(i, path.clone(), true, false));
+        let on_disk = std::fs::read_dir(&dir.0).unwrap().next().unwrap().unwrap().path();
+        let target = dir.0.join("after.txt");
+        std::fs::rename(&on_disk, &target).unwrap();
+        h.app.file_renamed(&on_disk, &target);
+        assert_eq!(h.app.docs[i].path.as_deref(), Some(target.as_path()));
+        std::fs::remove_file(&target).unwrap();
+        h.app.file_deleted(&target);
+        assert!(h.app.docs[i].is_dirty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tracking_a_link_never_selects_another_entry() {
+        let dir = crate::paths::TempDir::new("mac-tab-links");
+        let original = dir.file("Original", "first");
+        let hard = dir.0.join("Other");
+        std::fs::hard_link(&original, &hard).unwrap();
+        let link = dir.0.join("Symbolic");
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        assert_eq!(disk_spelling(&original), original);
+        assert_eq!(disk_spelling(&hard), hard);
+        assert_eq!(disk_spelling(&link), link);
+        let alias = dir.0.join("symbolic");
+        if alias.try_exists().unwrap() { assert_eq!(disk_spelling(&alias), link); }
     }
 
     #[cfg(target_os = "linux")]

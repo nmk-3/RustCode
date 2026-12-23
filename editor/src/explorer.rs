@@ -1098,7 +1098,7 @@ impl Explorer {
                 self.selected = Some((target, true));
             }
             InputKind::Rename(from) if *from != target => {
-                std::fs::rename(from, &target).map_err(|e| crate::i18n::tf("Cannot rename: {error}", &[("error", &e)]))?;
+                listing::rename_entry(from, &target).map_err(|e| crate::i18n::tf("Cannot rename: {error}", &[("error", &e)]))?;
                 self.expanded =
                     self.expanded.drain().map(|p| listing::remap(&p, from, &target).unwrap_or(p)).collect();
                 self.cache.retain(|p, _| !p.starts_with(from));
@@ -1521,13 +1521,14 @@ mod tests {
         let dir = crate::paths::TempDir::new("keep-native-name");
         let name = std::ffi::OsString::from_vec(vec![b'n', 0xff]);
         let from = dir.0.join(&name);
-        std::fs::write(&from, "value").unwrap();
+        let supported = crate::paths::write_non_utf8_fixture(&from, "value");
         let input = NameInput { kind: InputKind::Rename(from.clone()), dir: dir.0.clone(),
             text: name.to_string_lossy().into_owned(), folder: false, error: None, just_opened: false };
         let mut actions = Vec::new();
         Explorer::default().perform(&input, &mut actions).unwrap();
         assert!(actions.is_empty());
-        assert!(from.is_file());
+        // No-op recognition also runs on APFS, without requiring an impossible native file.
+        if supported { assert_eq!(std::fs::read(&from).unwrap(), b"value"); }
         assert!(!dir.0.join(input.text).exists());
     }
 

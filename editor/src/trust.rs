@@ -406,14 +406,18 @@ mod tests {
         let alias = temp.0.join("alias");
         let store = temp.0.join("config/trusted-folders.json");
         std::fs::create_dir(&project).unwrap();
-        std::fs::create_dir(&distinct).unwrap();
+        let case_sensitive = match std::fs::create_dir(&distinct) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => panic!("cannot probe volume case sensitivity: {e}"),
+        };
         symlink("Project", &alias).unwrap();
         let trust = Trust::load(Some(store.clone()));
         trust.grant(&alias).unwrap();
         let trust = Trust::load(Some(store));
         assert!(trust.trusted(&project));
         assert!(trust.trusted(&alias));
-        assert!(!trust.trusted(&distinct));
+        assert_eq!(trust.trusted(&distinct), !case_sensitive);
         trust.revoke(&alias).unwrap();
         assert!(!trust.trusted(&project));
     }

@@ -72,6 +72,8 @@ pub(crate) fn protected_keys() -> HashSet<KeyboardShortcut> {
     .into_iter()
     .filter_map(parse_shortcut)
     .collect();
+    #[cfg(target_os = "macos")]
+    keys.insert(KeyboardShortcut::new(Modifiers::COMMAND, Key::Q));
     for key in [
         Key::ArrowLeft,
         Key::ArrowRight,
@@ -93,21 +95,41 @@ pub(crate) fn protected_keys() -> HashSet<KeyboardShortcut> {
 }
 
 pub(crate) fn display(key: KeyboardShortcut) -> String {
-    let ctrl = key.modifiers.command || key.modifiers.ctrl;
+    let ctrl = key.modifiers.command;
+    let physical = cfg!(target_os = "macos") && key.modifiers.ctrl;
     let shift = key.modifiers.shift;
     let alt = key.modifiers.alt;
     let name = key.logical_key.name();
-    let mut label = String::with_capacity(name.len() + 5 * usize::from(ctrl) + 6 * usize::from(shift) + 4 * usize::from(alt));
+    let mut label = String::with_capacity(name.len() + 5 * usize::from(ctrl) + 8 * usize::from(physical) + 6 * usize::from(shift) + 4 * usize::from(alt));
     if ctrl { label.push_str("Ctrl+"); }
+    if physical { label.push_str("Control+"); }
     if shift { label.push_str("Shift+"); }
     if alt { label.push_str("Alt+"); }
     label.push_str(name);
     label
 }
 
+/// Keep the settings/plugin notation portable, but distinguish Command and physical Control on screen.
+pub(crate) fn native_label(label: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_os = "macos") && let Some(rest) = label.strip_prefix("Ctrl+") {
+        return format!("Cmd+{rest}").into();
+    }
+    label.into()
+}
+
+/// AltGr and macOS Option may be text input. Only count text or composition associated with this key.
+pub(crate) fn text_producing_chord(mods: Modifiers, following: &[eframe::egui::Event]) -> bool {
+    use eframe::egui::{Event, ImeEvent};
+    mods.alt && (cfg!(target_os = "macos") || mods.ctrl || mods.command)
+        && following.iter().take_while(|e| !matches!(e, Event::Key { pressed: true, .. })).any(|event| {
+            matches!(event, Event::Text(s) | Event::Ime(ImeEvent::Commit(s) | ImeEvent::Preedit { text: s, .. }) if !s.is_empty())
+        })
+}
+
 pub(crate) fn captured(modifiers: Modifiers, key: Key) -> KeyboardShortcut {
     let modifiers = Modifiers {
-        command: modifiers.command || modifiers.ctrl,
+        command: modifiers.command || (!cfg!(target_os = "macos") && modifiers.ctrl),
+        ctrl: cfg!(target_os = "macos") && modifiers.ctrl,
         alt: modifiers.alt,
         shift: modifiers.shift,
         ..Modifiers::NONE
@@ -125,13 +147,14 @@ fn parse_user(value: &str) -> Option<KeyboardShortcut> {
     let part_count = value.split('+').try_fold(0usize, |count, part| {
         (!part.trim().is_empty()).then_some(count + 1)
     })?;
-    if part_count != 1 + usize::from(modifiers.command) + usize::from(modifiers.alt) + usize::from(modifiers.shift) {
+    if part_count != 1 + usize::from(modifiers.command) + usize::from(modifiers.ctrl) + usize::from(modifiers.alt) + usize::from(modifiers.shift) {
         return None;
     }
     if matches!(
         key.logical_key,
         Key::Escape | Key::Enter | Key::Tab | Key::Backspace | Key::Delete
     ) && !modifiers.command
+        && !modifiers.ctrl
         && !modifiers.alt
     {
         return None;
@@ -245,6 +268,23 @@ mod tests {
         for invalid in ["Ctrl++K", "Ctrl+Ctrl+K", "Ctrl+K+L", "Ctrl+K+", "Ctrl+ +K"] {
             assert!(parse_user(invalid).is_none(), "{invalid}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_capture_and_persistence_keep_command_and_physical_control_distinct() {
+        let cmd = Modifiers::COMMAND | Modifiers::MAC_CMD;
+        for (pressed, stored, shown) in [
+            (cmd, "Ctrl+K", "Cmd+K"),
+            (Modifiers::CTRL, "Control+K", "Control+K"),
+            (cmd | Modifiers::CTRL, "Ctrl+Control+K", "Cmd+Control+K"),
+        ] {
+            let key = captured(pressed, Key::K);
+            assert_eq!(display(key), stored);
+            assert_eq!(parse_user(stored), Some(key));
+            assert_eq!(native_label(stored), shown);
+        }
+        assert_eq!(validate("file.new", "Cmd+Q", &Overrides::new(), &[]), Err(Conflict::Protected));
     }
 
     #[test]

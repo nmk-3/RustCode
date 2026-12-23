@@ -117,13 +117,42 @@ pub fn target_path(dir: &Path, name: &str, renaming: Option<&Path>) -> Result<Pa
             // 改名は上書きするので、指定どおりの名前が他にないことを確かめる。
             && (source == Some(name.as_ref()) || !has_exact_name(dir, name))
     });
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let same_file = renaming.is_some_and(|from| from == target || same_directory_entry(from, &target));
+    #[cfg(not(any(windows, target_os = "macos")))]
     let same_file = renaming == Some(target.as_path());
     if !same_file && std::fs::symlink_metadata(&target).is_ok() {
         return Err(crate::i18n::tf("\"{name}\" already exists", &[("name", &name)]));
     }
     Ok(target)
 }
+
+// Equality of inodes alone is not equality of directory entries (hard links).
+// Confirm the stored basename without following symlinks or merging sibling hard links.
+#[cfg(target_os = "macos")]
+fn same_directory_entry(from: &Path, to: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(a), Ok(b)) = (from.symlink_metadata(), to.symlink_metadata()) else { return false };
+    if a.dev() != b.dev() || a.ino() != b.ino() { return false; }
+    from.parent() == to.parent()
+        && crate::paths::mac_entry_name(from, &a).is_some_and(|name| crate::paths::mac_entry_name(to, &b) == Some(name))
+}
+
+// Do not downgrade to a replacing rename if the mounted filesystem lacks support.
+// This is the no-overwrite guarantee; target_path's checks are only for feedback.
+#[cfg(target_os = "macos")]
+pub(super) fn rename_entry(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both C strings are live and terminated for this call.
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) use std::fs::rename as rename_entry;
 
 #[cfg(windows)]
 fn has_exact_name(dir: &Path, name: &str) -> bool {
@@ -197,8 +226,10 @@ mod tests {
         // Rust の小文字化では同じでも、NTFS では別の名前(U+212A は KELVIN SIGN)。
         let file = dir.join("k.txt");
         std::fs::write(&file, "k").unwrap();
-        std::fs::write(dir.join("\u{212A}.txt"), "kelvin").unwrap();
-        assert!(target_path(&dir, "\u{212A}.txt", Some(&file)).is_err());
+        let kelvin = dir.join("\u{212A}.txt");
+        let alias = kelvin.try_exists().unwrap();
+        if !alias { std::fs::write(&kelvin, "kelvin").unwrap(); }
+        assert_eq!(target_path(&dir, "\u{212A}.txt", Some(&file)).is_ok(), alias);
         assert!(target_path(&dir, "K.txt", Some(&file)).is_ok());
         assert!(target_path(&dir, "k.txt", Some(&file)).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
@@ -209,11 +240,44 @@ mod tests {
     fn unix_names_are_not_trimmed_or_folded() {
         let dir = crate::paths::TempDir::new("explorer-unix");
         let source = dir.file("readme.", "first");
-        let target = dir.file("README.", "second");
+        let target = dir.0.join("README.");
+        let alias = target.try_exists().unwrap();
+        if !alias { std::fs::write(&target, "second").unwrap(); }
         assert!(!windows_would_trim(&source));
-        assert!(target_path(&dir.0, "README.", Some(&source)).is_err());
+        assert_eq!(target_path(&dir.0, "README.", Some(&source)).is_ok(), alias);
         assert_eq!(target_path(&dir.0, "readme ", Some(&source)).unwrap(), dir.0.join("readme "));
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), if alias { "first" } else { "second" });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exclusive_rename_accepts_equivalent_spellings_but_never_replaces_a_sibling() {
+        let dir = crate::paths::TempDir::new("mac-rename");
+        for (source, target) in [("Note.txt", "note.txt"), ("caf\u{e9}", "cafe\u{301}")] {
+            let from = dir.file(source, "item");
+            let to = target_path(&dir.0, target, Some(&from)).unwrap();
+            let case_sensitive = !dir.0.join("NOTE.TXT").try_exists().unwrap();
+            if let Err(error) = rename_entry(&from, &to) {
+                // XNU may deny EXCL for normalization-only aliases on a case-sensitive
+                // volume. Fail closed rather than using a replacing rename.
+                assert!(case_sensitive && source == "caf\u{e9}" && error.kind() == std::io::ErrorKind::AlreadyExists, "{error}");
+                assert_eq!(std::fs::read(&from).unwrap(), b"item");
+                continue;
+            }
+            let names: Vec<_> = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert!(names.iter().any(|n| n == target), "{names:?}");
+            assert!(!names.iter().any(|n| n == source), "{names:?}");
+            assert_eq!(std::fs::read(&to).unwrap(), b"item");
+        }
+        let from = dir.file("source", "keep");
+        let hard = dir.0.join("other-entry");
+        std::fs::hard_link(&from, &hard).unwrap();
+        assert!(target_path(&dir.0, "other-entry", Some(&from)).is_err());
+        let later = target_path(&dir.0, "appeared-later", Some(&from)).unwrap();
+        std::fs::write(&later, "original").unwrap();
+        assert!(rename_entry(&from, &later).is_err());
+        assert_eq!(std::fs::read(&from).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&later).unwrap(), b"original");
     }
 
     #[cfg(windows)]

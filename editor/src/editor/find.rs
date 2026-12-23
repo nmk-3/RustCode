@@ -268,6 +268,24 @@ fn field(
 /// Alt+C などの切り替え。Windows では同時に届く文字入力も取り除く。
 fn take_alt_key(ui: &egui::Ui, key: Key) -> bool {
     ui.input_mut(|i| {
+        if cfg!(target_os = "macos") {
+            // Option+C/W/R can produce letters/symbols on macOS; leave those key/text pairs
+            // to the search field and never clear unrelated text from the same frame.
+            let mut pressed = false;
+            let mut at = 0;
+            while at < i.events.len() {
+                if let egui::Event::Key { key: actual, modifiers, pressed: true, .. } = &i.events[at]
+                    && *actual == key && modifiers.matches_exact(Modifiers::ALT)
+                    && !crate::shortcuts::text_producing_chord(*modifiers, &i.events[at + 1..])
+                {
+                    i.events.remove(at);
+                    pressed = true;
+                } else {
+                    at += 1;
+                }
+            }
+            return pressed;
+        }
         let pressed = i.consume_key(Modifiers::ALT, key);
         if pressed {
             i.events.retain(|e| !matches!(e, egui::Event::Text(_)));

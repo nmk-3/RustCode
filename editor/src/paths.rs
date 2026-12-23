@@ -60,6 +60,39 @@ pub fn data_dir() -> PathBuf {
     app_root().join("data")
 }
 
+// Return the stored basename without following the entry or conflating hard links.
+// An inode alone is ambiguous when the same directory has two hard links to it.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_entry_name(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<std::ffi::OsString> {
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
+    if !meta.file_type().is_symlink() && (meta.is_dir() || meta.nlink() == 1) {
+        return path.canonicalize().ok()?.file_name().map(std::ffi::OsStr::to_owned);
+    }
+    let requested = path.file_name()?;
+    let mut candidate = None;
+    let mut ambiguous = false;
+    for e in std::fs::read_dir(path.parent()?).ok()? {
+        let e = e.ok()?;
+        if e.ino() != meta.ino() { continue; }
+        let name = e.file_name();
+        if name == requested { return Some(name); }
+        ambiguous |= candidate.is_some();
+        candidate = Some(name);
+    }
+    if ambiguous { None } else { candidate }
+}
+
+/// The invalid-name serialization logic is tested even where the kernel refuses the fixture.
+#[cfg(all(unix, test))]
+pub(crate) fn write_non_utf8_fixture(path: &std::path::Path, contents: &str) -> bool {
+    match std::fs::write(path, contents) {
+        Ok(()) => true,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EILSEQ)) => false,
+        Err(e) => panic!("cannot create test fixture: {e}"),
+    }
+}
+
 /// テストごとに新しい場所を確保し、失敗で途中から抜けた場合も後片付けする。
 #[cfg(test)]
 pub struct TempDir(pub PathBuf);

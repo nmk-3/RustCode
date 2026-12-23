@@ -431,6 +431,29 @@ fn copy_selection(ctx: &egui::Context, session: &Session, selection: &mut Option
     true
 }
 
+/// macOS Copy/Cut events describe clipboard operations, not physical Control keystrokes.
+fn clipboard_input(key: Key, modifiers: egui::Modifiers, app_cursor: bool, mac: bool,
+    copy: impl FnOnce() -> bool, output: &mut Vec<u8>) {
+    if key == Key::Copy || mac {
+        // A terminal selection is read-only: Cut may copy it, but cannot delete shell input.
+        if !copy() && !mac {
+            output.push(0x03);
+        }
+    } else if modifiers.shift && !modifiers.ctrl {
+        // On Windows Shift+Delete is delivered as a Cut action.
+        output.extend(keys::encode_key(Key::Delete, modifiers, app_cursor).unwrap_or_default());
+    } else {
+        output.push(0x18);
+    }
+}
+
+fn terminal_text(text: &str, modifiers: egui::Modifiers, mac: bool, output: &mut Vec<u8>) {
+    if !mac && modifiers.alt && !modifiers.ctrl {
+        output.push(0x1b);
+    }
+    output.extend_from_slice(text.as_bytes());
+}
+
 /// フォーカス中のキー入力をシェルへ送る。
 fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selection>, preedit: &mut Preedit) {
     let (events, modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
@@ -442,12 +465,7 @@ fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selec
     let mut output = Vec::new();
     for event in events {
         match event {
-            Event::Text(text) => {
-                if modifiers.alt && !modifiers.ctrl {
-                    output.push(0x1b);
-                }
-                output.extend_from_slice(text.as_bytes());
-            }
+            Event::Text(text) => terminal_text(&text, modifiers, cfg!(target_os = "macos"), &mut output),
             Event::Ime(ImeEvent::Preedit { text, active_range_chars }) => {
                 if text == "\r" || text == "\n" {
                     preedit.clear();
@@ -464,18 +482,14 @@ fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selec
             }
             // 変換中に IME が切られたら、残った文字を消す(残すとキーが届かない)。
             Event::Ime(_) => preedit.clear(),
-            Event::Copy => {
-                if !copy_selection(ctx, session, selection) {
-                    output.push(0x03);
-                }
+            Event::Copy | Event::Cut => {
+                let key = if matches!(event, Event::Copy) { Key::Copy } else { Key::Cut };
+                clipboard_input(key, modifiers, app_cursor, cfg!(target_os = "macos"),
+                    || copy_selection(ctx, session, selection), &mut output);
             }
-            // Windows では Shift+Delete も Cut として届く(Ctrl+X ではない)。
-            Event::Cut if modifiers.shift && !modifiers.ctrl => {
-                output.extend(keys::encode_key(Key::Delete, modifiers, app_cursor).unwrap_or_default());
-            }
-            Event::Cut => output.push(0x18),
             Event::Paste(text) => output.extend(keys::encode_paste(&text, bracketed)),
-            Event::Key { key, pressed: true, modifiers, .. } if preedit.text.is_empty() => {
+            Event::Key { key, pressed: true, modifiers, .. }
+                if preedit.text.is_empty() && !(cfg!(target_os = "macos") && modifiers.command) => {
                 let shifted = modifiers.ctrl && modifiers.shift;
                 if shifted && key == Key::C {
                     copy_selection(ctx, session, selection);
@@ -610,6 +624,28 @@ impl TerminalPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_clipboard_commands_are_not_terminal_controls_and_option_text_is_literal() {
+        let mut output = Vec::new();
+        for selected in [true, false] {
+            for key in [Key::Copy, Key::Cut] {
+                let mut attempted = false;
+                clipboard_input(key, egui::Modifiers::COMMAND, false, true,
+                    || { attempted = true; selected }, &mut output);
+                assert!(attempted);
+                assert!(output.is_empty());
+            }
+        }
+        terminal_text("Ω", egui::Modifiers::ALT, true, &mut output);
+        assert_eq!(output, "Ω".as_bytes());
+        assert_eq!(keys::encode_key(Key::C, egui::Modifiers::CTRL, false), Some(vec![3]));
+        assert_eq!(keys::encode_key(Key::X, egui::Modifiers::CTRL, false), Some(vec![24]));
+        output.clear();
+        clipboard_input(Key::Copy, egui::Modifiers::CTRL, false, false, || false, &mut output);
+        clipboard_input(Key::Cut, egui::Modifiers::CTRL, false, false, || false, &mut output);
+        assert_eq!(output, [3, 24]);
+    }
 
     #[test]
     fn narrow_terminal_header_respects_the_space_left_by_panel_tabs() {

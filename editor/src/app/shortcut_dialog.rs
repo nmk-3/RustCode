@@ -192,11 +192,11 @@ impl App {
         ui.add(egui::Label::new(RichText::new(shortcuts::command_title(form.id)).color(theme.text_dim)).wrap());
         ui.add_space(8.0);
         let current = shortcuts::label(&self.settings.shortcut_overrides, form.id);
-        binding_row(ui, theme, &t("Current shortcut"), current, false);
+        binding_row(ui, theme, &t("Current shortcut"), &shortcuts::native_label(current), false);
         ui.add_space(4.0);
         let (new_label, result) = match &form.candidate {
             Some(Candidate::Chord(key)) => (
-                std::borrow::Cow::Borrowed(key.as_str()),
+                shortcuts::native_label(key),
                 Some(shortcuts::validate(form.id, key, &self.settings.shortcut_overrides, self.plugins.keybindings())),
             ),
             Some(Candidate::ReservedClipboard(action)) => (t(action), Some(Err(Conflict::Protected))),

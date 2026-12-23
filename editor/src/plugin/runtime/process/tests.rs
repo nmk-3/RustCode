@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[cfg(any(windows, target_os = "linux"))]
 use super::resolve;
 use super::*;
 use crate::plugin::contrib::{UiEvent, UiEventKind, Widget};

@@ -60,10 +60,16 @@ pub fn discover() -> Vec<ServerSpec> {
 }
 
 fn find(kind: ServerKind, dirs: &[PathBuf], #[cfg(windows)] app_root: &Path) -> Option<ServerSpec> {
+    // Finder may not put helpers such as node on PATH. Give the server exactly the
+    // absolute directories used to discover it, never PATH relative to its workspace.
+    #[cfg(target_os = "macos")]
+    let env = vec![("PATH".to_owned(), std::env::join_paths(dirs).ok()?)];
+    #[cfg(not(target_os = "macos"))]
+    let env = Vec::new();
     let spec = |name, program: PathBuf, args: &[&str]| ServerSpec {
         kind,
         name,
-        program: Program { program, args: args.iter().map(|&a| a.to_owned()).collect(), env: Vec::new() },
+        program: Program { program, args: args.iter().map(|&a| a.to_owned()).collect(), env: env.clone() },
     };
     match kind {
         ServerKind::Rust => {
@@ -151,4 +157,42 @@ pub fn detached_cargo_project(root: &Path, file: &Path) -> Option<PathBuf> {
     let manifest_dir = file.ancestors().skip(1).find(|d| has_manifest(d))?;
     // ワークスペースの外にあるファイルのために、別のプロジェクトは読まない。
     manifest_dir.starts_with(root).then(|| manifest_dir.join("Cargo.toml"))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn server_and_its_env_shebang_use_the_same_search_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let servers = temp.path().join("servers");
+        let helpers = temp.path().join("runtime");
+        for dir in [&servers, &helpers] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let server = servers.join("typescript-language-server");
+        let helper = helpers.join("rustcode-test-interpreter");
+        for (path, contents) in [
+            (&server, "#!/usr/bin/env rustcode-test-interpreter\n"),
+            (&helper, "#!/bin/sh\nprintf 'found helper'\n"),
+        ] {
+            std::fs::write(path, contents).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let dirs = [servers, helpers];
+        let program = find(ServerKind::TypeScript, &dirs).unwrap().program;
+        assert_eq!(program.program, server);
+        assert_eq!(program.env, [("PATH".to_owned(), std::env::join_paths(dirs.iter()).unwrap())]);
+        let output = std::process::Command::new(program.program)
+            .current_dir(temp.path())
+            .env_remove("PATH")
+            .envs(program.env)
+            .args(program.args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(output.stdout, b"found helper");
+    }
 }

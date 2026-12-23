@@ -327,7 +327,8 @@ pub(super) fn draw(
             continue;
         }
         let title_local = t_dyn(title);
-        if !matches_query(&query, &[id, title, &title_local, binding]) {
+        let shown_binding = shortcuts::native_label(binding);
+        if !matches_query(&query, &[id, title, &title_local, binding, &shown_binding]) {
             continue;
         }
         let editable = shortcuts::editable(id);
@@ -343,7 +344,7 @@ pub(super) fn draw(
         draw_row(
             id,
             &title_local,
-            binding,
+            &shown_binding,
             &source,
             editable.then_some(id),
             modified,
@@ -403,8 +404,9 @@ fn visit_plugin_bindings(
             .strip_prefix("plugin.")
             .and_then(|rest| rest.split_once('.'))
             .map_or(id.as_str(), |(owner, _)| owner);
-        if matches_query(query, &[id, title, &binding, owner]) {
-            visit(id, title, &binding, owner);
+        let shown_binding = shortcuts::native_label(&binding);
+        if matches_query(query, &[id, title, &binding, &shown_binding, owner]) {
+            visit(id, title, &shown_binding, owner);
         }
     }
 }

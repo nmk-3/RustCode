@@ -377,7 +377,9 @@ fn list_and_find_omit_paths_that_cannot_round_trip_through_json() {
     let mut h = Harness::new(&[Permission::WorkspaceRead]);
     let root = h.path("ws");
     let invalid = std::ffi::OsStr::from_bytes(b"a\xff.rs");
-    std::fs::write(root.join(invalid), "invalid").unwrap();
+    // Test serialization even on filesystems (including APFS) that reject invalid UTF-8.
+    assert!(super::files::json_relative(&root, &root.join(invalid)).is_none());
+    crate::paths::write_non_utf8_fixture(&root.join(invalid), "invalid");
     std::fs::write(root.join("a�.rs"), "valid").unwrap();
     for recursive in [false, true] {
         let list = h.value("workspace.list", json!({ "recursive": recursive }));

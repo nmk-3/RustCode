@@ -222,12 +222,16 @@ fn list_directory(dir: &Path, path_of: impl Fn(&str) -> String) -> Result<Value,
     Ok(Value::Array(entries.into_iter().map(|e| e.2).collect()))
 }
 
+pub(super) fn json_relative<'a>(root: &Path, path: &'a Path) -> Option<&'a str> {
+    path.strip_prefix(root).ok()?.to_str()
+}
+
 fn list_recursive(dir: &Path, root: &Path, private: Vec<PathBuf>, sink: &TaskSink) -> Value {
     let entries = walk(dir, private)
         .take_while(|_| !sink.cancelled())
         .take(MAX_ENTRIES)
         .filter_map(|e| {
-            e.path().strip_prefix(root).ok()?.to_str()?;
+            json_relative(root, e.path())?;
             let name = e.file_name().to_str()?.to_owned();
             Some(entry(name, relative(root, e.path()), e.metadata().ok()))
         })
@@ -254,7 +258,7 @@ fn files<'a>(
     walk(root, private)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .filter_map(move |e| {
-            e.path().strip_prefix(root).ok()?.to_str()?;
+            json_relative(root, e.path())?;
             let path = relative(root, e.path());
             filter.as_ref().is_none_or(|f| f.matched(&path, false).is_whitelist()).then(|| (e.into_path(), path))
         })
@@ -359,7 +363,7 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
     match request {
         C::WorkspaceList { path, recursive } => {
             let (dir, root) = in_workspace(cx, &path)?;
-            if !dir.strip_prefix(&root).ok().is_some_and(|p| p.to_str().is_some()) {
+            if json_relative(&root, &dir).is_none() {
                 return Err(HostError::failed(crate::tr!("Cannot resolve the folder")));
             }
             if !dir.is_dir() {
