@@ -567,6 +567,7 @@ mod case_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn tracking_a_link_never_selects_another_entry() {
+        use super::disk_spelling;
         let dir = crate::paths::TempDir::new("mac-tab-links");
         let original = dir.file("Original", "first");
         let hard = dir.0.join("Other");
