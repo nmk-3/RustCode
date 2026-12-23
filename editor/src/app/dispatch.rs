@@ -3,7 +3,7 @@ use crate::i18n::{t, tf};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 
 use super::{App, Dialog, RunKind, TabContent};
-use crate::commands::{AppAction, BUILTIN_COMMANDS, BUILTIN_SHORTCUTS, EDITOR_KEY_COMMANDS, shortcut_label};
+use crate::commands::{AppAction, BUILTIN_COMMANDS, BUILTIN_SHORTCUTS, EDITOR_KEY_COMMANDS};
 use crate::editor::EditorRequest;
 use crate::git::Source;
 use crate::palette::{Item, Mode, PaletteEvent, workspace_files};
@@ -96,7 +96,7 @@ impl App {
             .filter(|c| c.0 != "workbench.commandPalette")
             .map(|&(id, title, _)| Item {
                 label: crate::i18n::t_dyn(title),
-                detail: shortcut_label(id).into(),
+                detail: crate::shortcuts::label(&self.settings.shortcut_overrides, id).into(),
                 value: id.into(),
             })
             .collect();
@@ -160,7 +160,13 @@ impl App {
     fn run_app_command(&mut self, id: &str, ctx: &egui::Context) -> bool {
         match id {
             "workbench.commandPalette" => self.open_command_list(false),
-            "help.shortcuts" => self.open_command_list(true),
+            "help.shortcuts" => {
+                self.show_tab(TabContent::Settings(SettingsPage::default()));
+                let group = &mut self.groups[self.focused];
+                if let Some(TabContent::Settings(page)) = group.tabs.get_mut(group.active).map(|tab| &mut tab.content) {
+                    page.show_shortcuts();
+                }
+            }
             "workbench.quickOpen" => self.open_file_list(ctx),
             "preferences.displayLanguage" => self.open_display_language_list(),
             "preferences.theme" => {
@@ -456,6 +462,22 @@ impl App {
             AppAction::PluginDialog(answer) => self.plugin_dialog_answered(answer),
             AppAction::PluginSetting { plugin, key, value } => self.plugin_setting_changed(&plugin, &key, value),
             AppAction::OpenPluginSettings(id) => self.open_plugin_settings(&id),
+            AppAction::OpenPluginsFolder => {
+                let path = paths::plugins_dir();
+                let sender = self.file_manager_errors_tx.clone();
+                let repaint = ctx.clone();
+                let report_error = move |error| {
+                    if sender.try_send(error).is_ok() {
+                        repaint.request_repaint();
+                    }
+                };
+                if let Err(e) = crate::explorer::open_directory_in_file_manager(&path, report_error) {
+                    self.notify(tf("Cannot launch File Explorer: {error}", &[("error", &e)]));
+                }
+            }
+            AppAction::EditShortcut(id) => self.open_shortcut_dialog(id),
+            AppAction::ResetShortcut(id) => self.reset_shortcut(id, ctx),
+            AppAction::ResetAllShortcuts => self.dialog = Some(super::Dialog::ResetShortcuts),
             AppAction::ReviewPermissions(id) => self.plugins.request_review(&id),
             AppAction::RevokePermissions(id) => match self.plugins.revoke(&id) {
                 Ok(()) => self.notify(t("Permissions revoked and plugin stopped")),
@@ -484,16 +506,25 @@ impl App {
             ctx.memory(|m| m.focused()).is_some() && !self.groups.iter().any(|g| g.editor.has_focus(ctx));
         let in_terminal = self.terminal.has_focus();
         let plugins = self.plugins.keybindings().iter().map(|(key, id)| (*key, id.as_str()));
-        let bindings = BUILTIN_SHORTCUTS.iter().copied().chain(plugins).filter(|(key, id)| {
-            if in_other_field && EDITOR_KEY_COMMANDS.contains(id) {
-                return false;
-            }
-            // ターミナルでは通常のキーと、本文へ移る Shift+F1 などをシェルに渡す。
-            const TO_EDITOR: &[&str] =
-                &["markdown.preview", "editor.showHover", "editor.previousProblem", "git.previousChange"];
-            !in_terminal || *id == "view.toggleTerminal" || (key.modifiers.shift && !TO_EDITOR.contains(id))
-        });
-        let Some((id, defer)) = ctx.input_mut(|i| take_shortcut(i, bindings)) else { return };
+        let overrides = &self.settings.shortcut_overrides;
+        let allowed = |key: &KeyboardShortcut, id: &str| shortcut_allowed(key, id, in_other_field, in_terminal);
+        let custom = crate::shortcuts::custom_bindings(overrides).filter(|(key, id)| allowed(key, id));
+        let defaults = BUILTIN_SHORTCUTS
+            .iter()
+            .copied()
+            .filter(|(_, id)| !overrides.contains_key(*id))
+            .chain(plugins)
+            .filter(|(key, id)| allowed(key, id));
+        let retired = |event: KeyboardShortcut| {
+            !overrides.is_empty() && BUILTIN_SHORTCUTS.iter().any(|(key, id)| {
+                event.logical_key == key.logical_key
+                    && event.modifiers.matches_exact(key.modifiers)
+                    && overrides.contains_key(*id)
+            })
+        };
+        let Some((id, defer)) = ctx.input_mut(|input| take_shortcut(input, custom, defaults, retired)) else {
+            return;
+        };
         // 同じフレームでショートカットより前に打った文字は、まだ本文に入っていない。先に入れてから
         // 実行する(Ctrl+W で、打ったばかりの文字を確認なしに失わないように)。
         if defer {
@@ -518,32 +549,68 @@ fn is_typing(event: &egui::Event) -> bool {
     }
 }
 
-/// 修飾キーが多い割り当てを優先し、同数なら登録順。押されていないキーの並べ替えは不要。
+/// Use the same focus policy for both original and remapped shortcuts.
+fn shortcut_allowed(key: &KeyboardShortcut, id: &str, in_other_field: bool, in_terminal: bool) -> bool {
+    const TO_EDITOR: &[&str] =
+        &["markdown.preview", "editor.showHover", "editor.previousProblem", "git.previousChange"];
+    (!in_other_field || !EDITOR_KEY_COMMANDS.contains(&id))
+        && (!in_terminal || id == "view.toggleTerminal" || (key.modifiers.shift && !TO_EDITOR.contains(&id)))
+}
+
+/// A printable Ctrl+Alt chord can mean AltGr. Leave the key and its text together for the widget.
+/// Stop at the next key press so an unrelated character cannot disable an earlier real shortcut.
+fn text_producing_chord(key: KeyboardShortcut, following: &[egui::Event]) -> bool {
+    key.modifiers.alt && (key.modifiers.ctrl || key.modifiers.command)
+        && following.iter()
+            .take_while(|e| !matches!(e, egui::Event::Key { pressed: true, .. }))
+            .any(|e| matches!(e, egui::Event::Text(s) | egui::Event::Ime(egui::ImeEvent::Commit(s)) if !s.is_empty()))
+}
+
+/// Resolve each press in event order. Exact user bindings win; among defaults prefer the
+/// most specific modifier pattern, preserving registration order on ties.
 fn take_shortcut<'a>(
     input: &mut egui::InputState,
-    bindings: impl Iterator<Item = (KeyboardShortcut, &'a str)>,
+    custom: impl Iterator<Item = (KeyboardShortcut, &'a str)> + Clone,
+    defaults: impl Iterator<Item = (KeyboardShortcut, &'a str)> + Clone,
+    retired: impl Fn(KeyboardShortcut) -> bool,
 ) -> Option<(String, bool)> {
-    let pressed = |shortcut: KeyboardShortcut, event: &egui::Event| {
-        matches!(event, egui::Event::Key { key, pressed: true, modifiers, .. }
-            if *key == shortcut.logical_key && modifiers.matches_logically(shortcut.modifiers))
-    };
-    let (shortcut, id, at) = bindings
-        .filter_map(|(key, id)| {
-            let at = input.events.iter().position(|e| pressed(key, e))?;
-            Some((key, id, at))
-        })
-        .min_by_key(|(key, _, _)| std::cmp::Reverse(key.modifiers.shift as u8 + key.modifiers.alt as u8))?;
-    let defer = input.events[..at].iter().any(is_typing);
-    if shortcut.modifiers.alt {
-        // Windows は Alt+文字の直後に文字入力も送る。本文には入れない。
-        let mut after_key = false;
-        input.events.retain(|event| {
-            let typed = after_key && matches!(event, egui::Event::Text(_));
-            after_key = pressed(shortcut, event);
-            !typed
-        });
+    let mut chosen = None;
+    let mut consumed = Vec::new();
+    for (at, event) in input.events.iter().enumerate() {
+        let egui::Event::Key { key, modifiers, pressed: true, .. } = event else { continue };
+        let incoming = KeyboardShortcut::new(*modifiers, *key);
+        let following = &input.events[at + 1..];
+        if text_producing_chord(incoming, following) {
+            continue;
+        }
+        let binding = custom.clone().find(|(k, _)| k.logical_key == *key && modifiers.matches_exact(k.modifiers))
+            .or_else(|| {
+                // Do not reinterpret a removed Ctrl+Shift+S as Ctrl+S. Leave the event
+                // untouched so native controls can still perform their own editing actions.
+                if retired(incoming) {
+                    return None;
+                }
+                defaults.clone()
+                    .filter(|(k, _)| k.logical_key == *key && modifiers.matches_logically(k.modifiers))
+                    .min_by_key(|(k, _)| std::cmp::Reverse(u8::from(k.modifiers.shift) + u8::from(k.modifiers.alt)))
+            });
+        let Some((binding, id)) = binding else { continue };
+        let (first_id, _) = chosen.get_or_insert_with(|| (id, input.events[..at].iter().any(is_typing)));
+        if *first_id == id {
+            consumed.push(at);
+            if binding.modifiers.alt && matches!(following.first(), Some(egui::Event::Text(_))) {
+                consumed.push(at + 1);
+            }
+        }
     }
-    input.consume_shortcut(&shortcut);
+    let (id, defer) = chosen?;
+    let mut consumed = consumed.into_iter().peekable();
+    let mut index = 0;
+    input.events.retain(|_| {
+        let remove = consumed.next_if_eq(&index).is_some();
+        index += 1;
+        !remove
+    });
     Some((id.to_owned(), defer))
 }
 
@@ -554,12 +621,72 @@ mod tests {
     use crate::app::tests::{CTRL, key_event};
 
     #[test]
+    fn retired_chords_cannot_fall_through_or_consume_native_input() {
+        for (retired, base, logical) in [("Ctrl+Shift+S", "Ctrl+S", Key::S), ("Shift+F8", "F8", Key::F8)] {
+            let retired = parse_shortcut(retired).unwrap();
+            let defaults = [(parse_shortcut(base).unwrap(), "base")];
+            let blocked = |key: KeyboardShortcut| {
+                key.logical_key == retired.logical_key && key.modifiers.matches_exact(retired.modifiers)
+            };
+            let mut input = egui::InputState::default();
+            input.events.push(key_event(logical, retired.modifiers));
+            assert_eq!(take_shortcut(&mut input, std::iter::empty(), defaults.into_iter(), blocked), None);
+            assert_eq!(input.events.len(), 1);
+            let custom = [(retired, "explicit")];
+            assert_eq!(take_shortcut(&mut input, custom.into_iter(), defaults.into_iter(), blocked),
+                Some(("explicit".into(), false)));
+        }
+    }
+
+    #[test]
+    fn altgr_text_and_ime_cannot_trigger_loose_default_or_plugin_keybindings() {
+        let modifiers = CTRL | Modifiers::ALT;
+        let defaults = [(parse_shortcut("Ctrl+O").unwrap(), "open")];
+        let custom = [(parse_shortcut("Ctrl+Alt+O").unwrap(), "custom")];
+        for text in [egui::Event::Text("x".into()), egui::Event::Ime(egui::ImeEvent::Commit("x".into()))] {
+            let mut input = egui::InputState::default();
+            input.events = vec![key_event(Key::O, modifiers), text];
+            assert_eq!(take_shortcut(&mut input, custom.into_iter(), defaults.into_iter(), |_| false), None);
+            assert_eq!(input.events.len(), 2);
+            // A real second press still works, but must not remove the earlier key or its text.
+            input.events.push(key_event(Key::O, modifiers));
+            assert_eq!(take_shortcut(&mut input, custom.into_iter(), defaults.into_iter(), |_| false),
+                Some(("custom".into(), true)));
+            assert_eq!(input.events.len(), 2);
+        }
+    }
+
+    #[test]
+    fn unrelated_shortcut_after_altgr_is_still_dispatched_without_consuming_text() {
+        let mut input = egui::InputState::default();
+        input.events = vec![
+            key_event(Key::O, CTRL | Modifiers::ALT),
+            egui::Event::Text("x".into()),
+            key_event(Key::S, CTRL),
+        ];
+        let defaults = [("Ctrl+O", "open"), ("Ctrl+S", "save")].map(|(k, id)| (parse_shortcut(k).unwrap(), id));
+        let custom = [(parse_shortcut("Ctrl+Alt+O").unwrap(), "custom")];
+        assert_eq!(take_shortcut(&mut input, custom.into_iter(), defaults.into_iter(), |_| false),
+            Some(("save".into(), true)));
+        assert!(matches!(&input.events[..], [egui::Event::Key { key: Key::O, .. }, egui::Event::Text(s)] if s == "x"));
+    }
+
+    #[test]
+    fn terminal_keeps_ordinary_input_but_allows_shifted_palette_binding_after_remap() {
+        for key in ["Ctrl+Shift+P", "Ctrl+Shift+F10"] {
+            assert!(shortcut_allowed(&parse_shortcut(key).unwrap(), "workbench.commandPalette", true, true));
+        }
+        assert!(!shortcut_allowed(&parse_shortcut("Ctrl+P").unwrap(), "workbench.commandPalette", true, true));
+        assert!(!shortcut_allowed(&parse_shortcut("Shift+F8").unwrap(), "editor.previousProblem", true, true));
+    }
+
+    #[test]
     fn more_specific_shortcuts_win_and_ties_keep_registration_order() {
         let bindings = ["Ctrl+S", "Ctrl+Shift+S", "Ctrl+Alt+S"].map(|s| (parse_shortcut(s).unwrap(), s));
         let mut input = egui::InputState::default();
         for extra in [Modifiers::SHIFT, Modifiers::ALT, Modifiers::SHIFT | Modifiers::ALT] {
             input.events = vec![key_event(Key::S, CTRL | extra)];
-            let (id, defer) = take_shortcut(&mut input, bindings.into_iter()).unwrap();
+            let (id, defer) = take_shortcut(&mut input, std::iter::empty(), bindings.into_iter(), |_| false).unwrap();
             assert_eq!(id, if extra.shift { "Ctrl+Shift+S" } else { "Ctrl+Alt+S" });
             assert!(!defer && input.events.is_empty());
         }

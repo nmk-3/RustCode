@@ -42,6 +42,9 @@ pub struct Settings {
     pub recent_folders: Vec<PathBuf>,
     /// コマンドパレットで使ったコマンド(新しい順)。
     pub recent_commands: Vec<String>,
+    /// Only user-defined keybinding differences from the built-in defaults.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) shortcut_overrides: crate::shortcuts::Overrides,
 }
 
 /// UI labels may be lossy but actionable file identities must round trip. Ordinary
@@ -100,6 +103,7 @@ impl Default for Settings {
             auto_update: true,
             recent_folders: Vec::new(),
             recent_commands: Vec::new(),
+            shortcut_overrides: Default::default(),
         }
     }
 }
@@ -131,6 +135,7 @@ impl Settings {
         }
         self.recent_folders.truncate(MAX_RECENT_FOLDERS);
         self.recent_commands.truncate(MAX_RECENT_COMMANDS);
+        crate::shortcuts::sanitize(&mut self.shortcut_overrides);
     }
 
     pub fn remember_command(&mut self, id: &str) {
@@ -197,6 +202,20 @@ pub fn auto_language_label() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_settings_round_trip_only_overrides() {
+        let mut s = Settings::default();
+        let initial = serde_json::to_string(&s).unwrap();
+        assert!(!initial.contains("shortcut_overrides"));
+        crate::shortcuts::assign(&mut s.shortcut_overrides,"file.new","Ctrl+Alt+K",&[]).unwrap();
+        let raw = serde_json::to_string(&s).unwrap();
+        let back = Settings::parse(&raw).unwrap();
+        assert_eq!(back.shortcut_overrides,s.shortcut_overrides);
+        assert_eq!(crate::shortcuts::label(&back.shortcut_overrides,"file.save"),"Ctrl+S");
+    }
+
+
 
     #[cfg(unix)]
     #[test]

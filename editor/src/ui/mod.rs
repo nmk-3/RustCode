@@ -10,6 +10,7 @@ mod plugin_dialogs;
 mod plugin_markdown;
 pub(crate) mod plugin_widgets;
 mod settings_page;
+mod shortcut_settings;
 mod sidebar;
 mod statusbar;
 mod tabs;

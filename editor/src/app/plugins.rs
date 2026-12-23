@@ -61,6 +61,7 @@ impl App {
     }
 
     pub(crate) fn load_plugins(&mut self) {
+        self.sync_shortcut_reservations();
         self.plugins.load_with_bundled(
             &paths::plugins_dir(),
             &paths::bundled_plugins_dir(),

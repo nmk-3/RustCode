@@ -333,33 +333,141 @@ fn entry_menu(ui: &mut egui::Ui, root: &Path, entry: &Entry, menus: &Menus, ops:
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
+/// Open the directory itself, rather than selecting it in its parent folder.
+/// Create the user plugin directory on demand if it does not exist yet.
+pub(crate) fn open_directory_in_file_manager(
+    path: &Path,
+    on_async_error: impl FnOnce(std::io::Error) + Send + 'static,
+) -> std::io::Result<()> {
+    let directory = prepare_directory(path)?;
+    #[cfg(windows)]
+    {
+        let _ = on_async_error;
+        open_with_explorer(&directory, false)
+    }
+    #[cfg(target_os = "linux")]
+    return launch_directory(&directory, None, on_async_error);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (directory, on_async_error);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
 
-    // Windows のパスに `"` は含まれないので、引用符で囲めば安全。
-    std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{}\"", path.display()))
+fn prepare_directory(path: &Path) -> std::io::Result<PathBuf> {
+    let directory = std::path::absolute(path)?;
+    std::fs::create_dir_all(&directory)?;
+    if !directory.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    Ok(directory)
+}
+
+#[cfg(windows)]
+fn system_explorer() -> std::io::Result<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    // Ask Windows itself rather than trusting the environment or executable search order.
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // SAFETY: the buffer holds size writable UTF-16 units and is live through the call.
+        let len = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if len == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (len as usize) < buffer.len() {
+            let directory = PathBuf::from(OsString::from_wide(&buffer[..len as usize]));
+            if !directory.is_absolute() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Windows returned a relative directory"));
+            }
+            return Ok(directory.join("explorer.exe"));
+        }
+        // An insufficient buffer returns the required size including its terminator.
+        buffer.resize(len as usize, 0);
+    }
+}
+
+#[cfg(windows)]
+fn explorer_argument(path: &Path, select: bool) -> std::ffi::OsString {
+    let mut argument = std::ffi::OsString::from(if select { "/select,\"" } else { "\"" });
+    argument.push(path);
+    argument.push("\"");
+    argument
+}
+
+#[cfg(windows)]
+fn open_with_explorer(path: &Path, select: bool) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new(system_explorer()?)
+        .raw_arg(explorer_argument(path, select))
         .spawn()
         .map(drop)
 }
 
+#[cfg(windows)]
+pub(crate) fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
+    open_with_explorer(&std::path::absolute(path)?, true)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
+    // Keep reveal's existing synchronous spawn error contract without waiting for xdg-open to exit.
+    let (started, result) = channel();
+    launch_directory(&reveal_directory(path)?, Some(started), |_| {})?;
+    result.recv().map_err(std::io::Error::other)?
+}
+
+#[cfg(target_os = "linux")]
+fn launch_directory(
+    path: &Path,
+    started: Option<Sender<std::io::Result<()>>>,
+    on_async_error: impl FnOnce(std::io::Error) + Send + 'static,
+) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
 
-    // 一般的なデスクトップのフォルダー表示を使う。ファイル自体は起動しない。
-    let mut child = Command::new("xdg-open")
-        .arg(reveal_directory(path)?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    // UI は待たず、終わった子プロセスだけ回収する。
+    let path = path.to_owned();
+    // The worker owns the child from start to finish. Failure to start a thread leaves no child.
     std::thread::Builder::new().spawn(move || {
-        let _ = child.wait();
+        let child = Command::new("xdg-open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                if let Some(started) = started {
+                    let _ = started.send(Err(error));
+                } else {
+                    on_async_error(error);
+                }
+                return;
+            }
+        };
+        if let Some(started) = started {
+            let _ = started.send(Ok(()));
+        }
+        if let Err(error) = check_open_status(child.wait()) {
+            on_async_error(error);
+        }
     })?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_open_status(status: std::io::Result<std::process::ExitStatus>) -> std::io::Result<()> {
+    let status = status?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("xdg-open: {status}")))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1106,6 +1214,47 @@ fn name_input_row(
 mod tests {
     use super::*;
 
+
+    #[cfg(windows)]
+    #[test]
+    fn explorer_uses_an_absolute_system_path_and_native_quoted_arguments() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let executable = system_explorer().unwrap();
+        assert!(executable.is_absolute());
+        assert_eq!(executable.file_name().unwrap(), "explorer.exe");
+        assert!(executable.is_file(), "expected Windows desktop Explorer at {executable:?}");
+        // Include a comma, a space and an unpaired UTF-16 surrogate; no lossy conversion.
+        let mut units: Vec<u16> = r"C:\space, folder\".encode_utf16().collect();
+        units.push(0xd800);
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&units));
+        for (select, prefix) in [(false, "\""), (true, "/select,\"")] {
+            let expected: Vec<_> = prefix.encode_utf16().chain(units.iter().copied()).chain([34]).collect();
+            assert_eq!(explorer_argument(&path, select).encode_wide().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opener_reports_exit_and_wait_errors() {
+        use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+        assert!(check_open_status(Ok(ExitStatus::from_raw(0))).is_ok());
+        let err = check_open_status(Ok(ExitStatus::from_raw(3 << 8))).unwrap_err();
+        assert!(err.to_string().contains("xdg-open"));
+        let err = check_open_status(Err(std::io::ErrorKind::PermissionDenied.into())).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn plugin_folder_preparation_creates_only_the_requested_directory() {
+        let temp = crate::paths::TempDir::new("open-plugin-folder");
+        let folder = temp.0.join("portable, 日本語").join("plugins");
+        assert_eq!(prepare_directory(&folder).unwrap(), folder);
+        assert!(folder.is_dir());
+        assert_eq!(prepare_directory(&folder).unwrap(), folder);
+        let file = temp.file("not-a-directory", "keep");
+        assert!(prepare_directory(&file).is_err());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "keep");
+    }
 
     #[test]
     fn delete_confirmation_shows_the_target_and_keeps_cancel_on_the_right() {

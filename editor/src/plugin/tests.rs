@@ -190,6 +190,45 @@ fn theme_sample_and_disabled_plugins() {
 }
 
 #[test]
+fn extensions_open_plugins_folder_link_emits_only_the_folder_action() {
+    use crate::commands::AppAction;
+    use eframe::egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape, vec2};
+    crate::i18n::set_language("en");
+    let mut host = PluginHost::default();
+    let ctx = egui::Context::default();
+    let theme = Theme::dark();
+    let mut actions = Vec::new();
+    let mut link = None;
+    let mut frame = |events| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(270.0, 400.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| actions.extend(host.extensions_ui(ui, &theme)));
+        output.textures_delta.clear();
+        for clipped in &output.shapes {
+            if let Shape::Text(text) = &clipped.shape
+                && text.galley.text() == "Open Plugins Folder"
+            {
+                link = Some(text.visual_bounding_rect().center());
+            }
+        }
+        link
+    };
+    frame(Vec::new());
+    let at = frame(Vec::new()).expect("Open Plugins Folder link");
+    for pressed in [true, false] {
+        frame(vec![
+            Event::PointerMoved(at),
+            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+        ]);
+    }
+    assert!(matches!(actions.as_slice(), [AppAction::OpenPluginsFolder]));
+}
+
+#[test]
 fn extensions_panel_renders() {
     if !crate::plugin::bundled_present(&["insert-datetime", "monokai-theme", "text-tools", "todo-list", "word-count"]) {
         return;

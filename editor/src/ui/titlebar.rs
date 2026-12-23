@@ -98,10 +98,15 @@ impl App {
 
     /// サイドバー・パネル・分割の切り替え。使った領域の左端を返す。
     fn layout_buttons(&mut self, ui: &mut egui::Ui, bar: Rect, right: f32) -> f32 {
+        let panel_key = crate::shortcuts::label(&self.settings.shortcut_overrides, "view.togglePanel");
+        let mut panel_tip = t("Panel");
+        if !panel_key.is_empty() {
+            panel_tip = format!("{panel_tip} ({panel_key})").into();
+        }
         let buttons = [
-            (Icon::Split, t("Split Editor (Ctrl+\\)"), "view.splitEditor", self.groups.len() > 1),
-            (Icon::PanelToggle, t("Toggle Panel (Ctrl+J)"), "view.togglePanel", self.bottom_open),
-            (Icon::SidebarToggle, t("Toggle Sidebar (Ctrl+B)"), "view.toggleSidebar", self.sidebar.is_some()),
+            (Icon::Split, crate::shortcuts::tip(&self.settings.shortcut_overrides, "view.splitEditor", t("Split Editor (Ctrl+\\)")), "view.splitEditor", self.groups.len() > 1),
+            (Icon::PanelToggle, panel_tip, "view.togglePanel", self.bottom_open),
+            (Icon::SidebarToggle, crate::shortcuts::tip(&self.settings.shortcut_overrides, "view.toggleSidebar", t("Toggle Sidebar (Ctrl+B)")), "view.toggleSidebar", self.sidebar.is_some()),
         ];
         let mut x = right - 6.0;
         let mut clicked = None;
@@ -151,7 +156,7 @@ impl App {
                     for (title, entries) in menus::MENUS {
                         SubMenuButton::new(t_dyn(title)).ui(ui, |ui| {
                             menus::set_file_menu_height(ui, title);
-                            menus::items_with(ui, &app.theme, entries, &checked, &enabled, actions);
+                            menus::items_with(ui, &app.theme, entries, &checked, &enabled, &app.settings.shortcut_overrides, actions);
                         });
                     }
                 });
@@ -162,7 +167,7 @@ impl App {
                 let response = ui.menu_button(t_dyn(title), |ui| {
                     ui.visuals_mut().override_text_color = Some(app.theme.text);
                     menus::set_file_menu_height(ui, title);
-                    menus::items_with(ui, &app.theme, entries, &checked, &enabled, actions);
+                    menus::items_with(ui, &app.theme, entries, &checked, &enabled, &app.settings.shortcut_overrides, actions);
                 });
                 right = response.response.rect.right();
             }
@@ -205,9 +210,11 @@ impl App {
         let fill = widgets::blend(self.theme.raised(self.theme.title_bar, 0.05), self.theme.raised(self.theme.title_bar, 0.11), hover);
         let stroke = Stroke::new(1.0, widgets::blend(self.theme.raised(self.theme.title_bar, 0.12), self.theme.raised(self.theme.title_bar, 0.22), hover));
         ui.painter().rect(rect, 8.0, fill, stroke, StrokeKind::Inside);
-        let hint = if width > 300.0 { widgets::keycaps_width(ui.painter(), "Ctrl+P") + 12.0 } else { 0.0 };
+        let key = crate::shortcuts::label(&self.settings.shortcut_overrides, "workbench.quickOpen");
+        let key_width = widgets::keycaps_width(ui.painter(), key);
+        let hint = if width > 300.0 && key_width < width * 0.38 { key_width + 12.0 } else { 0.0 };
         if hint > 0.0 {
-            widgets::keycaps(ui.painter(), &self.theme, pos2(rect.right() - 6.0, rect.center().y), "Ctrl+P");
+            widgets::keycaps(ui.painter(), &self.theme, pos2(rect.right() - 6.0, rect.center().y), key);
         }
 
         let folder = self.explorer.root().map(|r| r.file_name().unwrap_or(r.as_os_str()).to_string_lossy());

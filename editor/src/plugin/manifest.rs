@@ -2,14 +2,16 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use eframe::egui::{Color32, Key, KeyboardShortcut, Modifiers};
+use eframe::egui::{Color32, KeyboardShortcut};
 use serde::{Deserialize, Serialize};
 
 use super::contrib::{
     KeybindingSpec, LanguageSpec, MenuSpec, SettingKind, SettingSpec, SnippetSpec, TranslationSpec, ViewSpec,
 };
 use super::permission::Permission;
-use crate::commands::{BUILTIN_SHORTCUTS, parse_shortcut};
+use crate::commands::BUILTIN_SHORTCUTS;
+#[cfg(test)]
+use crate::commands::parse_shortcut;
 use crate::theme::Theme;
 
 pub(super) const MANIFEST_FILE: &str = "plugin.toml";
@@ -634,21 +636,8 @@ impl Manifest {
 /// 組み込みコマンド、テキスト編集、ターミナル、ウィンドウ操作で使うキー。
 /// プラグインのショートカットはエディターより先に処理されるので、ここに無いキーは奪われる。
 pub(super) fn reserved_keybindings() -> HashSet<KeyboardShortcut> {
-    let mut keys: HashSet<_> = BUILTIN_SHORTCUTS.iter().map(|&(key, _)| key).collect();
-    // 標準の編集操作、ターミナル、ウィンドウ、検索と置換。
-    let extra = [
-        "Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl+A", "Ctrl+Z", "Ctrl+Y", "Ctrl+Shift+Z",
-        "Ctrl+Shift+C", "Ctrl+Shift+V", "Alt+F4", "F3", "Shift+F3", "Alt+C", "Alt+W", "Alt+R", "Ctrl+Alt+Enter",
-    ];
-    keys.extend(extra.into_iter().filter_map(parse_shortcut));
-    // Ctrl と Ctrl+Shift でカーソル移動・選択・単語削除に使う。
-    for key in [
-        Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Home, Key::End,
-        Key::PageUp, Key::PageDown, Key::Backspace, Key::Delete, Key::Enter, Key::Tab,
-    ] {
-        keys.insert(KeyboardShortcut::new(Modifiers::COMMAND, key));
-        keys.insert(KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, key));
-    }
+    let mut keys = crate::shortcuts::protected_keys();
+    keys.extend(BUILTIN_SHORTCUTS.iter().map(|&(key, _)| key));
     keys
 }
 

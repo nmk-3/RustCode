@@ -16,6 +16,8 @@ pub(crate) enum Dialog {
     /// `close` は、保存できたらタブも閉じる(閉じる途中で出た確認)。
     Overwrite { id: u64, close: bool },
     NewPlugin(NewPluginForm),
+    Shortcut(super::shortcut_dialog::ShortcutForm),
+    ResetShortcuts,
     /// プラグインの権限の確認。`since` は出した時刻。
     Permission { request: ReviewRequest, since: f64 },
     About,
@@ -192,12 +194,12 @@ impl App {
         let mut keep = true;
         let mut cancelled = false;
         let theme = self.theme.clone();
-        let frame = theme.popup_frame().inner_margin(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) | Dialog::Permission { .. } => 14.0, Dialog::Quit => 16.0, _ => 20.0 });
+        let frame = theme.popup_frame().inner_margin(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) | Dialog::Permission { .. } => 14.0, Dialog::Quit => 16.0, Dialog::Shortcut(_) | Dialog::ResetShortcuts => 16.0, _ => 20.0 });
         let modal = egui::Modal::new(egui::Id::unique("dialog"))
             .frame(frame)
             .backdrop_color(theme.modal_backdrop())
             .show(ctx, |ui| {
-                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => 380.0, Dialog::Quit => 356.0, _ => 420.0 });
+                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => 380.0, Dialog::Quit => 356.0, Dialog::Shortcut(_) => 368.0, Dialog::ResetShortcuts => 330.0, _ => 420.0 });
                 match &mut dialog {
                     Dialog::CloseDirty(id) => {
                         let id = *id;
@@ -354,6 +356,20 @@ impl App {
                         }
                     }
                     Dialog::NewPlugin(form) => keep = self.new_plugin_dialog(ui, &theme, ctx, form),
+                    Dialog::Shortcut(form) => keep = self.shortcut_dialog(ui, &theme, ctx, form),
+                    Dialog::ResetShortcuts => {
+                        compact_warning_heading(ui, &theme, &t("Reset all shortcuts?"),
+                            &if self.settings_broken {
+                                t("settings.json has a syntax error. Settings will not be rewritten until you fix and save it.")
+                            } else {
+                                t("All custom shortcuts will return to their defaults.")
+                            });
+                        match compact_confirmation_buttons(ui, &theme, &[&t("Reset all"), &t("Cancel")]) {
+                            Some(0) => keep = !self.reset_all_shortcuts(ctx),
+                            Some(_) => keep = false,
+                            None => {}
+                        }
+                    }
                     Dialog::Permission { request, since } => {
                         keep = self.permission_dialog(ui, &theme, ctx, request, *since);
                     }

@@ -568,3 +568,49 @@ fn plugin_template_labels_and_plain_text_follow_all_bundled_languages() {
     use_language(&mut h, "en");
     i18n::set_packs(vec![]);
 }
+#[test]
+fn extensions_folder_link_fits_all_bundled_languages() {
+    let mut h = Harness::new();
+    let ids = install_all_bundled();
+    let ctx = h.ctx.clone();
+    h.app.run_command("view.extensions", Some(&ctx));
+    for id in std::iter::once("en").chain(ids.iter().map(|(id, _)| id.as_str())) {
+        use_language(&mut h, id);
+        crate::theme::install_fonts(&h.ctx);
+        for (size, ppp) in [(NORMAL, 1.0), (SMALL, 1.5)] {
+            let shot = audit::settle(&mut h, size, ppp);
+            let label = i18n::t("Open Plugins Folder");
+            let link = shot.find(&label).expect("translated plugin folder link");
+            assert!(link.visible().is_positive(), "[{id}] link not visible");
+            assert!(!link.elided, "[{id}] link elided");
+        }
+    }
+    use_language(&mut h, "en");
+    i18n::set_packs(vec![]);
+}
+
+#[test]
+fn shortcut_settings_fit_all_bundled_languages_and_scaled_modal() {
+    let mut h = Harness::new();
+    crate::theme::install_fonts(&h.ctx);
+    let ids = install_all_bundled();
+    let ctx = h.ctx.clone();
+    for (id, _) in &ids {
+        use_language(&mut h, id);
+        h.app.run_command("help.shortcuts", Some(&ctx));
+        for (size, ppp) in [(NORMAL, 1.0), (SMALL, 1.0), (SMALL, 1.5)] {
+            let shot = audit::settle(&mut h, size, ppp);
+            assert!(shot.find(&i18n::t("Keyboard Shortcuts")).is_some(), "[{id}] shortcut page unavailable");
+            assert!(shot.off_screen().is_empty(), "[{id}] shortcuts leave screen");
+            h.app.open_shortcut_dialog("file.save");
+            let dialog = audit::settle(&mut h, size, ppp);
+            assert!(dialog.find(&i18n::t("Change shortcut")).is_some(), "[{id}] modal title unavailable");
+            assert!(dialog.find(&i18n::t("Cancel")).is_some_and(|i| i.visible().is_positive()), "[{id}] Cancel unavailable");
+            assert!(dialog.off_screen().is_empty(), "[{id}] dialog leaves screen");
+            h.app.dialog = None;
+            audit::settle(&mut h, size, ppp);
+        }
+    }
+    use_language(&mut h, "en");
+    i18n::set_packs(vec![]);
+}

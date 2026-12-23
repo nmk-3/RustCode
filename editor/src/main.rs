@@ -20,6 +20,7 @@ mod plugin;
 mod preview;
 mod search;
 mod settings;
+mod shortcuts;
 mod terminal;
 mod theme;
 mod trust;

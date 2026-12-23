@@ -172,16 +172,16 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.add_space(4.0);
-                        if widgets::icon_button(ui, theme, Icon::Split, &t("Split Editor (Ctrl+\\)")).clicked() {
+                        if widgets::icon_button(ui, theme, Icon::Split, &crate::shortcuts::tip(&self.settings.shortcut_overrides, "view.splitEditor", t("Split Editor (Ctrl+\\)"))).clicked() {
                             ops.push(TabOp::Command("view.splitEditor", g));
                         }
                         if markdown
-                            && widgets::icon_button(ui, theme, Icon::Preview, &t("Open Preview to the Side (Ctrl+Shift+V)"))
+                            && widgets::icon_button(ui, theme, Icon::Preview, &crate::shortcuts::tip(&self.settings.shortcut_overrides, "markdown.preview", t("Open Preview to the Side (Ctrl+Shift+V)")))
                                 .clicked()
                         {
                             ops.push(TabOp::Command("markdown.preview", g));
                         }
-                        if run && widgets::icon_button(ui, theme, Icon::Play, &t("Run This File (F5)")).clicked() {
+                        if run && widgets::icon_button(ui, theme, Icon::Play, &crate::shortcuts::tip(&self.settings.shortcut_overrides, "run.start", t("Run This File (F5)"))).clicked() {
                             ops.push(TabOp::Command("run.start", g));
                         }
                         if menu {
@@ -361,7 +361,7 @@ impl App {
                                     if selected && scroll_to_active {
                                         response.scroll_to_me(None);
                                     }
-                                    let close = close.on_hover_text(t("Close (Ctrl+W)"));
+                                    let close = close.on_hover_text(crate::shortcuts::tip(&self.settings.shortcut_overrides, "file.close", t("Close (Ctrl+W)")));
                                     drop(close);
                                     let response = match &view.path {
                                         Some(path) if dragging.is_none() => {
@@ -371,7 +371,7 @@ impl App {
                                         _ => response,
                                     };
                                     response.context_menu(|ui| {
-                                        tab_menu(ui, g, i, *key, view, &views, root, ops);
+                                        tab_menu(ui, g, i, *key, view, &views, root, &self.settings.shortcut_overrides, ops);
                                     });
                                 }
                             });
@@ -451,6 +451,7 @@ fn tab_menu(
     view: &TabView,
     all: &[(u64, TabView)],
     root: Option<&Path>,
+    overrides: &crate::shortcuts::Overrides,
     ops: &mut Vec<TabOp>,
 ) {
     ui.set_min_width(220.0);
@@ -460,7 +461,7 @@ fn tab_menu(
             ui.close();
         }
     };
-    item(ui, &t("Close"), "Ctrl+W", TabOp::Close(g, i));
+    item(ui, &t("Close"), crate::shortcuts::label(overrides, "file.close"), TabOp::Close(g, i));
     let others: Vec<u64> = all.iter().map(|t| t.0).filter(|&k| k != key).collect();
     item(ui, &t("Close Others"), "", TabOp::CloseMany(others));
     let right: Vec<u64> = all.iter().skip(i + 1).map(|t| t.0).collect();
@@ -469,7 +470,7 @@ fn tab_menu(
     item(ui, &t("Close Saved"), "", TabOp::CloseMany(saved));
     item(ui, &t("Close All"), "", TabOp::CloseMany(all.iter().map(|t| t.0).collect()));
     ui.separator();
-    item(ui, &t("Split Right"), "Ctrl+\\", TabOp::Split(g, i));
+    item(ui, &t("Split Right"), crate::shortcuts::label(overrides, "view.splitEditor"), TabOp::Split(g, i));
     if let Some(path) = &view.path {
         ui.separator();
         item(ui, &t("Copy Path"), "", TabOp::CopyText(path.display().to_string()));

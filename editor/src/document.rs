@@ -146,16 +146,33 @@ impl Document {
     }
 
     pub fn open(id: u64, path: &Path) -> io::Result<Self> {
-        let bytes = read_regular(path, || false)?;
+        let mut bytes = read_regular(path, || false)?;
+        // Keep the digest of the exact disk bytes, even if the buffer is reused below.
+        let disk_digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
         let (raw, encoding) = decode(&bytes)
             .ok_or_else(|| io::Error::other(t("Binary files cannot be opened").into_owned()))?;
         let crlf = uses_crlf(&raw);
-        let text = normalize_lf(raw);
-        let snapshot = Arc::new(text.clone());
         let original_lines = match encoding {
             Encoding::ShiftJis => irregular_lines(&bytes),
             _ => HashMap::new(),
         };
+        let text = if matches!(encoding, Encoding::Utf8 | Encoding::Utf8Bom) && !raw.contains("\r\n") {
+            // The decoder only borrowed valid UTF-8. Reuse the read buffer when no
+            // CRLF normalization is needed instead of holding three full copies.
+            drop(raw);
+            if encoding == Encoding::Utf8Bom {
+                bytes.drain(..3);
+            }
+            let mut text = String::from_utf8(bytes)
+                .map_err(|_| io::Error::other(t("Binary files cannot be opened").into_owned()))?;
+            text.shrink_to_fit();
+            text
+        } else {
+            let text = normalize_lf(raw);
+            drop(bytes);
+            text
+        };
+        let snapshot = Arc::new(text.clone());
         Ok(Self {
             original_lines,
             id,
@@ -172,7 +189,7 @@ impl Document {
             indent_override: None,
             language: None,
             disk_stamp: disk_stamp(path),
-            disk_digest: Some(ring::digest::digest(&ring::digest::SHA256, &bytes)),
+            disk_digest: Some(disk_digest),
         })
     }
 
@@ -758,6 +775,38 @@ mod tests {
         assert_eq!(read_limited(&b"123"[..], 4, || true).unwrap_err().kind(), io::ErrorKind::Interrupted);
         let dir = TempDir::new("document-regular");
         assert!(Document::open(1, &dir.0).is_err());
+    }
+
+    #[test]
+    fn utf8_lf_open_preserves_original_digest_and_bom() {
+        let dir = TempDir::new("utf8-open");
+        let path = dir.0.join("unicode.txt");
+        let content = "日本語\r単独CR\n最後\n";
+        for bom in [false, true] {
+            let mut bytes = Vec::new();
+            if bom { bytes.extend_from_slice(b"\xEF\xBB\xBF"); }
+            bytes.extend_from_slice(content.as_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+            let doc = Document::open(1, &path).unwrap();
+            assert_eq!(doc.text, content);
+            assert_eq!(doc.encoding, if bom { Encoding::Utf8Bom } else { Encoding::Utf8 });
+            assert!(!doc.crlf && !doc.is_dirty());
+            assert_eq!(doc.saved_text.as_str(), content);
+            assert!(Arc::ptr_eq(&doc.saved_text, &doc.seen_text));
+            assert_eq!(doc.disk_digest.as_ref().unwrap().as_ref(), ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+            assert_eq!(doc.to_bytes().unwrap().as_ref(), bytes.as_slice());
+            assert!(!doc.conflict_before_save());
+            // A same-size change must be detected by the original digest even
+            // when the timestamp is treated as identical.
+            let mut edited = bytes.clone();
+            *edited.last_mut().unwrap() = b'!';
+            std::fs::write(&path, &edited).unwrap();
+            let mut doc = doc;
+            doc.disk_stamp = disk_stamp(&path);
+            assert!(doc.conflict_before_save());
+        }
+        std::fs::write(&path, b"\xEF\xBB\xBF\xff").unwrap();
+        assert!(Document::open(1, &path).is_err());
     }
 
     #[test]

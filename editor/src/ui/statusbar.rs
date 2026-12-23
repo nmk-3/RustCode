@@ -255,7 +255,7 @@ impl App {
         self.eol_segment(ui, i, color, hover);
         self.encoding_segment(ui, i, color, hover);
         self.indent_segment(ui, i, color, hover, run);
-        if (Segment { id: "position", icon: None, text: position, tip: t("Go to line (Ctrl+G)") })
+        if (Segment { id: "position", icon: None, text: position, tip: crate::shortcuts::tip(&self.settings.shortcut_overrides, "edit.gotoLine", t("Go to line (Ctrl+G)")) })
             .show(ui, color, hover)
             .clicked()
         {

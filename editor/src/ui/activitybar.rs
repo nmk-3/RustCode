@@ -37,7 +37,7 @@ impl App {
                     ui.add_space(4.0);
                     let response = widgets::tip(self.activity_button(ui, Icon::Gear, false, 0), &self.theme, &t("Manage"));
                     Popup::menu(&response).show(|ui| {
-                        menus::items(ui, &self.theme, menus::MANAGE, actions);
+                        menus::items(ui, &self.theme, menus::MANAGE, &self.settings.shortcut_overrides, actions);
                     });
                 });
             });
@@ -46,10 +46,10 @@ impl App {
     /// 画面を切り替えるアイコンの列(組み込みと、プラグインのもの)。
     fn activity_views(&mut self, ui: &mut egui::Ui) {
         for (view, tip) in [
-            (View::Explorer, t("Explorer (Ctrl+Shift+E)")),
-            (View::Search, t("Search (Ctrl+Shift+F)")),
-            (View::Scm, t("Source Control (Ctrl+Shift+G)")),
-            (View::Extensions, t("Extensions (Ctrl+Shift+X)")),
+            (View::Explorer, crate::shortcuts::tip(&self.settings.shortcut_overrides, "view.explorer", t("Explorer (Ctrl+Shift+E)"))),
+            (View::Search, crate::shortcuts::tip(&self.settings.shortcut_overrides, "view.search", t("Search (Ctrl+Shift+F)"))),
+            (View::Scm, crate::shortcuts::tip(&self.settings.shortcut_overrides, "view.scm", t("Source Control (Ctrl+Shift+G)"))),
+            (View::Extensions, crate::shortcuts::tip(&self.settings.shortcut_overrides, "view.extensions", t("Extensions (Ctrl+Shift+X)"))),
         ] {
             let selected = self.sidebar == Some(view);
             let badge = if view == View::Scm { self.git.change_count() } else { 0 };

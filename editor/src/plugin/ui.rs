@@ -76,6 +76,9 @@ impl PluginHost {
             if ui.link(crate::tr!("How to Write Plugins").into_owned()).clicked() {
                 actions.push(AppAction::RunCommand("help.plugins".into()));
             }
+            if ui.link(crate::tr!("Open Plugins Folder").into_owned()).clicked() {
+                actions.push(AppAction::OpenPluginsFolder);
+            }
         });
         actions
     }

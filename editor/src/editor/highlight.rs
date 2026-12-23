@@ -151,7 +151,7 @@ pub fn syntax_for_token(token: &str) -> Option<&'static SyntaxReference> {
 }
 
 /// 行内の色の並び: (バイト数, 色)。
-pub type Spans = Vec<(u32, Color32)>;
+type Span = (u32, Color32);
 
 #[derive(Clone, PartialEq)]
 struct State {
@@ -160,17 +160,20 @@ struct State {
 }
 
 struct Line {
-    /// 改行を含む。
-    text: String,
+    /// The byte offset in the single cached text buffer.
+    start: usize,
     /// 行末の状態。未計算なら None。
     end: Option<Rc<State>>,
-    spans: Spans,
+    /// Exact-size retained spans, without unused Vec capacity.
+    spans: Box<[Span]>,
 }
 
 pub struct HighlightCache {
     syntax: &'static SyntaxReference,
     theme_name: String,
     base: Color32,
+    /// One contiguous snapshot for exact line comparison and rendering.
+    text: String,
     lines: Vec<Line>,
     /// これより前の行は正しい。
     dirty_from: usize,
@@ -186,6 +189,7 @@ impl HighlightCache {
             syntax,
             theme_name: theme_name.to_owned(),
             base,
+            text: String::new(),
             lines: Vec::new(),
             dirty_from: 0,
             must_until: 0,
@@ -199,20 +203,24 @@ impl HighlightCache {
 
     /// テキストを差し替える。変わっていない行の結果は残す。
     pub fn set_text(&mut self, text: &str) {
-        let new: Vec<&str> = text.split_inclusive('\n').collect();
-        let (old_len, new_len) = (self.lines.len(), new.len());
-        let limit = old_len.min(new_len);
-        let mut prefix = 0;
-        while prefix < limit && self.lines[prefix].text == new[prefix] {
-            prefix += 1;
-        }
-        if prefix == old_len && prefix == new_len {
+        if self.text == text {
             return;
         }
-        let mut suffix = 0;
-        while suffix < limit - prefix && self.lines[old_len - 1 - suffix].text == new[new_len - 1 - suffix] {
-            suffix += 1;
-        }
+        let old_len = self.lines.len();
+        let new_len = text.split_inclusive('\n').count();
+        let limit = old_len.min(new_len);
+        // Compare exact lines without materializing a temporary slice per line.
+        let (prefix, prefix_bytes) = self.text.split_inclusive('\n')
+            .zip(text.split_inclusive('\n'))
+            .take_while(|(old, new)| old == new)
+            .fold((0, 0), |(lines, bytes), (_, line)| (lines + 1, bytes + line.len()));
+        let (suffix, suffix_bytes) = self.text.split_inclusive('\n').rev()
+            .zip(text.split_inclusive('\n').rev())
+            .take(limit - prefix)
+            .take_while(|(old, new)| old == new)
+            .fold((0, 0), |(lines, bytes), (_, line)| (lines + 1, bytes + line.len()));
+        let old_suffix_start = self.text.len() - suffix_bytes;
+        let new_suffix_start = text.len() - suffix_bytes;
         let shifted = if self.must_until > old_len - suffix {
             self.must_until + new_len - old_len
         } else {
@@ -220,12 +228,33 @@ impl HighlightCache {
         };
         self.must_until = shifted.max(new_len - suffix);
         self.dirty_from = self.dirty_from.min(prefix);
+        if old_len == 0 {
+            self.lines.reserve_exact(new_len);
+        }
         self.lines.splice(
             prefix..old_len - suffix,
-            new[prefix..new_len - suffix]
-                .iter()
-                .map(|&text| Line { text: text.to_owned(), end: None, spans: Spans::new() }),
+            text[prefix_bytes..new_suffix_start].split_inclusive('\n')
+                .scan(prefix_bytes, |start, line| {
+                    let entry = Line { start: *start, end: None, spans: Box::default() };
+                    *start += line.len();
+                    Some(entry)
+                }),
         );
+        // The preserved suffix is byte-for-byte identical, but its offsets can move.
+        for line in &mut self.lines[new_len - suffix..] {
+            line.start = new_suffix_start + (line.start - old_suffix_start);
+        }
+        debug_assert_eq!(self.lines.len(), new_len);
+        // Only copy the replaced portion; preserve the unchanged prefix in place.
+        self.text.replace_range(prefix_bytes..old_suffix_start, &text[prefix_bytes..new_suffix_start]);
+        debug_assert_eq!(self.text, text);
+        // Do not retain a large deleted document merely to avoid a future allocation.
+        if self.text.capacity() > text.len().saturating_mul(2).max(4096) {
+            self.text.shrink_to_fit();
+        }
+        if self.lines.capacity() > new_len.saturating_mul(2).max(64) {
+            self.lines.shrink_to_fit();
+        }
         self.generation += 1;
     }
 
@@ -251,14 +280,16 @@ impl HighlightCache {
         };
         let mut i = self.dirty_from;
         let mut done = 0;
+        // Reuse the temporary span builder across lines; retained spans are compact.
+        let mut spans = Vec::new();
         while i < self.lines.len() {
             if done >= min_lines && Instant::now() >= deadline {
                 break;
             }
             let previous = i.checked_sub(1).and_then(|p| self.lines[p].end.clone());
             let mut state = previous.as_deref().cloned().unwrap_or_else(initial);
-            let line = &self.lines[i].text;
-            let mut spans = Spans::new();
+            let line = self.line_text(i);
+            spans.clear();
             if line.len() <= MAX_LINE_BYTES
                 && let Ok(ops) = state.parse.parse_line(line, set)
             {
@@ -281,7 +312,7 @@ impl HighlightCache {
             let line = &mut self.lines[i];
             let converged = i + 1 >= self.must_until && line.end.as_ref() == Some(&end);
             line.end = Some(end);
-            line.spans = spans;
+            line.spans = spans.as_slice().into();
             i += 1;
             done += 1;
             if converged {
@@ -300,14 +331,20 @@ impl HighlightCache {
         }
     }
 
+    fn line_text(&self, index: usize) -> &str {
+        let start = self.lines[index].start;
+        let end = self.lines.get(index + 1).map_or(self.text.len(), |line| line.start);
+        &self.text[start..end]
+    }
+
     /// `index` 行目の (改行を含む本文, 色の並び)。
-    pub fn line(&self, index: usize) -> Option<(&str, &Spans)> {
-        self.lines.get(index).map(|l| (l.text.as_str(), &l.spans))
+    pub fn line(&self, index: usize) -> Option<(&str, &[Span])> {
+        self.lines.get(index).map(|line| (self.line_text(index), line.spans.as_ref()))
     }
 
     /// (行のバイト数, 色の並び)。色の並びが空なら未計算。
-    pub fn lines(&self) -> impl Iterator<Item = (usize, &Spans)> {
-        self.lines.iter().map(|l| (l.text.len(), &l.spans))
+    pub fn lines(&self) -> impl Iterator<Item = (usize, &[Span])> {
+        self.lines.iter().enumerate().map(|(index, line)| (self.line_text(index).len(), line.spans.as_ref()))
     }
 }
 
@@ -323,7 +360,7 @@ pub fn code_job(token: &str, code: &str, theme_name: &str, base: Color32, font: 
     let mut cache = HighlightCache::new(syntax, theme_name, base);
     cache.set_text(code);
     cache.advance(Instant::now() + Duration::from_millis(30), 200);
-    for (text, spans) in cache.lines.iter().map(|l| (&l.text, &l.spans)) {
+    for (text, spans) in (0..cache.lines.len()).filter_map(|index| cache.line(index)) {
         let mut at = 0;
         for &(len, color) in spans {
             let end = at + len as usize;
@@ -336,7 +373,7 @@ pub fn code_job(token: &str, code: &str, theme_name: &str, base: Color32, font: 
     job
 }
 
-fn push_span(spans: &mut Spans, piece: &str, color: Color32) {
+fn push_span(spans: &mut Vec<Span>, piece: &str, color: Color32) {
     let len = piece.len() as u32;
     match spans.last_mut() {
         // 空白は色が見えないので直前にまとめ、区間の数を減らす。
@@ -360,8 +397,59 @@ mod tests {
         cache.advance(Instant::now() + Duration::from_secs(30), usize::MAX);
     }
 
-    fn colors(cache: &HighlightCache) -> Vec<Spans> {
-        cache.lines().map(|(_, s)| s.clone()).collect()
+    fn colors(cache: &HighlightCache) -> Vec<Vec<Span>> {
+        cache.lines().map(|(_, s)| s.to_vec()).collect()
+    }
+
+    #[test]
+    fn compact_highlight_storage_is_smaller_and_releases_deleted_lines() {
+        use std::mem::size_of;
+        let text = "// comment\n".repeat(20_000);
+        let mut c = cache();
+        c.set_text(&text);
+        finish(&mut c);
+        let span_bytes = c.lines.iter().map(|line| line.spans.len() * size_of::<Span>()).sum::<usize>();
+        // Lower bound for the old String + Rc<State> + Vec<Span> per-line storage:
+        // excludes allocator overhead, Vec spare capacity and shared parser states.
+        let old_min = c.lines.len() * size_of::<(String, Option<Rc<State>>, Vec<Span>)>() + text.len() + span_bytes;
+        let current = c.lines.capacity() * size_of::<Line>() + c.text.capacity() + span_bytes;
+        eprintln!("highlight payload: old lower bound {old_min} bytes, compact {current} bytes, {} lines", c.lines.len());
+        assert!(current < old_min);
+        assert_eq!(c.line(0).unwrap().0, "// comment\n");
+        let generation = c.generation;
+        c.set_text(&text);
+        assert_eq!(c.generation, generation);
+        c.set_text("日本語\n");
+        finish(&mut c);
+        assert_eq!(c.line(0).unwrap().0, "日本語\n");
+        assert!(c.lines.capacity() <= 64 && c.text.capacity() <= 4096);
+        let mut fresh = cache();
+        fresh.set_text("日本語\n");
+        finish(&mut fresh);
+        assert_eq!(colors(&c), colors(&fresh));
+    }
+
+    #[test]
+    fn contiguous_highlight_offsets_follow_unicode_and_trailing_newline_edits() {
+        let mut c = cache();
+        for text in [
+            "", "\n", "\n\n", "日本\n\n末尾", "日本\n追加\n\n末尾",
+            "先頭\n日本\n追加\n\n末尾", "先頭\n日本\n末尾", "先頭\n日本\n末尾\n",
+            "日本\n末尾\n", "日本\n末尾", "", "fn main() {}\n",
+        ] {
+            c.set_text(text);
+            c.advance(Instant::now(), 1);
+            for (index, line) in text.split_inclusive('\n').enumerate() {
+                assert_eq!(c.line(index).unwrap().0, line);
+            }
+            assert_eq!(c.lines().map(|(len, _)| len).sum::<usize>(), text.len());
+            assert!(c.line(text.split_inclusive('\n').count()).is_none());
+            finish(&mut c);
+            let mut fresh = cache();
+            fresh.set_text(text);
+            finish(&mut fresh);
+            assert_eq!(colors(&c), colors(&fresh), "{text:?}");
+        }
     }
 
     #[test]

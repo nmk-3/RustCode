@@ -28,6 +28,10 @@ pub enum AppAction {
     PluginSetting { plugin: String, key: String, value: serde_json::Value },
     /// 設定タブの、そのプラグインの設定を開く。値はプラグイン ID。
     OpenPluginSettings(String),
+    OpenPluginsFolder,
+    EditShortcut(&'static str),
+    ResetShortcut(&'static str),
+    ResetAllShortcuts,
     ReviewPermissions(String),
     RevokePermissions(String),
     /// 差分のタブを開く。`path` は絶対パス。
@@ -181,6 +185,11 @@ pub const EDITOR_KEY_COMMANDS: &[&str] = &[
     "edit.jumpToBracket",
     "edit.indentLines",
     "edit.outdentLines",
+    "edit.joinLines",
+    "edit.sortLines",
+    "edit.toUpperCase",
+    "edit.toLowerCase",
+    "edit.trimTrailingWhitespace",
     "editor.triggerSuggest",
     "editor.formatDocument",
 ];
@@ -205,11 +214,16 @@ pub(crate) fn parse_shortcut(text: &str) -> Option<KeyboardShortcut> {
     let mut modifiers = Modifiers::NONE;
     let mut key = None;
     for part in text.split('+').map(str::trim).filter(|p| !p.is_empty()) {
-        match part.to_ascii_lowercase().as_str() {
-            "ctrl" => modifiers |= Modifiers::COMMAND,
-            "shift" => modifiers |= Modifiers::SHIFT,
-            "alt" => modifiers |= Modifiers::ALT,
-            _ => key = Some(Key::from_name(part).or_else(|| Key::from_name(&part.to_ascii_uppercase()))?),
+        if part.eq_ignore_ascii_case("ctrl") {
+            modifiers |= Modifiers::COMMAND;
+        } else if part.eq_ignore_ascii_case("shift") {
+            modifiers |= Modifiers::SHIFT;
+        } else if part.eq_ignore_ascii_case("alt") {
+            modifiers |= Modifiers::ALT;
+        } else {
+            // Normalized labels already match the key table; only uncommon aliases
+            // need the allocating fallback.
+            key = Some(Key::from_name(part).or_else(|| Key::from_name(&part.to_ascii_uppercase()))?);
         }
     }
     let key = key?;

@@ -25,6 +25,7 @@ pub(crate) struct SettingsPage {
     category: Option<Category>,
     /// このプラグインの項目だけを出す(検索語を書き換えるまで)。
     only_plugin: Option<String>,
+    shortcut_filter: super::shortcut_settings::Filter,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,6 +34,7 @@ enum Category {
     Editor,
     Files,
     Language,
+    Shortcuts,
     #[cfg(windows)]
     Updates,
     /// プラグインが宣言した設定。
@@ -45,6 +47,7 @@ impl Category {
         Self::Editor,
         Self::Files,
         Self::Language,
+        Self::Shortcuts,
         #[cfg(windows)]
         Self::Updates,
     ];
@@ -55,6 +58,7 @@ impl Category {
             Self::Editor => mark("Editor"),
             Self::Files => mark("Files"),
             Self::Language => mark("Language Server"),
+            Self::Shortcuts => mark("Keyboard Shortcuts"),
             #[cfg(windows)]
             Self::Updates => mark("Updates"),
             Self::Plugins => mark("Plugins"),
@@ -229,6 +233,12 @@ impl Row {
 }
 
 impl SettingsPage {
+    pub(crate) fn show_shortcuts(&mut self) {
+        self.category = Some(Category::Shortcuts);
+        self.query.clear();
+        self.only_plugin = None;
+    }
+
     /// 指定のプラグインの項目だけを出す。
     pub(crate) fn show_plugin(&mut self, name: &str) {
         self.category = Some(Category::Plugins);
@@ -238,6 +248,7 @@ impl SettingsPage {
 
     /// 設定を変えたら true(呼び出し側で保存して反映する)。
     /// プラグインの設定の変更は `actions` に返す。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -245,6 +256,7 @@ impl SettingsPage {
         settings: &mut Settings,
         themes: &[Theme],
         plugins: &[SettingsSection],
+        shortcut_ctx: super::shortcut_settings::Context<'_>,
         actions: &mut Vec<AppAction>,
     ) -> bool {
         let mut changed = false;
@@ -266,7 +278,7 @@ impl SettingsPage {
             }
             ui.add(
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text(t("Search settings"))
+                    .hint_text(if self.category == Some(Category::Shortcuts) { t("Search keyboard shortcuts") } else { t("Search settings") })
                     .margin(vec2(8.0, 5.0))
                     .desired_width(f32::INFINITY),
             );
@@ -274,6 +286,12 @@ impl SettingsPage {
             widgets::divider(ui, theme);
 
             let nav = width >= 600.0;
+            if !nav {
+                let shortcuts = self.category == Some(Category::Shortcuts);
+                if widgets::compact_button_variant(ui, theme, &if shortcuts { t("All Settings") } else { t("Keyboard Shortcuts") }, widgets::Variant::Ghost).clicked() {
+                    if shortcuts { self.category = None; self.query.clear(); } else { self.show_shortcuts(); }
+                }
+            }
             ui.horizontal_top(|ui| {
                 if nav {
                     ui.vertical(|ui| {
@@ -287,7 +305,7 @@ impl SettingsPage {
                 }
                 ui.vertical(|ui| {
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                        changed |= self.rows(ui, theme, settings, themes, plugins, actions, !nav);
+                        changed |= self.rows(ui, theme, settings, themes, plugins, shortcut_ctx, actions, !nav);
                     });
                 });
             });
@@ -319,6 +337,9 @@ impl SettingsPage {
             ui.painter().galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
             if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 self.only_plugin = None;
+                if category == Some(Category::Shortcuts) || self.category == Some(Category::Shortcuts) {
+                    self.query.clear();
+                }
                 self.category = category;
             }
         }
@@ -332,9 +353,14 @@ impl SettingsPage {
         settings: &mut Settings,
         themes: &[Theme],
         plugins: &[SettingsSection],
+        shortcut_ctx: super::shortcut_settings::Context<'_>,
         actions: &mut Vec<AppAction>,
         ignore_category: bool,
     ) -> bool {
+        if self.category == Some(Category::Shortcuts) {
+            super::shortcut_settings::draw(ui, theme, settings, shortcut_ctx, &self.query, &mut self.shortcut_filter, actions);
+            return false;
+        }
         let mut changed = false;
         let mut shown = 0;
         let filter = self.category.filter(|_| !ignore_category && self.query.trim().is_empty());
@@ -363,6 +389,14 @@ impl SettingsPage {
         if filter.is_none_or(|c| c == Category::Plugins) {
             let plugins = plugins.iter().filter(|s| only.is_none_or(|name| s.name == *name));
             shown += plugin_rows(ui, theme, plugins, &self.query, actions);
+        }
+        let query = self.query.trim().to_lowercase();
+        if filter.is_none() && !query.is_empty()
+            && ("keyboard shortcuts".contains(&query) || t("Keyboard Shortcuts").to_lowercase().contains(&query)) {
+            shown += 1;
+            if widgets::compact_button_variant(ui, theme, &t("Keyboard Shortcuts"), widgets::Variant::Secondary).clicked() {
+                self.show_shortcuts();
+            }
         }
         if shown == 0 {
             ui.add_space(16.0);
@@ -393,7 +427,14 @@ fn setting(ui: &mut egui::Ui, theme: &Theme, row: &Row, settings: &mut Settings,
                     changed = true;
                 }
             });
-            ui.add(egui::Label::new(RichText::new(t_dyn(row.description)).color(theme.text_dim)).wrap());
+            let description: std::borrow::Cow<'_, str> = t_dyn(row.description).into();
+            let description = match row.key {
+                "font_size" => crate::shortcuts::tip(&settings.shortcut_overrides, "view.zoomOut",
+                    crate::shortcuts::tip(&settings.shortcut_overrides, "view.zoomIn", description)),
+                "word_wrap" => crate::shortcuts::tip(&settings.shortcut_overrides, "view.toggleWordWrap", description),
+                _ => description,
+            };
+            ui.add(egui::Label::new(RichText::new(description).color(theme.text_dim)).wrap());
             ui.add_space(4.0);
             match row.control {
                 Control::Switch(_, field) => {

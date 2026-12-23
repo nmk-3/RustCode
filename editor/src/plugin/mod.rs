@@ -249,6 +249,7 @@ pub struct PluginHost {
     commands: Vec<PluginCommand>,
     /// (キー割り当て, コマンドの完全な ID)。
     bindings: Vec<(KeyboardShortcut, String)>,
+    user_reserved_keys: Vec<KeyboardShortcut>,
     plugins: Vec<Plugin>,
     log: Vec<String>,
     services: SharedServices,
@@ -283,6 +284,7 @@ impl Default for PluginHost {
         Self {
             commands: Vec::new(),
             bindings: Vec::new(),
+            user_reserved_keys: Vec::new(),
             plugins: Vec::new(),
             log: Vec::new(),
             services: Rc::new(RefCell::new(services)),
@@ -600,6 +602,7 @@ impl PluginHost {
     /// コマンド、画面、メニュー、キー割り当てをまとめる。重複するキーやテーマ名は取り除く。
     fn register_contributions(&mut self) {
         let mut used = reserved_keybindings();
+        used.extend(self.user_reserved_keys.iter().copied());
         let mut theme_names = BTreeSet::new();
         let mut owners = std::collections::HashMap::new();
         let mut menus = Vec::new();
@@ -625,7 +628,7 @@ impl PluginHost {
                     messages.push(crate::tr!("[{id}] The key binding {key} has an invalid format", id = id, key = key));
                     continue;
                 };
-                if !used.insert(shortcut) {
+                if crate::shortcuts::backend_consumed(shortcut) || !used.insert(shortcut) {
                     messages.push(crate::tr!("[{id}] The key binding {key} conflicts with another action", id = id, key = key));
                     continue;
                 }
@@ -673,6 +676,16 @@ impl PluginHost {
         services.command_owners = owners;
         services.revision += 1;
         messages.iter().for_each(|m| push_log(&services.log, m));
+    }
+
+    /// Rebuild only contributions, without restarting user plugins or executing scripts.
+    pub(crate) fn reserve_user_shortcuts(&mut self, keys: Vec<KeyboardShortcut>) {
+        if keys != self.user_reserved_keys {
+            self.user_reserved_keys = keys;
+            if !self.plugins.is_empty() {
+                self.register_contributions();
+            }
+        }
     }
 
     pub fn commands(&self) -> &[PluginCommand] {

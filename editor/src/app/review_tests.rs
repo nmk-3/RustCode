@@ -454,3 +454,59 @@ fn trust_can_be_listed_and_revoked() {
     assert_eq!(std::fs::read_to_string(temp.0.join("trusted.json")).unwrap().trim(), "[]");
     h.app.explorer = Default::default();
 }
+
+
+#[test]
+fn reassigned_save_as_old_key_does_not_save_the_current_file() {
+    let temp = TempDir::new("retired-save-as");
+    let file = temp.file("original.txt", "original");
+    let mut h = Harness::new();
+    assert!(h.app.open_file(&file));
+    h.idle();
+    h.text("edit");
+    h.idle();
+    let index = h.app.active_file_doc().unwrap();
+    assert!(h.app.docs[index].is_dirty());
+    let text = h.app.docs[index].text.clone();
+
+    crate::shortcuts::assign(&mut h.app.settings.shortcut_overrides, "file.saveAs", "Ctrl+F10", &[]).unwrap();
+    h.press(Key::S, CTRL | Modifiers::SHIFT);
+    h.idle();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    assert!(h.app.docs[index].is_dirty());
+
+    // Ordinary Save must still work.
+    h.press(Key::S, CTRL);
+    h.idle();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    assert!(!h.app.docs[index].is_dirty());
+}
+
+#[test]
+fn altgr_text_cannot_fall_through_to_default_save() {
+    let temp = TempDir::new("altgr-default-save");
+    let file = temp.file("original.txt", "original");
+    let mut h = Harness::new();
+    assert!(h.app.open_file(&file));
+    h.idle();
+    h.text("edit");
+    h.idle();
+    crate::shortcuts::assign(&mut h.app.settings.shortcut_overrides, "file.new", "Ctrl+Alt+S", &[]).unwrap();
+    let count = h.app.docs.len();
+    h.frame(vec![key_event(Key::S, CTRL | Modifiers::ALT), Event::Text("ś".into())]);
+    h.idle();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    assert_eq!(h.app.docs.len(), count);
+    let index = h.app.active_file_doc().unwrap();
+    assert!(h.app.docs[index].text.contains('ś'));
+    assert!(h.app.docs[index].is_dirty());
+}
+
+#[test]
+fn asynchronous_file_manager_failure_becomes_a_notification() {
+    let mut h = Harness::new();
+    h.app.file_manager_errors_tx.try_send(std::io::Error::other("test opener failure")).unwrap();
+    h.idle();
+    assert!(h.app.toasts.iter().any(|(message, _)| message.contains("test opener failure")));
+    assert!(h.app.file_manager_errors_rx.try_recv().is_err());
+}

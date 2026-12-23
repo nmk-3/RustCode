@@ -50,6 +50,7 @@ pub(crate) enum Icon {
     Grid,
     Chart,
     Refresh,
+    Pencil,
     Chat,
     Eye,
     Flag,
@@ -332,6 +333,7 @@ pub(crate) fn paint(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32
             }
         }
         Icon::Check => line(&[(-6.0, 0.0), (-2.0, 4.5), (6.5, -4.5)]),
+        Icon::Pencil => line(&[(-6.0, 6.0), (-5.0, 2.0), (3.0, -6.0), (6.0, -3.0), (-2.0, 5.0), (-6.0, 6.0)]),
         Icon::Clock => {
             ring(0.0, 0.0, 6.5);
             line(&[(0.0, -3.5), (0.0, 0.0), (3.0, 2.0)]);

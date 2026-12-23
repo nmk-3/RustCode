@@ -1,4 +1,4 @@
-﻿//! 定義(v2)、権限の承認、書き込み先の制限、依頼の権限確認のテスト。
+//! 定義(v2)、権限の承認、書き込み先の制限、依頼の権限確認のテスト。
 use std::collections::BTreeSet;
 use std::path::Path;
 #[cfg(windows)]
@@ -481,4 +481,58 @@ fn an_approved_process_plugin_reports_its_start_result() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(host.plugins[0].error.is_some() || host.plugins[0].runtime_error.is_some());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_clipboard_aliases_do_not_become_plugin_bindings_or_labels() {
+    let temp = TempDir::with_plugins();
+    temp.plugin(
+        "p",
+        r#"
+        [[commands]]
+        id='direct'
+        title='Direct'
+        keybinding='Ctrl+Insert'
+        [[commands]]
+        id='fallback'
+        title='Fallback'
+        [[contributes.keybindings]]
+        command='fallback'
+        key='Alt+Shift+Delete'
+        [[contributes.keybindings]]
+        command='fallback'
+        key='Ctrl+Shift+Insert'
+        [[contributes.keybindings]]
+        command='fallback'
+        key='Ctrl+Alt+9'
+        "#,
+        "fn direct() {} fn fallback() {}",
+    );
+    let host = temp.host();
+    let available = crate::commands::parse_shortcut("Ctrl+Alt+9").unwrap();
+    assert_eq!(host.keybindings(), [(available, "plugin.p.fallback".to_owned())]);
+    let commands = host.commands();
+    assert!(commands.iter().find(|c| c.id == "plugin.p.direct").unwrap().keybinding.is_empty());
+    assert_eq!(commands.iter().find(|c| c.id == "plugin.p.fallback").unwrap().keybinding, "Ctrl+Alt+9");
+}
+
+#[test]
+fn user_shortcut_reservations_keep_plugin_bindings_and_labels_consistent() {
+    let temp = TempDir::with_plugins();
+    temp.plugin("p", r#"
+        [[commands]]
+        id='act'
+        title='Act'
+        keybinding='Ctrl+Alt+9'
+    "#, "fn act() {}");
+    let mut host = temp.host();
+    let key = crate::commands::parse_shortcut("Ctrl+Alt+9").unwrap();
+    assert_eq!(host.keybindings().len(), 1);
+    host.reserve_user_shortcuts(vec![key]);
+    assert!(host.keybindings().is_empty());
+    assert!(host.commands()[0].keybinding.is_empty());
+    host.reserve_user_shortcuts(Vec::new());
+    assert_eq!(host.keybindings().len(), 1);
+    assert_eq!(host.commands()[0].keybinding, "Ctrl+Alt+9");
 }

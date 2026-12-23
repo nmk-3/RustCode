@@ -9,7 +9,7 @@ use super::filetype::{self, Kind};
 use super::icons::{self, Icon};
 use super::widgets;
 use crate::app::App;
-use crate::commands::{AppAction, shortcut_label};
+use crate::commands::AppAction;
 use crate::i18n::{mark, t, t_dyn};
 use crate::theme::{self, Layer, Scale, Theme, tokens};
 
@@ -101,7 +101,7 @@ impl App {
             ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
                 self.welcome_header(ui, width);
                 ui.add_space(tokens::space::XXL + 8.0);
-                start_cards(ui, &self.theme, width, actions);
+                start_cards(ui, &self.theme, width, &self.settings.shortcut_overrides, actions);
                 ui.add_space(tokens::space::XXL + 4.0);
                 if width >= TWO_COLUMNS {
                     let half = (width - 48.0) / 2.0;
@@ -226,7 +226,7 @@ fn empty_note(ui: &mut egui::Ui, theme: &Theme, text: &str) {
 }
 
 /// 開始の大きなカードを並べる。
-fn start_cards(ui: &mut egui::Ui, theme: &Theme, width: f32, actions: &mut Vec<AppAction>) {
+fn start_cards(ui: &mut egui::Ui, theme: &Theme, width: f32, overrides: &crate::shortcuts::Overrides, actions: &mut Vec<AppAction>) {
     let columns = if width >= 700.0 { 4 } else if width >= 320.0 { 2 } else { 1 };
     let gap = 12.0;
     let card_width = (width - gap * (columns as f32 - 1.0)) / columns as f32;
@@ -234,7 +234,7 @@ fn start_cards(ui: &mut egui::Ui, theme: &Theme, width: f32, actions: &mut Vec<A
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for &(icon, label, description, command) in row {
-                if action_card(ui, theme, vec2(card_width, CARD_HEIGHT), icon, &t_dyn(label), &t_dyn(description), command) {
+                if action_card(ui, theme, vec2(card_width, CARD_HEIGHT), icon, &t_dyn(label), &t_dyn(description), crate::shortcuts::label(overrides, command)) {
                     actions.push(AppAction::RunCommand(command.into()));
                 }
             }
@@ -251,7 +251,7 @@ fn action_card(
     icon: Icon,
     label: &str,
     description: &str,
-    command: &str,
+    keys: &str,
 ) -> bool {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hover = widgets::ease(ui.ctx(), response.id.with("hover"), response.hovered() || response.has_focus());
@@ -267,8 +267,7 @@ fn action_card(
     painter.rect_filled(tile, tokens::radius::SM + 2.0, theme.accent_soft(fill, 0.16 + 0.1 * hover));
     icons::paint(painter, icon, tile.center(), theme.accent_text(fill), 1.3);
     // ショートカットは右上に。
-    let keys = shortcut_label(command);
-    if !keys.is_empty() && size.x > 150.0 {
+    if !keys.is_empty() && size.x > 150.0 && widgets::keycaps_width(painter, keys) < size.x - 66.0 {
         widgets::keycaps(painter, theme, pos2(rect.right() - 12.0, rect.top() + 24.0), keys);
     }
     let clip = painter.with_clip_rect(rect.shrink(4.0).intersect(painter.clip_rect()));

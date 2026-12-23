@@ -105,7 +105,7 @@ impl App {
                 ui.painter().galley(at, label, color);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     for &(icon, tip, command) in buttons.iter().rev() {
-                        if widgets::icon_button(ui, &self.theme, icon, &t_dyn(tip)).clicked() {
+                        if widgets::icon_button(ui, &self.theme, icon, &crate::shortcuts::tip(&self.settings.shortcut_overrides, command, t_dyn(tip).into())).clicked() {
                             actions.push(AppAction::RunCommand(command.into()));
                         }
                     }

@@ -8,7 +8,7 @@ use super::icons;
 use super::tabs::TabOp;
 use super::widgets;
 use crate::app::{App, IntelRequests, TabContent};
-use crate::commands::{AppAction, shortcut_label};
+use crate::commands::AppAction;
 use crate::i18n::{mark, t_dyn, tf};
 use crate::editor::EditorOptions;
 use crate::explorer;
@@ -187,7 +187,8 @@ impl App {
             match self.groups[g].tabs.get_mut(active).map(|t| &mut t.content) {
                 Some(TabContent::Settings(page)) => {
                     settings_changed =
-                        page.ui(ui, &self.theme, &mut self.settings, &themes, &plugin_settings, actions);
+                        page.ui(ui, &self.theme, &mut self.settings, &themes, &plugin_settings,
+                            super::shortcut_settings::Context { plugins: &self.plugins, writable: !self.settings_broken }, actions);
                 }
                 Some(TabContent::Diff(view)) => {
                     actions.extend(view.ui(ui, &self.theme, &self.git, self.settings.font_size));
@@ -243,7 +244,7 @@ impl App {
             center.y - step * count.saturating_sub(1) as f32 / 2.0
         };
         let keys = rows.map(|(_, id)| {
-            let key = shortcut_label(id);
+            let key = crate::shortcuts::label(&self.settings.shortcut_overrides, id);
             painter.layout_no_wrap(key.to_owned(), FontId::proportional(11.5), self.theme.text_dim)
         });
         let widest = keys.iter().map(|k| k.size().x).fold(0.0, f32::max);

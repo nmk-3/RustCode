@@ -21,6 +21,7 @@ mod tests;
 mod chrome_tests;
 mod consent;
 mod new_plugin;
+mod shortcut_dialog;
 #[cfg(test)]
 mod plugin_tests;
 #[cfg(test)]
@@ -95,6 +96,8 @@ pub struct App {
     /// 今のダイアログをもう描いたか。
     pub(crate) dialog_shown: bool,
     pub(crate) toasts: Vec<(String, Instant)>,
+    file_manager_errors_tx: std::sync::mpsc::SyncSender<std::io::Error>,
+    file_manager_errors_rx: std::sync::mpsc::Receiver<std::io::Error>,
     /// プラグインの操作を適用している入れ子の段数と、連鎖を打ち切る時刻。
     pub(crate) plugin_depth: u8,
     /// プラグインの `open_file` で新しく開いたタブ。権限(`workspace.write`)なしでは、プラグインは本文を書き換えられない
@@ -192,6 +195,7 @@ impl App {
         git.set_trust(trust.clone());
         let mut lsp = LanguageService::default();
         lsp.set_trust(trust.clone());
+        let (file_manager_errors_tx, file_manager_errors_rx) = std::sync::mpsc::sync_channel(8);
         Self {
             settings,
             updates: crate::update::Updater::default(),
@@ -219,6 +223,8 @@ impl App {
             dialog: None,
             dialog_shown: false,
             toasts: Vec::new(),
+            file_manager_errors_tx,
+            file_manager_errors_rx,
             plugin_depth: 0,
             plugin_opened: Default::default(),
             plugin_opening: false,
@@ -264,12 +270,20 @@ impl App {
     }
 
     pub(crate) fn save_settings(&mut self) {
+        self.try_save_settings();
+    }
+
+    fn try_save_settings(&mut self) -> bool {
         // テストは利用者の設定ファイルを書き換えない。誤りのあるファイルは、直している途中なので残す。
-        if cfg!(test) || self.settings_broken {
-            return;
+        if self.settings_broken {
+            return false;
         }
-        if let Err(e) = self.settings.save() {
-            self.notify(tf("Cannot save settings: {error}", &[("error", &e)]));
+        if cfg!(test) {
+            return true;
+        }
+        let result = self.settings.save();
+        if let Err(e) = &result {
+            self.notify(tf("Cannot save settings: {error}", &[("error", e)]));
         }
         // 開いている settings.json にも反映する(古い内容を保存し直さないように)。
         self.docs
@@ -278,6 +292,7 @@ impl App {
             .for_each(|d| {
                 d.reload_if_clean();
             });
+        result.is_ok()
     }
 
     /// エディターで保存した settings.json を反映する。
@@ -289,6 +304,7 @@ impl App {
             Some(settings) => {
                 let plugins_changed = settings.disabled_plugins != self.settings.disabled_plugins;
                 self.settings = settings;
+                self.sync_shortcut_reservations();
                 self.settings_broken = false;
                 self.apply_theme(ctx);
                 if plugins_changed {
@@ -400,6 +416,7 @@ impl App {
 
         self.yield_to_dialog(&ctx);
         self.yield_to_plugin_dialog(&ctx);
+        self.capture_shortcut(&ctx);
         if let Some(id) = self.deferred_command.take()
             && !self.modal_open(&ctx)
         {
@@ -482,6 +499,11 @@ impl App {
             ctx.request_repaint();
         }
         self.change_events(&ctx);
+        // Linux file managers can report a failure after the launch has returned.
+        // The bounded channel never blocks the GUI or keeps a closed app alive.
+        while let Ok(error) = self.file_manager_errors_rx.try_recv() {
+            self.notify(tf("Cannot launch File Explorer: {error}", &[("error", &error)]));
+        }
         self.toasts(&ctx);
 
         let title = match self.active_file_doc().map(|i| &self.docs[i]) {

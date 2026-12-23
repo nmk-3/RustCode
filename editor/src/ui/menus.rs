@@ -1,7 +1,8 @@
 //! メニューの中身と、1 行の描画。どの項目もコマンドを実行する。
 use eframe::egui::{self, FontId, Sense, Stroke, pos2, vec2};
 
-use crate::commands::{AppAction, shortcut_label};
+use crate::commands::AppAction;
+use crate::shortcuts::{self, Overrides};
 use crate::i18n::{mark, t_dyn};
 use super::widgets;
 use crate::theme::{Layer, Theme, tokens};
@@ -188,8 +189,8 @@ pub(crate) const MANAGE: &[Entry] = &[
 ];
 
 /// チェックや無効の表示が要らないメニュー。
-pub(crate) fn items(ui: &mut egui::Ui, theme: &Theme, entries: &[Entry], actions: &mut Vec<AppAction>) {
-    items_with(ui, theme, entries, &|_| None, &|_| true, actions);
+pub(crate) fn items(ui: &mut egui::Ui, theme: &Theme, entries: &[Entry], overrides: &Overrides, actions: &mut Vec<AppAction>) {
+    items_with(ui, theme, entries, &|_| None, &|_| true, overrides, actions);
 }
 
 fn screen_menu_height(ui: &egui::Ui) -> f32 {
@@ -210,9 +211,10 @@ pub(crate) fn items_with(
     entries: &[Entry],
     checked: &dyn Fn(&str) -> Option<bool>,
     enabled: &dyn Fn(&str) -> bool,
+    overrides: &Overrides,
     actions: &mut Vec<AppAction>,
 ) {
-    let width = menu_width(ui, entries);
+    let width = menu_width(ui, entries, overrides);
     ui.set_width(width);
     ui.spacing_mut().item_spacing.y = 0.0;
     // 画面が低いときは、メニューの中をスクロールする。
@@ -225,7 +227,7 @@ pub(crate) fn items_with(
                     ui.painter().hline(rect.shrink2(vec2(10.0, 0.0)).x_range(), rect.center().y, Stroke::new(1.0, theme.border_soft()));
                 }
                 Item(id, label) => {
-                    if row(ui, theme, width, &t_dyn(label), shortcut_label(id), checked(id), enabled(id)) {
+                    if row(ui, theme, width, &t_dyn(label), shortcuts::label(overrides, id), checked(id), enabled(id)) {
                         actions.push(AppAction::RunCommand(id.into()));
                         ui.close();
                     }
@@ -236,13 +238,13 @@ pub(crate) fn items_with(
 }
 
 /// いちばん長い項目が入る幅。
-fn menu_width(ui: &egui::Ui, entries: &[Entry]) -> f32 {
+fn menu_width(ui: &egui::Ui, entries: &[Entry], overrides: &Overrides) -> f32 {
     let measure = |text: &str, size: f32| {
         ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(size), egui::Color32::WHITE).size().x
     };
     let needed = entries.iter().fold(MIN_WIDTH, |widest, entry| match *entry {
         Item(id, label) => widest.max(
-            LABEL_LEFT + measure(&t_dyn(label), tokens::text_size::BODY) + GAP + measure(shortcut_label(id), KEY_SIZE) + KEY_RIGHT,
+            LABEL_LEFT + measure(&t_dyn(label), tokens::text_size::BODY) + GAP + measure(shortcuts::label(overrides, id), KEY_SIZE) + KEY_RIGHT,
         ),
         Separator => widest,
     });
@@ -304,7 +306,7 @@ mod tests {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0))),
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| items(ui, &theme, &entries, &mut Vec::new()));
+            let mut output = ctx.run_ui(input, |ui| items(ui, &theme, &entries, &Overrides::new(), &mut Vec::new()));
             output.textures_delta.clear();
             let texts: Vec<egui::Rect> = output
                 .shapes
@@ -356,7 +358,7 @@ mod tests {
                         .default_height(400.0)
                         .show(ui.ctx(), |ui| {
                             set_file_menu_height(ui, menu);
-                            items(ui, &theme, entries, &mut Vec::new());
+                            items(ui, &theme, entries, &Overrides::new(), &mut Vec::new());
                         });
                 });
                 output.textures_delta.clear();
