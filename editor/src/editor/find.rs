@@ -116,6 +116,16 @@ impl FindLayout {
     }
 }
 
+pub(super) fn obscures_match(area: Rect, replace: bool, matched: Rect) -> bool {
+    FindLayout::new(area, replace).outer.intersects(matched)
+}
+
+/// Reserve a row for the open find controls when there is space for the editor below.
+pub(super) fn docked_text_top(area: Rect, replace: bool, line_height: f32) -> f32 {
+    let bottom = FindLayout::new(area, replace).outer.bottom() + 2.0;
+    if area.bottom() - bottom >= line_height { bottom } else { area.top() }
+}
+
 #[derive(Clone, Copy)]
 enum Icon {
     Expand(bool),
@@ -463,6 +473,7 @@ pub fn goto_widget(
     state: &mut GotoState,
     current_line: usize,
     line_count: usize,
+    last_column: impl Fn(usize) -> usize,
 ) -> GotoResult {
     let id = Id::unique(("rustcode-goto-line", state.salt));
     let width = (area.width() - 16.0).clamp(0.0, 420.0);
@@ -475,8 +486,12 @@ pub fn goto_widget(
     let input = Rect::from_min_size(inner.min, vec2(inner.width(), ROW));
     field_frame(ui, input, theme, true, false);
     let response = field(ui, input, id, &mut state.input, &t("Line number (line:column)"), 6).response;
-    let help = match parse_position(&state.input) {
-        Some((line, col)) => tf("Go to line {line}, column {col} (Enter)", &[("line", &line.clamp(1, line_count)), ("col", &col)]),
+    let position = parse_position(&state.input).map(|(line, col)| {
+        let line = line.clamp(1, line_count);
+        (line, col.clamp(1, last_column(line)))
+    });
+    let help = match position {
+        Some((line, col)) => tf("Go to line {line}, column {col} (Enter)", &[("line", &line), ("col", &col)]),
         None => tf("Current line: {current_line}. Enter a line number from 1 to {line_count}", &[("current_line", &current_line), ("line_count", &line_count)]),
     };
     let line = inner.with_min_y(input.bottom() + 2.0).shrink2(vec2(2.0, 0.0));
@@ -493,7 +508,7 @@ pub fn goto_widget(
     }
     if response.lost_focus() {
         let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-        return match parse_position(&state.input) {
+        return match position {
             Some((line, col)) if enter => GotoResult::Jump { line, col },
             _ => GotoResult::Cancel,
         };
@@ -530,6 +545,18 @@ mod tests {
                         assert!(!control.intersects(*other), "{width} {control:?} / {other:?}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_search_controls_leave_first_document_line_uncovered() {
+        for width in [310.0, 375.0, 376.0, 400.0, 476.0, 960.0] {
+            let editor = Rect::from_min_size(pos2(317.0, 94.0), vec2(width, 266.0));
+            for replace in [false, true] {
+                let top = docked_text_top(editor, replace, 20.0);
+                assert!(top > FindLayout::new(editor, replace).outer.bottom());
+                assert!(editor.bottom() - top >= 20.0);
             }
         }
     }

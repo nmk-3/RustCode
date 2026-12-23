@@ -49,25 +49,27 @@ impl PluginHost {
             header.on_hover_text(crate::tr!("{count} enabled", count = enabled));
             ui.data_mut(|d| d.insert_temp(open_id, open));
             ui.add_space(4.0);
-            if !open {
-                return;
-            }
-            if self.plugins.is_empty() {
-                ui.add(egui::Label::new(RichText::new(crate::tr!("No plugins.")).color(theme.text_dim)).wrap());
-                ui.add_space(6.0);
-                if widgets::button(ui, theme, &crate::tr!("Create New"), true).clicked() {
-                    actions.push(AppAction::RunCommand("plugins.create".into()));
+            if open {
+                if self.plugins.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(crate::tr!("No plugins.")).color(theme.text_dim)).wrap());
+                    ui.add_space(6.0);
+                    if widgets::button(ui, theme, &crate::tr!("Create New"), true).clicked() {
+                        actions.push(AppAction::RunCommand("plugins.create".into()));
+                    }
+                } else {
+                    let mut matching = self.plugins.iter().filter(|p| {
+                        needle.is_empty()
+                            || [&p.name, &p.id, &p.description].iter().any(|s| s.to_lowercase().contains(&needle))
+                    }).peekable();
+                    if matching.peek().is_none() {
+                        ui.add(egui::Label::new(RichText::new(crate::tr!("No results")).color(theme.text_dim)).wrap());
+                        ui.add_space(6.0);
+                    }
+                    for plugin in matching {
+                        ui.push_id(&plugin.dir, |ui| card(ui, theme, plugin, &self.commands, &mut actions));
+                        ui.add_space(8.0);
+                    }
                 }
-            }
-            let matching = self.plugins.iter().filter(|p| {
-                needle.is_empty()
-                    || [&p.name, &p.id, &p.description].iter().any(|s| s.to_lowercase().contains(&needle))
-            });
-            for plugin in matching {
-                ui.push_id(&plugin.dir, |ui| {
-                    card(ui, theme, plugin, &mut actions);
-                });
-                ui.add_space(8.0);
             }
             // 狭いサイドバーでも、リンクの文字が途中で折れないように 1 行に 1 つ。
             if ui.link(crate::tr!("Reload").into_owned()).clicked() {
@@ -92,7 +94,7 @@ fn color_of(name: &str) -> egui::Color32 {
     egui::Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8)
 }
 
-fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, actions: &mut Vec<AppAction>) {
+fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, registered: &[super::PluginCommand], actions: &mut Vec<AppAction>) {
     let failed = plugin.error.is_some() || plugin.runtime_error.is_some();
     let border = if failed { theme.error.gamma_multiply(0.7) } else { theme.border_soft() };
     let shown = egui::Frame::new()
@@ -116,7 +118,7 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, actions: &mut Vec<App
                     // 定義が壊れているものは ID が分からないので切り替えられない。
                     let mut enabled = plugin.enabled;
                     let response = ui
-                        .add_enabled_ui(!plugin.id.is_empty(), |ui| widgets::toggle(ui, theme, &mut enabled))
+                        .add_enabled_ui(!plugin.id.is_empty(), |ui| widgets::toggle(ui, theme, &mut enabled, &plugin.name))
                         .inner
                         .on_hover_text(if plugin.enabled { crate::tr!("Disable") } else { crate::tr!("Enable") }.into_owned());
                     if response.changed() {
@@ -163,11 +165,18 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, actions: &mut Vec<App
                             // 「分類: 名前」は名前だけを出す。
                             let title = command.title.split_once(": ").map_or(command.title.as_str(), |t| t.1);
                             let button = egui::Button::new(RichText::new(title).font(FontId::proportional(12.0)));
-                            let mut tip = command.title.clone();
-                            if !command.keybinding.is_empty() {
-                                tip = format!("{tip}({})", command.keybinding);
-                            }
-                            if ui.add(button).on_hover_text(tip).clicked() {
+                            // The manifest may declare a rejected key or an alias. Use the
+                            // registered label (same as the palette), only while hovered.
+                            let response = ui.add(button).on_hover_ui(|ui| {
+                                let key = registered.iter().find(|c| c.id == command.id)
+                                    .map_or("", |c| c.keybinding.as_str());
+                                if key.is_empty() {
+                                    ui.label(&command.title);
+                                } else {
+                                    ui.label(format!("{} ({key})", command.title));
+                                }
+                            });
+                            if response.clicked() {
                                 actions.push(AppAction::RunCommand(command.id.clone()));
                             }
                         }

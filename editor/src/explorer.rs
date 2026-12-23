@@ -22,6 +22,11 @@ use listing::Entry;
 
 const ROW_HEIGHT: f32 = 22.0;
 const INDENT: f32 = 12.0;
+
+/// Keep a useful amount of room for names, edit fields and messages at any depth.
+fn row_indent(depth: usize, width: f32) -> f32 {
+    (depth as f32 * INDENT).min((width - LEFT - 112.0).max(0.0))
+}
 /// ツリーの左の余白。
 const LEFT: f32 = 6.0;
 /// 監視が使えないときに読み直す間隔。
@@ -53,7 +58,7 @@ pub struct Explorer {
     /// `touched` に伝えてあるファイル。
     watched_files: Vec<PathBuf>,
     last_poll: Option<Instant>,
-    selected: Option<PathBuf>,
+    selected: Option<(PathBuf, bool)>, // path, is_directory (known before a listing arrives)
     last_active: Option<PathBuf>,
     scroll_to: Option<PathBuf>,
     visible_rows: Range<usize>,
@@ -497,6 +502,10 @@ impl Explorer {
         self.root.as_deref()
     }
 
+    pub(crate) fn delete_dialog_open(&self) -> bool {
+        self.confirm_delete.is_some()
+    }
+
     /// 名前の入力欄(新規作成・名前の変更)が開いているか。
     #[cfg(test)]
     pub(crate) fn is_naming(&self) -> bool {
@@ -504,10 +513,18 @@ impl Explorer {
     }
 
     /// `path` をツリーで選び、見える位置まで開く。
+    #[cfg(test)]
     pub fn reveal(&mut self, path: &Path) {
+        self.reveal_while_editing(path, false, None);
+    }
+
+    pub(crate) fn reveal_while_editing(&mut self, path: &Path, is_dir: bool, active: Option<&Path>) {
         let Some(root) = self.root.clone() else { return };
-        self.last_active = None;
-        self.follow_active(&root, Some(path));
+        if !path.starts_with(&root) { return; }
+        self.collapsed = false;
+        self.reveal_entry(&root, path, is_dir);
+        // An explicit reveal must survive the next frame, until the document actually changes.
+        self.last_active = active.map(Path::to_path_buf);
     }
 
     /// 読み込み済みのフォルダーを読み直す。
@@ -699,7 +716,7 @@ impl Explorer {
     fn forget(&mut self, path: &Path) {
         self.expanded.retain(|p| !p.starts_with(path));
         self.cache.retain(|p, _| !p.starts_with(path));
-        if self.selected.as_ref().is_some_and(|p| p.starts_with(path)) {
+        if self.selected.as_ref().is_some_and(|(p, _)| p.starts_with(path)) {
             self.selected = None;
         }
     }
@@ -711,26 +728,24 @@ impl Explorer {
         }
         self.last_active = active.map(Path::to_path_buf);
         let Some(active) = active.filter(|p| p.starts_with(root)) else { return };
-        for dir in active.ancestors().skip(1).take_while(|d| *d != root) {
+        self.reveal_entry(root, active, false);
+    }
+
+    fn reveal_entry(&mut self, root: &Path, path: &Path, is_dir: bool) {
+        for dir in path.ancestors().skip(1).take_while(|d| *d != root && d.starts_with(root)) {
             self.expanded.insert(dir.to_path_buf());
         }
-        self.selected = Some(active.to_path_buf());
-        self.scroll_to = Some(active.to_path_buf());
+        self.selected = Some((path.to_path_buf(), is_dir));
+        self.scroll_to = Some(path.to_path_buf());
     }
 
     /// 新規作成の対象フォルダー: 選択中のフォルダー、または選択中のファイルの親。
     fn target_dir(&self, root: &Path) -> PathBuf {
-        let Some(selected) = &self.selected else { return root.to_path_buf() };
-        let Some(parent) = selected.parent() else { return root.to_path_buf() };
-        let is_dir = match self.cache.get(parent) {
-            Some(Ok(entries)) => entries.iter().find(|e| e.path == *selected).map(|e| e.is_dir),
-            _ => None,
-        };
-        match is_dir {
-            Some(true) => selected.clone(),
-            Some(false) => parent.to_path_buf(),
-            None => root.to_path_buf(),
-        }
+        match &self.selected {
+            Some((path, true)) => path.as_path(),
+            Some((path, false)) => path.parent().unwrap_or(root),
+            None => root,
+        }.to_path_buf()
     }
 
     fn header(&mut self, ui: &mut egui::Ui, theme: &Theme, root: &Path, ops: &mut Vec<Op>) {
@@ -835,7 +850,7 @@ impl Explorer {
             self.scroll_to = None;
         }
 
-        let selected = self.selected.as_deref();
+        let selected = self.selected.as_ref().map(|(path, _)| path.as_path());
         let menus = &self.plugin_menus;
         let input = &mut self.input;
         let visible_rows = &mut self.visible_rows;
@@ -862,7 +877,7 @@ impl Explorer {
                     Some(Row::Message { depth, text }) => {
                         let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
                         ui.painter().text(
-                            pos2(rect.left() + LEFT + *depth as f32 * INDENT + 18.0, rect.center().y),
+                            pos2(rect.left() + LEFT + row_indent(*depth, rect.width()) + 18.0, rect.center().y),
                             Align2::LEFT_CENTER,
                             crate::i18n::t_dyn(text),
                             FontId::proportional(12.0),
@@ -898,10 +913,12 @@ impl Explorer {
                             let bar = Rect::from_center_size(pos2(pill.left() + 1.0, rect.center().y), vec2(3.0, 14.0));
                             painter.rect_filled(bar, 1.5, theme.accent);
                         }
-                        let x = rect.left() + LEFT + *depth as f32 * INDENT;
+                        let indent = row_indent(*depth, rect.width());
+                        let x = rect.left() + LEFT + indent;
                         let y = rect.center().y;
                         // 階層の縦線。
                         for level in 0..*depth {
+                            if level as f32 * INDENT >= indent { break; }
                             let guide = rect.left() + LEFT + level as f32 * INDENT + 6.0;
                             painter.vline(guide, rect.y_range(), egui::Stroke::new(1.0, theme.indent_guide));
                         }
@@ -927,6 +944,7 @@ impl Explorer {
                         let marker_width = 4.0 + if git.is_some() { 14.0 } else { 0.0 } + if diag.is_some() { 18.0 } else { 0.0 };
                         let clip = rect.with_max_x(rect.right() - marker_width).intersect(painter.clip_rect());
                         let name = crate::ui::widgets::fit(painter, &entry.name, FontId::proportional(13.0), color, clip.right() - (x + 36.0));
+                        let resp = if name.elided { resp.on_hover_text(entry.path.display().to_string()) } else { resp };
                         painter.with_clip_rect(clip).galley(pos2(x + 36.0, y - name.size().y / 2.0), name, color);
                         if let Some((errors, warnings)) = diag {
                             let right = rect.right() - 10.0 - if git.is_some() { 14.0 } else { 0.0 };
@@ -974,13 +992,13 @@ impl Explorer {
         match op {
             Op::Plugin(item) => actions.push(AppAction::PluginCommand { id: item.command, arg: item.arg }),
             Op::Open(path) => {
-                self.selected = Some(path.clone());
+                self.selected = Some((path.clone(), false));
                 // クリックで開いたときはツリーを動かさない。
                 self.last_active = Some(path.clone());
                 actions.push(AppAction::OpenFile(path));
             }
             Op::Toggle(path) => {
-                self.selected = Some(path.clone());
+                self.selected = Some((path.clone(), true));
                 if !self.expanded.remove(&path) {
                     self.loader.request(&path, ctx);
                     self.expanded.insert(path);
@@ -1056,19 +1074,19 @@ impl Explorer {
                     .create_new(true)
                     .open(&target)
                     .map_err(|e| crate::i18n::tf("Cannot create: {error}", &[("error", &e)]))?;
-                self.selected = Some(target.clone());
+                self.selected = Some((target.clone(), false));
                 actions.push(AppAction::OpenFile(target));
             }
             InputKind::NewFolder => {
                 std::fs::create_dir(&target).map_err(|e| crate::i18n::tf("Cannot create: {error}", &[("error", &e)]))?;
-                self.selected = Some(target);
+                self.selected = Some((target, true));
             }
             InputKind::Rename(from) if *from != target => {
                 std::fs::rename(from, &target).map_err(|e| crate::i18n::tf("Cannot rename: {error}", &[("error", &e)]))?;
                 self.expanded =
                     self.expanded.drain().map(|p| listing::remap(&p, from, &target).unwrap_or(p)).collect();
                 self.cache.retain(|p, _| !p.starts_with(from));
-                self.selected = Some(target.clone());
+                self.selected = Some((target.clone(), input.folder));
                 actions.push(AppAction::FileRenamed { from: from.clone(), to: target });
             }
             InputKind::Rename(_) => {}
@@ -1156,7 +1174,7 @@ fn name_input_row(
     depth: usize,
     input: &mut NameInput,
 ) -> Option<bool> {
-    let x = rect.left() + LEFT + depth as f32 * INDENT;
+    let x = rect.left() + LEFT + row_indent(depth, rect.width());
     let center = pos2(x + 23.0, rect.center().y);
     match &input.kind {
         InputKind::NewFolder => icons::folder(ui.painter(), center, false),
@@ -1316,6 +1334,30 @@ mod tests {
                 Row::Message { depth, .. } => format!("{depth}:<msg>"),
             })
             .collect()
+    }
+
+    #[test]
+    fn explicit_reveal_survives_following_the_same_document() {
+        let root = PathBuf::from("project");
+        let parent = root.join("docs");
+        let doc = parent.join("sub/file.txt");
+        let other = root.join("other.txt");
+        let mut tree = Explorer::default();
+        tree.set_root(root.clone());
+        tree.collapsed = true;
+        tree.reveal_while_editing(&parent, true, Some(&doc));
+        tree.follow_active(&root, Some(&doc));
+        assert!(!tree.collapsed);
+        assert_eq!(tree.target_dir(&root), parent); // parent listing is not loaded
+        tree.reveal_while_editing(&doc, false, Some(&other));
+        tree.follow_active(&root, Some(&other));
+        assert_eq!(tree.target_dir(&root), parent.join("sub"));
+        tree.follow_active(&root, Some(&doc));
+        tree.follow_active(&root, Some(&other));
+        assert_eq!(tree.selected, Some((other, false)));
+        assert_eq!(tree.target_dir(&root), root);
+        tree.reveal_while_editing(&root, true, None);
+        assert!(!tree.expanded.iter().any(|p| !p.starts_with(&root)));
     }
 
     #[test]

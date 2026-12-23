@@ -389,8 +389,8 @@ fn notification_history_opens_and_clears_recent_messages() {
     let mut h = harness();
     h.app.chrome.notification_history.clear();
     h.app.toasts.clear();
-    h.app.chrome.notification_history.push("Cannot save: Access is denied.\nC:\\work\\file.rs".to_owned());
-    h.app.chrome.notification_history.push("Plugins reloaded.".to_owned());
+    h.app.notify("Cannot save: Access is denied.\nC:\\work\\file.rs");
+    h.app.notify("Plugins reloaded.");
     h.app.notify("File saved.");
     let bell = pos2(1200.0 - 18.0, 800.0 - 13.0);
     click(&mut h, bell);
@@ -402,4 +402,35 @@ fn notification_history_opens_and_clears_recent_messages() {
     click(&mut h, clear);
     assert!(h.app.chrome.notification_history.is_empty());
     assert!(h.app.toasts.is_empty());
+}
+
+#[test]
+fn notifications_keep_creation_order_limits_and_severity_after_dismissal() {
+    use crate::ui::icons::Icon;
+    let mut h = harness();
+    h.app.chrome.notification_history.clear();
+    h.app.toasts.clear();
+    for i in 0..51 {
+        h.app.notify(format!("notice-{i}"));
+    }
+    assert_eq!(h.app.toasts.len(), 5);
+    let history = &h.app.chrome.notification_history;
+    assert_eq!(history.len(), 50);
+    assert_eq!(history.front().unwrap().message, "notice-1");
+    assert_eq!(history.back().unwrap().message, "notice-50");
+    assert!(std::sync::Arc::ptr_eq(history.back().unwrap(), &h.app.toasts.last().unwrap().0));
+    // Dismiss newest first, then expire everything else.
+    h.app.toasts.pop();
+    for (_, at) in &mut h.app.toasts {
+        *at -= std::time::Duration::from_secs(9);
+    }
+    h.idle();
+    assert!(h.app.toasts.is_empty());
+    assert_eq!(h.app.chrome.notification_history.back().unwrap().message, "notice-50");
+    for kind in [Icon::Info, Icon::Error] {
+        h.app.notify_as(kind, "Installed plugin error-lens");
+        assert_eq!(h.app.chrome.notification_history.back().unwrap().kind, kind);
+    }
+    assert_eq!(h.app.toasts.len(), 2);
+    assert_eq!(h.app.chrome.notification_history.len(), 50);
 }

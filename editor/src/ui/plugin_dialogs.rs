@@ -5,7 +5,7 @@
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
-    self, Align, Align2, CursorIcon, Event, FontId, Id, ImeEvent, Key, Layout, Modifiers, RichText, Sense, Stroke,
+    self, Align, CursorIcon, Event, FontId, Id, ImeEvent, Key, Layout, Modifiers, RichText, Sense, Stroke,
     StrokeKind, pos2, vec2,
 };
 use serde_json::Value;
@@ -42,6 +42,8 @@ struct Shown {
     text: String,
     /// IME の変換中。
     composing: bool,
+    // Keep native Enter activation for the focused footer control, including Cancel.
+    action_focus: [Option<Id>; 3],
     started: bool,
 }
 
@@ -87,6 +89,7 @@ impl Shown {
             detailed,
             text,
             composing: false,
+            action_focus: [None; 3],
             started: false,
         }
     }
@@ -106,7 +109,13 @@ impl Shown {
                 }
             }
         });
-        !self.composing && !committed && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+        if self.composing || committed {
+            // This Enter belongs to the IME. Leave the text/commit events for the text field.
+            ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            return false;
+        }
+        let action_focused = ctx.memory(|m| m.focused().is_some_and(|id| self.action_focus.contains(&Some(id))));
+        !action_focused && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
     }
 }
 
@@ -138,15 +147,19 @@ fn header(ui: &mut egui::Ui, theme: &Theme, plugin: &str, id: &str, title: &str)
 }
 
 /// 右寄せの OK とキャンセル。押されたら Some(OK か)。
-fn ok_cancel(ui: &mut egui::Ui, theme: &Theme) -> Option<bool> {
+fn ok_cancel(ui: &mut egui::Ui, theme: &Theme, action_focus: &mut [Option<Id>; 3]) -> Option<bool> {
     let mut pressed = None;
     ui.add_space(10.0);
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        if widgets::button(ui, theme, &t("Cancel"), false).clicked() {
+        let cancel = widgets::button(ui, theme, &t("Cancel"), false);
+        action_focus[0] = Some(cancel.id);
+        if cancel.clicked() {
             pressed = Some(false);
         }
-        if widgets::button(ui, theme, &t("OK"), true).clicked() {
+        let ok = widgets::button(ui, theme, &t("OK"), true);
+        action_focus[1] = Some(ok.id);
+        if ok.clicked() {
             pressed = Some(true);
         }
     });
@@ -236,17 +249,36 @@ fn quick_pick(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Val
                 }
                 x += 22.0;
             }
-            let font = FontId::proportional(13.0);
-            let drawn = painter.text(pos2(x, y), Align2::LEFT_CENTER, &item.label, font, theme.text);
+            let width = (rect.right() - 8.0 - x).max(1.0);
+            let label_width = if item.description.is_empty() { width } else { width * 0.7 };
+            let mut elided = false;
+            let mut line = |text: &str, x: f32, y: f32, size: f32, color: egui::Color32, width: f32| {
+                let galley = widgets::fit(&painter, text, FontId::proportional(size), color, width);
+                elided |= galley.elided;
+                let size = galley.size();
+                painter.galley(pos2(x, y - size.y / 2.0), galley, color);
+                x + size.x
+            };
+            let right = line(&item.label, x, y, 13.0, theme.text, label_width);
             if !item.description.is_empty() {
-                let at = pos2(drawn.right() + 8.0, y);
-                let font = FontId::proportional(12.0);
-                painter.text(at, Align2::LEFT_CENTER, &item.description, font, theme.text_dim);
+                let at = right + 8.0;
+                line(&item.description, at, y, 12.0, theme.text_dim, rect.right() - 8.0 - at);
             }
             if !item.detail.is_empty() {
-                let at = pos2(x, rect.top() + 29.0);
-                painter.text(at, Align2::LEFT_CENTER, &item.detail, FontId::proportional(11.5), theme.text_dim);
+                line(&item.detail, x, rect.top() + 29.0, 11.5, theme.text_dim, width);
             }
+            let response = if elided {
+                response.on_hover_ui(|ui| {
+                    ui.set_max_width(420.0);
+                    for field in [&item.label, &item.description, &item.detail] {
+                        if !field.is_empty() {
+                            ui.add(egui::Label::new(field.as_str()).wrap());
+                        }
+                    }
+                })
+            } else {
+                response
+            };
             if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 shown.cursor = row;
                 clicked = Some(index);
@@ -264,7 +296,7 @@ fn quick_pick(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Val
         let selected = shown.checked.iter().filter(|c| **c).count();
         let hint = tf("{count} selected. Click or press Ctrl+Space to select, Enter to confirm", &[("count", &selected)]);
         ui.label(RichText::new(hint).small().color(theme.text_dim));
-        let button = ok_cancel(ui, theme);
+        let button = ok_cancel(ui, theme, &mut shown.action_focus);
         if button == Some(false) {
             return Some(Value::Null);
         }
@@ -309,7 +341,7 @@ fn input_box(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Valu
         let note = tf("What you type is passed to the plugin {plugin}.", &[("plugin", &shown.dialog.plugin_name)]);
         ui.add(egui::Label::new(RichText::new(note).small().color(theme.warning)).wrap());
     }
-    match ok_cancel(ui, theme) {
+    match ok_cancel(ui, theme, &mut shown.action_focus) {
         Some(false) => Some(Value::Null),
         Some(true) => Some(Value::from(shown.text.clone())),
         None => enter.then(|| Value::from(shown.text.clone())),
@@ -428,7 +460,9 @@ impl App {
                 }
                 if repeats >= REPEAT_LIMIT {
                     ui.add_space(8.0);
-                    disable = ui.link(RichText::new(t("Disable this plugin (stops the dialogs)")).small()).clicked();
+                    let link = ui.link(RichText::new(t("Disable this plugin (stops the dialogs)")).small());
+                    shown.action_focus[2] = Some(link.id);
+                    disable = link.clicked();
                 }
             });
         if disable || (answer.is_none() && modal.should_close()) {

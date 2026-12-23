@@ -465,7 +465,7 @@ fn format_shortcut_explains_why_it_cannot_run() {
     h.frame(vec![key_event(Key::F, Modifiers::ALT | Modifiers::SHIFT), Event::Text("F".into())]);
     h.idle();
     assert_eq!(h.doc(0), "abc");
-    assert!(h.app.toasts.iter().any(|t| t.0.contains("language server is")), "{:?}", h.app.toasts);
+    assert!(h.app.toasts.iter().any(|t| t.0.message.contains("language server is")), "{:?}", h.app.toasts);
 }
 
 /// どの組み込みコマンドも、担当の処理につながっている。
@@ -490,7 +490,37 @@ fn every_builtin_command_is_handled() {
         h.app.palette.close();
         let ctx = h.ctx.clone();
         h.app.run_command(id, Some(&ctx));
-        assert!(!h.app.toasts.iter().any(|t| t.0.starts_with("Unknown command")), "{id}");
+        assert!(!h.app.toasts.iter().any(|t| t.0.message.starts_with("Unknown command")), "{id}");
         h.idle();
     }
+}
+
+#[test]
+fn file_drop_is_ignored_while_a_modal_is_open_but_works_after_close() {
+    #[derive(Debug)]
+    struct Dropped(PathBuf);
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &std::path::Path { &self.0 }
+        fn bytes(&self) -> Result<Vec<u8>, String> { std::fs::read(&self.0).map_err(|e| e.to_string()) }
+    }
+    let temp = TempDir::new("modal-native-drop");
+    let file = temp.0.join("dropped.txt");
+    std::fs::write(&file, "safe fixture").unwrap();
+    let mut h = Harness::new();
+    let drop_file = |h: &mut Harness| {
+        let input = RawInput { dropped_files: vec![std::sync::Arc::new(Dropped(file.clone()))],
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))), ..Default::default() };
+        // Headless renderer: acknowledge texture updates, just like Harness::run.
+        h.ctx.run_ui(input, |ui| h.app.draw(ui)).textures_delta.clear();
+    };
+    h.app.dialog = Some(Dialog::NewPlugin(Default::default()));
+    h.idle();
+    drop_file(&mut h);
+    assert!(h.app.dialog.is_some());
+    h.press(Key::Escape, Modifiers::NONE);
+    h.idle();
+    assert!(h.app.dialog.is_none(), "Escape must first close the actual modal");
+    assert!(!h.app.docs.iter().any(|d| d.path.as_ref() == Some(&file)));
+    drop_file(&mut h);
+    assert!(h.app.docs.iter().any(|d| d.path.as_ref() == Some(&file)));
 }

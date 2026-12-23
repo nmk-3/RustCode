@@ -51,7 +51,7 @@ impl Segment<'_> {
         let width = if icon_only { ICON_ONLY } else { PADDING * 2.0 + prefix + galley.size().x };
         let shortened = icon_only || galley.elided;
         let id = Id::unique(("status", self.id));
-        let response = widgets::segment(ui, id, width.min(limit), hover, |painter, rect| {
+        let response = widgets::segment(ui, id, width.min(limit), hover, color, |painter, rect| {
             let painter = painter.with_clip_rect(rect);
             let x = rect.left() + PADDING;
             if let Some(icon) = self.icon {
@@ -365,7 +365,7 @@ impl App {
 
     /// 通知のベル。押すと最近の通知を一覧する。
     fn notification_button(&mut self, ui: &mut egui::Ui, color: egui::Color32, hover: egui::Color32) {
-        let response = widgets::segment(ui, Id::unique("status-bell"), 28.0, hover, |painter, rect| {
+        let response = widgets::segment(ui, Id::unique("status-bell"), 28.0, hover, color, |painter, rect| {
             icons::paint(painter, Icon::Bell, rect.center(), color, 0.85);
         });
         if !self.toasts.is_empty() {
@@ -378,7 +378,7 @@ impl App {
             let width = (ui.ctx().content_rect().width() - 24.0).clamp(1.0, 377.0);
             ui.set_width(width);
             let history = &self.chrome.notification_history;
-            let empty = history.is_empty() && self.toasts.is_empty();
+            let empty = history.is_empty();
             ui.horizontal(|ui| {
                 let title_width = if empty { ui.available_width() } else { ui.available_width() * 0.55 };
                 ui.allocate_ui_with_layout(vec2(title_width, 24.0), Layout::left_to_right(Align::Center), |ui| {
@@ -408,9 +408,8 @@ impl App {
             let height = (ui.ctx().content_rect().height() - 92.0).clamp(16.0, 300.0);
             egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 7.0;
-                let current = self.toasts.iter().map(|t| &t.0);
-                for message in history.iter().chain(current).rev() {
-                    notification_card(ui, &self.theme, message);
+                for notice in history.iter().rev() {
+                    notification_card(ui, &self.theme, &notice.message, notice.kind);
                 }
             });
         });
@@ -457,8 +456,7 @@ fn notification_message(ui: &mut egui::Ui, theme: &theme::Theme, message: &str) 
 }
 
 /// 3B: 統一したカードの左端とアイコンで通知の種類を伝える。
-fn notification_card(ui: &mut egui::Ui, theme: &theme::Theme, message: &str) {
-    let kind = super::toasts::severity(message);
+fn notification_card(ui: &mut egui::Ui, theme: &theme::Theme, message: &str, kind: Icon) {
     let fill = theme.raised(theme.popup_bg, 0.035);
     let accent = theme::ensure_contrast(match kind {
         Icon::Error => theme.error,
@@ -507,7 +505,7 @@ fn language_segment(
     let galley = (!compact).then(|| ui.painter().layout_no_wrap(text, FontId::proportional(12.0), color));
     let width = PADDING * 2.0 + icon + galley.as_ref().map_or(0.0, |g| 5.0 + g.size().x);
     let id = Id::unique(("status", "language"));
-    let response = widgets::segment(ui, id, width, hover, |painter, rect| {
+    let response = widgets::segment(ui, id, width, hover, color, |painter, rect| {
         let at = pos2(rect.left() + PADDING + icon / 2.0, rect.center().y);
         filetype::paint_emblem(painter, Rect::from_center_size(at, vec2(icon, icon)), &emblem, background);
         if let Some(galley) = galley {
@@ -540,7 +538,7 @@ mod notification_tests {
                 let message = format!("Cannot save: Access is denied.\nC:\\work\\{}.rs", "long".repeat(100));
                 let response = ui.allocate_ui_with_layout(vec2(180.0, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(180.0);
-                    notification_card(ui, &theme, &message);
+                    notification_card(ui, &theme, &message, Icon::Error);
                 }).response;
                 assert!(response.rect.width() <= 181.0, "{:?}", response.rect);
             }

@@ -95,7 +95,7 @@ pub struct App {
     pub(crate) dialog: Option<Dialog>,
     /// 今のダイアログをもう描いたか。
     pub(crate) dialog_shown: bool,
-    pub(crate) toasts: Vec<(String, Instant)>,
+    pub(crate) toasts: Vec<(std::sync::Arc<crate::ui::Notification>, Instant)>,
     file_manager_errors_tx: std::sync::mpsc::SyncSender<std::io::Error>,
     file_manager_errors_rx: std::sync::mpsc::Receiver<std::io::Error>,
     /// プラグインの操作を適用している入れ子の段数と、連鎖を打ち切る時刻。
@@ -256,13 +256,6 @@ impl App {
         }
     }
 
-    pub(crate) fn notify(&mut self, message: impl Into<String>) {
-        self.toasts.push((message.into(), Instant::now()));
-        if self.toasts.len() > 5 {
-            self.toasts.remove(0);
-        }
-    }
-
     fn toggle_setting(&mut self, setting: fn(&mut Settings) -> &mut bool) {
         let value = setting(&mut self.settings);
         *value = !*value;
@@ -404,13 +397,15 @@ impl App {
             self.reload_from_disk(&ctx);
         }
 
-        let dropped: Vec<PathBuf> =
-            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        for path in dropped {
-            if path.is_dir() {
-                self.open_folder(path);
-            } else {
-                self.open_file(&path);
+        // Discard native drops while a modal owns input; never replay them after Cancel.
+        if ctx.input(|i| !i.raw.dropped_files.is_empty()) && !self.modal_open(&ctx) && !self.explorer.delete_dialog_open() {
+            let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
+            for path in dropped {
+                if path.is_dir() {
+                    self.open_folder(path);
+                } else {
+                    self.open_file(&path);
+                }
             }
         }
 

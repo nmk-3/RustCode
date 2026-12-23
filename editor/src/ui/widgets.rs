@@ -219,12 +219,13 @@ fn button_variant_impl(ui: &mut egui::Ui, theme: &Theme, text: &str, variant: Va
 }
 
 /// オン/オフの切り替えスイッチ。
-pub(crate) fn toggle(ui: &mut egui::Ui, theme: &Theme, on: &mut bool) -> Response {
+pub(crate) fn toggle(ui: &mut egui::Ui, theme: &Theme, on: &mut bool, label: &str) -> Response {
     let (rect, mut response) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, label));
     let t = ease(ui.ctx(), response.id, *on);
     let hover = ease(ui.ctx(), response.id.with("hover"), response.hovered());
     let off = theme.raised(theme.widget_bg, 0.1);
@@ -295,6 +296,10 @@ pub(crate) fn segmented(
     for (index, (item, label)) in rects.iter().zip(labels).enumerate() {
         let response = ui.interact(*item, id.with(("segment", index)), Sense::click());
         let active = index == selected;
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), active, label));
+        if response.has_focus() {
+            focus_ring(ui.painter(), theme, item.shrink(1.0), tokens::radius::SM);
+        }
         let hover = ease(ui.ctx(), id.with(("hover", index)), response.hovered() && !active);
         let color = blend(if active { theme.text } else { theme.text_dim }, theme.text, hover);
         ui.painter().text(item.center(), Align2::CENTER_CENTER, label, font.clone(), color);
@@ -366,6 +371,7 @@ pub(crate) fn segment(
     id: Id,
     width: f32,
     hover: Color32,
+    foreground: Color32,
     paint: impl FnOnce(&egui::Painter, Rect),
 ) -> Response {
     let height = ui.available_height();
@@ -376,6 +382,9 @@ pub(crate) fn segment(
         ui.painter().rect_filled(rect.shrink2(vec2(1.0, 3.0)), tokens::radius::SM, hover.gamma_multiply(t));
     }
     paint(ui.painter(), rect);
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect.shrink(2.0), tokens::radius::SM, Stroke::new(1.5, foreground), StrokeKind::Inside);
+    }
     response
 }
 

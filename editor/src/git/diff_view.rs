@@ -463,14 +463,21 @@ impl DiffView {
         if response.double_clicked() {
             actions.push(self.open_at(line));
         }
-        response.context_menu(|ui| {
+        // The popup remembers where the row was right-clicked, even after the mouse
+        // moves onto the menu item. Never substitute the opposite half for a blank side.
+        let menu = egui::Popup::context_menu(response);
+        let menu_id = menu.get_id();
+        menu.show(|ui| {
             if data.can_apply && ui.button(tip.as_ref()).clicked() {
                 actions.push(apply());
             }
             if ui.button(t("Open This Line in Editor")).clicked() {
                 actions.push(self.open_at(line));
             }
-            if let Some((_, l)) = new_line.or(old_line)
+            let clicked_left = egui::Popup::position_of_id(ui.ctx(), menu_id)
+                .is_some_and(|pos| pos.x < rect.center().x.round());
+            let copy = copy_side(inline, clicked_left, old_line, new_line);
+            if let Some((_, l)) = copy
                 && ui.button(t("Copy Line")).clicked()
             {
                 ui.ctx().copy_text(l.text.clone());
@@ -833,8 +840,24 @@ fn highlight(rel: &str, lines: &[&str], bytes: usize, wanted: &Wanted) -> Vec<Li
         .collect()
 }
 
+fn copy_side<T>(inline: bool, left: bool, old: Option<T>, new: Option<T>) -> Option<T> {
+    if inline { new.or(old) } else if left { old } else { new }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copy_uses_the_opening_side_not_a_nonempty_neighbor() {
+        let old = Some("old");
+        let new = Some("new");
+        assert_eq!(super::copy_side(false, true, old, new), old);
+        assert_eq!(super::copy_side(false, false, old, new), new);
+        assert_eq!(super::copy_side(false, true, None, new), None);
+        assert_eq!(super::copy_side(false, false, old, None), None);
+        assert_eq!(super::copy_side(true, false, old, None), old);
+        assert_eq!(super::copy_side(true, true, old, new), new);
+    }
+
     use super::*;
 
     fn data(old: usize, hunks: Vec<Hunk>) -> Data {

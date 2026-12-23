@@ -532,7 +532,7 @@ mod tests {
         shortcuts::assign(&mut h.app.settings.shortcut_overrides, "file.new", "F9", &[]).unwrap();
         h.app.settings_broken = true;
         h.app.reset_shortcut("file.new", &ctx);
-        assert!(h.app.toasts.iter().any(|(s, _)| s.contains("syntax error")));
+        assert!(h.app.toasts.iter().any(|(notice, _)| notice.message.contains("syntax error")));
         h.app.dialog = Some(Dialog::ResetShortcuts);
         h.idle();
         click(&mut h, "Reset all");

@@ -148,6 +148,8 @@ pub struct EditorView {
     pending: Vec<(u64, EditorRequest, bool, Instant)>,
     docs: HashMap<u64, DocView>,
     find: FindState,
+    /// Once an active match would sit behind the find panel, keep the viewport clear until it closes.
+    reserve_find_space: bool,
     goto: Option<GotoState>,
     last_doc: Option<u64>,
     /// 他に入力先がなければ本文へフォーカスを移す(残りの試行回数)。
@@ -799,6 +801,10 @@ fn marks_for(
 }
 
 impl EditorView {
+    pub(crate) fn has_selection(&self, doc_id: u64) -> bool {
+        self.docs.get(&doc_id).is_some_and(|view| !view.sel.is_empty())
+    }
+
     /// `salt` は分割した表示ごとに違う値にする。
     pub fn new(salt: u64) -> Self {
         let find = FindState { salt, ..Default::default() };
@@ -1194,11 +1200,20 @@ impl EditorView {
             pos2(gutter_rect.right(), full.top()),
             pos2((full.right() - minimap_width - ruler_width).max(gutter_rect.right()), full.bottom()),
         );
+        let overlay = if text_rect.width() < 376.0 { text_rect.with_min_x(full.left()) } else { text_rect };
+        let finding = self.find.open && self.goto.is_none();
+        if !finding { self.reserve_find_space = false; }
+        // Keep wide editors unchanged unless a match would actually be obscured.
+        let dock = if finding && (text_rect.width() <= 476.0 || self.reserve_find_space) {
+            find::docked_text_top(overlay, self.find.replace_visible, line_height)
+        } else { full.top() };
+        let text_rect = text_rect.with_min_y(dock);
+        let gutter_rect = gutter_rect.with_min_y(dock);
         let minimap_rect = Rect::from_min_max(
-            pos2(text_rect.right(), full.top()),
+            pos2(text_rect.right(), dock),
             pos2(full.right() - ruler_width, full.bottom()),
         );
-        let ruler_rect = Rect::from_min_max(pos2(full.right() - ruler_width, full.top()), full.max);
+        let ruler_rect = Rect::from_min_max(pos2(full.right() - ruler_width, dock), full.max);
 
         // ---- 本文 -------------------------------------------------------
         let style = Style {
@@ -1652,13 +1667,19 @@ impl EditorView {
 
         // ---- 浮いているウィジェット ---------------------------------------
         // 狭いときは行番号の上も使う。隣のグループや右のミニマップにはかぶせない。
-        let overlay = if text_rect.width() < 376.0 { text_rect.with_min_x(full.left()) } else { text_rect };
         if self.find.open && self.goto.is_none() {
             self.update_matches(doc);
             let current = self
                 .docs
                 .get(&doc.id)
                 .and_then(|v| self.find.matches.binary_search(&(v.sel.min(), v.sel.max())).ok());
+            if current.is_some() && dock == full.top() && !self.reserve_find_space {
+                let matched = caret_rect(&galley, origin, sel.min()).union(caret_rect(&galley, origin, sel.max()));
+                if find::obscures_match(overlay, self.find.replace_visible, matched) {
+                    self.reserve_find_space = true;
+                    ctx.request_repaint();
+                }
+            }
             let actions = find::find_widget(ui, overlay, theme, &mut self.find, current);
             for action in actions {
                 self.handle_find(&ctx, doc, id, action);
@@ -1666,7 +1687,12 @@ impl EditorView {
             }
         }
         if let Some(goto) = &mut self.goto {
-            match find::goto_widget(ui, overlay, theme, goto, current_line, line_count) {
+            let last_column = |line: usize| {
+                let line = line - 1;
+                let len = analysis.line_start(line + 1) - analysis.line_start(line);
+                if line + 1 == analysis.line_count() { len + 1 } else { len }
+            };
+            match find::goto_widget(ui, overlay, theme, goto, current_line, analysis.line_count(), last_column) {
                 GotoResult::Open => {}
                 GotoResult::Cancel => {
                     self.goto = None;

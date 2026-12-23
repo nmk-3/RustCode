@@ -347,9 +347,9 @@ impl App {
                             self.plugins.forget_approval(&name);
                             self.reload_plugins(ctx);
                             self.plugins.request_review(&name);
-                            self.notify(tf("Installed plugin {name}", &[("name", &name)]));
+                            self.notify_as(crate::ui::icons::Icon::Info, tf("Installed plugin {name}", &[("name", &name)]));
                         }
-                        Err(e) => self.notify(tf("Cannot install: {error}", &[("error", &e)])),
+                        Err(e) => self.notify_as(crate::ui::icons::Icon::Error, tf("Cannot install: {error}", &[("error", &e)])),
                     }
                 }
             }

@@ -285,6 +285,8 @@ impl SearchPanel {
                 crate::i18n::tf("{count} results in {files} files", &[("count", &self.total), ("files", &self.results.len())])
             };
             ui.label(egui::RichText::new(text).small().color(theme.text_dim));
+            // Wrap whole link widgets to the next row, not the last glyph of a link.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             if self.job.is_none() && ui.link(egui::RichText::new(crate::i18n::t("Search Again")).small()).clicked() {
                 refresh = true;
             }
@@ -344,13 +346,23 @@ impl SearchPanel {
                             let center = pos2(rect.right() - 14.0, y);
                             widgets::badge(painter, center, file.matches.len(), theme.badge_bg, theme.badge_fg);
                             icons::file(painter, pos2(rect.left() + 22.0, y), &file.name);
-                            let mut job = LayoutJob::default();
-                            job.append(&file.name, 0.0, format(FontId::proportional(13.0), theme.text));
-                            job.append(&file.dir, 8.0, format(FontId::proportional(11.5), theme.text_dim));
-                            let clip = rect.with_max_x(center.x - 16.0);
-                            let galley = painter.layout_job(job);
-                            let at = pos2(rect.left() + 34.0, y - galley.size().y / 2.0);
-                            painter.with_clip_rect(clip.intersect(painter.clip_rect())).galley(at, galley, theme.text);
+                            let x = rect.left() + 34.0;
+                            let clip = rect.with_max_x(center.x - 16.0).intersect(painter.clip_rect());
+                            let room = (clip.right() - x).max(0.0);
+                            let dir_font = FontId::proportional(11.5);
+                            let dir = widgets::fit(painter, &file.dir, dir_font.clone(), theme.text_dim, room * 0.35);
+                            let gap = if file.dir.is_empty() { 0.0 } else { 8.0 };
+                            let name = widgets::fit(painter, &file.name, FontId::proportional(13.0), theme.text,
+                                room - dir.size().x - gap);
+                            let dir_x = x + name.size().x + gap;
+                            let painter = painter.with_clip_rect(clip);
+                            painter.galley(pos2(x, y - name.size().y / 2.0), name, theme.text);
+                            if gap > 0.0 {
+                                let dir = if dir.elided {
+                                    widgets::fit(&painter, &file.dir, dir_font, theme.text_dim, clip.right() - dir_x)
+                                } else { dir };
+                                painter.galley(pos2(dir_x, y - dir.size().y / 2.0), dir, theme.text_dim);
+                            }
                         }
                         Row::Match(f, m) => {
                             let hit = &self.results[f].matches[m];

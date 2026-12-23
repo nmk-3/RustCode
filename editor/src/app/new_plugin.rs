@@ -78,7 +78,7 @@ impl App {
                         theme.popup_bg
                     };
                     let border = if selected { theme.accent } else { theme.border_soft() };
-                    egui::Frame::new()
+                    let card = egui::Frame::new()
                         .fill(fill)
                         .stroke(egui::Stroke::new(1.0, border))
                         .corner_radius(5.0)
@@ -107,6 +107,12 @@ impl App {
                                 },
                             );
                         });
+                    // The existing radio remains the only keyboard/accessibility control.
+                    if card.response.interact(egui::Sense::CLICK).clicked() {
+                        form.kind = kind;
+                        form.focused = false;
+                        ui.ctx().request_repaint();
+                    }
                 }
             });
             ui.add_space(2.0);
@@ -189,6 +195,21 @@ mod tests {
                 kind.title()
             );
         }
+    }
+
+    #[test]
+    fn clicking_template_card_padding_selects_it() {
+        let mut h = Harness::new();
+        h.app.dialog = Some(Dialog::NewPlugin(NewPluginForm::default()));
+        h.idle();
+        let target = h.text_position(TemplateKind::Python.title()).unwrap() + vec2(63.0, 0.0);
+        for pressed in [true, false] {
+            h.frame(vec![
+                Event::PointerMoved(target),
+                Event::PointerButton { pos: target, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]);
+        }
+        assert!(matches!(&h.app.dialog, Some(Dialog::NewPlugin(f)) if f.kind == TemplateKind::Python));
     }
 
     #[test]

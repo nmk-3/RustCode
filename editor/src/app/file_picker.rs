@@ -103,7 +103,7 @@ mod tests {
                     app.toasts.clear();
                     app.run_command(id, Some(&ctx));
                     if mode == "missing" {
-                        assert!(app.toasts.iter().any(|t| t.0 == linux::HELP), "{id}");
+                        assert!(app.toasts.iter().any(|t| t.0.message == linux::HELP), "{id}");
                     } else {
                         assert_eq!(mode, "cancel");
                         assert!(app.toasts.is_empty(), "{id}");

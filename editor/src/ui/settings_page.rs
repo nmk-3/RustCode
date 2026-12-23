@@ -24,7 +24,8 @@ pub(crate) struct SettingsPage {
     /// 表示する分類。None はすべて。
     category: Option<Category>,
     /// このプラグインの項目だけを出す(検索語を書き換えるまで)。
-    only_plugin: Option<String>,
+    only_plugin: Option<String>, // Plugin ID, not its possibly non-unique display name.
+    reset_scroll: bool,
     shortcut_filter: super::shortcut_settings::Filter,
 }
 
@@ -234,16 +235,18 @@ impl Row {
 
 impl SettingsPage {
     pub(crate) fn show_shortcuts(&mut self) {
+        self.reset_scroll = true;
         self.category = Some(Category::Shortcuts);
         self.query.clear();
         self.only_plugin = None;
     }
 
     /// 指定のプラグインの項目だけを出す。
-    pub(crate) fn show_plugin(&mut self, name: &str) {
+    pub(crate) fn show_plugin(&mut self, id: &str, name: &str) {
+        self.reset_scroll = true;
         self.category = Some(Category::Plugins);
         name.clone_into(&mut self.query);
-        self.only_plugin = Some(name.to_owned());
+        self.only_plugin = Some(id.to_owned());
     }
 
     /// 設定を変えたら true(呼び出し側で保存して反映する)。
@@ -262,6 +265,10 @@ impl SettingsPage {
         let mut changed = false;
         if plugins.is_empty() && self.category == Some(Category::Plugins) {
             self.category = None;
+            if self.only_plugin.take().is_some() {
+                self.query.clear();
+            }
+            self.reset_scroll = true;
         }
         let area = ui.available_rect_before_wrap();
         let inset = if area.width() < 320.0 { 8.0 } else { 24.0 };
@@ -276,12 +283,15 @@ impl SettingsPage {
                 ui.label(RichText::new(t("Settings")).font(font));
                 ui.add_space(8.0);
             }
-            ui.add(
+            let search = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text(if self.category == Some(Category::Shortcuts) { t("Search keyboard shortcuts") } else { t("Search settings") })
                     .margin(vec2(8.0, 5.0))
                     .desired_width(f32::INFINITY),
             );
+            if search.changed() {
+                self.only_plugin = None;
+            }
             ui.add_space(if short { 3.0 } else { 10.0 });
             widgets::divider(ui, theme);
 
@@ -289,7 +299,13 @@ impl SettingsPage {
             if !nav {
                 let shortcuts = self.category == Some(Category::Shortcuts);
                 if widgets::compact_button_variant(ui, theme, &if shortcuts { t("All Settings") } else { t("Keyboard Shortcuts") }, widgets::Variant::Ghost).clicked() {
-                    if shortcuts { self.category = None; self.query.clear(); } else { self.show_shortcuts(); }
+                    if shortcuts {
+                        self.category = None;
+                        self.query.clear();
+                        self.reset_scroll = true;
+                    } else {
+                        self.show_shortcuts();
+                    }
                 }
             }
             ui.horizontal_top(|ui| {
@@ -304,7 +320,11 @@ impl SettingsPage {
                     ui.add_space(12.0);
                 }
                 ui.vertical(|ui| {
-                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    let mut scroll = egui::ScrollArea::vertical().id_salt("settings-content").auto_shrink(false);
+                    if std::mem::take(&mut self.reset_scroll) {
+                        scroll = scroll.vertical_scroll_offset(0.0);
+                    }
+                    scroll.show(ui, |ui| {
                         changed |= self.rows(ui, theme, settings, themes, plugins, shortcut_ctx, actions, !nav);
                     });
                 });
@@ -333,11 +353,16 @@ impl SettingsPage {
             let at = pos2(rect.left() + 12.0, rect.center().y);
             let label = t_dyn(title);
             let galley = widgets::fit(ui.painter(), &label, FontId::proportional(13.0), color, NAV_WIDTH - 16.0);
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, &label));
+            if response.has_focus() {
+                widgets::focus_ring(ui.painter(), theme, pill.shrink(2.0), 5.0);
+            }
             let response = if galley.elided { response.on_hover_text(label) } else { response };
             ui.painter().galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
             if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                self.only_plugin = None;
-                if category == Some(Category::Shortcuts) || self.category == Some(Category::Shortcuts) {
+                let was_plugin_link = self.only_plugin.take().is_some();
+                self.reset_scroll |= self.category != category || was_plugin_link;
+                if was_plugin_link || category == Some(Category::Shortcuts) || self.category == Some(Category::Shortcuts) {
                     self.query.clear();
                 }
                 self.category = category;
@@ -364,7 +389,7 @@ impl SettingsPage {
         let mut changed = false;
         let mut shown = 0;
         let filter = self.category.filter(|_| !ignore_category && self.query.trim().is_empty());
-        let only = self.only_plugin.as_ref().filter(|name| **name == self.query);
+        let only = self.only_plugin.as_deref();
         for &category in Category::ALL {
             if only.is_some() {
                 break;
@@ -387,11 +412,11 @@ impl SettingsPage {
             }
         }
         if filter.is_none_or(|c| c == Category::Plugins) {
-            let plugins = plugins.iter().filter(|s| only.is_none_or(|name| s.name == *name));
+            let plugins = plugins.iter().filter(|s| only.is_none_or(|id| s.plugin == id));
             shown += plugin_rows(ui, theme, plugins, &self.query, actions);
         }
         let query = self.query.trim().to_lowercase();
-        if filter.is_none() && !query.is_empty()
+        if only.is_none() && filter.is_none() && !query.is_empty()
             && ("keyboard shortcuts".contains(&query) || t("Keyboard Shortcuts").to_lowercase().contains(&query)) {
             shown += 1;
             if widgets::compact_button_variant(ui, theme, &t("Keyboard Shortcuts"), widgets::Variant::Secondary).clicked() {
@@ -440,7 +465,7 @@ fn setting(ui: &mut egui::Ui, theme: &Theme, row: &Row, settings: &mut Settings,
                 Control::Switch(_, field) => {
                     ui.horizontal(|ui| {
                         let value = field(settings);
-                        changed |= widgets::toggle(ui, theme, value).changed();
+                        changed |= widgets::toggle(ui, theme, value, &t_dyn(row.title)).changed();
                         ui.label(if *value { t("On") } else { t("Off") });
                     });
                 }
@@ -573,7 +598,7 @@ fn plugin_setting(
                 SettingKind::Boolean => {
                     ui.horizontal(|ui| {
                         let mut on = value.as_bool().unwrap_or(false);
-                        if widgets::toggle(ui, theme, &mut on).changed() {
+                        if widgets::toggle(ui, theme, &mut on, &spec.title).changed() {
                             new = Some(on.into());
                         }
                         ui.label(if on { t("On") } else { t("Off") });
@@ -667,6 +692,10 @@ fn theme_cards(ui: &mut egui::Ui, theme: &Theme, settings: &mut Settings, themes
                 Stroke::new(1.0, theme.border_strong())
             };
             ui.painter().rect_stroke(rect.with_max_y(rect.bottom() - 20.0), 8.0, border, StrokeKind::Outside);
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, &candidate.name));
+            if response.has_focus() {
+                widgets::focus_ring(ui.painter(), theme, rect.shrink(2.0), 6.0);
+            }
             let color = if selected { theme.text } else { theme.text_dim };
             let at = pos2(rect.left() + 2.0, rect.bottom() - 8.0);
             let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));

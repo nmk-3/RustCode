@@ -181,7 +181,7 @@ impl App {
             }
             Err(e) if export_if_oversize && e.kind() == std::io::ErrorKind::FileTooLarge => {
                 match self.docs[index].export_copy(&path) {
-                    Ok(()) => self.notify(tf("Exported {path}. The document remains open with unsaved changes.", &[("path", &path.display())])),
+                    Ok(()) => self.notify_as(crate::ui::icons::Icon::Info, tf("Exported {path}. The document remains open with unsaved changes.", &[("path", &path.display())])),
                     Err(e) => self.notify(tf("Cannot save: {error}", &[("error", &e)])),
                 }
                 // This was a recovery copy, not a successful save of the open document.
@@ -430,7 +430,7 @@ mod case_tests {
         assert!(h.app.docs[destination].is_dirty() && h.app.docs[source].is_dirty());
         assert_eq!(std::fs::read(&original).unwrap(), b"source");
         assert_eq!(std::fs::read(&target).unwrap(), b"disk");
-        assert!(h.app.toasts.iter().any(|(text, _)| text.contains("destination.txt")));
+        assert!(h.app.toasts.iter().any(|(notice, _)| notice.message.contains("destination.txt")));
     }
 
     #[cfg(windows)]

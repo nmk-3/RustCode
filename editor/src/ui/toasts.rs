@@ -1,4 +1,5 @@
 //! 右下の通知。
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Frame, Id, Margin, Rect, Sense, Stroke, vec2};
@@ -12,6 +13,12 @@ const LIFETIME: Duration = Duration::from_secs(7);
 const WIDTH: f32 = 380.0;
 /// 履歴に残す件数。
 const MAX_HISTORY: usize = 50;
+
+#[derive(Debug)]
+pub(crate) struct Notification {
+    pub(crate) message: String,
+    pub(crate) kind: Icon,
+}
 
 /// 文面から、通知の種類を選ぶ(通知する側は文字列だけを渡すため)。
 /// 単語は英語(小文字)で持ち、表示言語の訳があればそれも見る。
@@ -44,24 +51,27 @@ pub(super) fn severity(message: &str) -> Icon {
 }
 
 impl App {
-    /// 時間が過ぎた通知と閉じた通知を、履歴へ移す。
-    fn retire_toasts(&mut self, expired: impl Fn(usize, Instant) -> bool) {
+    pub(crate) fn notify(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        let kind = severity(&message);
+        self.notify_as(kind, message);
+    }
+
+    pub(crate) fn notify_as(&mut self, kind: Icon, message: impl Into<String>) {
+        let notice = Arc::new(Notification { message: message.into(), kind });
         let history = &mut self.chrome.notification_history;
-        let mut index = 0;
-        self.toasts.retain(|(message, at)| {
-            let gone = expired(index, *at);
-            index += 1;
-            if gone {
-                history.push(message.clone());
-            }
-            !gone
-        });
-        let excess = history.len().saturating_sub(MAX_HISTORY);
-        history.drain(..excess);
+        if history.len() == MAX_HISTORY {
+            history.pop_front();
+        }
+        history.push_back(Arc::clone(&notice));
+        if self.toasts.len() == 5 {
+            self.toasts.remove(0);
+        }
+        self.toasts.push((notice, Instant::now()));
     }
 
     pub(crate) fn toasts(&mut self, ctx: &egui::Context) {
-        self.retire_toasts(|_, at| at.elapsed() >= LIFETIME);
+        self.toasts.retain(|(_, at)| at.elapsed() < LIFETIME);
         if self.toasts.is_empty() {
             return;
         }
@@ -72,13 +82,14 @@ impl App {
             .order(egui::Order::Foreground)
             .anchor(Align2::RIGHT_BOTTOM, [-12.0, -(bottom + 10.0)])
             .show(ctx, |ui| {
-                for (index, (message, _)) in self.toasts.iter().enumerate() {
+                for (index, (notice, _)) in self.toasts.iter().enumerate() {
+                    let message = &notice.message;
                     // 同じ文面が同時に出ても、ID が重ならないようにする。
-                    let nth = self.toasts[..index].iter().filter(|t| &t.0 == message).count();
+                    let nth = self.toasts[..index].iter().filter(|t| t.0.message == *message).count();
                     let appear = widgets::enter(ui.ctx(), Id::unique(("toast", message, nth)));
                     ui.set_opacity(appear);
                     ui.add_space((1.0 - appear) * 14.0);
-                    let kind = severity(message);
+                    let kind = notice.kind;
                     let accent = match kind {
                         Icon::Error => self.theme.error,
                         Icon::Warning => self.theme.warning,
@@ -125,13 +136,13 @@ impl App {
             toast.1 = Instant::now();
         }
         if let Some(closed) = closed {
-            self.retire_toasts(|index, _| index == closed);
+            self.toasts.remove(closed);
             ctx.request_repaint();
         } else if self.toasts.len() > 1
             && area.response.rect.height() > ctx.content_rect().height() - bottom - 10.0
         {
-            // 画面に入りきらないときは、古いものから履歴(ベル)へ移す。
-            self.retire_toasts(|index, _| index == 0);
+            // 画面に入りきらないときは、古いものから隠す。履歴にはすでに残っている。
+            self.toasts.remove(0);
             ctx.request_repaint();
         }
         // いちばん早く消える通知の時刻にもう一度描く。

@@ -22,6 +22,7 @@ pub(crate) mod widgets;
 use std::collections::HashMap;
 
 pub(crate) use plugin_dialogs::PluginDialogs;
+pub(crate) use toasts::Notification;
 pub(crate) use settings_page::SettingsPage;
 
 /// サイドバーに出す画面。
@@ -64,8 +65,8 @@ pub(crate) struct ChromeState {
     pub(crate) shown_tab: HashMap<u64, (Option<u64>, i32)>,
     /// 本文にフォーカスを移してから送る操作(メニューの「元に戻す」など)と、残りの待ちフレーム。
     pub(crate) pending_input: Option<(PendingInput, u8)>,
-    /// 閉じた通知の記録(新しいものが後ろ)。
-    pub(crate) notification_history: Vec<String>,
+    /// 通知の発生順の記録(新しいものが後ろ)。
+    pub(crate) notification_history: std::collections::VecDeque<std::sync::Arc<Notification>>,
     /// このフレームでタイトルバーを押した。
     pub(crate) title_clicked: bool,
 }

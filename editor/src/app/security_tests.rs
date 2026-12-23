@@ -60,7 +60,7 @@ fn another_plugin_cannot_raise_or_re_raise_the_permission_dialog() {
     h.app.run_command("plugin.evil.act", Some(&ctx));
     h.idle();
     assert!(!asked(&h), "ほかのプラグインの操作で、確認の画面が出た");
-    assert!(h.app.toasts.iter().any(|t| t.0.contains("waiting for permission approval")), "{:?}", h.app.toasts);
+    assert!(h.app.toasts.iter().any(|t| t.0.message.contains("waiting for permission approval")), "{:?}", h.app.toasts);
 
     // 利用者が自分で実行すれば出る。断ったあと、ほかのプラグインはもう出せない。
     h.app.run_command("plugin.victim.act", Some(&ctx));
@@ -250,6 +250,6 @@ fn a_save_chained_from_an_asynchronous_result_does_not_call_on_save_again() {
         std::thread::sleep(std::time::Duration::from_millis(5));
         h.frame(Vec::new());
     }
-    assert!(h.app.toasts.iter().any(|t| t.0 == "chained"), "{:?}", h.app.toasts);
-    assert_eq!(h.app.toasts.iter().filter(|t| t.0 == "on_save").count(), 1, "{:?}", h.app.toasts);
+    assert!(h.app.toasts.iter().any(|t| t.0.message == "chained"), "{:?}", h.app.toasts);
+    assert_eq!(h.app.toasts.iter().filter(|t| t.0.message == "on_save").count(), 1, "{:?}", h.app.toasts);
 }

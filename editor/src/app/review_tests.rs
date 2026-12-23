@@ -51,7 +51,7 @@ fn auto_save_does_not_resurrect_a_deleted_file() {
     h.idle();
     assert!(!by_tree.exists() && !outside.exists());
     assert!(h.app.docs[1].is_dirty() && h.app.docs[2].is_dirty());
-    assert!(h.app.toasts.iter().any(|t| t.0.contains("Did not auto save")), "{:?}", h.app.toasts);
+    assert!(h.app.toasts.iter().any(|t| t.0.message.contains("Did not auto save")), "{:?}", h.app.toasts);
 }
 
 #[test]
@@ -507,6 +507,6 @@ fn asynchronous_file_manager_failure_becomes_a_notification() {
     let mut h = Harness::new();
     h.app.file_manager_errors_tx.try_send(std::io::Error::other("test opener failure")).unwrap();
     h.idle();
-    assert!(h.app.toasts.iter().any(|(message, _)| message.contains("test opener failure")));
+    assert!(h.app.toasts.iter().any(|(notice, _)| notice.message.contains("test opener failure")));
     assert!(h.app.file_manager_errors_rx.try_recv().is_err());
 }

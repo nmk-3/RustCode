@@ -467,7 +467,10 @@ impl Palette {
                 }
                 let recent = self.query.is_empty() && self.recent.contains(&item.value);
                 let current = matches!(mode, Mode::Themes | Mode::Languages | Mode::DisplayLanguages) && item.value == self.current;
-                paint_row(ui, rect, mode, theme, themes, item, found, (recent, current, selected), colored_folders);
+                let elided = paint_row(ui, rect, mode, theme, themes, item, found, (recent, current, selected), colored_folders);
+                let response = if elided && matches!(mode, Mode::Files | Mode::Recent | Mode::Trusted) {
+                    response.on_hover_text(&item.detail)
+                } else { response };
                 if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     chosen = Some(found.item);
                 }
@@ -557,7 +560,7 @@ fn paint_row(
     found: &Found,
     (recent, current, selected): (bool, bool, bool),
     colored_folders: bool,
-) {
+) -> bool {
     let painter = ui.painter();
     let y = rect.center().y;
     let accent = if theme.dark {
@@ -632,10 +635,12 @@ fn paint_row(
     }
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(8.0));
     let galley = painter.layout_job(job);
+    let elided = galley.elided;
     let clip = Rect::from_min_max(pos2(x, rect.top()), pos2(right.max(x), rect.bottom()));
     painter
         .with_clip_rect(clip.intersect(painter.clip_rect()))
         .galley(pos2(x, y - galley.size().y / 2.0), galley, theme.text);
+    elided
 }
 
 #[cfg(test)]

@@ -81,7 +81,7 @@ pub fn show(
             ui.vertical_centered(|ui| ui.colored_label(theme.text_dim, crate::i18n::t("Nothing to preview")));
         }
         // 見出しへ移動するときは、全部を描いて位置を調べる。
-        let target = layout.anchor.take();
+        let target = layout.anchor.take().and_then(|target| heading_index(blocks, &target));
         let visible = ui.clip_rect().expand(200.0);
         let mut painter = Painter { theme, size, actions, anchor: None };
         for (i, block) in blocks.iter().enumerate() {
@@ -100,7 +100,7 @@ pub fn show(
             );
             ui.add_space(gap_after(&block.kind, size));
             layout.heights[i] = Some(ui.cursor().top() - top);
-            if matches_anchor(&block.kind, target.as_deref()) {
+            if Some(i) == target {
                 ui.scroll_to_rect(inner.response.rect, Some(egui::Align::Min));
             }
         }
@@ -121,9 +121,27 @@ fn gap_after(kind: &Kind, size: f32) -> f32 {
     }
 }
 
-/// Only generate a heading ID when following an anchor link.
-fn matches_anchor(kind: &Kind, target: Option<&str>) -> bool {
-    matches!((target, kind), (Some(target), Kind::Heading { inlines, .. }) if target == anchor_of(inlines))
+/// Resolve IDs only when following a link, counting duplicates in document order.
+fn heading_index(blocks: &[Block], target: &str) -> Option<usize> {
+    let mut used = std::collections::HashMap::<String, usize>::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let Kind::Heading { inlines, .. } = &block.kind else { continue };
+        let base = anchor_of(inlines);
+        let id = if let Some(&next) = used.get(&base) {
+            let mut suffix = next;
+            loop {
+                let id = format!("{base}-{suffix}");
+                suffix += 1;
+                if !used.contains_key(&id) {
+                    used.insert(base, suffix);
+                    break id;
+                }
+            }
+        } else { base };
+        if id == target { return Some(index); }
+        used.insert(id, 1);
+    }
+    None
 }
 
 /// GitHub と同じ形の見出しのアンカー名。
@@ -450,9 +468,17 @@ mod tests {
     #[test]
     fn anchor_targets_only_match_headings_when_requested() {
         let blocks = crate::preview::parse::parse("# Hello, *World*!\n\nHello, World!");
-        assert!(!matches_anchor(&blocks[0].kind, None));
-        assert!(matches_anchor(&blocks[0].kind, Some("hello-world")));
-        assert!(!matches_anchor(&blocks[0].kind, Some("other")));
-        assert!(!matches_anchor(&blocks[1].kind, Some("hello-world")));
+        assert_eq!(heading_index(&blocks, "hello-world"), Some(0));
+        assert_eq!(heading_index(&blocks, "other"), None);
+    }
+
+    #[test]
+    fn heading_anchors_skip_used_suffixes_and_target_the_first_exact_id() {
+        let blocks = crate::preview::parse::parse("# Setup\n\n## Setup-1\n\n## Setup\n\n## Setup");
+        for (i, id) in ["setup", "setup-1", "setup-2", "setup-3"].into_iter().enumerate() {
+            assert_eq!(heading_index(&blocks, id), Some(i));
+        }
+        let blocks = crate::preview::parse::parse("# Setup\n\n# Setup\n\n# Setup-1");
+        assert_eq!(heading_index(&blocks, "setup-1-1"), Some(2));
     }
 }

@@ -69,7 +69,8 @@ impl App {
             TabOp::CopyText(text) => ctx.copy_text(text),
             TabOp::Reveal(path) => {
                 self.sidebar = Some(View::Explorer);
-                self.explorer.reveal(&path);
+                let active = self.active_file_doc().and_then(|i| self.docs[i].path.clone());
+                self.explorer.reveal_while_editing(&path, false, active.as_deref());
             }
             TabOp::RevealInWindows(path) => {
                 if let Err(e) = explorer::reveal_in_file_manager(&path) {

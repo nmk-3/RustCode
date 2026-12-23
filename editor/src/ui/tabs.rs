@@ -148,7 +148,9 @@ impl App {
                 let title_items: Vec<MenuItem> = match group.active_tab().map(|t| &t.content) {
                     Some(TabContent::Text(_)) => {
                         let path = views[group.active.min(views.len() - 1)].1.path.as_deref();
-                        let context = MenuContext { path, is_dir: false, has_selection: false };
+                        let has_selection = group.active_tab().and_then(|t| t.content.doc_id())
+                            .is_some_and(|doc| group.editor.has_selection(doc));
+                        let context = MenuContext { path, is_dir: false, has_selection };
                         self.plugins.menus().items(MenuLocation::EditorTitle, &context).into_iter().take(4).collect()
                     }
                     _ => Vec::new(),
@@ -470,12 +472,13 @@ fn tab_menu(
     item(ui, &t("Close Saved"), "", TabOp::CloseMany(saved));
     item(ui, &t("Close All"), "", TabOp::CloseMany(all.iter().map(|t| t.0).collect()));
     ui.separator();
-    item(ui, &t("Split Right"), crate::shortcuts::label(overrides, "view.splitEditor"), TabOp::Split(g, i));
+    item(ui, &t("Split Editor"), crate::shortcuts::label(overrides, "view.splitEditor"), TabOp::Split(g, i));
     if let Some(path) = &view.path {
         ui.separator();
         item(ui, &t("Copy Path"), "", TabOp::CopyText(path.display().to_string()));
-        let relative = root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(path);
-        item(ui, &t("Copy Relative Path"), "", TabOp::CopyText(relative.display().to_string()));
+        if let Some(relative) = root.and_then(|r| path.strip_prefix(r).ok()) {
+            item(ui, &t("Copy Relative Path"), "", TabOp::CopyText(relative.display().to_string()));
+        }
         if root.is_some_and(|r| path.starts_with(r)) {
             item(ui, &t("Reveal in Explorer View"), "", TabOp::Reveal(path.clone()));
         }

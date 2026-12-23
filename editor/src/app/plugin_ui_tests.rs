@@ -57,7 +57,7 @@ fn run(h: &mut Harness, command: &str) {
 }
 
 fn toast(h: &Harness, text: &str) -> bool {
-    h.app.toasts.iter().any(|t| t.0 == text)
+    h.app.toasts.iter().any(|t| t.0.message == text)
 }
 
 const VIEW: &str = "[[contributes.views]]\nid='v'\ntitle='画面'\nicon='bug'\n";
@@ -286,7 +286,7 @@ fn a_plugin_that_keeps_reopening_a_dialog_can_be_stopped() {
     click(&mut h, link);
     assert!(h.app.settings.disabled_plugins.contains("p"));
     assert!(!h.app.plugins.has_dialog(), "ダイアログも消える");
-    assert!(h.app.toasts.iter().any(|t| t.0.contains("Plugin disabled")));
+    assert!(h.app.toasts.iter().any(|t| t.0.message.contains("Plugin disabled")));
 }
 
 #[test]
@@ -398,18 +398,18 @@ fn plugin_settings_apply_switches_at_once_and_typed_values_after_a_pause() {
     h.app.plugin_setting_changed("p", "n", json!(3));
     h.app.plugin_setting_changed("p", "n", json!(4));
     h.idle();
-    assert!(!h.app.toasts.iter().any(|t| t.0.starts_with("n=")), "入力の途中は渡さない");
+    assert!(!h.app.toasts.iter().any(|t| t.0.message.starts_with("n=")), "入力の途中は渡さない");
     let shown = h.app.plugin_settings_sections();
     assert_eq!(shown[0].settings[1].1, json!(4), "画面には入力中の値を出す");
     std::thread::sleep(std::time::Duration::from_millis(700));
     h.idle();
     assert!(toast(&h, "n=4"), "{:?}", h.app.toasts);
-    assert!(!h.app.toasts.iter().any(|t| t.0 == "n=3"), "途中の値は捨てる");
+    assert!(!h.app.toasts.iter().any(|t| t.0.message == "n=3"), "途中の値は捨てる");
 
     // 範囲外は保存せず、利用者に知らせる。
     h.app.plugin_setting_changed("p", "missing", json!(1));
     h.idle();
-    assert!(h.app.toasts.iter().any(|t| t.0.contains("p.missing")), "{:?}", h.app.toasts);
+    assert!(h.app.toasts.iter().any(|t| t.0.message.contains("p.missing")), "{:?}", h.app.toasts);
 }
 
 #[test]
@@ -427,6 +427,97 @@ fn the_extension_card_opens_the_settings_of_that_plugin() {
     click(&mut h, link);
     h.idle();
     assert!(h.text_containing("試験の数値").is_some(), "設定のタブが、そのプラグインの項目で開く");
+}
+
+#[test]
+fn settings_navigation_restarts_at_the_top_without_locking_the_scrollbar() {
+    use super::visual_audit::{self as audit, NORMAL};
+    use eframe::egui::{self, pos2, vec2};
+    let mut h = Harness::new();
+    run(&mut h, "view.settings");
+    let visible = |s: &audit::Shot, label: &str| s.find(label).is_some_and(|i| i.visible().is_positive());
+    assert!(visible(&audit::settle(&mut h, NORMAL, 1.0), "Display Language"));
+    let scroll_down = |h: &mut Harness| {
+        let at = pos2(900.0, 580.0);
+        audit::pointer(h, NORMAL, 1.0, at);
+        audit::shoot(h, NORMAL, 1.0, vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -3000.0),
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE,
+        }], 0.05);
+        audit::settle(h, NORMAL, 1.0)
+    };
+    let bottom = scroll_down(&mut h);
+    assert!(!visible(&bottom, "Display Language"));
+    let shortcuts = bottom.find("Keyboard Shortcuts").unwrap().visible().center();
+    audit::click(&mut h, NORMAL, 1.0, shortcuts);
+    assert!(visible(&audit::settle(&mut h, NORMAL, 1.0), "All Commands"));
+    let bottom = scroll_down(&mut h);
+    assert!(!visible(&bottom, "All Commands"), "normal scrolling still works");
+    let appearance = bottom.find("Appearance").unwrap().visible().center();
+    audit::click(&mut h, NORMAL, 1.0, appearance);
+    assert!(visible(&audit::settle(&mut h, NORMAL, 1.0), "Display Language"));
+}
+
+#[test]
+fn extension_management_links_survive_collapsing_and_search_has_an_empty_state() {
+    let temp = Temp::new("filter-footer");
+    let mut h = Harness::new();
+    temp.load(&mut h, "", "fn act() {}");
+    h.app.sidebar = Some(View::Extensions);
+    h.idle();
+    let search = h.text_position("Search plugins").unwrap();
+    click(&mut h, search);
+    h.text("definitely-not-a-plugin");
+    h.idle();
+    assert!(h.text_position("No results").is_some());
+    assert!(h.text_position("No plugins.").is_none());
+    let header = h.text_position("Installed").unwrap();
+    click(&mut h, header);
+    assert!(h.text_position("No results").is_none());
+    for link in ["Reload", "How to Write Plugins", "Open Plugins Folder"] {
+        assert!(h.text_position(link).is_some(), "collapsed list must keep {link}");
+    }
+}
+
+#[test]
+fn a_plugin_settings_link_targets_id_not_display_name() {
+    let temp = Temp::new("same-name");
+    let other = temp.0.join("plugins/q");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("plugin.toml"),
+        "id='q'\nname='試験'\n[[settings]]\nkey='n'\ntype='number'\ntitle='Only Q'\ndefault=1\n").unwrap();
+    std::fs::write(other.join("main.rhai"), "fn act() {}").unwrap();
+    let mut h = Harness::new();
+    temp.load(&mut h, "[[settings]]\nkey='n'\ntype='number'\ntitle='Only P'\ndefault=1", "fn act() {}");
+    assert_eq!(h.app.plugins.settings_sections().len(), 2);
+    for (id, want, other) in [("p", "Only P", "Only Q"), ("q", "Only Q", "Only P")] {
+        h.app.open_plugin_settings(id);
+        h.idle();
+        assert!(h.text_position(want).is_some());
+        assert!(h.text_position(other).is_none());
+    }
+    let appearance = h.text_position("Appearance").unwrap();
+    click(&mut h, appearance);
+    assert!(h.text_position("Display Language").is_some(), "no stale plugin query");
+    assert!(h.text_position("Only Q").is_none());
+}
+
+#[test]
+fn extension_command_hints_use_registered_keys_instead_of_the_declared_conflict() {
+    let temp = Temp::new("effective-hint");
+    let mut h = Harness::new();
+    temp.load(&mut h, "[[commands]]\nid='hot'\ntitle='Test action'\nkeybinding='Ctrl+S'\n\
+        [[contributes.keybindings]]\ncommand='hot'\nkey='Ctrl+Alt+9'",
+        "fn act() {} fn hot() {}");
+    h.app.sidebar = Some(View::Extensions);
+    h.idle();
+    let at = h.text_position("Test action").unwrap();
+    h.frame(vec![Event::PointerMoved(at)]);
+    for _ in 0..12 { h.idle(); }
+    assert!(h.text_position("Test action (Ctrl+Alt+9)").is_some(), "show the working alias");
+    h.app.plugins.reserve_user_shortcuts(vec![crate::commands::parse_shortcut("Ctrl+Alt+9").unwrap()]);
+    h.idle();
+    assert!(h.text_containing("Test action (").is_none(), "neither rejected shortcut is advertised");
 }
 
 #[test]
@@ -555,4 +646,32 @@ fn the_bundled_rhai_views_draw_in_the_real_app() {
     }
     drop(h);
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn focused_cancel_wins_over_enter_in_plugin_input_and_multiple_pick() {
+    for (tag, request) in [
+        ("input-cancel-key", r#"input_box("Name", "keep-private", "answered");"#),
+        ("multi-cancel-key", r#"quick_pick(#{ items: ["a", "b"], multiple: true }, "answered");"#),
+    ] {
+        let temp = Temp::new(tag);
+        let mut h = Harness::new();
+        let script = format!(r#"fn act() {{ {request} }} fn answered(r) {{ if r.value == () {{ notify("cancelled"); }} else {{ notify("submitted"); }} }}"#);
+        temp.load(&mut h, "", &script);
+        run(&mut h, "plugin.p.act");
+        let cancel = h.text_position("Cancel").unwrap();
+        let focused_cancel = |h: &Harness| h.ctx.memory(|m| m.focused())
+            .and_then(|id| h.ctx.read_response(id)).is_some_and(|r| r.rect.contains(cancel));
+        for _ in 0..12 {
+            if focused_cancel(&h) { break; }
+            h.press(Key::Tab, Modifiers::NONE);
+            h.idle();
+        }
+        assert!(focused_cancel(&h), "Tab should reach Cancel");
+        h.press(Key::Enter, Modifiers::NONE);
+        h.idle();
+        assert!(!h.app.plugins.has_dialog());
+        assert!(toast(&h, "cancelled"), "{:?}", h.app.toasts);
+        assert!(!toast(&h, "submitted"));
+    }
 }

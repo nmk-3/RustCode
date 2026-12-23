@@ -71,8 +71,10 @@ impl App {
                         break;
                     }
                     let rect = egui::Rect::from_min_size(pos2(x, bar.top() + 2.0), vec2(width, HEIGHT - 4.0));
-                    let response = ui.interact(rect, Id::unique(("crumb", salt, i)), Sense::click());
-                    let hover = super::widgets::ease(ui.ctx(), response.id.with("hover"), response.hovered());
+                    let actionable = last || base.is_some();
+                    let sense = if actionable { Sense::click() } else { Sense::hover() };
+                    let response = ui.interact(rect, Id::unique(("crumb", salt, i)), sense);
+                    let hover = super::widgets::ease(ui.ctx(), response.id.with("hover"), actionable && response.hovered());
                     if hover > 0.0 {
                         ui.painter().rect_filled(rect, 6.0, theme.hover.gamma_multiply(hover));
                     }
@@ -89,7 +91,7 @@ impl App {
                         icons::paint(ui.painter(), Icon::ChevronRight, pos2(x + 6.0, y), theme.text_dim, 0.7);
                         x += 14.0;
                     }
-                    if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    if actionable && response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         clicked = Some((part.clone(), last));
                     }
                 }
@@ -102,7 +104,8 @@ impl App {
             }
             Some((folder, false)) if self.explorer.root().is_some_and(|r| folder.starts_with(r)) => {
                 self.sidebar = Some(View::Explorer);
-                self.explorer.reveal(&folder);
+                let active = self.active_file_doc().and_then(|i| self.docs[i].path.clone());
+                self.explorer.reveal_while_editing(&folder, true, active.as_deref());
             }
             Some(_) | None => {}
         }

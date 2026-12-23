@@ -78,7 +78,7 @@ fn permission_is_granted_only_by_the_button_after_a_short_wait() {
     h.idle();
     assert!(!asked(&h));
     assert!(h.app.plugins.awaiting().is_empty());
-    assert!(h.app.toasts.iter().any(|t| t.0 == "開始しました"), "{:?}", h.app.toasts);
+    assert!(h.app.toasts.iter().any(|t| t.0.message == "開始しました"), "{:?}", h.app.toasts);
     assert!(temp.0.join("data/plugin-permissions.json").is_file());
     assert_eq!(h.doc(0), "");
 }
@@ -112,9 +112,9 @@ fn an_asynchronous_save_does_not_call_on_save() {
     h.text("x");
     h.app.apply_effects(vec![crate::plugin::PluginEffect::SaveFile], false);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
-    assert!(!h.app.toasts.iter().any(|t| t.0 == "on_save"));
+    assert!(!h.app.toasts.iter().any(|t| t.0.message == "on_save"));
     h.app.save(1, false, false);
-    assert!(h.app.toasts.iter().any(|t| t.0 == "on_save"));
+    assert!(h.app.toasts.iter().any(|t| t.0.message == "on_save"));
 }
 
 #[test]

@@ -87,7 +87,7 @@ impl App {
         self.show_tab(TabContent::Settings(SettingsPage::default()));
         let group = &mut self.groups[self.focused];
         if let Some(TabContent::Settings(page)) = group.tabs.get_mut(group.active).map(|t| &mut t.content) {
-            page.show_plugin(&name);
+            page.show_plugin(plugin, &name);
         }
     }
 
