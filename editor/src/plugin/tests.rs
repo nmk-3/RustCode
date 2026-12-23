@@ -625,16 +625,30 @@ fn each_plugin_has_its_own_effect_allowance() {
 #[test]
 fn open_file_uses_real_names_and_rejects_remote_paths() {
     let temp = TempDir::new("plugin");
-    let note = temp.file("Note.txt", "x");
+    let note = temp.file("workspace/Note.txt", "x");
+    let root = temp.0.join("workspace");
     #[cfg(unix)]
-    let note = note.canonicalize().unwrap();
-    let ctx = EditorContext { workspace_root: Some(temp.0.clone()), ..Default::default() };
+    let root = {
+        // Also exercise a symlinked workspace when the system temp directory is not an alias.
+        let alias = temp.0.join("workspace-alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        alias
+    };
+    let ctx = EditorContext { workspace_root: Some(root.clone()), ..Default::default() };
     let open = |path: &str| {
         let (script, _) = compile(&format!("fn f() {{ open_file(`{path}`); }}"));
         let mut call = CallState::new(&ctx);
         script.call("f", &mut call, Dynamic::UNIT, Duration::from_secs(2)).map(|()| call.finish())
     };
-    // 表記が違っても同じパスになる(別のファイルとして何度も開かれない)。
+    let assert_open = |spelling: &str, stored: &Path| {
+        let effects = open(spelling).unwrap();
+        let [PluginEffect::OpenFile(actual)] = effects.as_slice() else {
+            panic!("expected one OpenFile for {spelling}: {effects:?}");
+        };
+        // Reuse the displayed workspace root, but the real file's name.
+        assert_eq!(actual, &root.join(stored.file_name().unwrap()), "{spelling}");
+        assert_eq!(actual.canonicalize().unwrap(), stored.canonicalize().unwrap(), "{spelling}");
+    };
     let existing = [
         "Note.txt", "./Note.txt",
         #[cfg(windows)]
@@ -643,13 +657,19 @@ fn open_file_uses_real_names_and_rejects_remote_paths() {
         r".\Note.Txt",
     ];
     for spelling in existing {
-        assert_eq!(open(spelling).unwrap(), [PluginEffect::OpenFile(note.clone())]);
+        assert_open(spelling, &note);
     }
     #[cfg(unix)]
     {
-        // One file in a fresh directory: ask this volume whether both spellings resolve.
-        let alias_exists = temp.0.join("note.txt").try_exists().unwrap();
-        assert_eq!(open("note.txt").unwrap_or_default() == [PluginEffect::OpenFile(note)], alias_exists);
+        if root.join("note.txt").try_exists().unwrap() {
+            assert_open("note.txt", &note);
+        } else {
+            assert_ne!(open("note.txt").unwrap_or_default(), [PluginEffect::OpenFile(root.join("Note.txt"))]);
+            let other = temp.file("workspace/note.txt", "different file");
+            assert_open("note.txt", &other);
+            assert_open("Note.txt", &note);
+        }
+        assert!(open("/dev/null").is_err());
     }
     #[cfg(windows)]
     for remote in [

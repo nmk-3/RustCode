@@ -217,7 +217,7 @@ fn shortcuts_are_ignored_while_another_modal_is_open() {
 }
 
 #[test]
-fn alt_shortcut_does_not_type_its_letter() {
+fn plugin_alt_shortcut_respects_platform_text_input() {
     let temp = TempDir::new("alt");
     let dir = temp.0.join("p");
     std::fs::create_dir_all(&dir).unwrap();
@@ -227,13 +227,34 @@ fn alt_shortcut_does_not_type_its_letter() {
          [[commands]]\nid = \"c\"\ntitle = \"c\"\nkeybinding = \"Alt+Q\"\nfunction = \"run\"\n",
     )
     .unwrap();
-    std::fs::write(dir.join("main.rhai"), "fn run() {}").unwrap();
+    std::fs::write(dir.join("main.rhai"), r#"fn run() { notify("alt shortcut ran"); }"#).unwrap();
     let mut h = Harness::new();
     h.app.plugins.load(&temp.0, &Default::default());
     assert_eq!(h.app.plugins.commands().len(), 1);
-    // Windows では Alt+文字で、キーと一緒に文字も届く。
-    h.frame(vec![key_event(Key::Q, Modifiers::ALT), Event::Text("q".into())]);
-    assert_eq!(h.doc(0), "");
+    let ran = |h: &Harness| h.app.toasts.iter().any(|t| t.0.message.contains("alt shortcut ran"));
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Preserve the existing shortcut case: Windows may also send its letter as Text.
+        h.frame(vec![key_event(Key::Q, Modifiers::ALT), Event::Text("q".into())]);
+        assert_eq!(h.doc(0), "");
+        assert!(ran(&h), "{:?}", h.app.toasts);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // The return value of the input source matters, not the language or whether the text is ASCII.
+        for text in ["q", "œ"] {
+            h.frame(vec![key_event(Key::Q, Modifiers::ALT), Event::Text(text.into())]);
+            assert!(!ran(&h));
+        }
+        assert_eq!(h.doc(0), "qœ");
+    }
+    let before = h.doc(0).to_owned();
+    h.app.toasts.clear();
+    h.press(Key::Q, Modifiers::ALT);
+    h.idle();
+    assert_eq!(h.doc(0), before);
+    assert!(ran(&h), "{:?}", h.app.toasts);
 }
 
 #[test]
@@ -512,10 +533,30 @@ fn every_builtin_shortcut_parses_and_is_unique() {
 fn format_shortcut_explains_why_it_cannot_run() {
     let mut h = Harness::new();
     h.text("abc");
-    h.frame(vec![key_event(Key::F, Modifiers::ALT | Modifiers::SHIFT), Event::Text("F".into())]);
+    let mods = Modifiers::ALT | Modifiers::SHIFT;
+    let warned = |h: &Harness| h.app.toasts.iter().any(|t| t.0.message.contains("language server is"));
+    #[cfg(not(target_os = "macos"))]
+    {
+        h.frame(vec![key_event(Key::F, mods), Event::Text("F".into())]);
+        h.idle();
+        assert_eq!(h.doc(0), "abc");
+        assert!(warned(&h), "{:?}", h.app.toasts);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for text in ["F", "Ï"] {
+            h.frame(vec![key_event(Key::F, mods), Event::Text(text.into())]);
+            h.idle();
+            assert!(!warned(&h));
+        }
+        assert_eq!(h.doc(0), "abcFÏ");
+    }
+    let before = h.doc(0).to_owned();
+    h.app.toasts.clear();
+    h.press(Key::F, mods);
     h.idle();
-    assert_eq!(h.doc(0), "abc");
-    assert!(h.app.toasts.iter().any(|t| t.0.message.contains("language server is")), "{:?}", h.app.toasts);
+    assert_eq!(h.doc(0), before);
+    assert!(warned(&h), "{:?}", h.app.toasts);
 }
 
 /// どの組み込みコマンドも、担当の処理につながっている。

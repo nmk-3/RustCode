@@ -162,24 +162,79 @@ fn install_watch(request: WatchRequest) {
     let _ = tx.send(request);
 }
 
+// FSEvents reports physical paths, while the Explorer and tabs can use a symlink
+// spelling (for example /var vs /private/var). Resolve only the root, off the UI
+// thread. Event children may already be gone, so never canonicalize them.
+struct WatchRoot {
+    display: PathBuf,
+    #[cfg(target_os = "macos")]
+    physical: Option<PathBuf>,
+}
+
+impl WatchRoot {
+    fn native(&self) -> &Path {
+        #[cfg(target_os = "macos")]
+        if let Some(physical) = &self.physical { return physical; }
+        &self.display
+    }
+
+    fn display_path<'a>(&self, event_path: &'a Path) -> Option<std::borrow::Cow<'a, Path>> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(root) = &self.physical
+                && let Ok(relative) = event_path.strip_prefix(root)
+            {
+                return Some(std::borrow::Cow::Owned(self.display.join(relative)));
+            }
+            if !event_path.starts_with(&self.display) { return None; }
+        }
+        Some(std::borrow::Cow::Borrowed(event_path))
+    }
+
+    fn touches(&self, path: &Path, files: &HashSet<String>) -> bool {
+        #[cfg(target_os = "macos")]
+        if path == self.native() || path == self.display { return true; }
+        if files.contains(&path_key(path)) { return true; }
+        #[cfg(target_os = "macos")]
+        match self.display_path(path) {
+            Some(std::borrow::Cow::Owned(display)) => return files.contains(&path_key(&display)),
+            None => return true, // Unknown/root-scoped hint: check open documents, not this path.
+            Some(std::borrow::Cow::Borrowed(_)) => {}
+        }
+        false
+    }
+}
+
 impl Watch {
     fn start(root: &Path, ctx: &egui::Context, touched: Arc<Mutex<Touched>>) -> Option<Self> {
         let dirty = Arc::new(Mutex::new(Dirty::default()));
-        let (shared, ctx, base) = (dirty.clone(), ctx.clone(), root.to_path_buf());
+        let base = WatchRoot {
+            display: root.to_path_buf(),
+            #[cfg(target_os = "macos")]
+            physical: {
+                let real = root.canonicalize().ok()?;
+                (real != root).then_some(real)
+            },
+        };
+        let watch_path = base.native().to_path_buf();
+        let (shared, ctx) = (dirty.clone(), ctx.clone());
         let mut watcher = notify::RecommendedWatcher::new(move |event: notify::Result<notify::Event>| {
             // 開いているファイルの中身の変化は、一覧とは別に覚える。
-            if let Ok(event) = &event
-                && !matches!(event.kind, EventKind::Access(_))
-                && let Ok(mut touched) = touched.lock()
+            if let Ok(mut touched) = touched.lock()
                 && !touched.files.is_empty()
-                && (event.need_rescan() || event.paths.iter().any(|p| touched.files.contains(&path_key(p))))
+                && match &event {
+                    Ok(e) => !matches!(e.kind, EventKind::Access(_))
+                        && (e.need_rescan() || (cfg!(target_os = "macos") && e.paths.is_empty())
+                            || e.paths.iter().any(|p| base.touches(p, &touched.files))),
+                    Err(_) => cfg!(target_os = "macos"),
+                }
             {
                 touched.at.get_or_insert_with(Instant::now);
                 ctx.request_repaint_after(SETTLE);
             }
             let Ok(mut dirty) = shared.lock() else { return };
             match event {
-                Ok(event) if !event.need_rescan() => {
+                Ok(event) if !(event.need_rescan() || (cfg!(target_os = "macos") && event.paths.is_empty())) => {
                     // 中身の変更では一覧は変わらないので、増減と改名だけを見る。
                     if !matches!(
                         event.kind,
@@ -191,12 +246,18 @@ impl Watch {
                     ) {
                         return;
                     }
-                    let parents = event
-                        .paths
-                        .iter()
-                        .filter(|p| !p.strip_prefix(&base).is_ok_and(listing::under_git))
-                        .filter_map(|p| p.parent());
-                    for parent in parents {
+                    for path in &event.paths {
+                        let Some(path) = base.display_path(path) else {
+                            dirty.all = true;
+                            break;
+                        };
+                        if path.strip_prefix(&base.display).is_ok_and(listing::under_git) { continue; }
+                        #[cfg(target_os = "macos")]
+                        if path.as_ref() == base.display {
+                            dirty.all = true;
+                            break;
+                        }
+                        let Some(parent) = path.parent() else { continue };
                         if dirty.dirs.len() >= 1024 {
                             dirty.all = true;
                             break;
@@ -212,7 +273,7 @@ impl Watch {
                 ctx.request_repaint_after(Duration::from_millis(150));
             }
         }, notify::Config::default().with_follow_symlinks(false)).ok()?;
-        watcher.watch(root, RecursiveMode::Recursive).ok()?;
+        watcher.watch(&watch_path, RecursiveMode::Recursive).ok()?;
         Some(Self { _watcher: watcher, dirty })
     }
 }
@@ -705,7 +766,9 @@ impl Explorer {
             }
         };
         let changed: Vec<PathBuf> = if dirty.all {
-            self.cache.keys().cloned().collect()
+            // Include in-flight reads: a snapshot taken before registration or a
+            // dropped-event rescan must not become the final cached listing.
+            self.cache.keys().chain(self.loader.pending.keys().filter(|d| self.watch.is_some() && !self.cache.contains_key(*d))).cloned().collect()
         } else {
             // 読み込み中のフォルダーは、終わったあとにもう一度読む。
             dirty
@@ -1532,11 +1595,36 @@ mod tests {
         assert!(!dir.0.join(input.text).exists());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn physical_watch_events_map_to_workspace_keys_even_after_removal() {
+        let display = PathBuf::from("/tmp/work");
+        let native = PathBuf::from("/private/tmp/actual");
+        let root = super::WatchRoot { display: display.clone(), physical: Some(native.clone()) };
+        let removed = native.join("sub/gone");
+        assert_eq!(root.display_path(&removed).unwrap().as_ref(), display.join("sub/gone"));
+        for path in [removed.clone(), display.join("sub/gone")] {
+            assert!(root.touches(&removed, &std::collections::HashSet::from([crate::lsp::path_key(&path)])));
+        }
+        let neighbour = Path::new("/private/tmp/actual-other/sub/gone");
+        assert!(root.display_path(neighbour).is_none());
+        assert!(super::listing::under_git(root.display_path(&native.join(".git/index")).unwrap().strip_prefix(&display).unwrap()));
+    }
+
     #[test]
     fn watcher_refreshes_listing_and_keeps_folders_renamable() {
-        let dir = std::env::temp_dir().join(format!("rustcode-explorer-watch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let temp = crate::paths::TempDir::new("explorer-watch");
+        let actual = temp.0.join("project");
+        std::fs::create_dir_all(actual.join("sub")).unwrap();
+        std::fs::write(actual.join("sub/baseline.txt"), "").unwrap();
+        #[cfg(target_os = "macos")]
+        let dir = {
+            let alias = temp.0.join("display-name");
+            std::os::unix::fs::symlink(&actual, &alias).unwrap();
+            alias
+        };
+        #[cfg(not(target_os = "macos"))]
+        let dir = actual.clone();
         let ctx = egui::Context::default();
         let mut explorer = Explorer::default();
         explorer.set_root(dir.clone());
@@ -1557,20 +1645,19 @@ mod tests {
             }
         };
         wait(&mut explorer, &dir, "sub");
+        wait(&mut explorer, &dir.join("sub"), "baseline.txt");
         let start = Instant::now();
-        while explorer.watch.is_none() {
+        while explorer.watch.is_none() || !explorer.loader.pending.is_empty() {
             explorer.update(&dir, &ctx, &mut Vec::new());
             assert!(start.elapsed() < Duration::from_secs(10), "watcher did not start");
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        std::fs::write(dir.join("sub").join("外部で作成.txt"), "").unwrap();
+        std::fs::write(actual.join("sub").join("外部で作成.txt"), "").unwrap();
         wait(&mut explorer, &dir.join("sub"), "外部で作成.txt");
 
         // 監視中でもサブフォルダーは改名できる。
-        std::fs::rename(dir.join("sub"), dir.join("renamed")).unwrap();
+        std::fs::rename(actual.join("sub"), actual.join("renamed")).unwrap();
         wait(&mut explorer, &dir, "renamed");
-        drop(explorer);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
