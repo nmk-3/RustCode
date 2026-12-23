@@ -383,3 +383,23 @@ fn view_icons_never_overlap_the_gear_button() {
         assert!(!visible.is_positive() || visible.bottom() <= gear_top + 4.0, "{visible:?}");
     }
 }
+
+#[test]
+fn notification_history_opens_and_clears_recent_messages() {
+    let mut h = harness();
+    h.app.chrome.notification_history.clear();
+    h.app.toasts.clear();
+    h.app.chrome.notification_history.push("Cannot save: Access is denied.\nC:\\work\\file.rs".to_owned());
+    h.app.chrome.notification_history.push("Plugins reloaded.".to_owned());
+    h.app.notify("File saved.");
+    let bell = pos2(1200.0 - 18.0, 800.0 - 13.0);
+    click(&mut h, bell);
+    let shown = frame(&mut h, Vec::new()).0;
+    assert!(shown.iter().any(|(t, _)| t == "Notifications"), "{shown:?}");
+    assert!(shown.iter().any(|(t, _)| t == "C:\\work\\file.rs"), "{shown:?}");
+    assert!(shown.iter().any(|(t, _)| t == "Plugins reloaded."), "{shown:?}");
+    let clear = position(&mut h, "Clear all");
+    click(&mut h, clear);
+    assert!(h.app.chrome.notification_history.is_empty());
+    assert!(h.app.toasts.is_empty());
+}

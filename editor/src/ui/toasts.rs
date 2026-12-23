@@ -15,7 +15,7 @@ const MAX_HISTORY: usize = 50;
 
 /// 文面から、通知の種類を選ぶ(通知する側は文字列だけを渡すため)。
 /// 単語は英語(小文字)で持ち、表示言語の訳があればそれも見る。
-fn severity(message: &str) -> Icon {
+pub(super) fn severity(message: &str) -> Icon {
     const FAILED: [&str; 9] = [
         mark("cannot"),
         mark("could not"),

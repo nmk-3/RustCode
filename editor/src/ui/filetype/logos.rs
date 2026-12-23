@@ -41,6 +41,7 @@ fn tile(kind: Kind, bg: Color32) -> Option<usize> {
         Kind::Sql => if canvas::luminance(bg) > 0.45 { 27 } else { 22 },
         Kind::Dockerfile => 23,
         Kind::Makefile => 24,
+        Kind::GitIgnore => 28,
         _ => return None,
     })
 }
@@ -109,7 +110,7 @@ mod tests {
     fn atlas_tiles_are_transparent_and_have_the_expected_mapping() {
         let icon = eframe::icon_data::from_png_bytes(PNG).unwrap();
         assert_eq!([icon.width as usize, icon.height as usize], SIZE);
-        for index in 0..28 {
+        for index in 0..29 {
             let x = (index % COLS) * TILE;
             let y = (index / COLS) * TILE;
             let alpha = |px, py| icon.rgba[((y + py) * SIZE[0] + x + px) * 4 + 3];
@@ -125,10 +126,12 @@ mod tests {
         assert_eq!(tile(Kind::Sql, Color32::BLACK), Some(22));
         assert_eq!(tile(Kind::Go, Color32::BLACK), Some(12));
         assert_eq!(tile(Kind::Markdown, Color32::WHITE), Some(17));
+        assert_eq!(tile(Kind::GitIgnore, Color32::BLACK), Some(28));
+        assert_eq!(tile(Kind::GitIgnore, Color32::WHITE), Some(28));
         assert_eq!(tile(Kind::Jsx, Color32::WHITE), tile(Kind::Tsx, Color32::WHITE));
         assert!(tile(Kind::Rhai, Color32::WHITE).is_none());
         assert!(tile(Kind::Other, Color32::WHITE).is_none());
-        assert_eq!(Kind::ALL.iter().filter(|&&kind| tile(kind, Color32::BLACK).is_some()).count(), 26);
+        assert_eq!(Kind::ALL.iter().filter(|&&kind| tile(kind, Color32::BLACK).is_some()).count(), 27);
     }
 
     #[test]

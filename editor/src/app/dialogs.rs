@@ -7,7 +7,7 @@ use eframe::egui::{self, Align, Layout, RichText, Sense, vec2};
 use super::{App, NewPluginForm};
 use crate::plugin::ReviewRequest;
 use crate::theme::{self, Theme};
-use crate::ui::icons::{self, Icon};
+use crate::ui::icons;
 use crate::ui::widgets;
 
 pub(crate) enum Dialog {
@@ -21,27 +21,6 @@ pub(crate) enum Dialog {
     About,
     /// フォルダーを信頼するかの確認。
     Trust(PathBuf),
-}
-
-/// アイコンと見出し、その下の説明。
-pub(super) fn heading(ui: &mut egui::Ui, theme: &Theme, icon: Icon, title: &str, detail: &str) {
-    ui.horizontal_top(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-        let color = if icon == Icon::Warning { theme.warning } else { theme.info };
-        // 種類の色をうっすら敷いた丸の中に絵を置く。
-        ui.painter().circle_filled(rect.center(), 16.0, theme::mix(theme.popup_bg, color, 0.16));
-        icons::paint(ui.painter(), icon, rect.center(), color, 1.3);
-        ui.add_space(10.0);
-        ui.vertical(|ui| {
-            ui.set_width(ui.available_width());
-            let font = theme::semibold(ui.ctx(), theme::tokens::text_size::TITLE);
-            ui.add(egui::Label::new(RichText::new(title).font(font)).wrap());
-            if !detail.is_empty() {
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(detail).color(theme.text_dim)).wrap());
-            }
-        });
-    });
 }
 
 /// LSP の確認と同じコンパクトな警告表示。文章の右端を返す。

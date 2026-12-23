@@ -7,7 +7,7 @@ Revision: a13e818f353cf02ba5349ee7b371693e202781e8
 Original SVG paths: icons/rust.svg, python.svg, javascript.svg, typescript.svg,
 react.svg, html.svg, css.svg, c.svg, cpp.svg, csharp.svg, java.svg, kotlin.svg,
 ruby.svg, php.svg, swift.svg, powershell.svg, markdown.svg, json.svg, toml.svg,
-yaml.svg, console.svg, database.svg, docker.svg, makefile.svg.
+yaml.svg, console.svg, database.svg, docker.svg, makefile.svg, git.svg.
 Each was rasterized, fitted proportionally to a transparent tile, and packed
 into a PNG atlas. The light-background TOML variant changes only the T fill
 from #cfd8dc to #526067. The light-background JavaScript and SQL variants use
@@ -18,6 +18,13 @@ Rust logo artwork: Rust Foundation, CC BY 4.0:
 https://creativecommons.org/licenses/by/4.0/
 https://rustfoundation.org/policy/rust-trademark-policy/
 The Material Icon Theme Rust icon is a simplified rendition; rasterized for identification.
+
+Git logo artwork: Jason Long, CC BY 3.0 Unported:
+https://git-scm.com/community/logos
+https://creativecommons.org/licenses/by/3.0/
+The Material Icon Theme git.svg is a stylized rendition, rasterized for
+file-type identification. Git and its logo are trademarks of Software
+Freedom Conservancy; no affiliation or endorsement is implied.
 
 Go logo (Blue)
 https://go.dev/blog/go-brand/Go-Logo/PNG/Go-Logo_Blue.png

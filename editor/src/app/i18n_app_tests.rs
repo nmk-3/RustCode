@@ -543,11 +543,23 @@ fn plugin_template_labels_and_plain_text_follow_all_bundled_languages() {
             }
             let default = crate::plugin::TemplateKind::default();
             let description = i18n::t(default.description());
-            assert!(shot.find(&description).is_some(), "[{id}] missing description {description}");
+            // Command の説明だけは新しいデザインで利用者が非表示を指定した。
+            assert!(shot.find(&description).is_none(), "[{id}] unexpected command description");
             for key in ["Create", "Cancel"] {
                 let label = i18n::t(key);
                 assert!(shot.find(&label).is_some_and(|i| i.visible().is_positive()), "[{id}] {label} unavailable");
             }
+            assert!(shot.off_screen().is_empty(), "[{id}] off-screen controls");
+        }
+        // ほかの種類の説明（Python/JavaScript の承認案内を含む）は残す。
+        for kind in crate::plugin::TemplateKind::ALL.into_iter().filter(|kind| *kind != crate::plugin::TemplateKind::Command) {
+            let Some(super::Dialog::NewPlugin(form)) = h.app.dialog.as_mut() else {
+                panic!("plugin dialog closed");
+            };
+            form.kind = kind;
+            let shot = audit::settle(&mut h, NORMAL, 1.0);
+            let description = i18n::t(kind.description());
+            assert!(shot.find(&description).is_some(), "[{id}] missing description {description}");
             assert!(shot.off_screen().is_empty(), "[{id}] off-screen controls");
         }
         h.app.dialog = None;

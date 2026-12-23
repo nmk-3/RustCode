@@ -1,6 +1,6 @@
 //! 下端のステータスバー。どの区画も押すと関連する操作をする。
 use eframe::egui::{
-    self, Align, Align2, CursorIcon, FontId, Frame, Id, Layout, Panel, Popup, Rect, Response, RichText, Stroke, pos2,
+    self, Align, CursorIcon, FontId, Frame, Id, Layout, Panel, Popup, Rect, Response, RichText, Stroke, pos2,
     vec2,
 };
 
@@ -375,36 +375,120 @@ impl App {
         let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t("Notification history"));
         let mut clear = false;
         Popup::menu(&response).show(|ui| {
-            ui.set_width(340.0);
+            let width = (ui.ctx().content_rect().width() - 24.0).clamp(1.0, 377.0);
+            ui.set_width(width);
             let history = &self.chrome.notification_history;
-            ui.label(RichText::new(t("Notifications")).small().color(self.theme.text_dim));
-            if history.is_empty() && self.toasts.is_empty() {
-                let (rect, _) = ui.allocate_exact_size(vec2(340.0, 40.0), egui::Sense::hover());
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    t("No new notifications"),
-                    FontId::proportional(12.5),
-                    self.theme.text_dim,
-                );
-                return;
-            }
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                let current = self.toasts.iter().map(|t| &t.0);
-                for message in history.iter().chain(current).rev() {
-                    ui.add(egui::Label::new(message).wrap().selectable(true));
-                    widgets::divider(ui, &self.theme);
+            let empty = history.is_empty() && self.toasts.is_empty();
+            ui.horizontal(|ui| {
+                let title_width = if empty { ui.available_width() } else { ui.available_width() * 0.55 };
+                ui.allocate_ui_with_layout(vec2(title_width, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(
+                        RichText::new(t("Notifications")).size(14.0).strong().color(self.theme.text),
+                    ).wrap());
+                });
+                if !empty {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width().max(0.0), 24.0), Layout::right_to_left(Align::Center), |ui| {
+                        clear = widgets::compact_button_variant(
+                            ui, &self.theme, &t("Clear all"), widgets::Variant::Ghost,
+                        ).clicked();
+                    });
                 }
             });
-            if ui.button(t("Clear all")).clicked() {
-                clear = true;
+            widgets::divider(ui, &self.theme);
+            if empty {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(9.0);
+                    ui.add(egui::Label::new(
+                        RichText::new(t("No new notifications")).color(self.theme.text_dim),
+                    ).wrap());
+                    ui.add_space(9.0);
+                });
+                return;
             }
+            let height = (ui.ctx().content_rect().height() - 92.0).clamp(16.0, 300.0);
+            egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 7.0;
+                let current = self.toasts.iter().map(|t| &t.0);
+                for message in history.iter().chain(current).rev() {
+                    notification_card(ui, &self.theme, message);
+                }
+            });
         });
         if clear {
             self.chrome.notification_history.clear();
             // 表示中の通知も一覧に出ているので、あとで履歴へ戻らないように消す。
             self.toasts.clear();
         }
+    }
+}
+
+/// 独立した行にある絶対パスだけを表示上のパス枠にする。ファイルへのアクセスは行わない。
+fn notification_path_line(line: &str) -> bool {
+    let line = line.trim();
+    let bytes = line.as_bytes();
+    // Linux と Windows の形式を、実行環境にかかわらず扱う。
+    line.starts_with('/') || line.starts_with("\\\\")
+        || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'))
+}
+
+/// 通知本文と独立したパス行を描く。元の文字列は変更せず、選択・コピーも可能。
+fn notification_message(ui: &mut egui::Ui, theme: &theme::Theme, message: &str) {
+    if !message.lines().any(notification_path_line) {
+        ui.add(egui::Label::new(RichText::new(message).size(13.0).color(theme.text)).wrap().selectable(true));
+        return;
+    }
+    for line in message.lines() {
+        if notification_path_line(line) {
+            Frame::new()
+                .fill(theme.popup_bg)
+                .stroke(Stroke::new(1.0, theme.border_strong()))
+                .corner_radius(theme::tokens::radius::XS)
+                .inner_margin(egui::Margin::symmetric(6, 3))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(line).monospace().size(12.0).color(theme.text))
+                        .wrap().selectable(true));
+                });
+        } else {
+            ui.add(egui::Label::new(RichText::new(line).size(13.0).color(theme.text)).wrap().selectable(true));
+        }
+    }
+}
+
+/// 3B: 統一したカードの左端とアイコンで通知の種類を伝える。
+fn notification_card(ui: &mut egui::Ui, theme: &theme::Theme, message: &str) {
+    let kind = super::toasts::severity(message);
+    let fill = theme.raised(theme.popup_bg, 0.035);
+    let accent = theme::ensure_contrast(match kind {
+        Icon::Error => theme.error,
+        Icon::Warning => theme.warning,
+        _ => theme.info,
+    }, fill, 3.0);
+    let response = Frame::new().fill(fill)
+        .stroke(Stroke::new(1.0, theme.border_soft()))
+        .corner_radius(theme::tokens::radius::XS)
+        .inner_margin(egui::Margin { left: 39, right: 9, top: 9, bottom: 9 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            notification_message(ui, theme, message);
+        }).response;
+    let rect = response.rect;
+    let painter = ui.painter().with_clip_rect(rect);
+    let edge = Rect::from_min_max(rect.left_top() + vec2(1.0, 6.0), rect.left_bottom() + vec2(4.0, -6.0));
+    painter.rect_filled(edge, 1.0, accent);
+    let center = rect.left_top() + vec2(21.0, 18.0);
+    if matches!(kind, Icon::Warning) {
+        painter.add(egui::Shape::convex_polygon(
+            vec![center + vec2(0.0, -7.0), center + vec2(8.0, 6.0), center + vec2(-8.0, 6.0)],
+            accent, Stroke::NONE,
+        ));
+        let ink = theme::ensure_contrast(fill, accent, 4.5);
+        painter.line_segment([center + vec2(0.0, -2.5), center + vec2(0.0, 1.0)], Stroke::new(1.6, ink));
+        painter.circle_filled(center + vec2(0.0, 3.5), 0.9, ink);
+    } else {
+        icons::paint(&painter, kind, center, accent, 0.9);
     }
 }
 
@@ -442,5 +526,34 @@ impl App {
             return filetype::emblem_of_language(chosen);
         }
         filetype::plugin_emblem_of_file(&doc.name()).unwrap_or_else(|| filetype::emblem_of_language(shown))
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+
+    #[test]
+    fn notification_cards_wrap_long_paths_within_the_available_width() {
+        egui::__run_test_ui(|ui| {
+            for theme in [theme::Theme::dark_modern(), theme::Theme::light()] {
+                let message = format!("Cannot save: Access is denied.\nC:\\work\\{}.rs", "long".repeat(100));
+                let response = ui.allocate_ui_with_layout(vec2(180.0, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(180.0);
+                    notification_card(ui, &theme, &message);
+                }).response;
+                assert!(response.rect.width() <= 181.0, "{:?}", response.rect);
+            }
+        });
+    }
+
+    #[test]
+    fn notification_path_lines_recognize_native_paths_but_not_inline_text() {
+        for path in ["/home/user/file.rs", "C:\\work\\file.rs", "D:/work/app.rs", "\\\\server\\share\\file.rs"] {
+            assert!(notification_path_line(path), "{path}");
+        }
+        for text in ["Cannot save: C:\\work\\file.rs", "https://example.com", "C:relative.rs", "File saved.", ""] {
+            assert!(!notification_path_line(text), "{text}");
+        }
     }
 }
