@@ -191,7 +191,7 @@ impl Documents {
             // SAFETY: target is retained and implements Foundation's two-argument event handler.
             unsafe {
                 NSAppleEventManager::sharedAppleEventManager().setEventHandler_andSelector_forEventClass_andEventID(
-                    &*self.0, sel!(reopenApplication:reply:), CORE, REOPEN,
+                    &self.0, sel!(reopenApplication:reply:), CORE, REOPEN,
                 );
             }
             state.reopen_installed.set(true);
