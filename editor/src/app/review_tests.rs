@@ -284,6 +284,22 @@ fn clicking_the_title_bar_keeps_the_editor_focused() {
 }
 
 #[test]
+fn clicking_the_title_bar_keeps_the_search_field_focused() {
+    let mut h = Harness::new();
+    h.press(Key::F, CTRL | Modifiers::SHIFT);
+    h.idle();
+    h.text("needle");
+    h.idle();
+
+    click(&mut h, pos2(880.0, 17.0));
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(crate::search::query_id()));
+    h.text("-after");
+    h.idle();
+    assert!(h.text_position("needle-after").is_some());
+    assert_eq!(h.doc(0), "");
+}
+
+#[test]
 fn a_saved_settings_file_takes_effect_and_is_not_overwritten_while_broken() {
     let temp = TempDir::new("settings-edit");
     let file = temp.file("settings.json", "{\"font_size\": 14}");

@@ -28,7 +28,7 @@ impl App {
                 ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, self.theme.border_soft()));
                 // 何もない所はウィンドウの移動と最大化。ボタンはこの上に重ねる。
                 // タイトルバーを押しても、入力先は変えない(あとで戻す)。
-                if !crate::NATIVE_WINDOW_FRAME && drag_area(ui, bar) {
+                if toolbar_background_clicked(ui, bar, crate::NATIVE_WINDOW_FRAME) {
                     self.chrome.title_clicked = true;
                 }
 
@@ -318,8 +318,12 @@ impl App {
     }
 }
 
-/// タイトルバーの何もない所: ドラッグで移動、ダブルクリックで最大化。
-fn drag_area(ui: &mut egui::Ui, bar: Rect) -> bool {
+/// Register the background before the controls so only a click on empty space restores input focus.
+fn toolbar_background_clicked(ui: &mut egui::Ui, bar: Rect, native_frame: bool) -> bool {
+    if native_frame {
+        // This is content, not a caption: never drag/zoom the window or add a keyboard tab stop.
+        return ui.interact(bar, Id::unique("toolbar_background"), Sense::CLICK).clicked_by(PointerButton::Primary);
+    }
     let response = ui.interact(bar, Id::unique("title_drag"), Sense::click_and_drag());
     let ctx = ui.ctx();
     if response.double_clicked() {
@@ -329,4 +333,55 @@ fn drag_area(ui: &mut egui::Ui, bar: Rect) -> bool {
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
     response.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, RawInput, ViewportId};
+
+    #[test]
+    fn toolbar_background_respects_the_frame_owner_and_foreground_controls() {
+        let bar = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 34.0));
+        let empty = pos2(50.0, 17.0);
+        let control = Rect::from_center_size(pos2(150.0, 17.0), vec2(48.0, 24.0));
+        let button = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+
+        for native in [true, false] {
+            let ctx = egui::Context::default();
+            let mut time = 0.0;
+            let mut commands = Vec::new();
+            let mut frame = |events| {
+                time += 0.03;
+                let input = RawInput { time: Some(time), events, ..Default::default() };
+                let mut hit = (false, false);
+                let mut output = ctx.run_ui(input, |ui| {
+                    hit.0 = toolbar_background_clicked(ui, bar, native);
+                    hit.1 = ui.interact(control, Id::unique("test_control"), Sense::click()).clicked();
+                });
+                commands.extend(output.viewport_output[&ViewportId::ROOT].commands.iter().cloned());
+                output.textures_delta.clear();
+                hit
+            };
+            frame(Vec::new());
+            if native {
+                let background = ctx.read_response(Id::unique("toolbar_background")).unwrap();
+                assert!(!background.sense.is_focusable() && !background.sense.senses_drag());
+            }
+            for (pos, expected) in [(empty, (true, false)), (empty, (true, false)), (control.center(), (false, true))] {
+                frame(vec![Event::PointerMoved(pos)]);
+                frame(vec![button(pos, true)]);
+                assert_eq!(frame(vec![button(pos, false)]), expected);
+            }
+            let moved = empty + vec2(30.0, 0.0);
+            frame(vec![Event::PointerMoved(empty)]);
+            frame(vec![button(empty, true)]);
+            frame(vec![Event::PointerMoved(moved)]);
+            frame(vec![button(moved, false)]);
+            assert_eq!(commands.contains(&ViewportCommand::StartDrag), !native);
+            assert_eq!(commands.contains(&ViewportCommand::Maximized(true)), !native);
+        }
+    }
 }

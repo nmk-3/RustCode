@@ -252,12 +252,28 @@ fn compile(source: &str) -> (Script, LogSink) {
     (script, sink)
 }
 
+// Functional assertions test the API, not how fast a shared CI runner executes it.
+// Never let a watchdog timeout count as an expected API error.
 fn run(source: &str) -> Result<Vec<PluginEffect>, String> {
+    run_with_deadline(source, Duration::from_secs(5)).inspect_err(|error| {
+        assert!(!is_deadline_error(error), "functional script timed out: {error}");
+    })
+}
+
+fn is_deadline_error(error: &str) -> bool {
+    error.contains(crate::tr!("Stopped because it exceeded the time limit").as_ref())
+}
+
+fn run_with_deadline(source: &str, limit: Duration) -> Result<Vec<PluginEffect>, String> {
     let (script, _) = compile(source);
     let mut call = CallState::new(&context("本文", "", 1, 1));
-    script
-        .call("f", &mut call, Dynamic::UNIT, Duration::from_millis(200))
-        .map(|()| call.finish())
+    script.call("f", &mut call, Dynamic::UNIT, limit).map(|()| call.finish())
+}
+
+#[test]
+fn expired_script_deadline_is_reported() {
+    let error = run_with_deadline("fn f() { for i in 0..100 { goto(1, 1); } }", Duration::ZERO).unwrap_err();
+    assert!(is_deadline_error(&error), "{error}");
 }
 
 #[test]
@@ -276,7 +292,7 @@ fn infinite_loops_and_resource_bombs_are_stopped() {
     ];
     for source in bombs {
         let started = Instant::now();
-        assert!(run(source).is_err(), "{source}");
+        assert!(run_with_deadline(source, Duration::from_millis(200)).is_err(), "{source}");
         assert!(started.elapsed() < Duration::from_secs(5), "{source}: {:?}", started.elapsed());
     }
 }
@@ -565,7 +581,7 @@ fn scripts_cannot_build_values_that_crash_the_editor() {
     }
     // 変数を取り込むクロージャを重ねると、破棄するときにスタックがあふれた。取り込み自体をできなくしてある。
     let chain = "fn f() { let f = 0; loop { let g = f; f = || g; } }";
-    assert!(run(chain).is_err());
+    assert!(run_with_deadline(chain, Duration::from_millis(200)).is_err());
     // 取り込まないクロージャは使える。
     assert!(run("fn f() { [1, 2].map(|x| x + 1).filter(|x| x > 2); }").is_ok());
 }
@@ -589,7 +605,7 @@ fn memory_use_is_bounded() {
         "s.replace('x', s);",
         "for i in 0..6 { insert(s); }",
     ] {
-        assert!(run(&format!("fn f() {{ {big} {body} }}")).is_err(), "{body}");
+        assert!(run_with_deadline(&format!("fn f() {{ {big} {body} }}"), Duration::from_millis(200)).is_err(), "{body}");
     }
 }
 
@@ -1172,16 +1188,21 @@ fn text_helpers_json_regex_and_paths() {
             "3",
         ]
     );
-    for bad in [
-        "json_parse(\"{\")",
-        "regex_is_match(\"a\", \"(\")",
-        "regex_is_match(\"a\", \"a{1000}{1000}{1000}\")",
-        "json_parse(\"[\".repeat(40) + \"]\".repeat(40))",
+    let nested = format!("json_parse(\"{}{}\")", "[".repeat(40), "]".repeat(40));
+    for (bad, expected) in [
+        ("json_parse(\"{\")", "Invalid JSON:"),
+        ("regex_is_match(\"a\", \"(\")", "Invalid regular expression:"),
+        ("regex_is_match(\"a\", \"a{1000}{1000}{1000}\")", "Invalid regular expression:"),
+        (nested.as_str(), "JSON can be nested up to 32 levels"),
     ] {
-        assert!(run(&format!("fn f() {{ {bad}; }}")).is_err(), "{bad}");
+        let error = run(&format!("fn f() {{ {bad}; }}")).unwrap_err();
+        assert!(error.contains(expected), "{bad}: {error}");
     }
     // 巨大な置換結果は作らない。
-    assert!(run("fn f() { let s = \"x\"; s.pad(1000000, 'x'); s = regex_replace(s, \"x\", \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"); regex_replace(s, \"y\", s); }").is_err());
+    assert!(run_with_deadline(
+        "fn f() { let s = \"x\"; s.pad(1000000, 'x'); s = regex_replace(s, \"x\", \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"); regex_replace(s, \"y\", s); }",
+        Duration::from_millis(200),
+    ).is_err());
 }
 
 

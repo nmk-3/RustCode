@@ -424,7 +424,7 @@ impl Suggest {
         }
         let byte = ops::byte_of(frame.text, caret);
         let before = &frame.text[..byte];
-        let (length, width) = word_before(before);
+        let (length, width) = word_before(before.chars());
         let prefix_start = byte - width;
         let prefix = &frame.text[prefix_start..byte];
         let anchor = caret - length;
@@ -668,8 +668,8 @@ mod tests {
 }
 
 /// `before` の末尾にある単語の (文字数, バイト数)。キャレットを動かすたびに呼ぶので、単語より前は読まない。
-fn word_before(before: &str) -> (usize, usize) {
-    before.chars().rev().take_while(|&c| is_word(c)).fold((0, 0), |(n, bytes), c| (n + 1, bytes + c.len_utf8()))
+fn word_before(before: impl DoubleEndedIterator<Item = char>) -> (usize, usize) {
+    before.rev().take_while(|&c| is_word(c)).fold((0, 0), |(n, bytes), c| (n + 1, bytes + c.len_utf8()))
 }
 
 #[cfg(test)]
@@ -678,14 +678,16 @@ mod word_before_tests {
 
     #[test]
     fn only_the_word_itself_is_scanned() {
-        assert_eq!(word_before("a 日本"), (2, 6));
-        assert_eq!(word_before("abc "), (0, 0));
-        // 単語がない位置で本文の先頭まで走査すると、この回数は終わらない。
-        let text = "word ".repeat(1_600_000);
-        let start = std::time::Instant::now();
-        for _ in 0..2000 {
-            assert_eq!(word_before(std::hint::black_box(&text)), (0, 0));
+        // 単語と直前の区切りだけを読む。処理時間ではなく実際に読んだ文字数を確かめる。
+        for (text, word, expected_reads) in [
+            ("long prefix 日本", (2, 6), 3),
+            ("long prefix ", (0, 0), 1),
+            ("日本", (2, 6), 2),
+            ("", (0, 0), 0),
+        ] {
+            let mut reads = 0;
+            assert_eq!(word_before(text.chars().inspect(|_| reads += 1)), word);
+            assert_eq!(reads, expected_reads);
         }
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }

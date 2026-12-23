@@ -553,78 +553,106 @@ fn a_plugin_cannot_cancel_or_write_to_another_plugins_task() {
 
 // ---- ネットワーク -----------------------------------------------------------------------
 
-/// 1 回だけ応答する、この PC の中のサーバー。受け取った要求の先頭行と本文を返す。
-fn serve_once(status: &str, content_type: &str, body: Vec<u8>) -> (u16, std::thread::JoinHandle<String>) {
+/// テストのスコープ内で1回だけ応答し、クライアントの結果とサーバーが実際に受け取った要求を返す。
+fn serve_once<T>(
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    request: impl FnOnce(u16, std::sync::mpsc::Sender<()>) -> T,
+) -> (T, String) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (status, content_type) = (status.to_owned(), content_type.to_owned());
-    let handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0; 4096];
-        let mut expected = None;
-        loop {
-            let n = stream.read(&mut buffer).unwrap_or(0);
-            request.extend_from_slice(&buffer[..n]);
-            let text = String::from_utf8_lossy(&request).into_owned();
-            if let Some(head_end) = text.find("\r\n\r\n") {
-                let length = text[..head_end]
-                    .lines()
-                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
-                    .unwrap_or(0);
-                expected.get_or_insert(head_end + 4 + length);
+    let (release, gate) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            gate.recv_timeout(Duration::from_secs(20)).expect("client did not release the reply");
+            reply_once(listener, status, content_type, body)
+        });
+        let result = request(port, release);
+        (result, server.join().unwrap())
+    })
+}
+
+fn reply_once(listener: TcpListener, status: &str, content_type: &str, body: &[u8]) -> String {
+    // The scoped server must also be able to join if the client never connects.
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
             }
-            if n == 0 || expected.is_some_and(|e| request.len() >= e) {
-                break;
-            }
+            Err(e) => panic!("HTTP test server did not accept a connection: {e}"),
         }
-        let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Test: yes\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(head.as_bytes()).unwrap();
-        stream.write_all(&body).unwrap();
-        String::from_utf8_lossy(&request).into_owned()
-    });
-    (port, handle)
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut request = Vec::new();
+    let mut buffer = [0; 4096];
+    let mut expected = None;
+    loop {
+        let n = stream.read(&mut buffer).unwrap_or(0);
+        request.extend_from_slice(&buffer[..n]);
+        let text = String::from_utf8_lossy(&request).into_owned();
+        if let Some(head_end) = text.find("\r\n\r\n") {
+            let length = text[..head_end]
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                .unwrap_or(0);
+            expected.get_or_insert(head_end + 4 + length);
+        }
+        if n == 0 || expected.is_some_and(|e| request.len() >= e) {
+            break;
+        }
+    }
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Test: yes\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    String::from_utf8_lossy(&request).into_owned()
 }
 
 #[test]
 fn http_requests_work_against_a_local_server_without_blocking() {
     let mut h = Harness::new(&[Permission::Network]);
-    let (port, server) = serve_once("200 OK", "text/plain; charset=utf-8", "こんにちは".as_bytes().to_vec());
-    let started = Instant::now();
-    let task = match h.call(
-        "http.request",
-        json!({ "url": format!("http://127.0.0.1:{port}/path?q=1"), "headers": { "X-Mine": "1" } }),
-    ) {
-        Ok(Outcome::Pending(task)) => task,
-        other => panic!("{other:?}"),
-    };
-    assert!(started.elapsed() < Duration::from_millis(500));
-    let response = h.wait(task).remove(0).result.unwrap();
+    let (response, request) = serve_once("200 OK", "text/plain; charset=utf-8", "こんにちは".as_bytes(), |port, release| {
+        let task = match h.call(
+            "http.request",
+            json!({ "url": format!("http://127.0.0.1:{port}/path?q=1"), "headers": { "X-Mine": "1" } }),
+        ) {
+            Ok(Outcome::Pending(task)) => task,
+            other => panic!("{other:?}"),
+        };
+        // The server cannot reply until dispatch has already returned Pending.
+        release.send(()).unwrap();
+        h.wait(task).remove(0).result.unwrap()
+    });
     assert_eq!(response["status"], json!(200));
     assert_eq!(response["body"], json!("こんにちは"));
     assert_eq!(response["headers"]["x-test"], json!("yes"));
-    let request = server.join().unwrap();
     assert!(request.starts_with("GET /path?q=1 HTTP/1.1"), "{request}");
     assert!(request.to_lowercase().contains("x-mine: 1"), "{request}");
 
     // POST と、HTTP のエラー状態(エラーにせず、状態を返す)。
-    let (port, server) = serve_once("404 Not Found", "application/json", b"{\"e\":1}".to_vec());
-    let response = h.value("http.request", json!({ "url": format!("http://127.0.0.1:{port}/"), "method": "post", "body": "データ" }));
+    let (response, request) = serve_once("404 Not Found", "application/json", b"{\"e\":1}", |port, release| {
+        release.send(()).unwrap();
+        h.value("http.request", json!({ "url": format!("http://127.0.0.1:{port}/"), "method": "post", "body": "データ" }))
+    });
     assert_eq!(response["status"], json!(404));
     assert_eq!(response["body"], json!("{\"e\":1}"));
-    let request = server.join().unwrap();
     assert!(request.starts_with("POST / HTTP/1.1") && request.ends_with("データ"), "{request}");
 
     // Shift_JIS の応答。
     let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("日本語");
-    let (port, server) = serve_once("200 OK", "text/html; charset=Shift_JIS", sjis.into_owned());
-    let response = h.value("http.request", json!({ "url": format!("http://127.0.0.1:{port}/") }));
+    let (response, _) = serve_once("200 OK", "text/html; charset=Shift_JIS", &sjis, |port, release| {
+        release.send(()).unwrap();
+        h.value("http.request", json!({ "url": format!("http://127.0.0.1:{port}/") }))
+    });
     assert_eq!(response["body"], json!("日本語"));
-    server.join().unwrap();
 }
 
 #[test]
