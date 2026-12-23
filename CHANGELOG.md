@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.2.1
+
+**RustCode 0.2.1 adds customizable keyboard shortcuts, improves notifications and plugin management, fixes editor and interface interactions, and reduces memory use.**
+
+### What's changed
+
+- **Keyboard shortcuts**: Customize, search and reset shortcuts from **Settings → Keyboard Shortcuts**. Conflicting and reserved keys are protected, and menus and tooltips reflect the current assignments. Improved handling of AltGr, IME input and terminal shortcuts.
+- **Notifications and plugins**: Redesigned the notification center with clearer spacing, severity icons and paths. Notification history keeps its order independently of dismissed or expired popups. Improved the Create New Plugin dialog, added **Open Plugins Folder**, and fixed plugin selection, shortcut labels and dialog cancellation.
+- **Editor and search**: Improved narrow Find and Replace layouts so the selected match stays visible. Long search results and Quick Open entries expose their full names or paths. Fixed copying from the selected side of a Git diff, Markdown heading anchors and Go to Line column previews.
+- **Interface and navigation**: Added Git configuration file icons, improved Explorer selection and folder creation, corrected breadcrumb and tab actions, and reset settings scroll position when changing categories. Improved keyboard focus, accessibility metadata and translated layouts.
+- **Safety and reliability**: Prevented unintended shortcut fallback, protected settings when changes cannot be saved, and blocked file drops while confirmation dialogs are open. Improved opening the plugin directory on Windows and Linux.
+- **Memory use**: Reduced allocations in syntax highlighting, UTF-8 file loading and shortcut handling while preserving editing and file-saving behavior.
+
+### Install or update on Windows 10 or 11 (x64)
+
+If you installed v0.2.0 with automatic updates enabled, close all RustCode windows after the update downloads. You can also use **Help → Check for Updates**.
+
+For a manual install, close RustCode and run **`RustCode-v0.2.1-windows-x64-setup.exe`** from **Assets**. Choose your existing installation folder to keep your settings and plugins. For the portable version, extract **`RustCode-v0.2.1-windows-x64.zip`** to a writable folder and run `rustcode.exe`.
+
+The installer and editor are unsigned, so Windows may show a SmartScreen warning. Each download has a matching `.sha256` file.
+
+### Install on Linux (x86-64 preview)
+
+Use Ubuntu Desktop 24.04, Debian 13, or another x86-64 Linux desktop with glibc 2.39 or later. Verify the matching SHA-256, extract the entire **`RustCode-v0.2.1-linux-x86_64.tar.xz`** archive, and run `./rustcode` from its directory.
+
+On X11, install `libxkbcommon-x11-0` on Ubuntu or Debian. File choosers need a desktop portal with a file chooser backend or `zenity`. Wayland clipboard support depends on the compositor and its protocols. Linux has no installer or automatic updates.
+
+### 日本語での更新方法
+
+v0.2.1 ではショートカットの変更・検索・リセット機能を追加し、通知一覧、プラグイン作成画面、プラグインフォルダーへのリンク、Git 設定ファイルのアイコンを改善しました。検索・置換、設定のスクロール、Git 差分のコピー、エクスプローラー、ダイアログの操作や翻訳表示の不備を修正し、構文ハイライト・ファイル読み込み・ショートカット処理の不要なメモリ確保も削減しました。
+
+v0.2.0 のインストーラー版で自動更新がオンの場合、ダウンロード後にすべてのウィンドウを閉じると更新されます。手動で更新する場合は RustCode を閉じ、**Assets** の **`RustCode-v0.2.1-windows-x64-setup.exe`** を今のインストール先に入れてください。ポータブル版は ZIP をすべて展開して使えます。
+
+Linux は Ubuntu Desktop 24.04 や Debian 13 などで、ハッシュを確認して **`RustCode-v0.2.1-linux-x86_64.tar.xz`** を展開し、デスクトップの端末から `./rustcode` を実行してください。X11 では `libxkbcommon-x11-0`、ファイル選択にはデスクトップポータルのバックエンドまたは `zenity` が必要です。Linux の自動更新には対応していません。
+
+[Full changelog](https://github.com/nmk-3/RustCode/compare/v0.2.0...v0.2.1) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v0.2.1/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
+
 ## v0.2.0
 
 **RustCode 0.2.0 adds its first Linux x86-64 preview, improves workspace safety, refines the interface and language support, and reduces unnecessary work in the editor.**
