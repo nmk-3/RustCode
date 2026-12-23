@@ -96,7 +96,7 @@ impl App {
             .filter(|c| c.0 != "workbench.commandPalette")
             .map(|&(id, title, _)| Item {
                 label: crate::i18n::t_dyn(title),
-                detail: crate::shortcuts::label(&self.settings.shortcut_overrides, id).into(),
+                detail: crate::shortcuts::shown(&self.settings.shortcut_overrides, id).into_owned(),
                 value: id.into(),
             })
             .collect();
@@ -113,7 +113,7 @@ impl App {
             } else {
                 format!("{owner}: {}", c.title)
             };
-            Item { label, detail: c.keybinding.clone(), value: c.id.clone() }
+            Item { label, detail: crate::shortcuts::native_label(&c.keybinding).into_owned(), value: c.id.clone() }
         }));
         self.palette.open(Mode::Commands, items);
         if !only_keys {
@@ -141,6 +141,8 @@ impl App {
 
     /// メニューから本文を編集する。クリックで外れたフォーカスを戻してから送る。
     fn send_to_editor(&mut self, input: PendingInput, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        { self.menu_input_target = Some(self.menu_input_destination(ctx)); }
         if self.active_text_doc().is_none() {
             // コピーや貼り付けは、本文のない画面(差分や設定など)の欄にもそのまま送る。
             if matches!(input, PendingInput::Viewport(_)) {
@@ -195,7 +197,12 @@ impl App {
             "edit.cut" => self.send_to_editor(PendingInput::Viewport(egui::ViewportCommand::RequestCut), ctx),
             "edit.copy" => self.send_to_editor(PendingInput::Viewport(egui::ViewportCommand::RequestCopy), ctx),
             "edit.paste" => self.send_to_editor(PendingInput::Viewport(egui::ViewportCommand::RequestPaste), ctx),
-            "workbench.quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            "workbench.quit" => {
+                #[cfg(target_os = "macos")]
+                self.request_native_menu_close(ctx);
+                #[cfg(not(target_os = "macos"))]
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             "run.start" => self.run_project(RunKind::Active),
             "run.build" => self.run_project(RunKind::Build),
             "run.test" => self.run_project(RunKind::Test),
@@ -475,7 +482,7 @@ impl App {
                     }
                 };
                 if let Err(e) = crate::explorer::open_directory_in_file_manager(&path, report_error) {
-                    self.notify(tf("Cannot launch File Explorer: {error}", &[("error", &e)]));
+                    self.notify(crate::explorer::file_manager_error(&e));
                 }
             }
             AppAction::EditShortcut(id) => self.open_shortcut_dialog(id),
@@ -515,7 +522,7 @@ impl App {
         let defaults = BUILTIN_SHORTCUTS
             .iter()
             .copied()
-            .filter(|(_, id)| !overrides.contains_key(*id))
+            .filter(|(_, id)| crate::shortcuts::default_available(overrides, id))
             .chain(plugins)
             .filter(|(key, id)| allowed(key, id));
         let retired = |event: KeyboardShortcut| {
@@ -523,7 +530,7 @@ impl App {
                 event.logical_key == key.logical_key
                     && mac_command_control_match(event.modifiers, key.modifiers)
                     && event.modifiers.matches_exact(key.modifiers)
-                    && overrides.contains_key(*id)
+                    && !crate::shortcuts::default_available(overrides, id)
             })
         };
         let Some((id, defer)) = ctx.input_mut(|input| take_shortcut(input, custom, defaults, retired)) else {
@@ -589,6 +596,7 @@ fn take_shortcut<'a>(
     for (at, event) in input.events.iter().enumerate() {
         let egui::Event::Key { key, modifiers, pressed: true, .. } = event else { continue };
         let incoming = KeyboardShortcut::new(*modifiers, *key);
+        if crate::shortcuts::native_hide(incoming) { continue; }
         let following = &input.events[at + 1..];
         if crate::shortcuts::text_producing_chord(*modifiers, following) {
             continue;

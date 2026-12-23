@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+mod system_theme;
+
+const FALLBACK_THEME: &str = "Dark Modern";
 const MAX_RECENT_FOLDERS: usize = 10;
 const MAX_RECENT_COMMANDS: usize = 8;
 
@@ -14,7 +17,11 @@ pub struct Settings {
     pub word_wrap: bool,
     pub minimap: bool,
     /// 選択中のテーマ名。組み込み(`Theme::builtin`)のほか、プラグインが追加できる。
+    #[serde(default = "String::new")]
     pub theme: String,
+    /// Session-only baseline for missing settings and "Reset to default", never serialized.
+    #[serde(skip)]
+    pub(crate) default_theme: &'static str,
     /// 表示言語の ID。"auto"(既定)は、入っている言語パックを使う。"en" は英語に固定。ほかは、言語パックのプラグインが足す(i18n.rs)。
     /// 保存名を `display_language` にしてあるのは、最初の版が既定として書き込んだ `language: "en"` を引き継がないため。
     #[serde(rename = "display_language")]
@@ -86,7 +93,8 @@ impl Default for Settings {
             font_size: 14.0,
             word_wrap: false,
             minimap: true,
-            theme: "Dark Modern".into(),
+            theme: FALLBACK_THEME.into(),
+            default_theme: FALLBACK_THEME,
             language: crate::i18n::AUTO_LANGUAGE.into(),
             disabled_plugins: BTreeSet::new(),
             last_folder: None,
@@ -114,15 +122,28 @@ impl Settings {
     }
 
     /// 読めなければ None。メモ帳などが付ける BOM は読み飛ばす。
+    #[cfg(test)]
     fn parse(json: &str) -> Option<Self> {
+        Self::parse_with_default(json, FALLBACK_THEME)
+    }
+
+    fn parse_with_default(json: &str, default_theme: &'static str) -> Option<Self> {
         let mut settings: Self = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
+        settings.default_theme = default_theme;
+        if settings.theme.is_empty() {
+            default_theme.clone_into(&mut settings.theme);
+        }
         settings.sanitize();
         Some(settings)
     }
 
     /// ファイルを読む。読めない、または誤りがあれば None。
     pub fn read(path: &Path) -> Option<Self> {
-        Self::parse(&std::fs::read_to_string(path).ok()?)
+        Self::read_with_default(path, FALLBACK_THEME)
+    }
+
+    pub(crate) fn read_with_default(path: &Path, default_theme: &'static str) -> Option<Self> {
+        Self::parse_with_default(&std::fs::read_to_string(path).ok()?, default_theme)
     }
 
     /// 手で書き換えられた値でも落ちないように、範囲に収める。
@@ -152,17 +173,18 @@ impl Settings {
     }
 
     /// 設定を読む。壊れていて読めなかった場合は、既定値と、控えた先を返す。
-    pub fn load() -> (Self, Option<PathBuf>) {
-        Self::load_from(&Self::path())
+    pub fn load(window_theme: Option<winit::window::Theme>) -> (Self, Option<PathBuf>) {
+        Self::load_from(&Self::path(), system_theme::initial(window_theme))
     }
 
-    fn load_from(path: &Path) -> (Self, Option<PathBuf>) {
-        let Ok(bytes) = std::fs::read(path) else { return Default::default() };
-        if let Some(settings) = std::str::from_utf8(&bytes).ok().and_then(Self::parse) {
+    fn load_from(path: &Path, default_theme: &'static str) -> (Self, Option<PathBuf>) {
+        let defaults = || Settings { theme: default_theme.into(), default_theme, ..Self::default() };
+        let Ok(bytes) = std::fs::read(path) else { return (defaults(), None) };
+        if let Some(settings) = std::str::from_utf8(&bytes).ok().and_then(|s| Self::parse_with_default(s, default_theme)) {
             return (settings, None);
         }
         // 次の保存で上書きされるので、手で直せるように控えを残す。
-        (Self::default(), backup_broken(path, &bytes))
+        (defaults(), backup_broken(path, &bytes))
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -240,10 +262,38 @@ mod tests {
         settings.save_to(&path).unwrap();
         settings.font_size = 22.0;
         settings.save_to(&path).unwrap();
-        let (actual, backup) = Settings::load_from(&path);
+        let (actual, backup) = Settings::load_from(&path, FALLBACK_THEME);
         assert_eq!(actual.font_size, 22.0);
         assert!(backup.is_none());
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn first_launch_and_missing_theme_use_native_default_but_saved_choices_win() {
+        let dir = crate::paths::TempDir::new("native-initial-theme");
+        let path = dir.0.join("settings.json");
+        for baseline in ["Light Modern", "Dark Modern"] {
+            let missing = dir.0.join("no-settings.json");
+            let (settings, backup) = Settings::load_from(&missing, baseline);
+            assert_eq!(settings.theme, baseline);
+            assert_eq!(settings.default_theme, baseline);
+            assert!(backup.is_none());
+            assert!(!missing.exists(), "initialization must not create settings.json");
+
+            for (json, expected) in [
+                (r#"{"font_size":18}"#, baseline),
+                (r#"{"theme":"Dark Modern"}"#, "Dark Modern"),
+                (r#"{"theme":"Light Modern"}"#, "Light Modern"),
+                (r#"{"theme":"Plugin Night"}"#, "Plugin Night"),
+            ] {
+                std::fs::write(&path, json).unwrap();
+                let (settings, backup) = Settings::load_from(&path, baseline);
+                assert!(backup.is_none());
+                assert_eq!(settings.theme, expected);
+                assert_eq!(settings.default_theme, baseline);
+                assert!(!serde_json::to_string(&settings).unwrap().contains("default_theme"));
+            }
+        }
     }
 
     #[test]
@@ -275,11 +325,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, "\u{feff}{\"font_size\":20}").unwrap();
-        let (s, backup) = Settings::load_from(&path);
+        let (s, backup) = Settings::load_from(&path, FALLBACK_THEME);
         assert_eq!((s.font_size, backup), (20.0, None));
         std::fs::write(&path, "{\"font_size\":20,}").unwrap();
-        let (s, backup) = Settings::load_from(&path);
+        let (s, backup) = Settings::load_from(&path, "Light Modern");
         assert_eq!(s.font_size, 14.0);
+        assert_eq!(s.theme, "Light Modern", "broken settings still use the native theme");
         assert_eq!(std::fs::read_to_string(backup.unwrap()).unwrap(), "{\"font_size\":20,}");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -296,7 +347,7 @@ mod tests {
         std::fs::write(&path, "{broken").unwrap();
         let expected = dir.join("settings.json.bak100");
         for _ in 0..2 {
-            assert_eq!(Settings::load_from(&path).1.as_ref(), Some(&expected));
+            assert_eq!(Settings::load_from(&path, FALLBACK_THEME).1.as_ref(), Some(&expected));
         }
         assert_eq!(std::fs::read_to_string(&expected).unwrap(), "{broken");
         assert_eq!(std::fs::read_to_string(dir.join("settings.json.bak")).unwrap(), "earlier 0");

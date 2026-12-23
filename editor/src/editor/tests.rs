@@ -313,6 +313,17 @@ fn f3_searches_the_word_under_the_cursor() {
     assert_eq!(h.key_with(Key::F3, Modifiers::SHIFT).selection, 0..1);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_command_g_finds_next_without_stealing_physical_control_g() {
+    let mut h = Harness::new("a.txt", "a dog a\n");
+    let command = Modifiers::COMMAND | Modifiers::MAC_CMD;
+    assert_eq!(h.key_with(Key::G, command).selection, 0..1);
+    assert_eq!(h.key_with(Key::G, command).selection, 6..7);
+    assert_eq!(h.key_with(Key::G, Modifiers::CTRL).selection, 6..7);
+    assert_eq!(h.key_with(Key::G, command | Modifiers::SHIFT).selection, 6..7);
+}
+
 #[test]
 fn suggestions_complete_words_without_a_language_server() {
     let mut h = Harness::new("a.rs", "let counter = 1;\n");

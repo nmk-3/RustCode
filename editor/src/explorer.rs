@@ -360,6 +360,18 @@ fn folder_menu(ui: &mut egui::Ui, dir: &Path, ops: &mut Vec<Op>) {
     }
 }
 
+pub(crate) fn reveal_label() -> std::borrow::Cow<'static, str> {
+    if cfg!(target_os = "macos") { crate::i18n::t("Reveal in Finder") } else { crate::i18n::t("Reveal in File Explorer") }
+}
+
+pub(crate) fn file_manager_error(error: &std::io::Error) -> String {
+    if cfg!(target_os = "macos") {
+        crate::i18n::tf("Cannot launch Finder: {error}", &[("error", &error)])
+    } else {
+        crate::i18n::tf("Cannot launch File Explorer: {error}", &[("error", &error)])
+    }
+}
+
 fn entry_menu(ui: &mut egui::Ui, root: &Path, entry: &Entry, menus: &Menus, ops: &mut Vec<Op>) {
     let context = MenuContext { path: Some(&entry.path), is_dir: entry.is_dir, has_selection: false };
     let items = menus.items(MenuLocation::ExplorerContext, &context);
@@ -393,7 +405,7 @@ fn entry_menu(ui: &mut egui::Ui, root: &Path, entry: &Entry, menus: &Menus, ops:
         ops.push(Op::CopyText(relative.display().to_string()));
         ui.close();
     }
-    if ui.button(crate::i18n::t("Reveal in File Explorer")).clicked() {
+    if ui.button(reveal_label()).clicked() {
         ops.push(Op::Reveal(entry.path.clone()));
         ui.close();
     }
@@ -1102,7 +1114,7 @@ impl Explorer {
             Op::CopyText(text) => ctx.copy_text(text),
             Op::Reveal(path) => {
                 if let Err(e) = reveal_in_file_manager(&path) {
-                    actions.push(AppAction::Notify(crate::i18n::tf("Cannot launch File Explorer: {error}", &[("error", &e)])));
+                    actions.push(AppAction::Notify(file_manager_error(&e)));
                 }
             }
             Op::Refresh => self.refresh(ctx),

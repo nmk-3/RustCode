@@ -105,7 +105,7 @@ pub(crate) fn split_tip(text: &str) -> (&str, &str) {
                     && (k.chars().count() == 1
                         || matches!(
                             k,
-                            "Ctrl" | "Shift" | "Alt" | "Tab" | "Enter" | "Esc" | "Space" | "Delete" | "Home" | "End"
+                            "Ctrl" | "Cmd" | "Control" | "Shift" | "Alt" | "Option" | "Tab" | "Enter" | "Esc" | "Space" | "Delete" | "Home" | "End"
                         )
                         || (k.starts_with('F') && k[1..].chars().all(|c| c.is_ascii_digit()) && k.len() > 1))
             })

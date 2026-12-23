@@ -91,6 +91,12 @@ impl TerminalPanel {
         self.ctx.as_ref().is_some_and(|ctx| ctx.memory(|m| m.has_focus(view_id())))
     }
 
+    /// Stable session number, unlike the index which shifts when tabs close.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn active_number(&self) -> Option<usize> {
+        self.tabs.get(self.active).map(|tab| tab.number)
+    }
+
     /// 次の描画で新しいシェルを開く。
     pub fn new_terminal(&mut self) {
         // まだ 1 つも開いていなければ、最初の表示で開くので足さない。

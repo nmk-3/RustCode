@@ -463,7 +463,7 @@ fn tab_menu(
             ui.close();
         }
     };
-    item(ui, &t("Close"), crate::shortcuts::label(overrides, "file.close"), TabOp::Close(g, i));
+    item(ui, &t("Close"), &crate::shortcuts::shown(overrides, "file.close"), TabOp::Close(g, i));
     let others: Vec<u64> = all.iter().map(|t| t.0).filter(|&k| k != key).collect();
     item(ui, &t("Close Others"), "", TabOp::CloseMany(others));
     let right: Vec<u64> = all.iter().skip(i + 1).map(|t| t.0).collect();
@@ -472,7 +472,7 @@ fn tab_menu(
     item(ui, &t("Close Saved"), "", TabOp::CloseMany(saved));
     item(ui, &t("Close All"), "", TabOp::CloseMany(all.iter().map(|t| t.0).collect()));
     ui.separator();
-    item(ui, &t("Split Editor"), crate::shortcuts::label(overrides, "view.splitEditor"), TabOp::Split(g, i));
+    item(ui, &t("Split Editor"), &crate::shortcuts::shown(overrides, "view.splitEditor"), TabOp::Split(g, i));
     if let Some(path) = &view.path {
         ui.separator();
         item(ui, &t("Copy Path"), "", TabOp::CopyText(path.display().to_string()));
@@ -482,7 +482,7 @@ fn tab_menu(
         if root.is_some_and(|r| path.starts_with(r)) {
             item(ui, &t("Reveal in Explorer View"), "", TabOp::Reveal(path.clone()));
         }
-        item(ui, &t("Reveal in File Explorer"), "", TabOp::RevealInWindows(path.clone()));
+        item(ui, &crate::explorer::reveal_label(), "", TabOp::RevealInWindows(path.clone()));
     }
 }
 

@@ -1070,6 +1070,14 @@ impl EditorView {
     /// F3 / Shift+F3。検索欄を開いていなくても、選択中の語を次々に探せる。
     fn find_key(&mut self, ui: &mut egui::Ui, doc: &mut Document, id: Id) {
         let action = ui.input_mut(|i| {
+            #[cfg(target_os = "macos")]
+            if let Some(at) = i.events.iter().position(|e| matches!(e,
+                egui::Event::Key { key: Key::G, pressed: true, modifiers: m, .. }
+                    if m.command && !m.ctrl && !m.alt && !m.shift
+            )) {
+                i.events.remove(at);
+                return Some(FindAction::Next);
+            }
             if i.consume_key(Modifiers::SHIFT, Key::F3) {
                 Some(FindAction::Previous)
             } else {
@@ -1136,8 +1144,7 @@ impl EditorView {
             doc.undo.composing = None;
         }
         // プラグインや再読み込みなど、外からの変更も undo できるようにする。
-        let length = doc.text.chars().count();
-        view.sel = view.sel.clamp(length);
+        view.sel = view.sel.clamp_text(&doc.text);
         view.record(&mut doc.undo, &doc.text, time);
         let version_before = doc.undo.version;
 

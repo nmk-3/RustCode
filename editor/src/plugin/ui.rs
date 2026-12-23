@@ -173,7 +173,7 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, registered: &[super::
                                 if key.is_empty() {
                                     ui.label(&command.title);
                                 } else {
-                                    ui.label(format!("{} ({key})", command.title));
+                                    ui.label(format!("{} ({})", command.title, crate::shortcuts::native_label(key)));
                                 }
                             });
                             if response.clicked() {

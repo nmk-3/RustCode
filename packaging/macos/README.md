@@ -28,9 +28,12 @@ implementation cleans up owned process groups during normal shutdown but macOS
 does not have the Linux PR_SET_PDEATHSIG guarantee on forced app termination.
 Do not assume detached descendants are stopped.
 
-Existing files with extended attributes, file flags, special permission bits,
-or a non-plain ACL are conservatively refused for replacement until
-metadata-preserving save has been tested.
+When replacing an existing file, the preview copies and checks ordinary user
+extended attributes, quarantine, FinderInfo, last-use metadata, Finder tags,
+bounded resource forks, and the hidden/no-dump flags. An uncopyable attribute,
+system-managed metadata, a non-plain ACL, or protected flags/mode cause a safe
+refusal, not a stripped replacement. Attribute values are limited to 1 MiB in
+total per file. This avoids allocating unbounded memory during an ordinary save.
 Explorer rename uses an exclusive, non-overwriting operation on macOS.
 A volume that rejects an equivalent-name rename may still report an error;
 the editor does not fall back to an overwriting rename. Ambiguous hard-link
@@ -38,3 +41,32 @@ aliases are not automatically remapped when an Explorer entry is moved.
 Mac-specific shortcut labels, native file-dialog behavior, font faces, IME,
 clipboard and app launch still require testing on macOS. The CI build checks
 source and packaging but does not establish physical desktop compatibility.
+
+### Verify Finder document opening on a Mac
+
+Use the newly built, trusted local bundle and a fresh test directory. Quit any
+earlier RustCode session normally, saving your work first. Set `app` to the
+absolute path of the extracted bundle. From Terminal:
+
+```sh
+d="$(mktemp -d)"
+printf 'cold-file-marker\n' > "$d/日本語 cold.txt"
+printf 'warm-file-marker\n' > "$d/warm file.rs"
+open -a "$app" "$d/日本語 cold.txt"
+```
+
+Check that **日本語 cold.txt** is the selected tab and the editor shows
+`cold-file-marker`. Launching a process alone does not pass this check. Leave the
+app open, edit the first scratch file without saving, then run:
+
+```sh
+open -a "$app" "$d/warm file.rs"
+open -a "$app" "$d/日本語 cold.txt"
+```
+
+Check that the second tab appeared in the same window and that returning to
+the first selects the existing tab without duplicating it or discarding edits.
+Repeat with both files in one `open -a` call and with Finder's **Open With**.
+If a confirmation is already open, its target should stay unchanged and the
+file request should be processed after dismissal. Also try opening a file
+when the app is hidden or minimized. No workspace trust should be granted.

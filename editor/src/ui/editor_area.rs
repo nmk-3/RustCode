@@ -9,7 +9,7 @@ use super::tabs::TabOp;
 use super::widgets;
 use crate::app::{App, IntelRequests, TabContent};
 use crate::commands::AppAction;
-use crate::i18n::{mark, t_dyn, tf};
+use crate::i18n::{mark, t_dyn};
 use crate::editor::EditorOptions;
 use crate::explorer;
 
@@ -74,7 +74,7 @@ impl App {
             }
             TabOp::RevealInWindows(path) => {
                 if let Err(e) = explorer::reveal_in_file_manager(&path) {
-                    self.notify(tf("Cannot launch File Explorer: {error}", &[("error", &e)]));
+                    self.notify(explorer::file_manager_error(&e));
                 }
             }
             TabOp::Command(id, g) => {
@@ -245,8 +245,8 @@ impl App {
             center.y - step * count.saturating_sub(1) as f32 / 2.0
         };
         let keys = rows.map(|(_, id)| {
-            let key = crate::shortcuts::label(&self.settings.shortcut_overrides, id);
-            painter.layout_no_wrap(key.to_owned(), FontId::proportional(11.5), self.theme.text_dim)
+            let key = crate::shortcuts::shown(&self.settings.shortcut_overrides, id);
+            painter.layout_no_wrap(key.into_owned(), FontId::proportional(11.5), self.theme.text_dim)
         });
         let widest = keys.iter().map(|k| k.size().x).fold(0.0, f32::max);
         let key_x = (center.x + 12.0).min(rect.right() - widest - 20.0);

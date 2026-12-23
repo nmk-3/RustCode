@@ -234,7 +234,7 @@ fn start_cards(ui: &mut egui::Ui, theme: &Theme, width: f32, overrides: &crate::
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for &(icon, label, description, command) in row {
-                if action_card(ui, theme, vec2(card_width, CARD_HEIGHT), icon, &t_dyn(label), &t_dyn(description), crate::shortcuts::label(overrides, command)) {
+                if action_card(ui, theme, vec2(card_width, CARD_HEIGHT), icon, &t_dyn(label), &t_dyn(description), &crate::shortcuts::shown(overrides, command)) {
                     actions.push(AppAction::RunCommand(command.into()));
                 }
             }

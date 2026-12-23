@@ -294,7 +294,7 @@ fn quick_pick(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Val
         }
         ui.add_space(4.0);
         let selected = shown.checked.iter().filter(|c| **c).count();
-        let hint = tf("{count} selected. Click or press Ctrl+Space to select, Enter to confirm", &[("count", &selected)]);
+        let hint = crate::shortcuts::native_hint(tf("{count} selected. Click or press Ctrl+Space to select, Enter to confirm", &[("count", &selected)]).into());
         ui.label(RichText::new(hint).small().color(theme.text_dim));
         let button = ok_cancel(ui, theme, &mut shown.action_focus);
         if button == Some(false) {

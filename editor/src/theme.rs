@@ -783,6 +783,12 @@ impl Theme {
 
     pub fn apply(&self, ctx: &egui::Context) {
         ctx.set_theme(if self.dark { egui::Theme::Dark } else { egui::Theme::Light });
+        // Match this window's native frame, including temporary previews. AppKit's
+        // per-window appearance leaves the user's desktop and other apps untouched.
+        #[cfg(target_os = "macos")]
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(
+            if self.dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light },
+        ));
         let visuals = self.visuals();
         ctx.all_styles_mut(|style| {
             style.visuals = visuals.clone();

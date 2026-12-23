@@ -227,7 +227,7 @@ pub(crate) fn items_with(
                     ui.painter().hline(rect.shrink2(vec2(10.0, 0.0)).x_range(), rect.center().y, Stroke::new(1.0, theme.border_soft()));
                 }
                 Item(id, label) => {
-                    if row(ui, theme, width, &t_dyn(label), shortcuts::label(overrides, id), checked(id), enabled(id)) {
+                    if row(ui, theme, width, &t_dyn(label), &shortcuts::shown(overrides, id), checked(id), enabled(id)) {
                         actions.push(AppAction::RunCommand(id.into()));
                         ui.close();
                     }
@@ -244,7 +244,7 @@ fn menu_width(ui: &egui::Ui, entries: &[Entry], overrides: &Overrides) -> f32 {
     };
     let needed = entries.iter().fold(MIN_WIDTH, |widest, entry| match *entry {
         Item(id, label) => widest.max(
-            LABEL_LEFT + measure(&t_dyn(label), tokens::text_size::BODY) + GAP + measure(shortcuts::label(overrides, id), KEY_SIZE) + KEY_RIGHT,
+            LABEL_LEFT + measure(&t_dyn(label), tokens::text_size::BODY) + GAP + measure(&shortcuts::shown(overrides, id), KEY_SIZE) + KEY_RIGHT,
         ),
         Separator => widest,
     });
@@ -381,6 +381,56 @@ mod tests {
                 for _ in 0..20 { visible |= draw(Vec::new()); }
                 assert!(visible, "{menu}: {last} should be accessible after scrolling");
             }
+        }
+    }
+}
+
+/// A native action belongs to the document, workspace and terminal that the menu
+/// was presenting. Compare paths by value; allocate only on a workspace switch.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct NativeMenuContext {
+    target: Option<(crate::app::MenuInputTarget, Option<usize>)>,
+    workspace: Option<std::path::PathBuf>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl NativeMenuContext {
+    pub(crate) fn refresh(
+        &mut self, destination: crate::app::MenuInputTarget, terminal: Option<usize>, root: Option<&std::path::Path>,
+    ) -> bool {
+        let target = (destination, terminal);
+        let target_changed = self.target.replace(target) != Some(target);
+        if self.workspace.as_deref() != root {
+            self.workspace = root.map(std::path::Path::to_path_buf);
+            return true;
+        }
+        target_changed
+    }
+}
+
+/// Native menu selections do not transfer focus like an egui menu click. Never send
+/// editing commands (including clipboard actions) to a document behind another input.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn targets_editor(id: &str) -> bool {
+    id.starts_with("edit.") || id.starts_with("editor.")
+        || matches!(id, "markdown.preview" | "git.nextChange" | "git.previousChange")
+}
+
+#[cfg(test)]
+mod native_menu_tests {
+    use super::*;
+
+    #[test]
+    fn native_menus_protect_background_documents_without_disabling_application_actions() {
+        for cmd in crate::commands::EDITOR_KEY_COMMANDS {
+            assert!(targets_editor(cmd), "unguarded editor binding: {cmd}");
+        }
+        for cmd in ["edit.cut", "edit.copy", "edit.paste", "edit.undo", "edit.redo", "edit.selectAll"] {
+            assert!(targets_editor(cmd));
+        }
+        for cmd in ["file.open", "workbench.commandPalette", "terminal.new", "view.search", "preferences.theme"] {
+            assert!(!targets_editor(cmd));
         }
     }
 }

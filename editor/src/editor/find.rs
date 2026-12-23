@@ -365,9 +365,9 @@ pub fn find_widget(
     }
 
     let toggles = [
-        (Icon::Text("Aa"), t("Match Case (Alt+C)"), state.options.match_case),
-        (Icon::WholeWord, t("Match Whole Word (Alt+W)"), state.options.whole_word),
-        (Icon::Text(".*"), t("Use Regular Expression (Alt+R)"), state.options.regex),
+        (Icon::Text("Aa"), crate::shortcuts::native_hint(t("Match Case (Alt+C)")), state.options.match_case),
+        (Icon::WholeWord, crate::shortcuts::native_hint(t("Match Whole Word (Alt+W)")), state.options.whole_word),
+        (Icon::Text(".*"), crate::shortcuts::native_hint(t("Use Regular Expression (Alt+R)")), state.options.regex),
     ];
     for (i, (icon, tip, on)) in toggles.into_iter().enumerate() {
         let x = input.right() - 3.0 - (3 - i) as f32 * 23.0;
@@ -422,7 +422,7 @@ pub fn find_widget(
         }
         let replacements = [
             (Icon::Replace, t("Replace (Enter)"), FindAction::Replace),
-            (Icon::ReplaceAll, t("Replace All (Ctrl+Alt+Enter)"), FindAction::ReplaceAll),
+            (Icon::ReplaceAll, crate::shortcuts::native_hint(t("Replace All (Ctrl+Alt+Enter)")), FindAction::ReplaceAll),
         ];
         for (area, (icon, tip, action)) in layout.replace_buttons.into_iter().zip(replacements) {
             if button(ui, area, theme, ButtonSpec { id: id(&tip), icon, tip: &tip, on: false, enabled: found }) {

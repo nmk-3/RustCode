@@ -16,6 +16,20 @@ use crate::commands::AppAction;
 use crate::i18n::{mark, t, t_dyn, tf};
 use crate::theme::Theme;
 
+// Convert shortcut tokens before substituting an arbitrary Git branch name.
+fn commit_branch_hint(template: std::borrow::Cow<'_, str>, branch: &str) -> String {
+    crate::i18n::substitute(&crate::shortcuts::native_hint(template), &[("branch", &branch)])
+}
+
+#[cfg(test)]
+#[test]
+fn commit_key_hint_does_not_rewrite_a_branch_name() {
+    let branch = "feature/Ctrl+Enter";
+    let hint = commit_branch_hint("Message (Ctrl+Enter to commit on {branch})".into(), branch);
+    assert!(hint.ends_with("feature/Ctrl+Enter)"));
+    let key = if cfg!(target_os = "macos") { "Cmd+Enter" } else { "Ctrl+Enter" };
+    assert!(hint.starts_with(&format!("Message ({key} ")));
+}
 const ROW_HEIGHT: f32 = 23.0;
 /// 一度に並べるファイルの数の上限。
 const MAX_ROWS: usize = 2000;
@@ -178,9 +192,9 @@ impl GitState {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("git-message-scroll").max_height(140.0).show(ui, |ui| {
                     let hint = if head.detached {
-                        t("Message (Ctrl+Enter to commit)").into_owned()
+                        crate::shortcuts::native_hint(t("Message (Ctrl+Enter to commit)")).into_owned()
                     } else {
-                        tf("Message (Ctrl+Enter to commit on {branch})", &[("branch", &head.name)])
+                        commit_branch_hint(t("Message (Ctrl+Enter to commit on {branch})"), &head.name)
                     };
                     ui.add(
                         egui::TextEdit::multiline(&mut self.panel.message)

@@ -514,7 +514,7 @@ fn extension_command_hints_use_registered_keys_instead_of_the_declared_conflict(
     let at = h.text_position("Test action").unwrap();
     h.frame(vec![Event::PointerMoved(at)]);
     for _ in 0..12 { h.idle(); }
-    assert!(h.text_position("Test action (Ctrl+Alt+9)").is_some(), "show the working alias");
+    assert!(h.text_position(&format!("Test action ({})", crate::shortcuts::native_label("Ctrl+Alt+9"))).is_some(), "show the working alias");
     h.app.plugins.reserve_user_shortcuts(vec![crate::commands::parse_shortcut("Ctrl+Alt+9").unwrap()]);
     h.idle();
     assert!(h.text_containing("Test action (").is_none(), "neither rejected shortcut is advertised");

@@ -12,6 +12,7 @@ use objc2_app_kit::NSApplication;
 pub(crate) struct QuitState {
     ctx: egui::Context,
     pending: Cell<bool>,
+    window: std::sync::Weak<winit::window::Window>,
 }
 
 define_class!(
@@ -27,7 +28,13 @@ define_class!(
         #[unsafe(method(rustCodeRequestQuit:))]
         fn request_quit(&self, _sender: &AnyObject) {
             let state = self.ivars();
+            let window = state.window.upgrade();
+            if window.as_ref().is_some_and(|w| crate::macos_documents::native_panel_owns_input(w)) { return; }
             if !state.pending.replace(true) {
+                if let Some(window) = window
+                    && (window.is_visible() == Some(false) || window.is_minimized() == Some(true)) {
+                    crate::macos_documents::surface(&window);
+                }
                 state.ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
                 state.ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
@@ -40,7 +47,7 @@ impl QuitTarget {
         self.ivars().pending.replace(false)
     }
 
-    pub(crate) fn install(ctx: &egui::Context) -> io::Result<Retained<Self>> {
+    pub(crate) fn install(cc: &eframe::CreationContext<'_>) -> io::Result<Retained<Self>> {
         let mtm = MainThreadMarker::new().ok_or_else(|| io::Error::other("RustCode must start on the main thread"))?;
         // winit installs the application menu before issuing its first NewEvents/Resumed.
         let app_menu = NSApplication::sharedApplication(mtm)
@@ -53,7 +60,10 @@ impl QuitTarget {
             .filter_map(|index| app_menu.itemAtIndex(index))
             .find(|item| item.action() == Some(sel!(terminate:)))
             .ok_or_else(|| io::Error::other("Cannot install safe Quit: expected Quit item not found"))?;
-        let this = Self::alloc(mtm).set_ivars(QuitState { ctx: ctx.clone(), pending: Cell::new(false) });
+        let this = Self::alloc(mtm).set_ivars(QuitState {
+            ctx: cc.egui_ctx.clone(), pending: Cell::new(false),
+            window: cc.winit_window().map(std::sync::Arc::downgrade).unwrap_or_default(),
+        });
         // SAFETY: NSObject's designated initializer; the action has the signature declared above.
         // NSMenuItem's target is weak. App owns the strong reference for its entire lifetime.
         unsafe {

@@ -14,7 +14,11 @@ mod job;
 mod linux_startup;
 mod lsp;
 #[cfg(target_os = "macos")]
+mod macos_documents;
+#[cfg(target_os = "macos")]
 mod macos_quit;
+#[cfg(target_os = "macos")]
+mod macos_menu;
 mod palette;
 mod paths;
 mod platform;
@@ -31,6 +35,18 @@ mod update;
 
 use eframe::egui;
 
+// On macOS the real title bar owns the traffic lights, outer corners and fullscreen.
+const NATIVE_WINDOW_FRAME: bool = cfg!(target_os = "macos");
+
+fn window_viewport() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title("RustCode")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([640.0, 400.0])
+        .with_decorations(NATIVE_WINDOW_FRAME)
+        .with_icon(ui::icons::app_icon_data(64))
+}
+
 fn main() -> eframe::Result {
     #[cfg(target_os = "linux")]
     if let Err(message) = linux_startup::check() {
@@ -41,25 +57,28 @@ fn main() -> eframe::Result {
     // 引数にフォルダーやファイルを渡すと、それを開いて起動する。
     let initial: Option<std::path::PathBuf> = std::env::args_os().nth(1).map(Into::into);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("RustCode")
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([640.0, 400.0])
-            // タイトルバーとメニューは自前で描く(ui/titlebar.rs)。
-            .with_decorations(false)
-            .with_icon(ui::icons::app_icon_data(64)),
+        viewport: window_viewport(),
         centered: true,
         ..Default::default()
     };
+    #[cfg(target_os = "macos")]
+    let documents = macos_documents::Documents::observe_launch();
     eframe::run_native(
         "RustCode",
         options,
         Box::new(move |cc| {
             #[cfg(target_os = "macos")]
-            let quit = macos_quit::QuitTarget::install(&cc.egui_ctx)?;
-            let app = app::App::new(cc, initial);
+            let quit = macos_quit::QuitTarget::install(cc)?;
             #[cfg(target_os = "macos")]
-            let app = app.with_quit_target(quit);
+            let restore_workspace = !documents.has_pending();
+            #[cfg(not(target_os = "macos"))]
+            let restore_workspace = true;
+            let app = app::App::new(cc, initial, restore_workspace);
+            #[cfg(target_os = "macos")]
+            let app = {
+                documents.connect(cc);
+                app.with_native_targets(quit, documents)
+            };
             Ok(Box::new(app))
         }),
     )

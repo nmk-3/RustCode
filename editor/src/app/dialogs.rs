@@ -51,7 +51,7 @@ pub(super) fn compact_warning_heading(ui: &mut egui::Ui, theme: &Theme, title: &
 /// 右寄せのボタンの列。`labels` は左から並ぶ順で、先頭が主な操作。押された番号を返す。
 /// 押すと未保存の変更が失われるボタンの名前。
 fn discarding(label: &str) -> bool {
-    label == t("Don't Save") || label == t("Quit Without Saving")
+    label == t("Don't Save") || label == t("Quit Without Saving") || label == t("Close Without Saving")
 }
 
 pub(super) fn buttons(ui: &mut egui::Ui, theme: &Theme, labels: &[&str]) -> Option<usize> {
@@ -239,6 +239,7 @@ impl App {
                         }
                     }
                     Dialog::Quit => {
+                        let window_close = self.closing_window_only();
                         let files = QuitFileList::collect((0..self.docs.len()).filter(|&i| self.changed_after_save(i)));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -251,7 +252,7 @@ impl App {
                             let ink = theme::ensure_contrast(egui::Color32::BLACK, triangle, 4.5);
                             ui.painter().line_segment([c + vec2(0.0, -3.0), c + vec2(0.0, 2.0)], egui::Stroke::new(1.8, ink));
                             ui.painter().circle_filled(c + vec2(0.0, 5.0), 1.0, ink);
-                            ui.add(egui::Label::new(RichText::new(t("Quit with unsaved changes?"))
+                            ui.add(egui::Label::new(RichText::new(if window_close { t("Close window with unsaved changes?") } else { t("Quit with unsaved changes?") })
                                 .size(theme::tokens::text_size::TITLE).strong().color(theme.text)).wrap());
                         });
                         ui.add_space(4.0);
@@ -278,24 +279,25 @@ impl App {
                                         });
                                 });
                         });
-                        match compact_confirmation_buttons(ui, &theme, &[&t("Save All and Quit"), &t("Quit Without Saving"), &t("Cancel")]) {
+                        let save = if window_close { t("Save All and Close") } else { t("Save All and Quit") };
+                        let discard = if window_close { t("Close Without Saving") } else { t("Quit Without Saving") };
+                        match compact_confirmation_buttons(ui, &theme, &[&save, &discard, &t("Cancel")]) {
                             Some(0) => {
                                 keep = false;
                                 if self.save_all() {
                                     if (0..self.docs.len()).any(|i| self.changed_after_save(i)) {
                                         self.notify(
-                                            t("The editor did not quit because a plugin changed content while saving."),
+                                            if window_close { t("The window did not close because a plugin changed content while saving.") }
+                                            else { t("The editor did not quit because a plugin changed content while saving.") },
                                         );
                                     } else {
-                                        self.quit_confirmed = true;
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                        self.confirm_close(ctx);
                                     }
                                 }
                             }
                             Some(1) => {
                                 keep = false;
-                                self.quit_confirmed = true;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                self.confirm_close(ctx);
                             }
                             Some(_) => keep = false,
                             None => {}
@@ -412,6 +414,10 @@ impl App {
             && let Some(id) = ctx.memory(|m| m.focused())
         {
             ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        #[cfg(target_os = "macos")]
+        if !matches!(self.dialog, Some(Dialog::Quit)) {
+            self.mac_close.prompt = None;
         }
         self.dialog_shown = self.dialog.is_some();
     }

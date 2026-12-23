@@ -64,13 +64,26 @@ fn harness() -> Harness {
 }
 
 #[test]
-fn title_bar_moves_maximizes_and_closes_the_window() {
+fn outer_frame_and_content_bar_have_one_owner() {
+    let native = cfg!(target_os = "macos");
+    let viewport = crate::window_viewport();
+    assert_eq!(viewport.decorations, Some(native));
+    if native {
+        // Request standard AppKit chrome. egui cannot observe the actual traffic lights or corner mask.
+        assert_ne!(viewport.titlebar_buttons_shown, Some(false));
+        assert_ne!(viewport.titlebar_shown, Some(false));
+        assert_ne!(viewport.fullsize_content_view, Some(true));
+    }
     let mut h = harness();
+    assert_eq!(h.ctx.read_response(egui::Id::unique("title_drag")).is_some(), !native);
+    for i in 0..3_usize {
+        assert_eq!(h.ctx.read_response(egui::Id::unique(("caption", i))).is_some(), !native);
+    }
     // コマンドセンターと右のボタンの間の、何もない所。
     let empty = pos2(880.0, 8.0);
     let mut commands = click(&mut h, empty);
     commands.extend(click(&mut h, empty));
-    assert!(commands.contains(&ViewportCommand::Maximized(true)), "{commands:?}");
+    assert_eq!(commands.contains(&ViewportCommand::Maximized(true)), !native, "{commands:?}");
 
     h.time += 1.0;
     let mut dragged = Vec::new();
@@ -82,17 +95,17 @@ fn title_bar_moves_maximizes_and_closes_the_window() {
     ] {
         dragged.extend(frame(&mut h, events).1);
     }
-    assert!(dragged.contains(&ViewportCommand::StartDrag), "{dragged:?}");
+    assert_eq!(dragged.contains(&ViewportCommand::StartDrag), !native, "{dragged:?}");
 
     // 右端から 閉じる・最大化・最小化。
-    assert!(click(&mut h, pos2(1200.0 - 23.0, 17.0)).contains(&ViewportCommand::Close));
+    assert_eq!(click(&mut h, pos2(1200.0 - 23.0, 17.0)).contains(&ViewportCommand::Close), !native);
     let commands = click(&mut h, pos2(1200.0 - 69.0, 17.0));
-    assert!(commands.contains(&ViewportCommand::Maximized(true)), "maximize button: {commands:?}");
-    assert!(click(&mut h, pos2(1200.0 - 115.0, 17.0)).contains(&ViewportCommand::Minimized(true)));
+    assert_eq!(commands.contains(&ViewportCommand::Maximized(true)), !native, "maximize button: {commands:?}");
+    assert_eq!(click(&mut h, pos2(1200.0 - 115.0, 17.0)).contains(&ViewportCommand::Minimized(true)), !native);
 }
 
 #[test]
-fn window_edges_start_resizing() {
+fn only_a_custom_frame_starts_resizing_from_content_edges() {
     let mut h = harness();
     for (pos, direction) in [
         (pos2(1.0, 400.0), egui::viewport::ResizeDirection::West),
@@ -100,7 +113,11 @@ fn window_edges_start_resizing() {
         (pos2(1198.0, 798.0), egui::viewport::ResizeDirection::SouthEast),
     ] {
         let commands = click(&mut h, pos);
-        assert!(commands.contains(&ViewportCommand::BeginResize(direction)), "{pos:?}: {commands:?}");
+        assert_eq!(
+            commands.contains(&ViewportCommand::BeginResize(direction)),
+            !cfg!(target_os = "macos"),
+            "{pos:?}: {commands:?}"
+        );
     }
 }
 
@@ -196,6 +213,25 @@ fn tabs_move_between_split_groups() {
     assert_eq!(h.app.groups[0].tabs.len(), 1);
     assert_eq!(h.app.groups[1].tabs[1].content.doc_id(), moved);
     assert_eq!(h.app.focused, 1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_frame_follows_a_preview_and_reverts_on_cancel_without_idle_updates() {
+    use egui::SystemTheme::{Dark, Light};
+
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.app.run_command("preferences.theme", Some(&ctx));
+    h.idle();
+    h.app.preview_theme("Light Modern", &ctx);
+    assert!(frame(&mut h, Vec::new()).1.contains(&ViewportCommand::SetTheme(Light)));
+    assert_eq!(h.app.settings.theme, "Dark Modern");
+    assert!(!frame(&mut h, Vec::new()).1.iter().any(|c| matches!(c, ViewportCommand::SetTheme(_))));
+
+    h.app.palette.close();
+    assert!(frame(&mut h, Vec::new()).1.contains(&ViewportCommand::SetTheme(Dark)));
+    assert_eq!(h.app.theme.name, "Dark Modern");
 }
 
 #[test]

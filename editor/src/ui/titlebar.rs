@@ -28,14 +28,19 @@ impl App {
                 ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, self.theme.border_soft()));
                 // 何もない所はウィンドウの移動と最大化。ボタンはこの上に重ねる。
                 // タイトルバーを押しても、入力先は変えない(あとで戻す)。
-                if drag_area(ui, bar) {
+                if !crate::NATIVE_WINDOW_FRAME && drag_area(ui, bar) {
                     self.chrome.title_clicked = true;
                 }
 
-                let right = self.window_buttons(ui, bar);
-                let logo = Rect::from_center_size(pos2(bar.left() + 19.0, bar.center().y), vec2(17.0, 17.0));
-                icons::app_logo(ui.painter(), logo);
-                let mut left = bar.left() + 36.0;
+                let (mut left, right) = if crate::NATIVE_WINDOW_FRAME {
+                    // This row is ordinary content below the AppKit title bar, not a second caption.
+                    (bar.left() + 8.0, bar.right())
+                } else {
+                    let right = self.window_buttons(ui, bar);
+                    let logo = Rect::from_center_size(pos2(bar.left() + 19.0, bar.center().y), vec2(17.0, 17.0));
+                    icons::app_logo(ui.painter(), logo);
+                    (bar.left() + 36.0, right)
+                };
 
                 if zen {
                     let rect = Rect::from_min_max(pos2(left, bar.top()), pos2(left + 200.0, bar.bottom()));
@@ -49,11 +54,17 @@ impl App {
                     return;
                 }
 
-                let compact = bar.width() < COMPACT_WIDTH;
-                let area = Rect::from_min_max(pos2(left, bar.top() + 5.0), pos2(right.max(left), bar.bottom() - 5.0));
-                ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
-                    left = self.menu_bar(ui, compact, actions);
-                });
+                #[cfg(target_os = "macos")]
+                let inline_menus = self.native_menus.is_none();
+                #[cfg(not(target_os = "macos"))]
+                let inline_menus = true;
+                if inline_menus {
+                    let compact = bar.width() < COMPACT_WIDTH;
+                    let area = Rect::from_min_max(pos2(left, bar.top() + 5.0), pos2(right.max(left), bar.bottom() - 5.0));
+                    ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+                        left = self.menu_bar(ui, compact, actions);
+                    });
+                }
 
                 let right = self.layout_buttons(ui, bar, right);
                 self.command_center(ui, bar, left + 12.0, right - 12.0, actions);
@@ -98,7 +109,7 @@ impl App {
 
     /// サイドバー・パネル・分割の切り替え。使った領域の左端を返す。
     fn layout_buttons(&mut self, ui: &mut egui::Ui, bar: Rect, right: f32) -> f32 {
-        let panel_key = crate::shortcuts::label(&self.settings.shortcut_overrides, "view.togglePanel");
+        let panel_key = crate::shortcuts::shown(&self.settings.shortcut_overrides, "view.togglePanel");
         let mut panel_tip = t("Panel");
         if !panel_key.is_empty() {
             panel_tip = format!("{panel_tip} ({panel_key})").into();
@@ -134,18 +145,8 @@ impl App {
     /// メニューの列。右端の位置を返す。
     fn menu_bar(&mut self, ui: &mut egui::Ui, compact: bool, actions: &mut Vec<AppAction>) -> f32 {
         let app: &App = self;
-        let has_text = app.active_text_doc().is_some();
-        let has_folder = app.explorer.root().is_some();
-        let has_tabs = !app.group().tabs.is_empty();
         let checked = |id: &str| app.menu_checked(id);
-        let enabled = |id: &str| match id {
-            "file.save" | "file.saveAs" => app.active_file_doc().is_some(),
-            "file.close" | "file.closeAll" => has_tabs,
-            "file.closeFolder" | "run.build" | "run.test" => has_folder,
-            "markdown.preview" | "editor.goToDefinition" | "editor.formatDocument" => has_text,
-            id if id.starts_with("edit.") => has_text || id == "edit.copy" || id == "edit.paste",
-            _ => true,
-        };
+        let enabled = app.menu_enabled();
         let mut right = ui.max_rect().left();
         ui.visuals_mut().override_text_color = Some(app.theme.title_text);
         MenuBar::new().ui(ui, |ui| {
@@ -175,8 +176,24 @@ impl App {
         right
     }
 
+    /// Keep both the native and in-window menus in sync with the active view.
+    pub(crate) fn menu_enabled(&self) -> impl Fn(&str) -> bool + use<> {
+        let has_text = self.active_text_doc().is_some();
+        let has_file = has_text || self.active_file_doc().is_some();
+        let has_tabs = !self.group().tabs.is_empty();
+        let has_folder = self.explorer.root().is_some();
+        move |id| match id {
+            "file.save" | "file.saveAs" => has_file,
+            "file.close" | "file.closeAll" => has_tabs,
+            "file.closeFolder" | "run.build" | "run.test" => has_folder,
+            "markdown.preview" | "editor.goToDefinition" | "editor.formatDocument" => has_text,
+            id if id.starts_with("edit.") => has_text || id == "edit.copy" || id == "edit.paste",
+            _ => true,
+        }
+    }
+
     /// 切り替え式のメニュー項目の状態。
-    fn menu_checked(&self, id: &str) -> Option<bool> {
+    pub(crate) fn menu_checked(&self, id: &str) -> Option<bool> {
         let s = &self.settings;
         Some(match id {
             "preferences.toggleAutoSave" => s.auto_save,
@@ -210,27 +227,28 @@ impl App {
         let fill = widgets::blend(self.theme.raised(self.theme.title_bar, 0.05), self.theme.raised(self.theme.title_bar, 0.11), hover);
         let stroke = Stroke::new(1.0, widgets::blend(self.theme.raised(self.theme.title_bar, 0.12), self.theme.raised(self.theme.title_bar, 0.22), hover));
         ui.painter().rect(rect, 8.0, fill, stroke, StrokeKind::Inside);
-        let key = crate::shortcuts::label(&self.settings.shortcut_overrides, "workbench.quickOpen");
-        let key_width = widgets::keycaps_width(ui.painter(), key);
-        let hint = if width > 300.0 && key_width < width * 0.38 { key_width + 12.0 } else { 0.0 };
-        if hint > 0.0 {
-            widgets::keycaps(ui.painter(), &self.theme, pos2(rect.right() - 6.0, rect.center().y), key);
-        }
+        let command = if self.explorer.root().is_some() { "workbench.quickOpen" } else { "workbench.commandPalette" };
+        let hint = if width > 300.0 {
+            let key = crate::shortcuts::shown(&self.settings.shortcut_overrides, command);
+            let key_width = widgets::keycaps_width(ui.painter(), &key);
+            if !key.is_empty() && key_width < width * 0.38 {
+                widgets::keycaps(ui.painter(), &self.theme, pos2(rect.right() - 6.0, rect.center().y), &key);
+                key_width + 12.0
+            } else { 0.0 }
+        } else { 0.0 };
 
-        let folder = self.explorer.root().map(|r| r.file_name().unwrap_or(r.as_os_str()).to_string_lossy());
-        let file = match self.group().active_tab().map(|t| &t.content) {
-            Some(TabContent::Text(id)) => {
-                self.index_of(*id).map(|i| (self.docs[i].name(), self.docs[i].is_dirty()))
-            }
-            _ => None,
-        };
-        let mut label = folder.as_deref().unwrap_or("RustCode").to_owned();
-        // 狭いときはフォルダー名だけにする。
-        if width > 320.0
-            && let Some((name, dirty)) = file
+        let folder = self.explorer.root()
+            .map(|r| r.file_name().unwrap_or(r.as_os_str()).to_string_lossy())
+            .unwrap_or_else(|| "RustCode".into());
+        // At compact widths the document name and dirty mark are not displayed.
+        let label = if width > 320.0
+            && let Some(TabContent::Text(id)) = self.group().active_tab().map(|tab| &tab.content)
+            && let Some(index) = self.index_of(*id)
         {
-            label = format!("{}{name} — {label}", if dirty { "● " } else { "" });
-        }
+            let doc = &self.docs[index];
+            let (name, dirty) = (doc.display_name(), doc.is_dirty());
+            format!("{}{name} — {folder}", if dirty { "● " } else { "" }).into()
+        } else { folder };
         // ホバーで箱の地が変わっても読める色にする。
         let color = theme::ensure_contrast(
             theme::mix(self.theme.title_text, self.theme.title_bar, 0.15),
@@ -247,14 +265,15 @@ impl App {
         ui.painter().galley(text, galley, color);
 
         if response.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            let command =
-                if self.explorer.root().is_some() { "workbench.quickOpen" } else { "workbench.commandPalette" };
             actions.push(AppAction::RunCommand(command.into()));
         }
     }
 
     /// 右上・右下などをドラッグして大きさを変えられるようにする(枠を自前で描くため)。
     pub(crate) fn window_resize_handles(&self, ctx: &egui::Context) {
+        if crate::NATIVE_WINDOW_FRAME {
+            return; // AppKit owns the frame edges; content must not intercept them.
+        }
         let fixed = ctx.input(|i| {
             let viewport = i.viewport();
             viewport.maximized.unwrap_or(false) || viewport.fullscreen.unwrap_or(false)

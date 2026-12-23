@@ -42,6 +42,15 @@ impl Sel {
         self.anchor == self.head
     }
 
+    /// UTF-8 uses at most four bytes per scalar. If both endpoints are below
+    /// this guaranteed character-count bound, avoid walking the document.
+    pub fn clamp_text(self, text: &str) -> Self {
+        if self.max() <= text.len().div_ceil(4) {
+            self
+        } else {
+            self.clamp(text.chars().count())
+        }
+    }
     pub fn clamp(self, len: usize) -> Self {
         Self::new(self.anchor.min(len), self.head.min(len))
     }
@@ -459,6 +468,18 @@ pub fn backspace(text: &str, sel: Sel, ind: Indent) -> Option<Edit> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn selection_clamp_text_matches_full_character_count() {
+        for text in ["", "a", "ascii text", "日本語", "🙂🙂", "a💡é日本語", "aa\u{0301}👩‍💻"] {
+            let length = text.chars().count();
+            for anchor in (0..=text.len() + 2).chain([usize::MAX]) {
+                for head in (0..=text.len() + 2).chain([usize::MAX]) {
+                    let selection = Sel::new(anchor, head);
+                    assert_eq!(selection.clamp_text(text), selection.clamp(length));
+                }
+            }
+        }
+    }
     const SPACES: Indent = Indent { size: 4, spaces: true };
     const TABS: Indent = Indent { size: 4, spaces: false };
 

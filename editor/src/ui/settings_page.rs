@@ -213,7 +213,7 @@ impl Row {
         static DEFAULT: std::sync::LazyLock<Settings> = std::sync::LazyLock::new(Settings::default);
         let default = &*DEFAULT;
         match self.control {
-            Control::Theme => settings.theme != default.theme,
+            Control::Theme => settings.theme != settings.default_theme,
             Control::DisplayLanguage => settings.language != default.language,
             Control::FontSize => settings.font_size != default.font_size,
             Control::TabSize => settings.tab_size != default.tab_size,
@@ -224,7 +224,7 @@ impl Row {
     fn reset(&self, settings: &mut Settings) {
         let default = Settings::default();
         match self.control {
-            Control::Theme => settings.theme = default.theme,
+            Control::Theme => settings.default_theme.clone_into(&mut settings.theme),
             Control::DisplayLanguage => settings.language = default.language,
             Control::FontSize => settings.font_size = default.font_size,
             Control::TabSize => settings.tab_size = default.tab_size,
@@ -786,6 +786,18 @@ mod tests {
             row.reset(&mut settings);
             assert!(!row.modified(&settings), "{}", row.key);
         }
+    }
+
+    #[test]
+    fn default_theme_indicator_and_reset_use_the_native_baseline() {
+        let row = ROWS.iter().find(|row| matches!(row.control, Control::Theme)).unwrap();
+        let mut settings = Settings { theme: "Light Modern".into(), default_theme: "Light Modern", ..Default::default() };
+        assert!(!row.modified(&settings));
+        settings.theme = "Dark Modern".into();
+        assert!(row.modified(&settings));
+        row.reset(&mut settings);
+        assert_eq!(settings.theme, "Light Modern");
+        assert!(!row.modified(&settings));
     }
 
     #[test]

@@ -180,15 +180,15 @@ fn first_edit_in_native_close_frame_still_prompts() {
 fn native_menu_quit_enters_the_window_close_flow_and_does_not_repeat_over_a_modal() {
     let mut h = Harness::new();
     h.text("unsaved");
-    let close_requested = |h: &Harness| {
+    let close_requested = |h: &mut Harness| {
         let mut output = h.ctx.run_ui(RawInput::default(), |ui| h.app.request_native_menu_close(ui.ctx()));
         output.textures_delta.clear();
         output.viewport_output[&ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close)
     };
-    assert!(close_requested(&h));
+    assert!(close_requested(&mut h));
     h.run(Vec::new(), true, false);
     assert!(matches!(h.app.dialog, Some(Dialog::Quit)));
-    assert!(!close_requested(&h));
+    assert!(!close_requested(&mut h));
     assert_eq!(h.doc(0), "unsaved");
 }
 
@@ -614,4 +614,137 @@ fn file_drop_is_ignored_while_a_modal_is_open_but_works_after_close() {
     assert!(!h.app.docs.iter().any(|d| d.path.as_ref() == Some(&file)));
     drop_file(&mut h);
     assert!(h.app.docs.iter().any(|d| d.path.as_ref() == Some(&file)));
+}
+
+#[test]
+fn native_menu_queued_click_is_invalidated_when_destination_changes() {
+    use crate::ui::menus::NativeMenuContext;
+    let mut h = Harness::new();
+    let mut context = NativeMenuContext::default();
+    let a = std::path::Path::new("workspace-a");
+    let b = std::path::Path::new("workspace-b");
+    let first = h.app.menu_input_destination(&h.ctx);
+    assert!(context.refresh(first, Some(1), Some(a)));
+    assert!(!context.refresh(first, Some(1), Some(a)));
+    h.app.new_file();
+    h.idle();
+    let next = h.app.menu_input_destination(&h.ctx);
+    assert!(context.refresh(next, Some(1), Some(a)));
+    assert!(context.refresh(next, Some(2), Some(a)));
+    assert!(context.refresh(next, Some(2), Some(b)));
+    assert!(context.refresh(next, Some(2), None));
+    assert!(!context.refresh(next, Some(2), None));
+}
+
+#[test]
+fn delayed_menu_input_destination_distinguishes_tabs() {
+    let mut h = Harness::new();
+    let first = h.app.menu_input_destination(&h.ctx);
+    h.app.new_file();
+    h.idle();
+    let second = h.app.menu_input_destination(&h.ctx);
+    assert_ne!(first, second);
+    assert_ne!(first.document, second.document);
+    assert_ne!(first.tab, second.tab);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn delayed_menu_undo_is_not_redirected_after_switching_documents() {
+    let mut h = Harness::new();
+    h.text("first");
+    h.app.new_file();
+    h.idle();
+    h.text("second");
+    h.app.groups[0].active = 0;
+    h.idle();
+    let ctx = h.ctx.clone();
+    h.app.run_command("edit.undo", Some(&ctx));
+    assert!(h.app.chrome.pending_input.is_some());
+    h.app.groups[0].active = 1;
+    h.idle();
+    assert_eq!(h.doc(0), "first");
+    assert_eq!(h.doc(1), "second");
+    assert!(h.app.chrome.pending_input.is_none());
+    assert!(h.app.menu_input_target.is_none());
+}
+#[cfg(target_os = "macos")]
+#[test]
+fn menu_cut_keeps_the_selected_document_and_does_not_queue_a_viewport_cut() {
+    let mut h = Harness::new();
+    h.text("selected text");
+    h.press(Key::A, CTRL);
+    let ctx = h.ctx.clone();
+    h.app.run_command("edit.cut", Some(&ctx));
+    h.idle();
+    assert_eq!(h.doc(0), "");
+    assert!(h.app.chrome.pending_input.is_none());
+    assert!(h.app.menu_input_target.is_none());
+}
+#[test]
+fn window_title_updates_on_actual_visible_changes_only() {
+    let mut doc = Document::untitled(1, 5);
+    assert_eq!(changed_window_title("", None).as_deref(), Some("RustCode"));
+    assert_eq!(changed_window_title("RustCode", None), None);
+    assert_eq!(changed_window_title("", Some(&doc)).as_deref(), Some("Untitled-5 - RustCode"));
+    assert_eq!(changed_window_title("Untitled-5 - RustCode", Some(&doc)), None);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        doc.path = Some(std::ffi::OsStr::from_bytes(b"bad-\xff").into());
+        assert_eq!(changed_window_title("bad-� - RustCode", Some(&doc)), None);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        doc.path = Some(std::ffi::OsString::from_wide(&[0xd800]).into());
+        assert_eq!(changed_window_title("� - RustCode", Some(&doc)), None);
+    }
+    doc.path = Some(PathBuf::from("日本語 - RustCode"));
+    let clean = changed_window_title("Untitled-5 - RustCode", Some(&doc)).unwrap();
+    assert_eq!(clean, "日本語 - RustCode - RustCode");
+    assert_eq!(changed_window_title(&clean, Some(&doc)), None);
+    doc.mark_unsaved();
+    let dirty = changed_window_title(&clean, Some(&doc)).unwrap();
+    assert_eq!(dirty, "● 日本語 - RustCode - RustCode");
+    assert_eq!(changed_window_title(&dirty, Some(&doc)), None);
+    assert_eq!(changed_window_title(&dirty, None).as_deref(), Some("RustCode"));
+}
+
+#[test]
+fn tracking_the_same_active_file_preserves_mru_order_and_moves_a_reopened_file_to_front() {
+    let mut h = Harness::new();
+    h.app.recent_files = (0..50).map(|i| format!("file{i}")).collect();
+    h.app.docs[0].path = Some(PathBuf::from("file17"));
+    h.app.track_recent_file();
+    assert_eq!(&h.app.recent_files[..3], ["file17", "file0", "file1"]);
+    assert_eq!(h.app.recent_files.len(), 50);
+    let original = h.app.recent_files[0].as_ptr();
+    h.app.track_recent_file();
+    assert_eq!(h.app.recent_files[0].as_ptr(), original);
+    h.app.docs[0].path = Some(PathBuf::from("新規"));
+    h.app.track_recent_file();
+    assert_eq!(&h.app.recent_files[..2], ["新規", "file17"]);
+    assert_eq!(h.app.recent_files.len(), 50);
+    assert!(!h.app.recent_files.iter().any(|p| p == "file49"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn delayed_menu_cut_is_discarded_when_the_window_loses_focus() {
+    let mut h = Harness::new();
+    h.text("keep selection");
+    h.press(Key::A, CTRL);
+    let ctx = h.ctx.clone();
+    for regained_focus in [false, true] {
+        h.app.run_command("edit.cut", Some(&ctx));
+        assert!(h.app.chrome.pending_input.is_some());
+        let mut events = vec![Event::WindowFocused(false)];
+        if regained_focus { events.push(Event::WindowFocused(true)); }
+        let input = RawInput { focused: regained_focus, events, ..Default::default() };
+        let _ = ctx.run_ui(input, |ui| h.app.send_pending_input(ui.ctx()));
+        assert!(h.app.chrome.pending_input.is_none() && h.app.menu_input_target.is_none());
+        h.idle();
+        assert_eq!(h.doc(0), "keep selection");
+    }
 }

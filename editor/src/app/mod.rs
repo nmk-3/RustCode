@@ -40,6 +40,9 @@ use crate::i18n::{t, tf};
 use std::path::PathBuf;
 use std::time::Instant;
 
+#[cfg(any(target_os = "macos", test))]
+mod mac_window;
+
 use eframe::egui;
 
 pub(crate) use dialogs::Dialog;
@@ -64,9 +67,27 @@ use crate::theme::{self, Theme};
 use crate::trust::Trust;
 use crate::ui::{BottomTab, ChromeState, PendingInput, PluginDialogs, View};
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MenuInputTarget {
+    group: u64,
+    tab: Option<u64>,
+    document: Option<u64>,
+    field: Option<egui::Id>,
+}
 pub struct App {
     #[cfg(target_os = "macos")]
     native_quit: Option<objc2::rc::Retained<crate::macos_quit::QuitTarget>>,
+    #[cfg(target_os = "macos")]
+    finder_documents: Option<crate::macos_documents::Documents>,
+    #[cfg(target_os = "macos")]
+    control_click: crate::shortcuts::ControlClick,
+    #[cfg(target_os = "macos")]
+    mac_close: mac_window::Lifecycle,
+    #[cfg(target_os = "macos")]
+    pub(crate) native_menus: Option<crate::macos_menu::NativeMenus>,
+    #[cfg(target_os = "macos")]
+    menu_input_target: Option<MenuInputTarget>,
     pub(crate) settings: Settings,
     updates: crate::update::Updater,
     pub(crate) theme: Theme,
@@ -154,17 +175,45 @@ pub struct App {
 
 impl App {
     #[cfg(any(target_os = "macos", test))]
-    fn request_native_menu_close(&self, ctx: &egui::Context) {
+    fn request_native_menu_close(&mut self, ctx: &egui::Context) {
         if !self.modal_open(ctx) && !self.explorer.delete_dialog_open() && !self.is_composing() {
-            // Use the File > Exit path so this frame's text input is applied before the dirty check.
+            #[cfg(target_os = "macos")]
+            if self.can_park() {
+                self.mac_close.request(mac_window::Intent::Quit);
+                self.surface_for_close(ctx);
+                return;
+            }
+            // No native window target (including headless tests): use the ordinary close path.
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn with_quit_target(mut self, target: objc2::rc::Retained<crate::macos_quit::QuitTarget>) -> Self {
-        self.native_quit = Some(target);
+    pub(crate) fn with_native_targets(
+        mut self,
+        quit: objc2::rc::Retained<crate::macos_quit::QuitTarget>,
+        documents: crate::macos_documents::Documents,
+    ) -> Self {
+        self.native_quit = Some(quit);
+        self.finder_documents = Some(documents);
         self
+    }
+
+    fn closing_window_only(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { self.mac_close.prompt == Some(mac_window::Intent::Window) }
+        #[cfg(not(target_os = "macos"))]
+        { false }
+    }
+
+    fn confirm_close(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        if self.closing_window_only() {
+            self.mac_close.park_approved = true;
+            return;
+        }
+        self.quit_confirmed = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn guard_dirty_window_close(&mut self, ctx: &egui::Context) {
@@ -184,27 +233,30 @@ impl App {
         }
     }
 
-    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>, restore_workspace: bool) -> Self {
         let ctx = &cc.egui_ctx;
         theme::install_fonts(ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let (settings, broken) = Settings::load();
+        let (settings, broken) = Settings::load(cc.winit_window().and_then(|window| window.theme()));
         let mut app = Self::with_settings(settings);
         app.updates = crate::update::Updater::new();
         app.note_broken_settings(broken);
         app.start_plugins(ctx);
         app.apply_theme(ctx);
+        #[cfg(target_os = "macos")]
+        { app.native_menus = crate::macos_menu::NativeMenus::install(cc); }
         app.emit(PluginEvent::Startup);
         match initial.map(|p| std::path::absolute(&p).unwrap_or(p)) {
             Some(p) if p.is_dir() => app.open_folder(p),
             Some(p) => {
                 app.open_file(&p);
             }
-            None => {
+            None if restore_workspace => {
                 if let Some(folder) = app.settings.last_folder.clone().filter(|p| p.is_dir()) {
                     app.open_folder(folder);
                 }
             }
+            None => {}
         }
         app
     }
@@ -232,6 +284,16 @@ impl App {
         Self {
             #[cfg(target_os = "macos")]
             native_quit: None,
+            #[cfg(target_os = "macos")]
+            finder_documents: None,
+            #[cfg(target_os = "macos")]
+            control_click: Default::default(),
+            #[cfg(target_os = "macos")]
+            mac_close: Default::default(),
+            #[cfg(target_os = "macos")]
+            native_menus: None,
+            #[cfg(target_os = "macos")]
+            menu_input_target: None,
             settings,
             updates: crate::update::Updater::default(),
             theme: Theme::dark_modern(),
@@ -328,7 +390,7 @@ impl App {
         if !std::mem::take(&mut self.settings_edited) {
             return;
         }
-        match Settings::read(&self.settings_file) {
+        match Settings::read_with_default(&self.settings_file, self.settings.default_theme) {
             Some(settings) => {
                 let plugins_changed = settings.disabled_plugins != self.settings.disabled_plugins;
                 self.settings = settings;
@@ -364,9 +426,42 @@ impl App {
         ctx.request_repaint();
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn menu_input_destination(&self, ctx: &egui::Context) -> MenuInputTarget {
+        let document = self.active_text_doc().map(|i| self.docs[i].id);
+        MenuInputTarget {
+            group: self.group().salt,
+            tab: self.group().active_tab().map(|tab| tab.key),
+            document,
+            field: if document.is_none() { ctx.memory(|m| m.focused()) } else { None },
+        }
+    }
     /// メニューの編集操作を、本文にフォーカスが移ってから送る。
     fn send_pending_input(&mut self, ctx: &egui::Context) {
         let Some((input, wait)) = self.chrome.pending_input.take() else { return };
+        #[cfg(target_os = "macos")]
+        {
+            // Never redirect delayed menu edits to a different tab or input field.
+            let destination = self.menu_input_destination(ctx);
+            let invalid = self.menu_input_target != Some(destination)
+                || self.modal_open(ctx)
+                || self.explorer.delete_dialog_open()
+                || self.is_composing()
+                || self.terminal.has_focus()
+                || self.mac_close.parked
+                || self.mac_close.requested.is_some()
+                || ctx.input(|i| !i.focused || i.viewport().close_requested()
+                    || i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))))
+                // A native sheet, app switch or marked text can intervene after the
+                // menu click. Never inject clipboard or edit events across that boundary.
+                || self.native_menus.as_ref().is_some_and(|menus| !menus.root_is_interactive())
+                || (wait == 0 && destination.document.is_some() && !self.group().editor.has_focus(ctx));
+            if invalid {
+                self.menu_input_target = None;
+                return;
+            }
+            if wait == 0 { self.menu_input_target = None; }
+        }
         ctx.request_repaint();
         if wait > 0 {
             self.chrome.pending_input = Some((input, wait - 1));
@@ -378,18 +473,38 @@ impl App {
         }
         match input {
             PendingInput::Event(event) => ctx.input_mut(|i| i.events.push(event)),
+            // On Mac, deliver clipboard operations in the same checked input pass.
+            // Sending an eframe ViewportCommand would enqueue an untargeted event for
+            // the next frame, after another tab or Finder document could take focus.
+            #[cfg(target_os = "macos")]
+            PendingInput::Viewport(egui::ViewportCommand::RequestCut) => {
+                ctx.input_mut(|i| i.events.push(egui::Event::Cut));
+            }
+            #[cfg(target_os = "macos")]
+            PendingInput::Viewport(egui::ViewportCommand::RequestCopy) => {
+                ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+            }
+            #[cfg(target_os = "macos")]
+            PendingInput::Viewport(egui::ViewportCommand::RequestPaste) => {
+                if let Ok(text) = crate::platform::plugin_system::read_clipboard(usize::MAX)
+                    && !text.is_empty()
+                {
+                    let text = if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text };
+                    ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
+                }
+            }
             PendingInput::Viewport(command) => ctx.send_viewport_cmd(command),
         }
     }
 
     /// 表示中のファイルを、最近使ったものの先頭にする。
     fn track_recent_file(&mut self) {
-        let Some(path) = self.active_path().map(|p| p.to_string_lossy().into_owned()) else { return };
-        if self.recent_files.first() != Some(&path) {
-            self.recent_files.retain(|p| *p != path);
-            self.recent_files.insert(0, path);
-            self.recent_files.truncate(50);
-        }
+        let Some(path) = self.active_path().map(|p| p.to_string_lossy()) else { return };
+        if self.recent_files.first().is_some_and(|first| first == path.as_ref()) { return; }
+        let path = path.into_owned();
+        self.recent_files.retain(|p| *p != path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(50);
     }
 
     /// いずれかのエディターで IME の変換中。
@@ -413,7 +528,8 @@ impl App {
         // App::logic already guarded existing edits. Check again after drawing only when
         // fresh input may create the first dirty document in this very same close frame.
         #[cfg(target_os = "macos")]
-        let late_close = ctx.input(|i| i.viewport().close_requested()) && !matches!(self.dialog, Some(Dialog::Quit));
+        let late_close = ctx.input(|i| i.viewport().close_requested())
+            && !matches!(self.dialog, Some(Dialog::Quit)) && !self.can_park();
 
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
@@ -475,6 +591,12 @@ impl App {
         }
         self.window_resize_handles(&ctx);
         self.plugin_dialogs(&ctx, &mut actions);
+        #[cfg(target_os = "macos")]
+        if self.mac_close.parked || self.mac_close.requested.is_some() || self.mac_close.prompt.is_some() {
+            if let Some(menus) = &self.native_menus { menus.suspend(); }
+        } else {
+            self.update_native_menus(&ctx, &mut actions);
+        }
         let ran_command =
             actions.iter().any(|a| matches!(a, AppAction::RunCommand(_) | AppAction::PluginCommand { .. }));
         for action in actions {
@@ -513,6 +635,12 @@ impl App {
         self.plugin_frame(&ctx);
 
         self.dialogs(&ctx);
+        #[cfg(target_os = "macos")]
+        if self.mac_close.park_approved {
+            // Discard only the window the user just approved; no later plugin callback can add edits.
+            self.park_window(&ctx);
+            return;
+        }
         self.restore_focus(&ctx, focus_before);
         // タイトルバーやその上のボタンを押しただけなら、使っていた欄に戻す。
         if std::mem::take(&mut self.chrome.title_clicked)
@@ -526,37 +654,68 @@ impl App {
         // Linux file managers can report a failure after the launch has returned.
         // The bounded channel never blocks the GUI or keeps a closed app alive.
         while let Ok(error) = self.file_manager_errors_rx.try_recv() {
-            self.notify(tf("Cannot launch File Explorer: {error}", &[("error", &error)]));
+            self.notify(crate::explorer::file_manager_error(&error));
         }
         self.toasts(&ctx);
 
-        let title = match self.active_file_doc().map(|i| &self.docs[i]) {
-            Some(d) => format!("{}{} - RustCode", if d.is_dirty() { "● " } else { "" }, d.name()),
-            None => "RustCode".to_owned(),
-        };
-        // 変わったときだけ送る。ウィンドウ側の表記と毎回比べると、少しでも違えば描き続けてしまう。
-        if title != self.window_title {
+        // Process Finder requests after text input. Never change the active tab under
+        // an approval/save dialog or mid-IME composition. At most one file per frame.
+        #[cfg(target_os = "macos")]
+        if self.finder_documents.as_ref().is_some_and(|d| d.has_pending())
+            && !self.modal_open(&ctx)
+            && !self.explorer.delete_dialog_open()
+            && !self.is_composing()
+            && !self.quit_confirmed
+            && self.mac_close.requested.is_none()
+            && !ctx.input(|i| i.viewport().close_requested())
+            && let Some(path) = self.finder_documents.as_ref().and_then(|d| d.next())
+        {
+            self.open_file(&path);
+            ctx.request_repaint();
+        }
+
+        // Compare the parts before formatting: the active title usually survives many frames.
+        let document = self.active_file_doc().map(|i| &self.docs[i]);
+        if let Some(title) = changed_window_title(&self.window_title, document) {
             self.window_title.clone_from(&title);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
         #[cfg(target_os = "macos")]
-        if late_close {
-            self.guard_dirty_window_close(&ctx);
+        {
+            if late_close {
+                self.guard_dirty_window_close(&ctx);
+            }
+            self.finish_native_close_frame(&ctx);
         }
     }
 }
 
+fn changed_window_title(previous: &str, document: Option<&Document>) -> Option<String> {
+    let Some(doc) = document else {
+        return (previous != "RustCode").then(|| "RustCode".to_owned());
+    };
+    let prefix = if doc.is_dirty() { "● " } else { "" };
+    const SUFFIX: &str = " - RustCode";
+    let name = doc.display_name();
+    let previous_name = previous.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(SUFFIX));
+    (previous_name != Some(name.as_ref())).then(|| format!("{prefix}{name}{SUFFIX}"))
+}
+
 impl eframe::App for App {
+    #[cfg(target_os = "macos")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.control_click.normalize(input);
+    }
+
     #[cfg(target_os = "macos")]
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe calls only logic (not ui) for an occluded/minimized root window.
-        if self.native_quit.as_ref().is_some_and(|target| target.take_request()) {
-            self.request_native_menu_close(ctx);
-        }
-        self.guard_dirty_window_close(ctx);
+        self.mac_window_logic(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        if self.mac_close.parked || self.quit_confirmed { return; }
         theme::sync_fonts(ui.ctx());
         self.draw(ui);
     }

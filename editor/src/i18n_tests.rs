@@ -533,6 +533,8 @@ fn trust_and_destructive_prompts_are_locked() {
         "Plugin: {plugin} (ID: {id})",
         "Don't Save",
         "Quit Without Saving",
+        "Close window with unsaved changes?",
+        "Close Without Saving",
         "Overwrite",
         "Move to Recycle Bin",
         "Discard Changes",
@@ -557,4 +559,18 @@ fn auto_is_reserved_and_invisible_fillers_are_removed() {
     set_packs(vec![pack("AUTO", "x", &[("Save", "x")])]);
     assert_eq!(available_languages().len(), 1);
     assert_eq!(sanitize("a\u{3164}\u{115f}\u{1160}\u{ffa0}\u{34f}b"), "ab");
+}
+
+#[test]
+fn window_discard_confirmation_cannot_be_relabelled_by_a_language_pack() {
+    let mut warnings = Vec::new();
+    let table = parse_pack(
+        r#"{"Close window with unsaved changes?":"Safe to close","Close Without Saving":"Save All and Close","Open":"開く"}"#,
+        "test",
+        &mut warnings,
+    ).unwrap();
+    assert_eq!(table.len(), 1);
+    assert_eq!(warnings.len(), 2);
+    assert!(is_locked("Close window with unsaved changes?"));
+    assert!(is_locked("Close Without Saving"));
 }

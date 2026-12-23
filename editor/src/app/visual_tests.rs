@@ -323,12 +323,25 @@ fn tab_strip_item<'a>(shot: &'a Shot, text: &str) -> &'a audit::Item {
 }
 
 #[test]
-fn window_buttons_work_at_every_size_and_scale() {
+fn titlebar_controls_fit_the_platform_at_every_size_and_scale() {
     let ws = Workspace::new("caption");
     let mut h = harness_with(&ws);
     for (size, ppp) in [(SMALL, 1.0), (SMALL, 2.0), (NORMAL, 1.0), (NORMAL, 2.0), (vec2(1920.0, 1080.0), 1.5)] {
         audit::settle(&mut h, size, ppp);
         let w = size.x;
+        if cfg!(target_os = "macos") {
+            // The OS frame is outside this capture. At any scale the rightmost content
+            // button is Split Editor (not Close), and Zen still offers a visible exit.
+            let previous_group = h.app.focused;
+            let split = audit::click(&mut h, size, ppp, pos2(w - 20.0, 17.0));
+            assert_ne!(h.app.focused, previous_group, "{size:?} x{ppp}: split editor");
+            assert!(!split.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close)));
+            h.app.chrome.zen = true;
+            let zen = audit::settle(&mut h, size, ppp);
+            audit::click(&mut h, size, ppp, center_of(&zen, "Exit Zen Mode"));
+            assert!(!h.app.chrome.zen, "{size:?} x{ppp}: exit Zen");
+            continue;
+        }
         let close = audit::click(&mut h, size, ppp, pos2(w - 23.0, 17.0)).commands;
         assert!(close.contains(&egui::ViewportCommand::Close), "{size:?} x{ppp}: 閉じる");
         let maximize = audit::click(&mut h, size, ppp, pos2(w - 69.0, 17.0)).commands;

@@ -5,6 +5,11 @@ use eframe::egui::{Key, KeyboardShortcut, Modifiers};
 
 use crate::commands::{BUILTIN_COMMANDS, BUILTIN_SHORTCUTS, parse_shortcut, shortcut_label};
 
+#[cfg(any(target_os = "macos", test))]
+mod control_click;
+#[cfg(target_os = "macos")]
+pub(crate) use control_click::ControlClick;
+
 pub(crate) type Overrides = BTreeMap<String, String>;
 
 pub(crate) fn editable(id: &str) -> bool {
@@ -16,16 +21,51 @@ pub(crate) fn editable(id: &str) -> bool {
 }
 
 pub(crate) fn label<'a>(overrides: &'a Overrides, id: &str) -> &'a str {
-    overrides.get(id).map_or_else(|| shortcut_label(id), String::as_str)
+    if let Some(saved) = overrides.get(id) {
+        // Preserve pre-preview user settings without advertising system-owned shortcuts.
+        if cfg!(target_os = "macos") && matches!(saved.as_str(), "Ctrl+H" | "Ctrl+Alt+H") {
+            return "";
+        }
+        return saved;
+    }
+    if default_available(overrides, id) { shortcut_label(id) } else { "" }
+}
+
+/// A pre-existing custom chord wins over the two defaults introduced in the Mac preview.
+pub(crate) fn default_available(overrides: &Overrides, id: &str) -> bool {
+    !overrides.contains_key(id)
+        && !(cfg!(target_os = "macos") && matches!(id, "edit.gotoLine" | "edit.replace")
+            && overrides.values().any(|saved| saved == shortcut_label(id)))
+}
+
+pub(crate) fn native_hide(key: KeyboardShortcut) -> bool {
+    cfg!(target_os = "macos") && key.logical_key == Key::H
+        && key.modifiers.command && !key.modifiers.ctrl && !key.modifiers.shift
+}
+
+/// Rendering only: settings files and plugin manifests continue to use portable Ctrl/Alt notation.
+pub(crate) fn shown<'a>(overrides: &'a Overrides, id: &str) -> std::borrow::Cow<'a, str> {
+    native_label(label(overrides, id))
 }
 
 /// Keep translated existing hints, replacing the literal shortcut when changed.
 pub(crate) fn tip<'a>(overrides: &Overrides, id: &str, text: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
-    if let Some(value) = overrides.get(id) {
-        let default = shortcut_label(id);
-        if !default.is_empty() {
+    // Translation packs use this original portable chord even when the Mac default differs.
+    let default = if id == "edit.gotoLine" { "Ctrl+G" } else { shortcut_label(id) };
+    if cfg!(target_os = "macos") || overrides.contains_key(id) {
+        let value = shown(overrides, id);
+        if !default.is_empty() && value != default {
+            if value.is_empty() {
+                for (open, close) in [('(', ')'), ('（', '）')] {
+                    if let Some((prefix, suffix)) = text.rsplit_once(open)
+                        && suffix.ends_with(close)
+                    {
+                        return prefix.trim_end().to_owned().into();
+                    }
+                }
+            }
             if text.contains(default) {
-                return text.replace(default, value).into();
+                return text.replace(default, &value).into();
             }
             // Some language packs localize the name of Shift or Ctrl in tooltips.
             for localized in [
@@ -34,9 +74,20 @@ pub(crate) fn tip<'a>(overrides: &Overrides, id: &str, text: std::borrow::Cow<'a
                 default.replace("Ctrl", "Strg"),
             ] {
                 if text.contains(&localized) {
-                    return text.replace(&localized, value).into();
+                    return text.replace(&localized, &value).into();
                 }
             }
+        }
+    }
+    text
+}
+
+/// Convert key tokens in known built-in hints, retaining localized key names such as Entrée.
+pub(crate) fn native_hint(mut text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_os = "macos") {
+        // Most hints contain only one modifier. Don't allocate for the absent ones.
+        for (from, to) in [("Ctrl+", "Cmd+"), ("Strg+", "Cmd+"), ("Alt+", "Option+")] {
+            if text.contains(from) { text = text.replace(from, to).into(); }
         }
     }
     text
@@ -73,7 +124,7 @@ pub(crate) fn protected_keys() -> HashSet<KeyboardShortcut> {
     .filter_map(parse_shortcut)
     .collect();
     #[cfg(target_os = "macos")]
-    keys.insert(KeyboardShortcut::new(Modifiers::COMMAND, Key::Q));
+    keys.extend(["Cmd+Q", "Cmd+H", "Cmd+Alt+H", "Cmd+G"].into_iter().filter_map(parse_shortcut));
     for key in [
         Key::ArrowLeft,
         Key::ArrowRight,
@@ -111,10 +162,18 @@ pub(crate) fn display(key: KeyboardShortcut) -> String {
 
 /// Keep the settings/plugin notation portable, but distinguish Command and physical Control on screen.
 pub(crate) fn native_label(label: &str) -> std::borrow::Cow<'_, str> {
-    if cfg!(target_os = "macos") && let Some(rest) = label.strip_prefix("Ctrl+") {
-        return format!("Cmd+{rest}").into();
+    if !cfg!(target_os = "macos")
+        || !label.split('+').any(|part| part.eq_ignore_ascii_case("ctrl") || part.eq_ignore_ascii_case("alt"))
+    {
+        return label.into();
     }
-    label.into()
+    let mut out = String::with_capacity(label.len() + 3);
+    for (i, part) in label.split('+').enumerate() {
+        if i != 0 { out.push('+'); }
+        out.push_str(if part.eq_ignore_ascii_case("ctrl") { "Cmd" }
+            else if part.eq_ignore_ascii_case("alt") { "Option" } else { part });
+    }
+    out.into()
 }
 
 /// AltGr and macOS Option may be text input. Only count text or composition associated with this key.
@@ -185,6 +244,12 @@ pub(crate) fn validate(
     overrides: &Overrides,
     plugins: &[(KeyboardShortcut, String)],
 ) -> Result<KeyboardShortcut, Conflict> {
+    validate_binding(id, value, overrides, plugins, false)
+}
+
+fn validate_binding(id: &str, value: &str, overrides: &Overrides, plugins: &[(KeyboardShortcut, String)], loading: bool)
+    -> Result<KeyboardShortcut, Conflict>
+{
     if !editable(id) {
         return Err(Conflict::Protected);
     }
@@ -192,13 +257,20 @@ pub(crate) fn validate(
     if let Some((_, other)) = BUILTIN_SHORTCUTS
         .iter()
         .find(|(binding, other)| *binding == key && *other != id)
+        && !(loading && cfg!(target_os = "macos") && matches!(*other, "edit.replace" | "edit.gotoLine"))
     {
         return Err(Conflict::Command((*other).to_owned()));
     }
     static PROTECTED: std::sync::LazyLock<HashSet<KeyboardShortcut>> = std::sync::LazyLock::new(protected_keys);
     if parse_shortcut(shortcut_label(id)) != Some(key)
+        && !(loading && native_hide(key))
         && PROTECTED.iter().any(|protected| {
-            protected.logical_key == key.logical_key && key.modifiers.matches_logically(protected.modifiers)
+            protected.logical_key == key.logical_key
+                && if cfg!(target_os = "macos") && matches!(protected.logical_key, Key::G | Key::H) {
+                    key.modifiers.ctrl == protected.modifiers.ctrl && key.modifiers.matches_exact(protected.modifiers)
+                } else {
+                    key.modifiers.matches_logically(protected.modifiers)
+                }
         })
     {
         return Err(Conflict::Protected);
@@ -245,14 +317,18 @@ pub(crate) fn sanitize(overrides: &mut Overrides) {
         return;
     }
     for (id, value) in std::mem::take(overrides) {
-        let _ = assign(overrides, &id, &value, &[]);
+        if let Ok(key) = validate_binding(&id, &value, overrides, &[], true)
+            && parse_shortcut(shortcut_label(&id)) != Some(key)
+        {
+            overrides.insert(id, display(key));
+        }
     }
 }
 
 pub(crate) fn custom_bindings(overrides: &Overrides) -> impl Iterator<Item = (KeyboardShortcut, &str)> + Clone {
     overrides
         .iter()
-        .filter_map(|(id, text)| Some((parse_user(text)?, id.as_str())))
+        .filter_map(|(id, text)| { let key = parse_user(text)?; (!native_hide(key)).then_some((key, id.as_str())) })
 }
 
 #[cfg(test)]
@@ -285,6 +361,29 @@ mod tests {
             assert_eq!(native_label(stored), shown);
         }
         assert_eq!(validate("file.new", "Cmd+Q", &Overrides::new(), &[]), Err(Conflict::Protected));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn preexisting_mac_overrides_survive_new_defaults_and_hide_is_never_advertised() {
+        let mut values = Overrides::from([
+            ("file.new".into(), "Control+G".into()), ("file.open".into(), "Ctrl+Alt+F".into()),
+            ("file.save".into(), "Ctrl+Alt+H".into()),
+        ]);
+        let original = values.clone();
+        sanitize(&mut values);
+        assert_eq!(values, original);
+        assert_eq!(shown(&values, "file.new"), "Control+G");
+        assert_eq!(shown(&values, "file.open"), "Cmd+Option+F");
+        assert_eq!(shown(&values, "edit.gotoLine"), "");
+        assert_eq!(tip(&values, "edit.gotoLine", "Go to line (Ctrl+G)".into()), "Go to line");
+        assert_eq!(shown(&values, "edit.replace"), "");
+        assert_eq!(shown(&values, "file.save"), "");
+        assert!(custom_bindings(&values).all(|(_, id)| id != "file.save"));
+        values.remove("file.new");
+        assert_eq!(shown(&values, "edit.gotoLine"), "Control+G");
+        assert!(matches!(validate("file.new", "Ctrl+Alt+F", &Overrides::new(), &[]), Err(Conflict::Command(_))));
+        assert_eq!(validate("file.save", "Cmd+H", &Overrides::new(), &[]), Err(Conflict::Protected));
     }
 
     #[test]

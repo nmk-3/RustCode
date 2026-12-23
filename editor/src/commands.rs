@@ -121,8 +121,8 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("edit.selectAll", mark("Selection: Select All"), ""),
     // ---- 編集 -----------------------------------------------------------
     ("edit.find", mark("Edit: Find"), "Ctrl+F"),
-    ("edit.replace", mark("Edit: Replace"), "Ctrl+H"),
-    ("edit.gotoLine", mark("Go: Go to Line…"), "Ctrl+G"),
+    ("edit.replace", mark("Edit: Replace"), if cfg!(target_os = "macos") { "Ctrl+Alt+F" } else { "Ctrl+H" }),
+    ("edit.gotoLine", mark("Go: Go to Line…"), if cfg!(target_os = "macos") { "Control+G" } else { "Ctrl+G" }),
     ("edit.toggleComment", mark("Edit: Toggle Line Comment"), "Ctrl+/"),
     ("edit.moveLineUp", mark("Edit: Move Line Up"), "Alt+Up"),
     ("edit.moveLineDown", mark("Edit: Move Line Down"), "Alt+Down"),
@@ -199,6 +199,7 @@ pub const EDITOR_KEY_COMMANDS: &[&str] = &[
 pub fn shortcut_label(id: &str) -> &'static str {
     match id {
         "edit.undo" => "Ctrl+Z",
+        "edit.redo" if cfg!(target_os = "macos") => "Ctrl+Shift+Z",
         "edit.redo" => "Ctrl+Y",
         "edit.cut" => "Ctrl+X",
         "edit.copy" => "Ctrl+C",

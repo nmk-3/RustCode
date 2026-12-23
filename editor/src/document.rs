@@ -214,11 +214,15 @@ impl Document {
         }
     }
 
-    pub fn name(&self) -> String {
+    pub fn display_name(&self) -> Cow<'_, str> {
         match &self.path {
-            Some(p) => p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned(),
-            None => self.untitled_name.clone(),
+            Some(p) => p.file_name().unwrap_or(p.as_os_str()).to_string_lossy(),
+            None => Cow::Borrowed(&self.untitled_name),
         }
+    }
+
+    pub fn name(&self) -> String {
+        self.display_name().into_owned()
     }
 
     pub fn save_to(&mut self, path: &Path) -> io::Result<()> {
@@ -461,30 +465,51 @@ fn write_file_with(
         #[cfg(unix)]
         if let Some(original) = &original {
             original.check_owner(&file)?;
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             reject_access_acl(&file)?;
+            #[cfg(target_os = "macos")]
+            crate::platform::file_metadata::check_access_and_flags(&file)?;
         }
         file.write_all(bytes)?;
         #[cfg(unix)]
         if let Some(original) = &original {
+            #[cfg(target_os = "macos")]
+            original.mac_metadata.apply_to(&file)?;
             original.copy_mode(&file)?;
         }
         file.sync_all()
     })();
+    #[cfg(not(target_os = "macos"))]
     drop(file);
     if let Err(error) = written {
+        #[cfg(target_os = "macos")]
+        remove_our_temp(&temp, &file);
+        #[cfg(not(target_os = "macos"))]
         let _ = std::fs::remove_file(&temp);
         return Err(error);
     }
 
     if existing.is_none() {
+        // Check the temp name before handing ownership of it to TempPath (including cleanup).
+        #[cfg(target_os = "macos")]
+        verify_temp_identity(&temp, &file)?;
         // If another writer created the destination meanwhile, it must win.
         return tempfile::TempPath::try_from_path(temp)?.persist_noclobber(path).map_err(|e| e.error);
     }
     // Do not fall back to truncating the original, even if replacement fails because another
     // program has the file open. Keep the complete pending copy if the OS did not consume it.
+    #[cfg(target_os = "macos")]
+    if let Some(original) = &original {
+        // Keep both descriptors through the last check. Never publish a recovery
+        // copy with uncertain metadata; an actual rename failure still retains it.
+        let checked = original.verify_pair(requested, path, &temp, &file);
+        if let Err(error) = checked {
+            remove_our_temp(&temp, &file);
+            return Err(error);
+        }
+    }
     let replace_target = || {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         if let Some(original) = &original {
             original.verify(requested, path)?;
         }
@@ -504,6 +529,24 @@ fn write_file_with(
 struct SaveTarget {
     handle: std::fs::File,
     initial: std::fs::Metadata,
+    #[cfg(target_os = "macos")]
+    mac_metadata: crate::platform::file_metadata::SaveMetadata,
+}
+
+#[cfg(target_os = "macos")]
+fn verify_temp_identity(path: &Path, file: &std::fs::File) -> io::Result<()> {
+    if SaveTarget::same_file(&path.symlink_metadata()?, &file.metadata()?) {
+        Ok(())
+    } else {
+        Err(SaveTarget::changed_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn remove_our_temp(path: &Path, file: &std::fs::File) {
+    if verify_temp_identity(path, file).is_ok() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(unix)]
@@ -530,9 +573,11 @@ impl SaveTarget {
         if !Self::same_file(&before, &initial) {
             return Err(Self::changed_error());
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         reject_access_acl(&handle)?;
-        Ok(Self { handle, initial })
+        #[cfg(target_os = "macos")]
+        let mac_metadata = crate::platform::file_metadata::SaveMetadata::read(&handle)?;
+        Ok(Self { handle, initial, #[cfg(target_os = "macos")] mac_metadata })
     }
 
     fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
@@ -552,17 +597,41 @@ impl SaveTarget {
 
     fn copy_mode(&self, replacement: &std::fs::File) -> io::Result<()> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // 通常の読み書き・実行ビットを引き継ぐ。特殊ビットやその他の拡張属性は複製しない。
+        // 通常の読み書き・実行ビットを引き継ぐ。macOSの拡張属性は別途処理する。
         replacement.set_permissions(std::fs::Permissions::from_mode(self.initial.mode() & 0o777))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn verify_pair(&self, requested: &Path, path: &Path, temp: &Path, replacement: &std::fs::File) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let before = replacement.metadata()?;
+        // Read the potentially expensive attribute snapshots first. Check path
+        // identity and both descriptors' current timestamps after those reads.
+        self.mac_metadata.verify(replacement)?;
+        self.mac_metadata.verify(&self.handle)?;
+        self.verify(requested, path)?;
+        let held = replacement.metadata()?;
+        if !Self::same_file(&temp.symlink_metadata()?, &held)
+            || (held.uid(), held.gid(), held.mode()) != (self.initial.uid(), self.initial.gid(), self.initial.mode())
+            || (held.ctime(), held.ctime_nsec()) != (before.ctime(), before.ctime_nsec())
+        {
+            return Err(Self::changed_error());
+        }
+        Ok(())
     }
 
     fn verify(&self, requested: &Path, path: &Path) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
+        #[cfg(target_os = "linux")]
+        reject_access_acl(&self.handle)?;
+        if requested.canonicalize()? != path { return Err(Self::changed_error()); }
         let visible = path.symlink_metadata()?;
         let held = self.handle.metadata()?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        reject_access_acl(&self.handle)?;
-        if !Self::same_file(&visible, &held) || requested.canonicalize()? != path
+        #[cfg(target_os = "macos")]
+        if (held.ctime(), held.ctime_nsec()) != (self.initial.ctime(), self.initial.ctime_nsec()) {
+            return Err(Self::changed_error());
+        }
+        if !Self::same_file(&visible, &held)
             || (held.uid(), held.gid(), held.mode()) != (self.initial.uid(), self.initial.gid(), self.initial.mode())
         {
             return Err(Self::changed_error());
@@ -592,11 +661,6 @@ fn reject_access_acl(file: &std::fs::File) -> io::Result<()> {
         Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(()),
         _ => Err(error),
     }
-}
-
-#[cfg(target_os = "macos")]
-fn reject_access_acl(file: &std::fs::File) -> io::Result<()> {
-    crate::platform::file_metadata::reject_unpreserved_metadata(file)
 }
 
 fn create_temp(target: &Path) -> io::Result<(PathBuf, std::fs::File)> {
@@ -988,6 +1052,41 @@ mod tests {
         }, |_, _| panic!("the original is no longer at the destination"));
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "newer version");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn new_document_requires_matching_temp_descriptor_before_publish() {
+        let dir = TempDir::new("doc-mac-new-temp");
+        let dest = dir.0.join("new.txt");
+        let other = dir.file("other.txt", "unchanged");
+        // The test storage provider returns an unrelated name and an anonymous owned fd.
+        let result = write_file_with(&dest, b"edited", |_| {
+            Ok((other.clone(), tempfile::tempfile_in(&dir.0)?))
+        }, |_, _| panic!("a new document does not replace an existing file"));
+        assert!(result.is_err());
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read(&other).unwrap(), b"unchanged");
+        write_file(&dest, b"edited").unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), b"edited");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn late_xattr_change_leaves_the_original_and_no_unverified_recovery() {
+        use std::os::fd::AsRawFd;
+        let dir = TempDir::new("doc-mac-metadata-change");
+        let path = dir.file("memo.txt", "original");
+        let result = write_file_with(&path, b"edited", |target| {
+            let original = std::fs::File::open(target)?;
+            // SAFETY: live fd/name/value, this simulates an independent metadata edit.
+            let rc = unsafe { libc::fsetxattr(original.as_raw_fd(), c"com.rustcode.changed".as_ptr(), b"x".as_ptr().cast(), 1, 0, 0) };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            create_temp(target)
+        }, |_, _| panic!("a changed file must not be replaced"));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
     #[cfg(unix)]
