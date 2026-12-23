@@ -1,5 +1,5 @@
 //! 疑似コンソール(ConPTY)上のシェル 1 つ分(egui に依存しない部分)。
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -7,10 +7,11 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use portable_pty::ChildKiller;
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "session/linux.rs"]
+mod posix;
 
 
 const SCROLLBACK_LINES: usize = 3000;
@@ -143,9 +144,9 @@ fn restore_ctrl_c() {
 
 /// 起動するシェル。
 pub fn shell_command(cwd: Option<&Path>, runner: bool) -> CommandBuilder {
-    #[cfg(target_os = "linux")]
-    let mut command = linux::shell(runner);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut command = posix::shell(runner);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mut command = {
         let _ = runner;
         let mut command = CommandBuilder::new("powershell.exe");
@@ -184,17 +185,17 @@ fn add_bundled_toolchain(command: &mut CommandBuilder, app_root: &Path) {
 }
 
 pub fn shell_label() -> &'static str {
-    if cfg!(target_os = "linux") { "Shell" } else { "PowerShell" }
+    if cfg!(any(target_os = "linux", target_os = "macos")) { "Shell" } else { "PowerShell" }
 }
 
 pub struct Session {
     parser: Arc<Mutex<Parser>>,
     input: Sender<Vec<u8>>,
     master: Option<Box<dyn MasterPty + Send>>,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     killer: Box<dyn ChildKiller + Send + Sync>,
-    #[cfg(target_os = "linux")]
-    control: Option<linux::Control>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    control: Option<posix::Control>,
     exit: Arc<Mutex<Option<u32>>>,
     size: (u16, u16),
 }
@@ -210,12 +211,12 @@ impl Session {
         let text = |e: &dyn std::fmt::Display| e.to_string();
         let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
         let pair = native_pty_system().openpty(size).map_err(|e| text(&e))?;
-        #[cfg(target_os = "linux")]
-        let fd = linux::nonblocking(pair.master.as_ref()).map_err(|e| text(&e))?;
-        #[cfg(target_os = "linux")]
-        let (control, listener) = linux::control().map_err(|e| text(&e))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let fd = posix::nonblocking(pair.master.as_ref()).map_err(|e| text(&e))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (control, listener) = posix::control().map_err(|e| text(&e))?;
         let reader = pair.master.try_clone_reader().map_err(|e| text(&e))?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let writer = pair.master.take_writer().map_err(|e| text(&e))?;
         #[cfg(windows)]
         restore_ctrl_c();
@@ -227,16 +228,16 @@ impl Session {
         let wake = Arc::new(wake);
         let (input, queue) = channel::<Vec<u8>>();
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let worker = linux::Worker {
+            let worker = posix::Worker {
                 reader, child, queue, parser: parser.clone(), exit: exit.clone(),
                 closing: control.closing(), fd, listener,
             };
             std::thread::spawn(move || worker.run(wake.as_ref()));
             Ok(Self { parser, input, master: Some(pair.master), exit, control: Some(control), size: (rows, cols) })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let (mut reader, mut writer, mut child) = (reader, writer, child);
             let killer = child.clone_killer();
@@ -280,7 +281,7 @@ impl Session {
 
     pub fn send(&self, bytes: impl Into<Vec<u8>>) {
         let _ = self.input.send(bytes.into());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(control) = &self.control {
             control.wake();
         }
@@ -314,11 +315,11 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         if self.exit_code().is_none() {
             let _ = self.killer.kill();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             drop(self.master.take());
             if let Some(control) = &self.control {
@@ -326,7 +327,7 @@ impl Drop for Session {
             }
         }
         // ClosePseudoConsole は出力が読み切られるまで戻らないことがあるので、UI では待たない。
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         if let Some(master) = self.master.take() {
             std::thread::spawn(move || drop(master));
         }
@@ -337,10 +338,10 @@ impl Drop for Session {
 impl Session {
     /// 疑似コンソールを起動せず、プロンプトを表示した状態の画面を使う。
     pub(super) fn idle_for_test() -> Self {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         #[derive(Debug)]
         struct NoChild;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         impl ChildKiller for NoChild {
             fn kill(&mut self) -> std::io::Result<()> {
                 Ok(())
@@ -358,9 +359,9 @@ impl Session {
             parser: Arc::new(Mutex::new(parser)),
             input: channel().0,
             master: None,
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             killer: Box::new(NoChild),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             control: None,
             exit: Arc::new(Mutex::new(None)),
             size,
@@ -487,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn posix_terminal_echoes_utf8_resizes_interrupts_and_exits() {
         let mut command = shell_command(Some(&std::env::temp_dir()), true);
         assert_eq!(command.get_argv()[0], "/bin/sh");
@@ -514,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn posix_terminal_keeps_the_tail_of_a_command_that_exits() {
         let mut command = shell_command(None, true);
         command.args(["-c", "i=0; while [ \"$i\" -lt 800 ]; do printf '%0128d' 0; i=$((i + 1)); done; printf '\\nTAIL%s\\n' RECEIVED; exit 3"]);

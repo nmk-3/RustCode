@@ -164,7 +164,7 @@ impl TerminalPanel {
         self.terminal_view(ui, theme, cwd, area, grid, cells, &metrics);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn send_to_runner(&mut self, line: String, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
         // Never submit a command as keystrokes into an existing shell or foreground program.
         let mut command = session::shell_command(cwd, true);
@@ -183,7 +183,7 @@ impl TerminalPanel {
         self.reset_view();
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn send_to_runner(&mut self, line: String, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
         match self.tabs.iter().position(|t| t.runner && t.alive()) {
             Some(index) => {

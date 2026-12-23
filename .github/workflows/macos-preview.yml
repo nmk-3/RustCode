@@ -1,0 +1,94 @@
+name: macOS Preview
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare native toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy rust-analyzer rust-src
+          rust-analyzer --version
+          python3 --version
+          node --version
+          git --version
+          mkdir -p "$RUNNER_TEMP/rustcode-python"
+          ln -s "$(command -v python3)" "$RUNNER_TEMP/rustcode-python/python"
+          echo "$RUNNER_TEMP/rustcode-python" >> "$GITHUB_PATH"
+      - name: SDK regression tests
+        run: |
+          node --test sdk/tests/json-tools.test.js
+          python3 -B sdk/tests/test_python_protocol.py
+      - name: Clippy
+        working-directory: editor
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        working-directory: editor
+        env:
+          RUSTCODE_I18N_STRICT: "1"
+        run: cargo test --locked -- --test-threads=5
+      - name: Package native preview
+        run: bash packaging/macos/package.sh
+      - name: Verify archive layout and signature
+        run: |
+          set -euo pipefail
+          (cd dist && shasum -a 256 -c RustCode-v*-macos-*-preview.zip.sha256)
+          tmp=$(mktemp -d)
+          trap 'rm -r -- "$tmp"' EXIT
+          ditto -x -k dist/RustCode-v*-macos-*-preview.zip "$tmp"
+          app="$tmp/RustCode.app"
+          codesign --verify --strict "$app"
+          file "$app/Contents/MacOS/rustcode"
+          test "$(lipo -archs "$app/Contents/MacOS/rustcode")" = "${{ matrix.arch }}"
+          test "$(find "$app/Contents/Resources/plugins" -name plugin.toml | wc -l | tr -d ' ')" = 9
+          test -s "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: RustCode-macos-${{ matrix.arch }}-preview
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/RustCode-v*-macos-*-preview.zip
+            dist/RustCode-v*-macos-*-preview.zip.sha256
+      - name: Attempt native app startup smoke
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          pid=''
+          trap 'if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -r -- "$tmp"' EXIT
+          ditto -x -k dist/RustCode-v*-macos-*-preview.zip "$tmp"
+          mkdir "$tmp/home"
+          printf 'RustCode macOS startup smoke\n' > "$tmp/smoke.txt"
+          unset RUSTCODE_HOME
+          HOME="$tmp/home" "$tmp/RustCode.app/Contents/MacOS/rustcode" "$tmp/smoke.txt" > "$tmp/launch.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 1 12); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              cat "$tmp/launch.log"
+              echo 'Preview exited during startup; inspect graphics/session availability and app errors.' >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          echo 'The native process stayed alive for 12 seconds. GUI interaction requires separate desktop testing.'

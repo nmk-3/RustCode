@@ -42,7 +42,7 @@ const INITIALIZE_WARNING: Duration = Duration::from_secs(10);
 
 /// PATH などから、起動するファイルを探す(作成の画面が、言語の有無を調べるのにも使う)。
 pub(in crate::plugin) fn find_program(name: &str, dir: &Path) -> Result<PathBuf, String> {
-    resolve::program(name, dir, std::env::var_os("PATH").as_deref())
+    resolve::program(name, dir, crate::platform::vcs_lsp::tool_path_env().as_deref())
 }
 
 struct Process {

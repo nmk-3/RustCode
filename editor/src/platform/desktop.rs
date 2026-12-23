@@ -83,7 +83,11 @@ mod os {
 #[path = "desktop/linux.rs"]
 mod os;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+#[path = "desktop/macos.rs"]
+mod os;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod os {
     use super::{Cjk, FontCandidates};
     use std::path::PathBuf;

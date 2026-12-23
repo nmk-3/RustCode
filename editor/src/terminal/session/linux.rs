@@ -1,4 +1,4 @@
-//! Linux PTY: 一つのワーカーで入力・出力・子の回収を行う。
+//! POSIX PTY: 一つのワーカーで入力・出力・子の回収を行う。
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io::{self, ErrorKind, Read, Write};
@@ -27,12 +27,17 @@ pub(super) fn shell(runner: bool) -> CommandBuilder {
         PathBuf::from("/bin/sh")
     } else {
         std::env::var_os("SHELL").map(PathBuf::from).filter(|path| executable(path))
+            .or_else(|| cfg!(target_os = "macos").then(|| PathBuf::from("/bin/zsh")).filter(|path| executable(path)))
             .or_else(|| executable(Path::new("/bin/bash")).then(|| PathBuf::from("/bin/bash")))
             .unwrap_or_else(|| PathBuf::from("/bin/sh"))
     };
     let mut command = CommandBuilder::new(path);
     if runner {
         command.env_remove("ENV");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(path) = crate::platform::vcs_lsp::tool_path_env() {
+        command.env("PATH", path);
     }
     command.env("TERM", "xterm-256color");
     for inherited in ["TMUX", "TMUX_PANE", "STY", "WINDOW"] {

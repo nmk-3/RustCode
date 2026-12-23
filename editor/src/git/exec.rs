@@ -176,9 +176,9 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
         _ => (command.spawn().map_err(failed)?, None),
     };
     // 大きな入力と出力が互いに待ち合わないように、書き込みは別スレッドで行う。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let bounded = job.is_some();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let bounded = false;
     let writer = (!bounded).then(|| child.stdin.take()).flatten().map(|mut stdin| {
         let input = input.unwrap_or_default().to_vec();
@@ -187,9 +187,9 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
         })
     });
     let output = match &job {
-        #[cfg(target_os = "linux")]
-        Some(job) => capture_linux_job(&mut child, job, input.unwrap_or_default()),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some(job) => capture_posix_job(&mut child, job, input.unwrap_or_default()),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Some(job) => capture_job(&mut child, job),
         None => child.wait_with_output(),
     };
@@ -223,7 +223,7 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
 }
 
 /// ジョブで回収する間に、標準出力と標準エラーを並行して読み取る。
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
     fn read_all(pipe: Option<impl Read>) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -249,10 +249,10 @@ fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
     })
 }
 
-/// On Linux successful jobs release their process group. A surviving process may keep a pipe
+/// On POSIX successful jobs release their process group. A surviving process may keep a pipe
 /// open. Stop draining after the direct child exits; never signal an already reaped PID.
-#[cfg(target_os = "linux")]
-fn capture_linux_job(child: &mut Child, job: &Job, input: &[u8]) -> io::Result<ChildOutput> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn capture_posix_job(child: &mut Child, job: &Job, input: &[u8]) -> io::Result<ChildOutput> {
     use std::os::fd::{AsRawFd, BorrowedFd, AsFd};
     use std::time::{Duration, Instant};
 
@@ -791,14 +791,14 @@ pub fn describe(stderr: &str) -> String {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn bounded_job_pipes_round_trip_normal_large_input() {
         let mut command = Command::new("/bin/cat");
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let (mut child, job) = Job::spawn(&mut command).unwrap();
         let data = vec![b'x'; 512 * 1024];
-        let out = capture_linux_job(&mut child, &job, &data).unwrap();
+        let out = capture_posix_job(&mut child, &job, &data).unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, data);
         assert!(out.stderr.is_empty());

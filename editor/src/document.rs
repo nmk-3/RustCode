@@ -39,7 +39,7 @@ fn open_regular(path: &Path) -> io::Result<std::fs::File> {
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
@@ -461,7 +461,7 @@ fn write_file_with(
         #[cfg(unix)]
         if let Some(original) = &original {
             original.check_owner(&file)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             reject_access_acl(&file)?;
         }
         file.write_all(bytes)?;
@@ -516,7 +516,7 @@ impl SaveTarget {
         // 書き込み用に開いて OS のアクセスチェックを通すが、中身は変更しない。
         let mut options = std::fs::OpenOptions::new();
         options.write(true).truncate(false);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::fs::OpenOptionsExt;
             // 先に確認した通常ファイルを開く。途中で別の種類になっていてもリンクをたどらず、待ち続けない。
@@ -530,7 +530,7 @@ impl SaveTarget {
         if !Self::same_file(&before, &initial) {
             return Err(Self::changed_error());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         reject_access_acl(&handle)?;
         Ok(Self { handle, initial })
     }
@@ -560,7 +560,7 @@ impl SaveTarget {
         use std::os::unix::fs::MetadataExt;
         let visible = path.symlink_metadata()?;
         let held = self.handle.metadata()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         reject_access_acl(&self.handle)?;
         if !Self::same_file(&visible, &held) || requested.canonicalize()? != path
             || (held.uid(), held.gid(), held.mode()) != (self.initial.uid(), self.initial.gid(), self.initial.mode())
@@ -592,6 +592,11 @@ fn reject_access_acl(file: &std::fs::File) -> io::Result<()> {
         Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(()),
         _ => Err(error),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn reject_access_acl(file: &std::fs::File) -> io::Result<()> {
+    crate::platform::file_metadata::reject_unpreserved_metadata(file)
 }
 
 fn create_temp(target: &Path) -> io::Result<(PathBuf, std::fs::File)> {

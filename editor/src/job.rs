@@ -5,7 +5,7 @@
 #[cfg(windows)]
 pub use windows::Job;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use crate::platform::process::Job;
 
 #[cfg(windows)]
@@ -181,10 +181,10 @@ mod windows {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub struct Job;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl Job {
     pub fn new() -> Option<Self> {
         None
@@ -203,7 +203,7 @@ impl Job {
     pub fn release(&self) {}
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl Job {
     pub fn wait(&self, child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
         child.wait()

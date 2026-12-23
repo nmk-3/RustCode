@@ -30,22 +30,6 @@ fn statm_bytes(input: &[u8], page_size: usize) -> Option<usize> {
     size.checked_mul(page_size)
 }
 
-pub(crate) enum ClipboardError {
-    Unavailable,
-    TooLarge,
-}
-
-pub(crate) fn read_clipboard(max: usize) -> Result<String, ClipboardError> {
-    let mut clipboard = arboard::Clipboard::new().map_err(|_| ClipboardError::Unavailable)?;
-    match clipboard.get_text() {
-        // arboard は取得前に長さを返さない。取得後に受け渡しの上限を適用する。
-        Ok(text) if text.len() <= max => Ok(text),
-        Ok(_) => Err(ClipboardError::TooLarge),
-        Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
-        Err(_) => Err(ClipboardError::Unavailable),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,6 +53,7 @@ mod tests {
         {
             return;
         }
+        use super::super::{read_clipboard, ClipboardError};
         assert!(matches!(read_clipboard(16), Err(ClipboardError::Unavailable)));
     }
 

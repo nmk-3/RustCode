@@ -101,9 +101,15 @@ fn is_local(path: &Path) -> bool {
         if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn is_local(path: &Path) -> bool {
     path.is_absolute() && !["/dev", "/proc", "/sys"].iter().any(|dir| path.starts_with(dir))
+}
+
+#[cfg(target_os = "macos")]
+fn is_local(path: &Path) -> bool {
+    path.is_absolute() && !path.components().nth(1).is_some_and(|part|
+        ["dev", "proc", "sys"].iter().any(|name| part.as_os_str().eq_ignore_ascii_case(name)))
 }
 
 /// ドライブ文字(大文字)。ドライブ文字のないパスは None。
@@ -179,15 +185,40 @@ fn folded(path: &Path) -> Vec<String> {
 pub(crate) fn inside(path: &Path, dir: &Path) -> bool {
     #[cfg(windows)]
     return folded(path).starts_with(&folded(dir));
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return path.starts_with(dir) || macos_inside(path, dir);
+    #[cfg(not(any(windows, target_os = "macos")))]
     return path.starts_with(dir);
 }
 
 fn same(path: &Path, other: &Path) -> bool {
     #[cfg(windows)]
     return folded(path) == folded(other);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return path == other || macos_same(path, other);
+    #[cfg(not(any(windows, target_os = "macos")))]
     return path == other;
+}
+
+// APFS volumes can be case-sensitive or case-insensitive. Compare native directory
+// identity instead of widening permissions by lowercasing paths on every volume.
+#[cfg(target_os = "macos")]
+fn macos_same(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (a.symlink_metadata(), b.symlink_metadata()) {
+        (Ok(a), Ok(b)) => !a.file_type().is_symlink() && !b.file_type().is_symlink()
+            && a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_inside(path: &Path, dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(root) = dir.symlink_metadata() else { return false };
+    if !root.is_dir() { return false; }
+    path.ancestors().any(|ancestor| ancestor.symlink_metadata().is_ok_and(|m|
+        m.is_dir() && root.dev() == m.dev() && root.ino() == m.ino()))
 }
 
 /// `root` の中の場所にする。相対パスは `root` が基準。外に出る場合は失敗する。
@@ -229,6 +260,8 @@ const PROGRAM_EXTENSIONS: [&str; 15] = [
 struct Program {
     exe: Option<PathBuf>,
     dirs: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    bundle: Option<PathBuf>,
 }
 
 impl Program {
@@ -245,11 +278,22 @@ impl Program {
         };
         let exe = std::env::current_exe().ok().and_then(real);
         let root = real(crate::paths::app_root());
-        let dirs = exe.iter().filter_map(|e| e.parent().map(Path::to_path_buf)).chain(root).collect();
-        Self { exe, dirs }
+        let dirs: Vec<_> = exe.iter().filter_map(|e| e.parent().map(Path::to_path_buf)).chain(root).collect();
+        #[cfg(target_os = "macos")]
+        let (dirs, bundle) = {
+            let bundle = exe.as_deref().and_then(crate::platform::paths::macos::bundle_root).map(Path::to_path_buf);
+            let mut dirs = dirs;
+            dirs.extend(bundle.iter().cloned());
+            (dirs, bundle)
+        };
+        Self { exe, dirs, #[cfg(target_os = "macos")] bundle }
     }
 
     fn contains(&self, real: &Path) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.bundle.as_deref().is_some_and(|bundle| inside(real, bundle)) {
+            return true;
+        }
         if self.exe.as_deref().is_some_and(|exe| same(exe, real)) {
             return true;
         }
@@ -450,6 +494,24 @@ mod tests {
         assert!(inside(Path::new(r"\\?\C:\Data\x"), Path::new(r"c:\data")));
         assert!(inside(Path::new(r"\\h\s\a"), Path::new(r"\\?\UNC\H\S")));
         assert!(!inside(Path::new(r"D:\data\x"), Path::new(r"C:\data")));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    #[test]
+    fn path_identity_respects_the_actual_volume_case_rules() {
+        let temp = crate::paths::TempDir::new("mac-case");
+        let root = temp.0.join("Private");
+        std::fs::create_dir(&root).unwrap();
+        let alias = temp.0.join("PRIVATE");
+        // Only admit a spelling variant if this particular volume resolves it.
+        assert_eq!(inside(&alias.join("new.txt"), &root), alias.is_dir());
+        assert_eq!(same(&alias, &root), alias.is_dir());
+        assert!(!is_local(Path::new("/DEV/null")));
+        assert!(!inside(&temp.0.join("Other"), &root));
     }
 }
 

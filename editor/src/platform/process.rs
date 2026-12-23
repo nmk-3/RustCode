@@ -1,4 +1,5 @@
-//! Linux の子プロセス群。起動から回収まで、同じ Job がグループ ID の持ち主になる。
+//! POSIX の子プロセス群。起動から回収まで、同じ Job がグループ ID の持ち主になる。
+#[cfg(target_os = "linux")]
 mod linux;
 mod posix;
 
@@ -32,6 +33,7 @@ impl Ownership {
 
 impl Job {
     pub fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+        #[cfg(target_os = "linux")]
         let parent = std::process::id() as libc::pid_t;
         // 呼び出し元のスレッドは子を回収するまで生きていること。
         // Linux の親死亡通知はプロセス全体ではなく、子を作ったスレッドに結びつく。
@@ -39,7 +41,9 @@ impl Job {
         unsafe {
             command.pre_exec(move || {
                 posix::start_group()?;
-                linux::die_with_parent(parent)
+                #[cfg(target_os = "linux")]
+                linux::die_with_parent(parent)?;
+                Ok(())
             });
         }
         let child = command.spawn()?;
@@ -50,7 +54,7 @@ impl Job {
     // SAFETY に関する不変条件: グループへのシグナルは、親に未回収の子であることを
     // WNOWAIT で確認した直後だけ。所有している Child は必ず Job 経由で回収する。
     fn observed_exit(&self) -> io::Result<Option<(i32, i32)>> {
-        linux::observed_exit(self.pid, false)
+        posix::observed_exit(self.pid, false)
     }
 
     // 未回収の子の PID がある間は、他プロセスが同じ番号のグループを新設できない。
@@ -98,7 +102,7 @@ impl Job {
         }
         // &mut Child で回収者は一人。WNOWAIT は回収せず、terminate だけが並行できる。
         // 実行中はロックを握らず、終了をカーネルで待つ。
-        let status = linux::observed_exit(self.pid, true);
+        let status = posix::observed_exit(self.pid, true);
         let mut owned = self.owned.lock().unwrap_or_else(|err| err.into_inner());
         self.finish_wait(child, &mut owned, status, release)?
             .ok_or_else(|| io::Error::other("Child exit status is missing"))

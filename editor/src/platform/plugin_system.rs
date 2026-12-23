@@ -1,14 +1,22 @@
 //! プラグインが使う OS 固有の時刻とプロセスメモリの計測。
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod posix;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod clipboard;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{ClipboardError, process_memory, read_clipboard};
-#[cfg(target_os = "linux")]
+pub(crate) use linux::process_memory;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::process_memory;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use clipboard::{ClipboardError, read_clipboard};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use posix::local_now;
 #[cfg(windows)]
 pub(crate) use windows::{local_now, process_memory};

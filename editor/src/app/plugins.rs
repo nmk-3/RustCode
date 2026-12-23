@@ -61,6 +61,15 @@ impl App {
     }
 
     pub(crate) fn load_plugins(&mut self) {
+        // On macOS establish the mutable roots before scanning plugins. Native
+        // directory identity is needed for case-insensitive filesystem guards.
+        #[cfg(target_os = "macos")]
+        for dir in [paths::config_dir(), paths::data_dir(), paths::plugins_dir()] {
+            if let Err(error) = std::fs::create_dir_all(dir) {
+                self.notify(tf("Cannot read the plugins folder: {error}", &[("error", &error)]));
+                return;
+            }
+        }
         self.sync_shortcut_reservations();
         self.plugins.load_with_bundled(
             &paths::plugins_dir(),

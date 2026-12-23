@@ -102,7 +102,7 @@ fn spec(cx: &CallCx, command: Vec<String>, cwd: Option<String>) -> Result<Spec, 
     if !cwd.is_dir() {
         return Err(missing_folder(&cwd));
     }
-    let path = std::env::var_os("PATH");
+    let path = crate::platform::vcs_lsp::tool_path_env();
     #[cfg(windows)]
     let found = find_program(&program, &cx.info.dir, path);
     #[cfg(not(windows))]
@@ -162,7 +162,7 @@ pub(crate) fn harden_environment(command: &mut Command, trusted_workspace: bool)
     command.env("NoDefaultCurrentDirectoryInExePath", "1");
     #[cfg(not(windows))]
     {
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = crate::platform::vcs_lsp::tool_path_env().unwrap_or_default();
         let absolute: Vec<_> = std::env::split_paths(&path).filter(|p| probe_is_safe(p, None)).collect();
         let filtered = std::env::join_paths(absolute).ok().filter(|p| !p.is_empty());
         command.env("PATH", filtered.unwrap_or_else(|| "/usr/bin:/bin".into()));

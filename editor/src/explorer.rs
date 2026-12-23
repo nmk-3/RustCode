@@ -350,9 +350,9 @@ pub(crate) fn open_directory_in_file_manager(
         let _ = on_async_error;
         open_with_explorer(&directory, false)
     }
-    #[cfg(target_os = "linux")]
-    return launch_directory(&directory, None, on_async_error);
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return launch_directory(&directory, false, None, on_async_error);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (directory, on_async_error);
         Err(std::io::ErrorKind::Unsupported.into())
@@ -423,13 +423,21 @@ pub(crate) fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
 pub(crate) fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
     // Keep reveal's existing synchronous spawn error contract without waiting for xdg-open to exit.
     let (started, result) = channel();
-    launch_directory(&reveal_directory(path)?, Some(started), |_| {})?;
+    launch_directory(&reveal_directory(path)?, false, Some(started), |_| {})?;
     result.recv().map_err(std::io::Error::other)?
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+pub(crate) fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
+    let (started, result) = channel();
+    launch_directory(&std::path::absolute(path)?, true, Some(started), |_| {})?;
+    result.recv().map_err(std::io::Error::other)?
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn launch_directory(
     path: &Path,
+    select: bool,
     started: Option<Sender<std::io::Result<()>>>,
     on_async_error: impl FnOnce(std::io::Error) + Send + 'static,
 ) -> std::io::Result<()> {
@@ -438,8 +446,15 @@ fn launch_directory(
     let path = path.to_owned();
     // The worker owns the child from start to finish. Failure to start a thread leaves no child.
     std::thread::Builder::new().spawn(move || {
-        let child = Command::new("xdg-open")
-            .arg(path)
+        #[cfg(target_os = "linux")]
+        let mut command = { let _ = select; Command::new("xdg-open") };
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut command = Command::new("/usr/bin/open");
+            if select { command.arg("-R"); }
+            command
+        };
+        let child = command.arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -465,13 +480,14 @@ fn launch_directory(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_open_status(status: std::io::Result<std::process::ExitStatus>) -> std::io::Result<()> {
     let status = status?;
     if status.success() {
         Ok(())
     } else {
-        Err(std::io::Error::other(format!("xdg-open: {status}")))
+        let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        Err(std::io::Error::other(format!("{program}: {status}")))
     }
 }
 
@@ -485,7 +501,7 @@ fn reveal_directory(path: &Path) -> std::io::Result<PathBuf> {
         .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(crate) fn reveal_in_file_manager(_path: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }

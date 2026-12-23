@@ -20,6 +20,8 @@ fn main() {
     let (target, platform_name) = match platform.as_deref().map(|arg| arg.to_str().expect("UTF-8 target triple")) {
         None | Some("x86_64-pc-windows-msvc") => ("x86_64-pc-windows-msvc", "Windows x64"),
         Some("x86_64-unknown-linux-gnu") => ("x86_64-unknown-linux-gnu", "Linux x86_64"),
+        Some("aarch64-apple-darwin") => ("aarch64-apple-darwin", "macOS Apple Silicon"),
+        Some("x86_64-apple-darwin") => ("x86_64-apple-darwin", "macOS Intel"),
         Some(other) => panic!("Unsupported notices target: {other}"),
     };
     // Cargo.lock には他の OS 専用のクレートもあるので、実際の依存ツリーと照合する。

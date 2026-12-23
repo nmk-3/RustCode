@@ -204,7 +204,7 @@ pub fn search_text(text: &str, needle: &Needle, limit: usize, cancel: &AtomicBoo
 pub fn is_generated(path: &Path) -> bool {
     let Some(name) = path.file_name() else { return false };
     let is = |other: &str| if cfg!(windows) { name.eq_ignore_ascii_case(other) } else { name == other };
-    is(".git")
+    (is(".git") || (cfg!(target_os = "macos") && name.eq_ignore_ascii_case(".git")))
         || is("node_modules")
         // Rust のビルド出力。
         || (is("target") && path.parent().is_some_and(|p| p.join("Cargo.toml").is_file()))

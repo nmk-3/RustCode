@@ -51,3 +51,7 @@ cargo run --manifest-path editor/Cargo.toml --locked
 - ヘッドレス CI ではビルド、回帰テスト、SDK を検証します。X11 と Wayland のタイトルバー・ターミナル・ファイルダイアログ・クリップボードは各デスクトップで別に確認します。ファイルマネージャーで表示する機能には `xdg-utils` の `xdg-open` が必要です。Wayland のプラグイン向けクリップボードはコンポジターが対応するプロトコルに依存します。
 - 配布アーカイブをビルドするには、Ubuntu 24.04 x86_64 で `bash packaging/linux/package.sh` を実行します。既定の出力は `dist/` です。タグでビルドする場合は `RUSTCODE_RELEASE_TAG=v0.2.1` のように指定します。
 - 公開前に `sha256sum -c RustCode-v*-linux-x86_64.tar.xz.sha256` で確認し、展開後に `./rustcode` を実行します。CI は X11 のウィンドウ表示を確認します。Ubuntu の実デスクトップまたは VirtualBox 上で起動、編集、保存、ターミナル、ファイルダイアログとクリップボードを確認してください。Wayland は別セッションで確認します。
+
+## macOS development preview (experimental)
+
+The separate **macOS Preview** workflow builds and tests native Apple Silicon and Intel targets. See [the preview build instructions](../packaging/macos/README.md). This is not part of the stable release workflow until native desktop and packaging validation are complete. Do not replace the existing Windows/Linux release assets with preview builds.

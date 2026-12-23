@@ -15,7 +15,7 @@ pub(crate) enum RunKind {
 /// この拡張子(小文字)のファイルは、そのまま実行できる(タブに実行ボタンを出す)。
 pub(crate) fn runnable(extension: &str) -> bool {
     matches!(extension, "rs" | "py" | "pyw" | "js" | "mjs" | "cjs" | "go" | "html" | "htm")
-        || if cfg!(target_os = "linux") {
+        || if cfg!(any(target_os = "linux", target_os = "macos")) {
             extension == "sh"
         } else {
             matches!(extension, "ps1" | "bat" | "cmd")
@@ -23,7 +23,7 @@ pub(crate) fn runnable(extension: &str) -> bool {
 }
 
 /// PowerShell の単一引用符の文字列にする。曲がった引用符も区切りとして扱われるので重ねる。
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn quote(text: &str) -> String {
     let mut quoted = String::from("'");
     for c in text.chars() {
@@ -55,7 +55,7 @@ fn find_upward(name: &str, file: Option<&Path>, root: Option<&Path>) -> Option<P
 }
 
 /// ターミナルに入力する 1 行を作る。
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Path>) -> Result<String, String> {
     let cargo = find_upward("Cargo.toml", file, root);
     let npm = find_upward("package.json", file, root);
@@ -107,15 +107,15 @@ pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Pat
     }
 }
 
-// Linux の実行タブは /bin/sh を使う。PTY が制御キーと解釈するパスは入力しない。
-#[cfg(target_os = "linux")]
+// POSIX の実行タブは /bin/sh を使う。PTY が制御キーと解釈するパスは入力しない。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn posix_path(path: &Path) -> Result<String, String> {
     let path = path.to_str().filter(|p| p.starts_with('/') && !p.chars().any(char::is_control))
         .ok_or_else(|| t("This path cannot be entered in the terminal").into_owned())?;
     Ok(format!("'{}'", path.replace('\'', "'\\''")))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Path>) -> Result<String, String> {
     let cargo = find_upward("Cargo.toml", file, root);
     let npm = find_upward("package.json", file, root);
@@ -145,7 +145,7 @@ pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Pat
                         // documented /bin/sh fallback for ordinary, non-executable source files.
                         "sh" => format!("if [ -x {path} ]; then {path}; else /bin/sh {path}; fi"),
                         "go" => format!("go run {path}"),
-                        "html" | "htm" => format!("xdg-open {path}"),
+                        "html" | "htm" => if cfg!(target_os = "macos") { format!("/usr/bin/open {path}") } else { format!("xdg-open {path}") },
                         // 一時ディレクトリ内の、このコマンドだけが作る実行ファイルを片付ける。
                         // 終了・中断は subshell 内で処理して、実行タブ自体は使い回す。
                         "rs" => format!(
@@ -192,7 +192,7 @@ impl App {
     }
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
 mod tests {
     use super::*;
 
@@ -236,8 +236,8 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod linux_tests {
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod posix_tests {
     use super::*;
 
     #[test]

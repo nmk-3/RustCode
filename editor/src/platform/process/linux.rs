@@ -21,26 +21,3 @@ pub(super) fn die_with_parent(parent: libc::pid_t) -> io::Result<()> {
     }
     Ok(())
 }
-
-pub(super) fn observed_exit(pid: libc::pid_t, blocking: bool) -> io::Result<Option<(i32, i32)>> {
-    loop {
-        // SAFETY: waitid の出力先は十分なサイズで、成功した場合だけ読む。
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT | if blocking { 0 } else { libc::WNOHANG },
-            )
-        };
-        if rc == 0 {
-            return Ok((unsafe { info.si_pid() } == pid)
-                .then(|| (info.si_code, unsafe { info.si_status() })));
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}

@@ -6,8 +6,13 @@ pub fn app_root() -> PathBuf {
     crate::platform::paths::linux::roots().assets.clone()
 }
 
+#[cfg(target_os = "macos")]
+pub fn app_root() -> PathBuf {
+    crate::platform::paths::macos::roots().assets.clone()
+}
+
 /// アプリのルート。`RUSTCODE_HOME`、なければ exe から親をたどって `plugins` を持つフォルダー。
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn app_root() -> PathBuf {
     if let Some(home) = std::env::var_os("RUSTCODE_HOME") {
         return home.into();
@@ -25,7 +30,9 @@ pub fn app_root() -> PathBuf {
 pub fn plugins_dir() -> PathBuf {
     #[cfg(target_os = "linux")]
     return crate::platform::paths::linux::roots().user_plugins.clone();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    return crate::platform::paths::macos::roots().user_plugins.clone();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     app_root().join("plugins")
 }
 
@@ -38,14 +45,18 @@ pub fn bundled_plugins_dir() -> PathBuf {
 pub fn config_dir() -> PathBuf {
     #[cfg(target_os = "linux")]
     return crate::platform::paths::linux::roots().config.clone();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    return crate::platform::paths::macos::roots().config.clone();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     data_dir()
 }
 
 pub fn data_dir() -> PathBuf {
     #[cfg(target_os = "linux")]
     return crate::platform::paths::linux::roots().data.clone();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    return crate::platform::paths::macos::roots().data.clone();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     app_root().join("data")
 }
 

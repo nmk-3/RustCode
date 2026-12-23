@@ -228,7 +228,7 @@ mod clipboard {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod clipboard {
     use super::HostError;
 
@@ -242,7 +242,7 @@ mod clipboard {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod clipboard {
     use super::HostError;
 

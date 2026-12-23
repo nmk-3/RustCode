@@ -3,9 +3,25 @@ use std::path::{Path, PathBuf};
 
 /// 作業フォルダー相対の PATH は、エディターから起動するツールの探索には使わない。
 pub(crate) fn tool_path() -> Vec<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+    std::env::split_paths(&tool_path_env().unwrap_or_default())
         .filter(|dir| dir.is_absolute())
         .collect()
+}
+
+/// Finder-launched apps normally do not inherit interactive shell setup.
+pub(crate) fn tool_path_env() -> Option<std::ffi::OsString> {
+    #[cfg(target_os = "macos")]
+    {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs: Vec<_> = std::env::split_paths(&inherited).filter(|p| p.is_absolute()).collect();
+        let cargo = std::env::home_dir().filter(|p| p.is_absolute()).map(|p| p.join(".cargo/bin"));
+        for dir in cargo.into_iter().chain(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from)) {
+            if !dirs.contains(&dir) { dirs.push(dir); }
+        }
+        std::env::join_paths(dirs).ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::env::var_os("PATH")
 }
 
 pub(crate) fn executables_on_path<'a>(

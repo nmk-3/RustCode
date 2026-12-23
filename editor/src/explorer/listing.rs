@@ -39,7 +39,7 @@ pub fn read_entries(dir: &Path) -> Result<Vec<Entry>, String> {
 
 /// `.git` か。Windows では大文字と小文字を区別しない。
 fn is_git(name: &std::ffi::OsStr) -> bool {
-    if cfg!(windows) { name.eq_ignore_ascii_case(".git") } else { name == ".git" }
+    if cfg!(any(windows, target_os = "macos")) { name.eq_ignore_ascii_case(".git") } else { name == ".git" }
 }
 
 /// ルートからの相対パスが `.git` の中か。
