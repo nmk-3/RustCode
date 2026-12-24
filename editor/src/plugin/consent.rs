@@ -11,8 +11,10 @@ use crate::commands::AppAction;
 use crate::theme::{self, Theme};
 
 /// 確認の画面に出す内容。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReviewRequest {
+    /// Host generation; a reload invalidates an already displayed review.
+    pub instance: u64,
     pub id: String,
     pub name: String,
     pub author: String,
@@ -27,6 +29,7 @@ pub(crate) struct ReviewRequest {
 fn request_of(plugin: &Plugin) -> Option<ReviewRequest> {
     let manifest = plugin.manifest.as_ref()?;
     Some(ReviewRequest {
+        instance: plugin.info.instance,
         id: plugin.id.clone(),
         name: plugin.name.clone(),
         author: plugin.author.clone(),
@@ -81,13 +84,15 @@ impl PluginHost {
             return Vec::new();
         };
         let plugin = &self.plugins[index];
-        let same = request_of(plugin).is_some_and(|now| {
-            now.permissions == shown.permissions && now.command == shown.command && now.folder == shown.folder
-        });
+        let same = request_of(plugin).as_ref() == Some(shown);
         let Some(grant) = plugin.grant().filter(|_| same) else {
             return vec![PluginEffect::Notify(crate::tr!("The plugin has changed. Please review it again").into_owned())];
         };
-        let saved = self.permissions.grant(&shown.id, grant);
+        if let Err(e) = self.permissions.grant(&shown.id, grant) {
+            push_log(&self.services.borrow().log, &e);
+            self.drain_log();
+            return vec![PluginEffect::Notify(e)];
+        }
         self.plugins[index].approval = Approval::Granted;
         self.declined.remove(&shown.id);
         self.start(index);
@@ -95,11 +100,7 @@ impl PluginHost {
             self.register_contributions();
         }
         self.register_translations();
-        let mut effects = self.emit_to(&shown.id, PluginEvent::Startup, &serde_json::Value::Null, ctx);
-        if let Err(e) = saved {
-            push_log(&self.services.borrow().log, &e);
-            effects.push(PluginEffect::Notify(e));
-        }
+        let effects = self.emit_to(&shown.id, PluginEvent::Startup, &serde_json::Value::Null, ctx);
         self.drain_log();
         effects
     }
@@ -114,9 +115,9 @@ impl PluginHost {
     pub(crate) fn revoke(&mut self, id: &str) -> Result<(), String> {
         let saved = self.permissions.revoke(id);
         if let Some(index) = self.plugins.iter().position(|p| p.id == id)
-            && self.plugins[index].approval == Approval::Granted
+            && matches!(self.plugins[index].approval, Approval::Granted | Approval::RevokePending)
         {
-            self.plugins[index].approval = Approval::Needed;
+            self.plugins[index].approval = if saved.is_ok() { Approval::Needed } else { Approval::RevokePending };
             self.declined.insert(id.to_owned());
             // 承認待ちの状態で作り直す(コードは実行しない)。
             self.start(index);
@@ -126,10 +127,41 @@ impl PluginHost {
     }
 
     /// インストールや新規作成では、同じ ID の古い承認を引き継がない。
-    pub(crate) fn forget_approval(&mut self, id: &str) {
-        if let Err(e) = self.permissions.revoke(id) {
-            push_log(&self.services.borrow().log, &e);
+    pub(crate) fn forget_approval(&mut self, id: &str) -> std::io::Result<()> {
+        self.revoke(id).map_err(std::io::Error::other)
+    }
+
+    // An inactive window must not keep an already revoked runtime forever.
+    // The UI schedules a wake only while a persistent grant is in use. The
+    // command/event paths share the same deadline: no disk IO on each action.
+    pub(crate) fn check_active_permissions(&mut self) -> Option<std::time::Duration> {
+        let due = self.permission_check_due?;
+        let now = std::time::Instant::now();
+        if now < due {
+            return Some(due - now);
         }
+        self.permission_check_due = None;
+        if !self.plugins.iter().any(|p| p.enabled && p.approval == Approval::Granted) {
+            return None;
+        }
+        self.permissions.refresh();
+        let mut stopped = false;
+        for index in 0..self.plugins.len() {
+            let plugin = &self.plugins[index];
+            if !plugin.enabled || plugin.approval != Approval::Granted { continue; }
+            let Some(grant) = plugin.grant() else { continue };
+            let current = self.permissions.approval(&plugin.id, &grant);
+            if current == Approval::Granted {
+                self.permission_check_due = Some(now + super::PERMISSION_CHECK_INTERVAL);
+            } else {
+                self.declined.insert(plugin.id.clone());
+                self.plugins[index].approval = current;
+                self.start(index); // cancels pending work and drops the runtime
+                stopped = true;
+            }
+        }
+        if stopped { self.register_translations(); }
+        self.permission_check_due.map(|when| when.saturating_duration_since(std::time::Instant::now()))
     }
 }
 
@@ -207,7 +239,11 @@ pub(super) fn permission_section(ui: &mut egui::Ui, theme: &Theme, plugin: &Plug
                 crate::tr!("Permissions: not approved (stopped)")
             };
             ui.label(RichText::new(text).small().color(theme.warning));
-            if plugin.enabled && ui.link(RichText::new(crate::tr!("Review Permissions")).small()).clicked() {
+            if plugin.approval == Approval::RevokePending {
+                if ui.link(RichText::new(crate::tr!("Revoke approval")).small()).clicked() {
+                    actions.push(AppAction::RevokePermissions(plugin.id.clone()));
+                }
+            } else if plugin.enabled && ui.link(RichText::new(crate::tr!("Review Permissions")).small()).clicked() {
                 actions.push(AppAction::ReviewPermissions(plugin.id.clone()));
             }
         }

@@ -10,9 +10,6 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Id, RichText, vec2};
 
-#[cfg(not(unix))]
-use crate::lsp::{normalize_path as normalize, path_key};
-
 /// 実際の場所を覚えておく時間。画面は毎フレーム信頼を調べるので、そのたびにディスクを見ない。
 const RESOLVE_TTL: Duration = Duration::from_secs(1);
 const NETWORK_TTL: Duration = Duration::from_secs(30);
@@ -26,6 +23,24 @@ struct State {
     assume: bool,
     /// 調べたフォルダーの実際の場所(`resolve` の結果)。
     resolved: HashMap<PathBuf, (Instant, Option<String>)>,
+}
+
+/// Directory location displayed in an explicit workspace trust confirmation.
+pub(crate) struct FolderReview {
+    pub(crate) requested: PathBuf,
+    pub(crate) canonical: String,
+}
+
+impl FolderReview {
+    pub(crate) fn capture(root: &Path) -> Result<Self, String> {
+        let real = root.canonicalize().map_err(save_error)?;
+        if !real.is_dir() {
+            return Err(save_error(std::io::ErrorKind::NotADirectory.into()));
+        }
+        let canonical = trust_key(&real)
+            .ok_or_else(|| save_error(std::io::ErrorKind::InvalidData.into()))?;
+        Ok(Self { requested: root.to_owned(), canonical })
+    }
 }
 
 /// 複製しても、同じ一覧を指す。
@@ -85,23 +100,27 @@ impl Trust {
     /// The grant takes effect only after a successful write.
     /// 保存するのは実際の場所(あとでリンクの行き先が変わっても、信頼は移らない)。
     pub fn grant(&self, root: &Path) -> Result<(), String> {
+        self.grant_key(FolderReview::capture(root)?.canonical)
+    }
+
+    pub(crate) fn grant_reviewed(&self, review: &FolderReview, current: Option<&Path>) -> Result<(), String> {
+        if current != Some(review.requested.as_path()) {
+            return Err(save_error(std::io::ErrorKind::Interrupted.into()));
+        }
+        let now = FolderReview::capture(&review.requested)?;
+        if now.canonical != review.canonical {
+            return Err(save_error(std::io::ErrorKind::Interrupted.into()));
+        }
+        // Store this exact reviewed location, not a fresh resolution during persistence.
+        self.grant_key(now.canonical)
+    }
+
+    fn grant_key(&self, key: String) -> Result<(), String> {
         let mut state = self.state();
         state.resolved.clear();
-        let real = {
-            let path = root.canonicalize().map_err(save_error)?;
-            if !path.is_dir() {
-                return Err(save_error(std::io::Error::from(std::io::ErrorKind::NotADirectory)));
-            }
-            path
-        };
-        let key = trust_key(&real)
-            .ok_or_else(|| save_error(std::io::Error::from(std::io::ErrorKind::InvalidData)))?;
         state.change(move |folders| {
             if !folders.iter().any(|f| trust_key(Path::new(f)).as_ref() == Some(&key)) {
-                #[cfg(unix)]
                 folders.push(key);
-                #[cfg(not(unix))]
-                folders.push(normalize(&real).to_string_lossy().into_owned());
             }
         })
     }
@@ -175,10 +194,24 @@ impl State {
 
 /// Linux では JSON にそのまま保存できる名前だけを比較する。文字の置換や大小文字の変換はしない。
 fn trust_key(path: &Path) -> Option<String> {
-    #[cfg(unix)]
-    return path.to_str().map(str::to_owned);
-    #[cfg(not(unix))]
-    Some(path_key(path))
+    // Canonical Windows paths use the on-disk spelling. Keep it: Windows
+    // supports case-sensitive directories. Non-Unicode names have no exact
+    // representation in the existing JSON store and must not receive a grant.
+    let path = path.to_str()?;
+    #[cfg(windows)]
+    {
+        // Older stores used display (non-verbatim) drive and UNC paths.
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            return Some(format!(r"\\{unc}"));
+        }
+        if let Some(drive) = path.strip_prefix(r"\\?\")
+            && drive.as_bytes().get(1..3) == Some(b":\\".as_slice())
+            && drive.as_bytes()[0].is_ascii_alphabetic()
+        {
+            return Some(drive.to_owned());
+        }
+    }
+    Some(path.to_owned())
 }
 
 /// 存在する部分はリンクをたどって実際の場所にし、まだない部分をつなげる。分からなければ None。
@@ -190,7 +223,6 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     loop {
         match existing.symlink_metadata() {
             Ok(_) => break,
-            #[cfg(unix)]
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return None,
             Err(_) => {
                 missing.push(existing.file_name()?);
@@ -353,6 +385,30 @@ mod tests {
             let _ = std::fs::remove_dir(self.0.join("alias"));
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_trust_keys_preserve_exact_names_and_legacy_prefixes() {
+        let key = |s: &str| trust_key(Path::new(s));
+        assert_eq!(key(r"\\?\C:\Projects\Demo"), key(r"C:\Projects\Demo"));
+        assert_eq!(key(r"\\?\UNC\server\share\Demo"), key(r"\\server\share\Demo"));
+        assert_ne!(key(r"C:\Projects\Demo"), key(r"C:\Projects\demo"));
+        use std::os::windows::ffi::OsStringExt;
+        assert!(trust_key(Path::new(&std::ffi::OsString::from_wide(&[0xD800]))).is_none());
+    }
+
+    #[test]
+    fn workspace_switch_cancels_prior_folder_confirmation() {
+        let temp = Temp::new("review-target");
+        let (first, next) = (temp.0.join("trusted"), temp.0.join("outside"));
+        let review = FolderReview::capture(&first).unwrap();
+        let trust = Trust::load(None);
+        assert!(trust.grant_reviewed(&review, Some(&next)).is_err());
+        assert!(trust.folders().is_empty());
+        trust.grant_reviewed(&review, Some(&first)).unwrap();
+        assert!(trust.trusted_now(&first));
+        assert!(!trust.trusted_now(&next));
     }
 
     #[test]

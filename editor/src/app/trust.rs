@@ -8,12 +8,19 @@ use super::App;
 use crate::palette::{Item, Mode};
 
 impl App {
-    /// 信頼して、言語サーバーと git に反映する。
-    pub(crate) fn grant_trust(&mut self, root: &Path) {
-        if let Err(e) = self.trust.grant(root) {
-            self.notify(e);
+    pub(super) fn review_folder_trust(&mut self, root: &Path) {
+        match crate::trust::FolderReview::capture(root) {
+            Ok(review) => self.dialog = Some(super::Dialog::Trust(review)),
+            Err(e) => self.notify(e),
         }
-        self.git_after_save();
+    }
+
+    /// 信頼して、言語サーバーと git に反映する。
+    pub(super) fn grant_folder_review(&mut self, review: &crate::trust::FolderReview) {
+        match self.trust.grant_reviewed(review, self.explorer.root()) {
+            Ok(()) => self.git_after_save(),
+            Err(e) => self.notify(e),
+        }
     }
 
     /// 信頼しているフォルダーを一覧して、選んだものを取り消す。

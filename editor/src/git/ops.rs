@@ -31,6 +31,17 @@ pub struct Target {
     pub intent: bool,
 }
 
+/// State bound to a publish confirmation. Keep raw URLs (possibly with credentials)
+/// out of the dialog, Debug output, and pending operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishTarget {
+    pub remote: String,
+    pub branch: String,
+    git_dir: Vec<u8>,
+    head: Vec<u8>,
+    endpoints: [u8; 32],
+}
+
 #[derive(Clone, Debug)]
 pub enum Op {
     Stage(Vec<String>),
@@ -56,7 +67,8 @@ pub enum Op {
     /// `merge` は、履歴が分かれていても併合してよい。
     Pull { merge: bool },
     /// `publish` は、追跡先のないブランチを公開してよい。
-    Push { publish: bool },
+    Push,
+    Publish(Box<PublishTarget>),
 }
 
 impl Op {
@@ -95,7 +107,7 @@ pub enum Failure {
     /// こちらと送信先の両方にコミットがある。
     Diverged,
     /// 追跡先がないので、公開してよいか確かめる。
-    Publish { remote: String, branch: String },
+    Publish(Box<PublishTarget>),
     Other(String),
 }
 
@@ -242,7 +254,8 @@ pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
             said(t("Fetched the latest state from the remote"))
         }
         Op::Pull { merge } => pull(dir, *merge),
-        Op::Push { publish } => push(dir, *publish),
+        Op::Push => push(dir, None),
+        Op::Publish(target) => push(dir, Some(target)),
         Op::Hunk { rel, orig, old, new, seen, stage } => {
             apply_hunk(dir, rel, orig.as_deref(), (old, new), seen, *stage)?;
             said(if *stage { t("Staged part of the changes") } else { t("Unstaged part of the changes") })
@@ -404,21 +417,32 @@ fn rebasing(dir: &Path) -> Result<bool, Failure> {
     Ok(String::from_utf8_lossy(&paths).lines().any(|p| dir.join(exec::native(p)).is_dir()))
 }
 
-fn push(dir: &Path, publish: bool) -> Result<Done, Failure> {
+fn push(dir: &Path, confirmed: Option<&PublishTarget>) -> Result<Done, Failure> {
     let branch = current_branch(dir)?;
     if has_upstream(dir) {
+        // An approval to publish an untracked branch is not an approval for
+        // whichever upstream may have appeared in the meantime.
+        if confirmed.is_some() { return Err(fail(&t("Operation cancelled"))); }
         network(dir, &["push", "--quiet"])?;
         return said(t("Pushed"));
     }
     let remotes = exec::read(dir, &["remote"])?;
-    let remotes = String::from_utf8_lossy(&remotes);
+    let remotes = std::str::from_utf8(&remotes).map_err(|_| fail(&t("Operation cancelled")))?;
     let remote = remotes.lines().find(|r| *r == "origin").or_else(|| remotes.lines().next());
     let Some(remote) = remote.filter(|r| !r.starts_with('-')) else {
         return Err(fail(&t("No remote is configured. Run git remote add in a terminal")));
     };
-    if !publish {
-        return Err(Failure::Publish { remote: remote.to_owned(), branch });
-    }
+    let urls = exec::read(dir, &["remote", "get-url", "--push", "--all", "--", remote])?;
+    let target = PublishTarget {
+        remote: remote.to_owned(),
+        branch: branch.clone(),
+        git_dir: exec::read(dir, &["rev-parse", "--absolute-git-dir"])?,
+        head: exec::read(dir, &["rev-parse", "--verify", "HEAD"])?,
+        endpoints: ring::digest::digest(&ring::digest::SHA256, &urls)
+            .as_ref().try_into().expect("SHA-256 is 32 bytes"),
+    };
+    let Some(confirmed) = confirmed else { return Err(Failure::Publish(Box::new(target))); };
+    if *confirmed != target { return Err(fail(&t("Operation cancelled"))); }
     // 名前だけだと、"+" 始まりのブランチが強制の送信になる。
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
     network(dir, &["push", "--quiet", "--set-upstream", "--", remote, &refspec])?;

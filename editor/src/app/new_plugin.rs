@@ -144,11 +144,10 @@ impl App {
             }
         });
         if pressed == Some(0) || enter {
-            match plugin::create_template_of(&paths::plugins_dir(), &form.name, form.kind) {
+            match plugin::create_template_checked(&paths::plugins_dir(), &form.name, form.kind, |id| self.plugins.forget_approval(id)) {
                 Ok(file) => {
                     // 同じ ID に残っている承認は引き継がない。権限が必要なら、ここで確認する。
                     let id = form.name.trim().to_owned();
-                    self.plugins.forget_approval(&id);
                     self.reload_plugins(ctx);
                     self.plugins.request_review(&id);
                     self.open_file(&file);

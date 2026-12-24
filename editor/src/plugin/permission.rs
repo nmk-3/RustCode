@@ -3,7 +3,8 @@
 //! 承認はプラグインのフォルダーの外(データフォルダー)に保存する。権限の集合、実行形式、
 //! 起動するコマンドのどれかが変わったら、もう一度たずねる。自動で許可することはない。
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +92,8 @@ pub enum Approval {
     /// 権限を求めていないので、承認は要らない。
     NotRequired,
     Granted,
+    /// Stopped locally, but removing the saved grant still needs to be retried.
+    RevokePending,
     /// まだ承認されていない。
     Needed,
     /// 以前の承認から、権限か起動コマンドが変わった。
@@ -104,26 +107,53 @@ impl Approval {
     }
 }
 
+type Grants = BTreeMap<String, Grant>;
+const MAX_STORE_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_store(path: &Path) -> io::Result<Grants> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Grants::new()),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_STORE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STORE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "permission store too large"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 #[derive(Default)]
 pub struct PermissionStore {
-    /// None なら保存しない(テストなど)。
+    /// None is the intentionally nonpersistent store used by tests.
     file: Option<PathBuf>,
-    grants: BTreeMap<String, Grant>,
+    grants: Grants,
+    pending_revocations: BTreeSet<String>,
 }
 
 impl PermissionStore {
     pub fn load(file: PathBuf) -> Self {
-        // 読めなければ、何も承認していないことにする。
-        let grants = std::fs::read(&file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        Self { file: Some(file), grants }
+        let grants = read_store(&file).unwrap_or_default();
+        Self { file: Some(file), grants, pending_revocations: BTreeSet::new() }
+    }
+
+    pub fn refresh(&mut self) {
+        if let Some(file) = &self.file {
+            self.grants = read_store(file).unwrap_or_default();
+        }
+    }
+
+    pub fn persistent(&self) -> bool {
+        self.file.is_some()
     }
 
     pub fn approval(&self, id: &str, request: &Grant) -> Approval {
         if request.permissions.is_empty() {
             return Approval::NotRequired;
+        }
+        if self.pending_revocations.contains(id) {
+            return Approval::RevokePending;
         }
         match self.grants.get(id) {
             Some(grant) if grant == request => Approval::Granted,
@@ -132,36 +162,61 @@ impl PermissionStore {
         }
     }
 
-    /// 利用者が確認画面で許可したときだけ呼ぶ。
     pub fn grant(&mut self, id: &str, grant: Grant) -> Result<(), String> {
-        self.grants.insert(id.to_owned(), grant);
-        self.save()
+        self.change(|grants| grants.insert(id.to_owned(), grant.clone()).as_ref() != Some(&grant))
     }
 
-    /// フォルダーがもう存在しない承認を捨てる(`folders` は、OS に合わせて正規化した名前)。
-    /// 消したプラグインの承認が残っていると、あとで同じ名前・同じ宣言の別のものが、確認なしで動いてしまう。
     pub fn retain_folders(&mut self, folders: &BTreeSet<String>) -> Result<(), String> {
-        let before = self.grants.len();
-        self.grants.retain(|_, grant| folders.contains(&super::normalize_folder(&grant.folder)));
-        if self.grants.len() == before { Ok(()) } else { self.save() }
+        // Prune only records seen before the directory scan. A grant newly
+        // approved or replaced by another instance isn't part of that scan.
+        let gone: Grants = self.grants.iter()
+            .filter(|(_, grant)| !folders.contains(&super::normalize_folder(&grant.folder)))
+            .map(|(id, grant)| (id.clone(), grant.clone())).collect();
+        if gone.is_empty() { return Ok(()); }
+        self.change(|grants| {
+            let before = grants.len();
+            grants.retain(|id, grant| gone.get(id) != Some(grant));
+            grants.len() != before
+        })
     }
 
     pub fn revoke(&mut self, id: &str) -> Result<(), String> {
-        if self.grants.remove(id).is_none() {
-            return Ok(());
+        let result = self.change(|grants| grants.remove(id).is_some());
+        if result.is_err() {
+            self.pending_revocations.insert(id.to_owned());
+        } else {
+            self.pending_revocations.remove(id);
         }
-        self.save()
+        result
     }
 
-    fn save(&self) -> Result<(), String> {
-        let Some(file) = &self.file else { return Ok(()) };
-        let write = || -> std::io::Result<()> {
+    fn change(&mut self, edit: impl FnOnce(&mut Grants) -> bool) -> Result<(), String> {
+        let Some(file) = &self.file else {
+            edit(&mut self.grants);
+            return Ok(());
+        };
+        let result = (|| -> io::Result<Grants> {
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            // 原子的入れ替えと所有者のみの権限(Unix では 0o600)で保存する。
-            crate::document::write_file(file, &serde_json::to_vec_pretty(&self.grants)?)
-        };
-        write().map_err(|e| crate::tr!("Cannot save the permission approval: {error}", error = e))
+            // Never unlink this sidecar: all instances must lock the same object
+            // even when the JSON file itself is atomically replaced.
+            let lock = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+                .open(file.with_extension("json.lock"))?;
+            lock.try_lock().map_err(io::Error::other)?;
+            let mut grants = read_store(file)?;
+            if edit(&mut grants) {
+                let bytes = serde_json::to_vec_pretty(&grants)?;
+                if bytes.len() > MAX_STORE_BYTES {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "permission store too large"));
+                }
+                crate::document::write_file(file, &bytes)?;
+            }
+            Ok(grants)
+        })();
+        match result {
+            Ok(grants) => { self.grants = grants; Ok(()) }
+            Err(e) => { self.refresh(); Err(crate::tr!("Cannot save the permission approval: {error}", error = e)) }
+        }
     }
 }

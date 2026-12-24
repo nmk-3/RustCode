@@ -364,13 +364,37 @@ fn save_all_saves_the_rest_after_a_failure() {
         assert!(h.app.open_file(&temp.0.join(name)));
         h.app.docs.last_mut().unwrap().text = "new".into();
     }
-    // 1 つ目は、フォルダーに置き換わっていて保存できない(上書き確認になる)。
+    // A directory cannot be reviewed as an external document version.
     std::fs::remove_file(temp.0.join("a.txt")).unwrap();
     std::fs::create_dir(temp.0.join("a.txt")).unwrap();
     h.app.docs[1].mark_unsaved();
     assert!(!h.app.save_all());
-    assert!(matches!(h.app.dialog, Some(Dialog::Overwrite { id, .. }) if id == h.app.docs[1].id));
+    assert!(h.app.dialog.is_none());
+    assert!(temp.0.join("a.txt").is_dir());
+    assert_eq!(h.doc(1), "new");
+    assert!(h.app.docs[1].is_dirty());
     assert_eq!(std::fs::read_to_string(temp.0.join("b.txt")).unwrap(), "new");
+    assert!(!h.app.docs[2].is_dirty());
+}
+
+#[test]
+fn save_all_retains_regular_external_change_confirmation() {
+    let temp = TempDir::new("save-all-review");
+    let first = temp.file("a.txt", "original");
+    let second = temp.file("b.txt", "original");
+    let mut h = Harness::new();
+    for path in [&first, &second] {
+        assert!(h.app.open_file(path));
+        h.app.docs.last_mut().unwrap().text = "new".into();
+    }
+    std::fs::write(&first, "external").unwrap();
+    assert!(!h.app.save_all());
+    assert!(matches!(h.app.dialog, Some(Dialog::Overwrite { id, .. }) if id == h.app.docs[1].id));
+    assert_eq!(std::fs::read_to_string(first).unwrap(), "external");
+    assert_eq!(h.doc(1), "new");
+    assert!(h.app.docs[1].is_dirty());
+    assert_eq!(std::fs::read_to_string(second).unwrap(), "new");
+    assert!(!h.app.docs[2].is_dirty());
 }
 
 #[test]

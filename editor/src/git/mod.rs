@@ -395,8 +395,8 @@ impl GitState {
                 self.open_dialog(ctx, dialogs::Dialog::trust(top, git_dir, programs, op.clone()));
             }
             Err(Failure::Diverged) => self.open_dialog(ctx, dialogs::Dialog::diverged()),
-            Err(Failure::Publish { remote, branch }) => {
-                self.open_dialog(ctx, dialogs::Dialog::publish(&remote, &branch));
+            Err(Failure::Publish(target)) => {
+                self.open_dialog(ctx, dialogs::Dialog::publish(target));
             }
             Err(Failure::Other(e)) => actions.push(AppAction::Notify(format!("Git: {e}"))),
         }
@@ -734,7 +734,7 @@ impl GitState {
             GitAction::BranchFrom(commit) => self.open_dialog(ctx, dialogs::Dialog::branches(Some(commit))),
             GitAction::Fetch => self.start(Op::Fetch, ctx),
             GitAction::Pull => self.start(Op::Pull { merge: false }, ctx),
-            GitAction::Push => self.start(Op::Push { publish: false }, ctx),
+            GitAction::Push => self.start(Op::Push, ctx),
             GitAction::Cancel => self.cancel(),
             GitAction::Hunk { path, old, new, seen, stage } => {
                 if let Some(rel) = snapshot.relative(&path) {

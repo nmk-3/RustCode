@@ -17,6 +17,7 @@ use crate::platform::vcs_lsp;
 
 pub struct Output {
     pub ok: bool,
+    exit_code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: String,
 }
@@ -219,7 +220,7 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
         // "nothing to commit" のように、理由が標準出力に出るものがある。
         stderr = String::from_utf8_lossy(&output.stdout).into_owned();
     }
-    Ok(Output { ok: output.status.success(), stdout: output.stdout, stderr })
+    Ok(Output { ok: output.status.success(), exit_code: output.status.code(), stdout: output.stdout, stderr })
 }
 
 /// ジョブで回収する間に、標準出力と標準エラーを並行して読み取る。
@@ -601,13 +602,50 @@ pub(super) fn native(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// Small Git control files are only hints. Reject links, special files and
+/// excessive content; recheck the opened handle rather than trusting just the name.
+pub(super) fn read_metadata_text(path: &Path, limit: u64) -> io::Result<String> {
+    fn regular(meta: &std::fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { return false; } // FILE_ATTRIBUTE_REPARSE_POINT
+        }
+        meta.is_file()
+    }
+    let check = |meta: std::fs::Metadata| {
+        if regular(&meta) && meta.len() <= limit { Ok(()) } else { Err(io::ErrorKind::InvalidData) }
+    };
+    check(std::fs::symlink_metadata(path)?)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    check(file.metadata()?)?;
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit { return Err(io::ErrorKind::InvalidData.into()); }
+    Ok(text)
+}
+
+const MAX_GIT_PATH_BYTES: u64 = 64 * 1024;
+
 /// この作業ツリーの git のフォルダー(`index` や `HEAD` がある)。
 pub(super) fn own_git_dir(top: &Path) -> Option<PathBuf> {
     let dot = top.join(".git");
     if dot.is_dir() {
         return Some(dot);
     }
-    let text = std::fs::read_to_string(&dot).ok()?;
+    let text = read_metadata_text(&dot, MAX_GIT_PATH_BYTES).ok()?;
     Some(top.join(native(text.strip_prefix("gitdir:")?.trim())))
 }
 
@@ -617,9 +655,10 @@ fn git_dir(top: &Path) -> Option<PathBuf> {
     if own == top.join(".git") && own.is_dir() {
         return Some(own);
     }
-    let common = match std::fs::read_to_string(own.join("commondir")) {
+    let common = match read_metadata_text(&own.join("commondir"), MAX_GIT_PATH_BYTES) {
         Ok(common) => own.join(native(common.trim())),
-        Err(_) => own,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => own,
+        Err(_) => return None,
     };
     common.is_dir().then_some(common)
 }
@@ -628,8 +667,18 @@ fn git_dir(top: &Path) -> Option<PathBuf> {
 /// 利用者自身の設定(`git lfs install` など)のフィルターは、そのまま使う。
 fn disable_repo_filters(dir: &Path, command: &mut Command) -> Result<(), String> {
     let query = ["config", "--null", "--show-scope", "--get-regexp", "^(filter|lfs)[.]"];
-    // 1 つもなければ失敗で返るが、出力が空なので同じに扱える。
-    let names = repo_filters(&run(dir, &query, None, false)?.stdout);
+    let output = run(dir, &query, None, false)?;
+    // For --get-regexp, only exit 1 with no output means no matching keys.
+    // A configuration error is not evidence that no overrides are needed.
+    if !output.ok {
+        return if output.exit_code == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
+            Ok(())
+        } else {
+            Err(cancelled())
+        };
+    }
+    let valid = std::str::from_utf8(&output.stdout).map_err(|_| cancelled())?;
+    let names = repo_filters(valid);
     if names.is_empty() {
         return Ok(());
     }
@@ -648,13 +697,13 @@ fn disable_repo_filters(dir: &Path, command: &mut Command) -> Result<(), String>
 }
 
 /// `git config --null --show-scope --get-regexp` の出力から、信用できないフィルターの名前を選ぶ。
-fn repo_filters(output: &[u8]) -> Vec<String> {
-    let mut fields = output.split(|&b| b == 0).map(String::from_utf8_lossy);
+fn repo_filters(output: &str) -> Vec<String> {
+    let mut fields = output.split('\0');
     let mut own = HashMap::new();
     let mut repo = Vec::new();
     while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
-        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
-        if matches!(scope.as_ref(), "local" | "worktree") {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if matches!(scope, "local" | "worktree") {
             repo.push((key.to_owned(), value.to_owned()));
         } else {
             own.insert(key.to_owned(), value.to_owned());
@@ -886,7 +935,7 @@ mod tests {
         }
         // 文字の途中で切って落ちないこと(相対パスなので、中を指す扱い)。
         assert_eq!(found(&[("local", "remote.a.url\nfile://é:x")]), 1);
-        assert_eq!(repo_filters("local\0lfs.standalonetransferagent\nx\0".as_bytes()), ["lfs"]);
+        assert_eq!(repo_filters("local\0lfs.standalonetransferagent\nx\0"), ["lfs"]);
     }
 
     #[test]
@@ -900,9 +949,9 @@ mod tests {
             ("system", "filter.sys.clean\nfine"),
         ];
         let output: String = records.iter().map(|(s, e)| format!("{s}\0{e}\0")).collect();
-        assert_eq!(repo_filters(output.as_bytes()), ["a=b.c", "日本語"]);
+        assert_eq!(repo_filters(&output), ["a=b.c", "日本語"]);
         let extended = "global\0filter.lfs.clean\ngit-lfs\0local\0lfs.extension.x.clean\nevil\0";
-        assert_eq!(repo_filters(extended.as_bytes()), ["lfs"]);
-        assert!(repo_filters(b"").is_empty());
+        assert_eq!(repo_filters(extended), ["lfs"]);
+        assert!(repo_filters("").is_empty());
     }
 }

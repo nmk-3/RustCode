@@ -21,6 +21,8 @@ use crate::theme::Theme;
 
 /// これより大きいファイルは表示しない。
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
+/// Bound the combined per-line allocations independently of the byte limit.
+const MAX_DIFF_LINES: usize = 200_000;
 /// これより大きいファイルと長い行は、色分けしない。
 const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
 const MAX_HIGHLIGHT_LINE: usize = 2000;
@@ -702,6 +704,16 @@ fn build_rows(data: &Data, inline: bool, expanded: &BTreeSet<usize>) -> Vec<Row>
     rows
 }
 
+/// Check the combined budget before collecting line slices, highlights or rows.
+fn within_line_budget(before: &str, after: &str, limit: usize) -> bool {
+    let old_count = before.split_terminator('\n').take(limit.saturating_add(1)).count();
+    if old_count > limit {
+        return false;
+    }
+    let remaining = limit - old_count;
+    after.split_terminator('\n').take(remaining.saturating_add(1)).count() <= remaining
+}
+
 fn load(top: &Path, rel: &str, entry: Option<&Entry>, source: &Source, wanted: &Wanted) -> Data {
     let problem = |text: &str| Data { problem: Some(text.to_owned()), ..Data::default() };
     if rel.ends_with('/') {
@@ -777,6 +789,9 @@ fn load(top: &Path, rel: &str, entry: Option<&Entry>, source: &Source, wanted: &
         return problem(&t("Diffs of binary files cannot be shown."));
     };
 
+    if !within_line_budget(&pair.before, &pair.after, MAX_DIFF_LINES) {
+        return problem(&t("The file is too large, so no diff is shown."));
+    }
     let (old_lines, new_lines) = (lines::display_lines(&pair.before), lines::display_lines(&pair.after));
     let hunks = lines::diff_lines(&old_lines, &new_lines);
     let note = match missing {
@@ -988,6 +1003,15 @@ mod tests {
         assert_eq!(open.len(), 42);
         // 1 列では、置き換えた行は 2 行になる。
         assert_eq!(build_rows(&d, true, &BTreeSet::from([0, 11, 30])).len(), 43);
+    }
+
+    #[test]
+    fn line_budget_handles_combined_sides_and_line_endings() {
+        assert!(within_line_budget("", "", 0));
+        assert!(within_line_budget("日本語\r\n", "one\ntwo", 3));
+        assert!(!within_line_budget("日本語\r\n", "one\ntwo", 2));
+        assert!(!within_line_budget("\n\n", "", 1));
+        assert!(!within_line_budget("", "x", 0));
     }
 
     #[test]

@@ -31,7 +31,7 @@ fn snippets_expand_and_select_the_first_stop() {
         ("plain", "", "plain", (5, 5)),
     ];
     for (source, indent, text, select) in cases {
-        let expanded = snippet::expand(source, indent);
+        let expanded = snippet::expand(source, indent).unwrap();
         assert_eq!((expanded.text.as_str(), expanded.select), (text, select), "{source}");
     }
 }
@@ -80,6 +80,26 @@ fn accepting_replaces_the_word_and_adds_imports() {
     call.snippet = true;
     let edit = accept("s.pu", 4, 2, &call);
     assert_eq!((edit.text.as_str(), edit.sel), ("s.push_str()", Sel::caret(11)));
+}
+
+#[test]
+fn oversized_snippet_rejects_the_entire_completion() {
+    let text = "fn main() {\n    body\n}\n";
+    let anchor = text.find("body").unwrap();
+    let caret = anchor + "body".len();
+    let mut c = item("body");
+    c.snippet = true;
+    c.insert_text = "body$0".into();
+    c.extra_edits = vec![TextChange {
+        span: span((1, 1), (1, 1)),
+        new_text: "// import\n".into(),
+    }];
+    let normal = completion::accept_in(text, caret, anchor, &c, None, None).unwrap();
+    assert_eq!(normal.text, "// import\nfn main() {\n    body\n}\n");
+
+    // The input fits the byte budget; adding ordinary auto-indentation does not.
+    c.insert_text = format!("{}\n", "x".repeat(1024 * 1024 - 1));
+    assert!(completion::accept_in(text, caret, anchor, &c, None, None).is_none());
 }
 
 #[test]

@@ -17,6 +17,31 @@ use crate::ui::View;
 const AUTO_SAVE_DELAY: Duration = Duration::from_millis(1000);
 const MAX_CLOSED: usize = 30;
 
+/// A confirmation is valid only for the document and the external version it described.
+pub(crate) struct OverwriteReview {
+    source: PathBuf,
+    target: PathBuf,
+    physical: PathBuf,
+    digest: [u8; 32],
+}
+
+impl OverwriteReview {
+    fn capture(source: &Path, target: &Path) -> std::io::Result<Self> {
+        let physical = target.canonicalize()?;
+        let digest = crate::document::disk_content_digest(&physical)?;
+        Ok(Self { source: source.into(), target: target.into(), physical, digest })
+    }
+
+    pub(super) fn matches(&self, doc: &Document) -> bool {
+        doc.path.as_deref() == Some(self.source.as_path())
+            && self.target.canonicalize().is_ok_and(|p| p == self.physical)
+            && (self.source == self.target || self.source.canonicalize().is_ok_and(|p| p == self.physical))
+            && crate::document::disk_content_digest(&self.physical).is_ok_and(|d| d == self.digest)
+    }
+
+    pub(super) fn target(&self) -> &Path { &self.target }
+}
+
 #[derive(Default)]
 pub(crate) struct FileState {
     /// 閉じたファイル(新しいものが後ろ)。
@@ -199,7 +224,7 @@ impl App {
         self.save_at(index, path, force, save_as)
     }
 
-    fn save_at(&mut self, index: usize, path: PathBuf, force: bool, export_if_oversize: bool) -> bool {
+    pub(super) fn save_at(&mut self, index: usize, path: PathBuf, force: bool, export_if_oversize: bool) -> bool {
         let doc = &self.docs[index];
         let id = doc.id;
         // "Overwrite" only confirms an external edit. It cannot authorize replacing an
@@ -210,8 +235,13 @@ impl App {
             self.notify(crate::tr!("Cannot save over {path}: another open tab has unsaved changes", path = path.display()));
             return false;
         }
-        if !force && doc.path.as_deref().is_some_and(|p| same_file(p, &path)) && doc.conflict_before_save() {
-            self.dialog = Some(Dialog::Overwrite { id, close: false });
+        if !force && let Some(source) = doc.path.as_deref()
+            && same_file(source, &path) && doc.conflict_before_save()
+        {
+            match OverwriteReview::capture(source, &path) {
+                Ok(review) => self.dialog = Some(Dialog::Overwrite { id, close: false, review }),
+                Err(e) => self.notify(tf("Cannot save: {error}", &[("error", &e)])),
+            }
             return false;
         }
         #[cfg(target_os = "macos")]
@@ -486,6 +516,20 @@ mod case_tests {
         assert!(!h.app.doc_ids_sorted);
         assert_eq!(h.app.index_of(0), Some(2));
         assert_eq!(h.app.index_of(last), Some(1));
+    }
+
+    #[test]
+    fn explicit_save_can_recreate_a_deleted_document() {
+        let dir = crate::paths::TempDir::new("explicit-recreate");
+        let path = dir.file("note.txt", "original");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&path));
+        let i = h.app.active_text_doc().unwrap();
+        h.app.docs[i].text = "recovered".into();
+        std::fs::remove_file(&path).unwrap();
+        assert!(h.app.save(i, false, false));
+        assert!(h.app.dialog.is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "recovered");
     }
 
     #[test]

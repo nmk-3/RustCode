@@ -117,6 +117,7 @@ mod tests {
             let ctx = egui::Context::default();
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             let request = ReviewRequest {
+                instance: 1,
                 id: "p".repeat(64),
                 name: "長い".repeat(40),
                 author: "作者".repeat(40),

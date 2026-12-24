@@ -52,6 +52,7 @@ impl PluginHost {
 
     /// `arg` はスクリプトの `command_arg()` で読める。
     pub fn run_command_with(&mut self, id: &str, arg: Value, ctx: &EditorContext) -> Vec<PluginEffect> {
+        self.check_active_permissions();
         let found = self.plugins.iter_mut().find_map(|p| {
             let command = p.commands.iter().find(|c| c.id == id)?;
             let (name, function) = (command.name.clone(), command.function.clone());
@@ -99,6 +100,7 @@ impl PluginHost {
         ctx: &EditorContext,
         from_plugin: bool,
     ) -> Vec<PluginEffect> {
+        self.check_active_permissions();
         let target = |p: &Plugin| {
             // 別プロセスは非同期に保存を頼むので、呼び出しの段数では繰り返しを止められない。
             let loops = from_plugin
@@ -223,6 +225,7 @@ impl PluginHost {
         payload: &Value,
         ctx: &EditorContext,
     ) -> Vec<PluginEffect> {
+        self.check_active_permissions();
         match self.plugins.iter().position(|p| p.id == id && p.handles(event)) {
             Some(index) => self.invoke_one(index, Invocation::Event { event, payload }, ctx),
             None => Vec::new(),
@@ -231,6 +234,7 @@ impl PluginHost {
 
     /// 画面の操作。入力値を覚え、部品の `command` か `on_ui` を呼ぶ。
     pub fn ui_event(&mut self, event: UiEvent, ctx: &EditorContext) -> Vec<PluginEffect> {
+        self.check_active_permissions();
         let Some(index) = self.plugins.iter().position(|p| p.id == event.plugin) else { return Vec::new() };
         if event.kind == UiEventKind::Change
             && let Some(view) = self.plugins[index].state.borrow_mut().views.get_mut(&event.view)

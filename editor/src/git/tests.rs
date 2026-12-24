@@ -1101,12 +1101,39 @@ fn crafted_branch_names_are_not_read_as_push_options() {
     f.git(&["switch", "-q", "-c", "+main"]);
     f.git(&["commit", "-q", "--amend", "-m", "書き換え"]);
     let before = f.git(&["ls-remote", "origin", "refs/heads/main"]);
-    let _ = ops::run(&f.dir, &Op::Push { publish: true }, fake_trash);
+    let Err(Failure::Publish(target)) = ops::run(&f.dir, &Op::Push, fake_trash) else { panic!("expected publish confirmation") };
+    let _ = ops::run(&f.dir, &Op::Publish(target.clone()), fake_trash);
     assert_eq!(f.git(&["ls-remote", "origin", "refs/heads/main"]), before);
 
     f.write(".git/HEAD", "ref: refs/heads/--receive-pack=evil\n");
-    let result = ops::run(&f.dir, &Op::Push { publish: true }, fake_trash);
+    let result = ops::run(&f.dir, &Op::Publish(target), fake_trash);
     assert!(matches!(&result, Err(Failure::Other(e)) if e.contains("not valid")), "{result:?}");
+}
+
+#[test]
+fn publish_confirmation_is_bound_to_branch_head_and_remote() {
+    let f = Fixture::new("publish-review");
+    f.write("note.txt", "first");
+    f.commit_all("first");
+    f.git(&["remote", "add", "origin", "../one.git"]);
+    let review = || match ops::run(&f.dir, &Op::Push, fake_trash) {
+        Err(Failure::Publish(target)) => target,
+        other => panic!("expected confirmation, got {other:?}"),
+    };
+    let cancelled = |target| {
+        assert!(matches!(ops::run(&f.dir, &Op::Publish(target), fake_trash),
+            Err(Failure::Other(reason)) if reason == t("Operation cancelled")));
+    };
+    let first = review();
+    f.git(&["switch", "-q", "-c", "topic"]);
+    cancelled(first);
+    let second = review();
+    f.write("note.txt", "second");
+    f.commit_all("second");
+    cancelled(second);
+    let third = review();
+    f.git(&["remote", "set-url", "--push", "origin", "../two.git"]);
+    cancelled(third);
 }
 
 #[test]

@@ -1,90 +1,132 @@
 //! プラグインが plugin.toml の `[[settings]]` で宣言した設定の値。
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
 use super::contrib::{SettingKind, SettingSpec};
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
-
-/// ID ごとの持ち主(フォルダー名)を入れる項目。プラグインの ID は空にできないので、ぶつからない。
-const OWNERS: &str = "";
+const OWNERS: &str = ""; // Not a valid plugin ID.
+type Values = BTreeMap<String, Map<String, Value>>;
 
 #[derive(Default)]
 pub struct PluginSettings {
-    /// None なら保存しない(テストなど)。
     file: Option<PathBuf>,
-    values: BTreeMap<String, Map<String, Value>>,
-    /// ファイルを読めなかった。持ち主の記録だけのために上書きしない。
-    broken: bool,
+    values: Values,
+}
+
+/// Serializes owner discovery against other instances and ordinary setting writes.
+/// The stable sidecar is never renamed with the JSON file.
+pub(super) struct OwnerScan { _guard: Option<File> }
+
+fn read_values(path: &Path) -> io::Result<Values> {
+    match File::open(path) {
+        Ok(file) => Ok(serde_json::from_reader(io::BufReader::new(file))?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Values::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    if let Some(dir) = path.parent() { fs::create_dir_all(dir)?; }
+    File::options().read(true).write(true).create(true).truncate(false).open(path)
 }
 
 impl PluginSettings {
     pub fn load(file: PathBuf) -> Self {
-        let (values, broken) = match std::fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_or_else(|_| (BTreeMap::new(), true), |v| (v, false)),
-            Err(e) => (BTreeMap::new(), e.kind() != std::io::ErrorKind::NotFound),
-        };
-        Self { file: Some(file), values, broken }
+        Self { values: read_values(&file).unwrap_or_default(), file: Some(file) }
     }
 
-    /// `id` の値はフォルダー `folder` のもの、と記録する。別のフォルダーのものだった場合は、
-    /// 値を捨てて true(同じ ID を名乗るだけの別のプラグインに、API キーなどを読ませない)。
-    /// 持ち主の記録がない値(前の版で保存したもの)は、そのまま引き継ぐ。
-    pub fn claim(&mut self, id: &str, folder: &str) -> bool {
-        let folder = super::normalize_folder(folder);
-        let owners = self.values.entry(OWNERS.to_owned()).or_default();
-        let previous = owners.insert(id.to_owned(), Value::from(folder.clone()));
-        let previous = previous.as_ref().and_then(Value::as_str);
-        if previous == Some(folder.as_str()) {
-            return false;
-        }
-        let replaced = previous.is_some();
-        if replaced {
-            self.values.remove(id);
-        }
-        self.save_owners();
-        replaced
+    pub(super) fn begin_scan(&mut self) -> io::Result<OwnerScan> {
+        let Some(file) = &self.file else { return Ok(OwnerScan { _guard: None }) };
+        let lock = open_lock(&file.with_extension("json.lock"))?;
+        lock.try_lock().map_err(io::Error::other)?;
+        // Don't overwrite unreadable or malformed settings with an empty map.
+        self.values = read_values(file)?;
+        Ok(OwnerScan { _guard: Some(lock) })
     }
 
-    /// なくなったフォルダーの値を捨て、その ID を返す(`present` は OS に合わせて正規化した名前)。
-    pub fn retain_folders(&mut self, present: &BTreeSet<String>) -> Vec<String> {
-        let Some(owners) = self.values.get_mut(OWNERS) else { return Vec::new() };
-        let gone: Vec<String> = owners
-            .iter()
+    pub(super) fn absent_owners(&self, present: &BTreeSet<String>) -> Vec<String> {
+        self.values.get(OWNERS).into_iter().flat_map(|owners| owners.iter())
             .filter(|(_, folder)| !folder.as_str().is_some_and(|f| present.contains(f)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &gone {
-            owners.remove(id);
-        }
-        for id in &gone {
-            self.values.remove(id);
-        }
-        if !gone.is_empty() {
-            self.save_owners();
-        }
-        gone
+            .map(|(id, _)| id.clone()).collect()
     }
 
-    fn save_owners(&self) {
-        if !self.broken {
-            // 保存できなくても、この起動中の扱いは変わらない。失敗は、設定を変えたときに知らせる。
-            let _ = self.write();
-        }
+    /// Change ownership only after storage retirement succeeds. A running owner
+    /// holds a shared lease for its lifetime, including while its scripts are idle.
+    pub(super) fn claim(
+        &mut self, scan: &OwnerScan, data: Option<&Path>, id: &str, folder: Option<&str>,
+    ) -> io::Result<(Option<File>, bool)> {
+        self.claim_with_writer(scan, data, id, folder, Self::write)
     }
 
-    fn write(&self) -> std::io::Result<()> {
+    fn claim_with_writer(
+        &mut self, _scan: &OwnerScan, data: Option<&Path>, id: &str, folder: Option<&str>,
+        persist: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<(Option<File>, bool)> {
+        super::manifest::validate_id(id).map_err(io::Error::other)?;
+        let folder = folder.map(super::normalize_folder);
+        let previous = self.values.get(OWNERS).and_then(|owners| owners.get(id));
+        let previous = previous.map(|v| v.as_str().ok_or(io::ErrorKind::InvalidData)).transpose()?;
+        let changed = previous != folder.as_deref();
+        let retired = changed && previous.is_some();
+        let path = data.map(|dir| super::api::storage_path(dir, id));
+        let lease = path.as_ref().map(|path| open_lock(&path.with_extension("owner-lock"))).transpose()?;
+
+        if changed {
+            if let Some(file) = &lease { file.try_lock().map_err(io::Error::other)?; }
+            let archived = if retired && let Some(path) = &path { archive_storage(path)? } else { None };
+            let owners = self.values.entry(OWNERS.to_owned()).or_default();
+            let old_owner = match &folder {
+                Some(name) => owners.insert(id.to_owned(), Value::from(name.clone())),
+                None => owners.remove(id),
+            };
+            // Keep pre-ownership-format settings on first adoption for compatibility.
+            let old_values = if retired { self.values.remove(id) } else { None };
+            if let Err(e) = persist(self) {
+                let owners = self.values.entry(OWNERS.to_owned()).or_default();
+                match old_owner {
+                    Some(value) => { owners.insert(id.to_owned(), value); }
+                    None => { owners.remove(id); }
+                }
+                if let Some(values) = old_values { self.values.insert(id.to_owned(), values); }
+                if let (Some(archive), Some(active)) = (archived, &path) {
+                    let restore = || -> io::Result<()> {
+                        // An indeterminate settings write must not attach old values to a new owner.
+                        if let Some(file) = &self.file {
+                            let durable = read_values(file)?;
+                            if durable.get(OWNERS).and_then(|m| m.get(id)) != self.values.get(OWNERS).and_then(|m| m.get(id)) {
+                                return Err(io::Error::other("the stored owner has changed"));
+                            }
+                        }
+                        // Same-volume, no-clobber restore with the original object's metadata.
+                        fs::hard_link(&archive, active)?;
+                        if fs::remove_file(&archive).is_ok() && let Some(parent) = archive.parent() {
+                            let _ = fs::remove_dir(parent);
+                        }
+                        Ok(())
+                    };
+                    if let Err(reason) = restore() {
+                        return Err(io::Error::other(format!("{e}; could not restore storage: {reason}; recovery copy: {}", archive.display())));
+                    }
+                }
+                return Err(e);
+            }
+            if let Some(file) = &lease { file.unlock()?; }
+        }
+        if folder.is_none() { return Ok((None, retired)); }
+        if let Some(file) = &lease { file.try_lock_shared().map_err(io::Error::other)?; }
+        Ok((lease, retired))
+    }
+
+    fn write(&self) -> io::Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // 途中で失敗しても、全プラグインの設定が入ったファイルを壊さない。
         crate::document::write_file(file, &serde_json::to_vec_pretty(&self.values)?)
     }
 
-    /// 保存した値。なければ(型が合わなければ)宣言の既定値。
     pub fn get(&self, plugin: &str, spec: &SettingSpec) -> Value {
         self.values
             .get(plugin)
@@ -96,6 +138,7 @@ impl PluginSettings {
 
     pub fn set(&mut self, plugin: &str, spec: &SettingSpec, value: Value) -> Result<(), String> {
         accepts(spec, &value)?;
+        let _scan = self.begin_scan().map_err(|e| crate::tr!("Cannot save the plugin settings: {error}", error = e))?;
         let new_section = !self.values.contains_key(plugin);
         let previous = self.values.entry(plugin.to_owned()).or_default().insert(spec.key.clone(), value);
         self.write().map_err(|e| {
@@ -125,9 +168,102 @@ pub fn accepts(spec: &SettingSpec, value: &Value) -> Result<(), String> {
     if ok { Ok(()) } else { Err(crate::tr!("The value of the setting \"{key}\" is invalid: {value}", key = spec.key, value = value)) }
 }
 
+/// Reserve a fresh archive directory so repeated owner changes never overwrite
+/// a previous recovery copy. Missing storage is a successful no-op.
+fn archive_storage(path: &Path) -> io::Result<Option<PathBuf>> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() => (),
+        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let archive = tempfile::Builder::new().prefix(".retired-").tempdir_in(parent)?;
+    fs::rename(path, archive.path().join(name))?;
+    Ok(Some(archive.keep().join(name)))
+}
+
 #[cfg(test)]
 mod rollback_tests {
     use super::*;
+
+    #[test]
+    fn active_owner_blocks_transfer_until_both_editors_close() {
+        let dir = crate::paths::TempDir::with_plugins();
+        let original = dir.write_plugin("plugins/first", "id='sample'\nname='Sample'", "");
+        let first = dir.host();
+        let second = dir.host();
+        assert!(first.plugins[0].error.is_none() && second.plugins[0].error.is_none());
+        let store = crate::plugin::api::storage_path(&dir.data(), "sample");
+        fs::write(&store, "{}").unwrap();
+        fs::rename(original, dir.plugins().join("second")).unwrap();
+        let mut next = dir.host();
+        assert!(next.plugins[0].error.is_some() && next.plugins[0].manifest.is_none());
+        assert_eq!(fs::read(&store).unwrap(), b"{}");
+        drop(first);
+        next.load(&dir.plugins(), &BTreeSet::new());
+        assert!(next.plugins[0].error.is_some());
+        drop(second);
+        next.load(&dir.plugins(), &BTreeSet::new());
+        assert!(next.plugins[0].error.is_none(), "{:?}", next.plugins[0].error);
+        assert!(!store.exists());
+    }
+
+    #[test]
+    fn failed_retirement_preserves_the_durable_owner_and_can_be_retried() {
+        let dir = crate::paths::TempDir::new("plugin-retire");
+        let file = dir.0.join("settings.json");
+        let mut settings = PluginSettings::load(file.clone());
+        let scan = settings.begin_scan().unwrap();
+        drop(settings.claim(&scan, Some(&dir.0), "sample", Some("first")).unwrap().0);
+        let store = crate::plugin::api::storage_path(&dir.0, "sample");
+        // A directory where a regular values file was expected is not moved.
+        fs::create_dir(&store).unwrap();
+        assert!(settings.claim(&scan, Some(&dir.0), "sample", None).is_err());
+        assert!(settings.claim(&scan, Some(&dir.0), "sample", Some("second")).is_err());
+        assert_eq!(read_values(&file).unwrap()[OWNERS]["sample"], "first");
+        assert!(store.is_dir());
+        fs::remove_dir(&store).unwrap();
+        assert!(settings.claim(&scan, Some(&dir.0), "sample", Some("second")).unwrap().1);
+        assert_eq!(read_values(&file).unwrap()[OWNERS]["sample"], "second");
+    }
+
+    #[test]
+    fn failed_owner_write_restores_old_storage_but_never_overwrites_an_existing_file() {
+        let dir = crate::paths::TempDir::new("plugin-owner-rollback");
+        let file = dir.0.join("settings.json");
+        let mut settings = PluginSettings::load(file.clone());
+        let scan = settings.begin_scan().unwrap();
+        drop(settings.claim(&scan, Some(&dir.0), "sample", Some("first")).unwrap().0);
+        let store = crate::plugin::api::storage_path(&dir.0, "sample");
+        fs::write(&store, "original").unwrap();
+        let fail = |_: &PluginSettings| Err(io::Error::other("fixture write failure"));
+        assert!(settings.claim_with_writer(&scan, Some(&dir.0), "sample", Some("next"), fail).is_err());
+        assert_eq!(fs::read_to_string(&store).unwrap(), "original");
+        assert_eq!(read_values(&file).unwrap()[OWNERS]["sample"], "first");
+        let err = settings.claim_with_writer(&scan, Some(&dir.0), "sample", Some("next"), |_| {
+            fs::write(&store, "other writer")?;
+            Err(io::Error::other("fixture write failure"))
+        }).unwrap_err();
+        assert_eq!(fs::read_to_string(&store).unwrap(), "other writer");
+        let msg = err.to_string();
+        let (_, recovery) = msg.split_once("recovery copy: ").unwrap();
+        assert_eq!(fs::read_to_string(recovery).unwrap(), "original");
+    }
+
+    #[test]
+    fn retirement_keeps_each_recovery_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.json");
+        for contents in ["first", "second"] {
+            fs::write(&file, contents).unwrap();
+            assert!(archive_storage(&file).unwrap().is_some());
+        }
+        let copies: BTreeSet<_> = fs::read_dir(dir.path()).unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path().join("sample.json")).unwrap()).collect();
+        assert_eq!(copies, BTreeSet::from(["first".to_owned(), "second".to_owned()]));
+    }
 
     #[test]
     fn write_failure_restores_exact_prior_sections() {

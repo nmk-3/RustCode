@@ -46,12 +46,12 @@ pub struct ServerSpec {
 pub fn discover() -> Vec<ServerSpec> {
     let dirs = vcs_lsp::tool_path();
     #[cfg(windows)]
-    let app_root = crate::paths::app_root();
+    let app_exe = std::env::current_exe().ok();
     ServerKind::ALL
         .iter()
         .filter_map(|&kind| {
             #[cfg(windows)]
-            let spec = find(kind, &dirs, &app_root);
+            let spec = find(kind, &dirs, app_exe.as_deref().and_then(Path::parent));
             #[cfg(not(windows))]
             let spec = find(kind, &dirs);
             spec
@@ -59,7 +59,7 @@ pub fn discover() -> Vec<ServerSpec> {
         .collect()
 }
 
-fn find(kind: ServerKind, dirs: &[PathBuf], #[cfg(windows)] app_root: &Path) -> Option<ServerSpec> {
+fn find(kind: ServerKind, dirs: &[PathBuf], #[cfg(windows)] app_root: Option<&Path>) -> Option<ServerSpec> {
     // Finder may not put helpers such as node on PATH. Give the server exactly the
     // absolute directories used to discover it, never PATH relative to its workspace.
     #[cfg(target_os = "macos")]
@@ -74,7 +74,7 @@ fn find(kind: ServerKind, dirs: &[PathBuf], #[cfg(windows)] app_root: &Path) -> 
     match kind {
         ServerKind::Rust => {
             #[cfg(windows)]
-            if let Some((root, bin)) = bundled_toolchain(app_root) {
+            if let Some((root, bin)) = app_root.and_then(bundled_toolchain) {
                 let mut found = spec("rust-analyzer", bin.join(exe("rust-analyzer")), &[]);
                 found.program.env = toolchain_env(&root, &bin);
                 return Some(found);
@@ -104,23 +104,25 @@ fn on_path(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 /// アプリと同じ場所にある Rust ツールチェーン: (`rustup` を含むフォルダー, ツールチェーンの bin)。
 #[cfg(windows)]
 fn bundled_toolchain(app_root: &Path) -> Option<(PathBuf, PathBuf)> {
-    app_root.ancestors().find_map(|root| {
-        let toolchains = std::fs::read_dir(root.join("rustup").join("toolchains")).ok()?;
-        let mut bins: Vec<PathBuf> = toolchains
-            .flatten()
-            .map(|entry| entry.path().join("bin"))
-            .filter(|bin| bin.join(exe("rust-analyzer")).is_file())
-            .collect();
-        // stable を優先する。
-        bins.sort_by_key(|p| (!p.to_string_lossy().contains("stable"), p.clone()));
-        Some((root.to_path_buf(), bins.into_iter().next()?))
-    })
+    // Only the executable's own installation directory can supply a bundled server.
+    // Developer toolchains in other locations can still be selected explicitly via PATH.
+    let root = app_root.canonicalize().ok()?;
+    let toolchains = root.join("rustup").join("toolchains").canonicalize().ok()?;
+    if !toolchains.starts_with(&root) { return None; }
+    let bin = std::fs::read_dir(&toolchains).ok()?.flatten().filter_map(|entry| {
+        let bin = entry.path().join("bin").canonicalize().ok()?;
+        if !bin.starts_with(&toolchains) { return None; }
+        let server = bin.join(exe("rust-analyzer"));
+        if server.canonicalize().ok()? != server || !server.is_file() { return None; }
+        Some((!entry.file_name().to_string_lossy().starts_with("stable"), bin))
+    }).min()?.1;
+    Some((root, bin))
 }
 
 #[cfg(windows)]
 fn toolchain_env(root: &Path, bin: &Path) -> Vec<(String, OsString)> {
     let mut path = vec![bin.to_path_buf()];
-    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    path.extend(vcs_lsp::tool_path().into_iter().filter(|p| p.is_absolute()));
     let mut env = vec![
         ("RUSTUP_HOME".to_owned(), root.join("rustup").into_os_string()),
         ("CARGO_HOME".to_owned(), root.join("cargo").into_os_string()),
@@ -194,5 +196,28 @@ mod macos_tests {
             .unwrap();
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_eq!(output.stdout, b"found helper");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_server_only_comes_from_its_own_installation() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("RustCode");
+        std::fs::create_dir(&install).unwrap();
+        let add = |root: &Path, version: &str| {
+            let bin = root.join("rustup").join("toolchains").join(version).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("rust-analyzer.exe"), []).unwrap();
+            bin.canonicalize().unwrap()
+        };
+        add(temp.path(), "stable");
+        assert!(bundled_toolchain(&install).is_none());
+        add(&install, "nightly");
+        let stable = add(&install, "stable-test");
+        assert_eq!(bundled_toolchain(&install), Some((install.canonicalize().unwrap(), stable)));
     }
 }

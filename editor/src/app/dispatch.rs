@@ -231,7 +231,7 @@ impl App {
             "help.about" => self.dialog = Some(Dialog::About),
             "workspace.trust" => match self.explorer.root().map(std::path::Path::to_path_buf) {
                 Some(root) if self.trust.trusted(&root) => self.notify(t("This folder is already trusted")),
-                Some(root) => self.dialog = Some(Dialog::Trust(root)),
+                Some(root) => self.review_folder_trust(&root),
                 None => self.notify(t("Open a folder first")),
             },
             "workspace.manageTrust" => self.open_trust_list(),
@@ -351,10 +351,8 @@ impl App {
             "plugins.create" => self.dialog = Some(Dialog::NewPlugin(Default::default())),
             "plugins.install" => {
                 if let Some(source) = self.choose_path(|| rfd::FileDialog::new().pick_folder()) {
-                    match plugin::install_from_folder(&paths::plugins_dir(), &source) {
+                    match plugin::install_from_folder_checked(&paths::plugins_dir(), &source, |id| self.plugins.forget_approval(id)) {
                         Ok(name) => {
-                            // 同じ ID に残っている承認は引き継がない。
-                            self.plugins.forget_approval(&name);
                             self.reload_plugins(ctx);
                             self.plugins.request_review(&name);
                             self.notify_as(crate::ui::icons::Icon::Info, tf("Installed plugin {name}", &[("name", &name)]));

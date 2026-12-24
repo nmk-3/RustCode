@@ -356,13 +356,23 @@ pub fn create_template(plugins_dir: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 /// `plugins_dir` に `kind` のひな形を作り、最初に開くファイルのパスを返す。権限は許可しない。
+#[cfg(test)]
 pub fn create_template_of(plugins_dir: &Path, name: &str, kind: TemplateKind) -> io::Result<PathBuf> {
+    create_template_checked(plugins_dir, name, kind, |_| Ok(()))
+}
+
+pub(crate) fn create_template_checked(
+    plugins_dir: &Path, name: &str, kind: TemplateKind,
+    retire_old_grant: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let id = name.trim();
     validate_id(id).map_err(error)?;
     std::fs::create_dir_all(plugins_dir)?;
     if id_in_use(plugins_dir, id) {
         return Err(error(crate::tr!("The plugin \"{id}\" already exists", id = id)));
     }
+    // Revoke before the new directory can be observed by another host.
+    retire_old_grant(id)?;
     let dir = plugins_dir.join(id);
     // create_dir は既存なら失敗するので、上書きすることはない。
     std::fs::create_dir(&dir)?;
@@ -424,7 +434,14 @@ fn copy_tree(from: &Path, to: &Path, depth: usize, budget: &mut Budget, limits: 
 }
 
 /// `source` フォルダー(plugin.toml を含む)を `plugins_dir` にコピーし、プラグイン ID を返す。
+#[cfg(test)]
 pub fn install_from_folder(plugins_dir: &Path, source: &Path) -> io::Result<String> {
+    install_from_folder_checked(plugins_dir, source, |_| Ok(()))
+}
+
+pub(crate) fn install_from_folder_checked(
+    plugins_dir: &Path, source: &Path, retire_old_grant: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<String> {
     let source = source.canonicalize()?;
     let manifest = Manifest::load(&source).map_err(error)?;
     manifest.script_path(&source).map_err(error)?;
@@ -464,6 +481,7 @@ pub fn install_from_folder(plugins_dir: &Path, source: &Path) -> io::Result<Stri
             }
             Ok(())
         })
+        .and_then(|()| retire_old_grant(&id))
         .and_then(|()| std::fs::rename(&staging, plugins_dir.join(&id)));
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&staging);

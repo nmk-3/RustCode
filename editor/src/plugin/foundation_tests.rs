@@ -177,6 +177,89 @@ fn a_plugin_with_permissions_runs_only_after_approval() {
 }
 
 #[test]
+fn permission_transactions_merge_and_do_not_revive_or_prune_other_grants() {
+    let temp = TempDir::with_plugins();
+    let file = temp.data().join("p.json");
+    let grant = |folder: &str| Grant {
+        folder: folder.into(), runtime: RuntimeKind::Rhai, command: Vec::new(),
+        permissions: [Permission::Clipboard].into(),
+    };
+    let mut a = PermissionStore::load(file.clone());
+    let mut b = PermissionStore::load(file.clone());
+    a.grant("p", grant("p")).unwrap();
+    b.grant("q", grant("q")).unwrap();
+    a.revoke("p").unwrap();
+    b.grant("r", grant("r")).unwrap(); // b's earlier snapshot still contained p
+    a.retain_folders(&BTreeSet::new()).unwrap(); // q was seen, r wasn't
+    let fresh = PermissionStore::load(file);
+    assert_eq!(fresh.approval("p", &grant("p")), Approval::Needed);
+    assert_eq!(fresh.approval("q", &grant("q")), Approval::Needed);
+    assert_eq!(fresh.approval("r", &grant("r")), Approval::Granted);
+}
+
+#[test]
+fn permission_write_failure_neither_starts_a_plugin_nor_hides_a_failed_revoke() {
+    let temp = TempDir::with_plugins();
+    temp.plugin("p", &format!("permissions=['clipboard']\n{ACT}"), "fn act() { notify(\"ran\") }");
+    let mut host = temp.host();
+    let lock = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+        .open(temp.data().join("plugin-permissions.json.lock")).unwrap();
+    lock.try_lock().unwrap();
+    host.request_review("p");
+    let review = host.pending_review().unwrap();
+    assert!(matches!(host.approve(&review, &ctx()).as_slice(), [PluginEffect::Notify(_)]));
+    assert!(host.plugins[0].runtime.is_none());
+    assert!(!temp.data().join(PERMISSIONS_FILE).exists());
+    lock.unlock().unwrap();
+    host.request_review("p");
+    let review = host.pending_review().unwrap();
+    host.approve(&review, &ctx());
+    let mut other = temp.host();
+    assert!(host.plugins[0].runtime.is_some());
+    lock.try_lock().unwrap();
+    assert!(host.revoke("p").is_err());
+    assert!(host.plugins[0].runtime.is_none());
+    host.load(&temp.plugins(), &BTreeSet::new());
+    assert_eq!(host.plugins[0].approval, Approval::RevokePending);
+    assert!(host.revoke("p").is_err(), "an unpersisted retry cannot succeed");
+    lock.unlock().unwrap();
+    host.revoke("p").unwrap();
+    other.permission_check_due = Some(std::time::Instant::now());
+    assert_eq!(other.run_command("plugin.p.act", &ctx()), [PluginEffect::RequestPermission("p".into())]);
+    assert!(other.plugins[0].runtime.is_none());
+    assert_eq!(temp.host().plugins[0].approval, Approval::Needed);
+}
+
+#[test]
+fn failed_permission_retirement_prevents_install_and_template_publication() {
+    let temp = TempDir::with_plugins();
+    let source = TempDir::with_plugins();
+    let src = source.plugin("sample", "", "fn act() {}");
+    let deny = |_: &str| Err(std::io::Error::other("busy"));
+    assert!(install_from_folder_checked(&temp.plugins(), &src, deny).is_err());
+    assert!(create_template_checked(&temp.plugins(), "sample", TemplateKind::Command, deny).is_err());
+    assert!(std::fs::read_dir(temp.plugins()).unwrap().next().is_none());
+}
+
+#[test]
+fn reloaded_plugin_requires_a_new_review_even_with_the_same_permissions() {
+    let temp = TempDir::with_plugins();
+    temp.plugin("p", &format!("permissions=['clipboard']\n{ACT}"), "fn act() {}");
+    let mut host = temp.host();
+    host.request_review("p");
+    let shown = host.pending_review().unwrap();
+    host.load(&temp.plugins(), &BTreeSet::new());
+    assert!(matches!(host.approve(&shown, &ctx()).as_slice(), [PluginEffect::Notify(_)]));
+    assert!(host.plugins[0].runtime.is_none());
+    assert!(!temp.data().join(PERMISSIONS_FILE).exists());
+    host.request_review("p");
+    let fresh = host.pending_review().unwrap();
+    assert_ne!(fresh.instance, shown.instance);
+    host.approve(&fresh, &ctx());
+    assert!(host.plugins[0].runtime.is_some());
+}
+
+#[test]
 fn approval_is_refused_when_the_manifest_changed_after_it_was_shown() {
     let temp = TempDir::with_plugins();
     temp.plugin("p", &format!("permissions=['network']\n{ACT}"), "fn act() {}");

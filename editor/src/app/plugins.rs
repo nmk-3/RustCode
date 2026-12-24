@@ -261,6 +261,9 @@ impl App {
 
     /// 毎フレームの処理: 非同期の結果と依頼、画面の切り替え、承認の確認。
     pub(crate) fn plugin_frame(&mut self, ctx: &egui::Context) {
+        if let Some(after) = self.plugins.check_active_permissions() {
+            ctx.request_repaint_after(after);
+        }
         for path in std::mem::take(&mut self.plugin_closed) {
             self.emit_path(PluginEvent::Close, path.as_deref());
         }

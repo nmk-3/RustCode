@@ -77,8 +77,10 @@ struct File<'a> {
     shown: String,
     worst: Severity,
     list: Vec<&'a Diagnostic>,
+    first_row: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Row {
     File(usize),
     Item(usize, usize),
@@ -120,11 +122,38 @@ fn collect<'a>(
                 });
             }
             let worst = list.iter().map(|d| d.severity).min()?;
-            Some(File { path, shown, worst, list })
+            Some(File { path, shown, worst, list, first_row: 0 })
         })
         .collect();
     files.sort_by(|a, b| (a.worst, &a.shown).cmp(&(b.worst, &b.shown)));
     files
+}
+
+// Index only file headers, not every diagnostic. The scroll area asks for one
+// contiguous range; find its first file once, then step through the visible rows.
+fn index_rows(files: &mut [File<'_>], collapsed: &BTreeSet<String>) -> usize {
+    let mut next = 0;
+    for file in files {
+        file.first_row = next;
+        next += 1;
+        if !collapsed.contains(&file.shown) {
+            next += file.list.len();
+        }
+    }
+    next
+}
+
+fn visible_rows(files: &[File<'_>], range: std::ops::Range<usize>) -> impl Iterator<Item = Row> {
+    let mut file = files.partition_point(|f| f.first_row <= range.start).saturating_sub(1);
+    range.map(move |row| {
+        if files.get(file + 1).is_some_and(|next| next.first_row == row) {
+            file += 1;
+        }
+        match row - files[file].first_row {
+            0 => Row::File(file),
+            offset => Row::Item(file, offset - 1),
+        }
+    })
 }
 
 fn one_line(job: &mut LayoutJob, width: f32) {
@@ -202,15 +231,9 @@ pub fn problems_ui(
     });
     ui.add_space(2.0);
 
-    let files = collect(sources, root, &state);
-    let mut rows = Vec::new();
-    for (i, file) in files.iter().enumerate() {
-        rows.push(Row::File(i));
-        if !state.collapsed.contains(&file.shown) {
-            rows.extend((0..file.list.len()).map(|j| Row::Item(i, j)));
-        }
-    }
-    if rows.is_empty() {
+    let mut files = collect(sources, root, &state);
+    let row_count = index_rows(&mut files, &state.collapsed);
+    if row_count == 0 {
         let message = if totals.iter().sum::<usize>() == 0 {
             crate::i18n::t("No problems have been detected.")
         } else {
@@ -225,16 +248,16 @@ pub fn problems_ui(
     egui::ScrollArea::vertical().id_salt("problems-rows").min_scrolled_height(0.0).auto_shrink(false).show_rows(
         ui,
         ROW,
-        rows.len(),
+        row_count,
         |ui, visible| {
-            for row in &rows[visible] {
+            for row in visible_rows(&files, visible) {
                 let width = ui.available_width();
                 let (rect, response) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
                 if response.hovered() {
                     ui.painter().rect_filled(rect, 0.0, theme.hover);
                 }
                 let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
-                match *row {
+                match row {
                     Row::File(i) => {
                         let file = &files[i];
                         let open = !state.collapsed.contains(&file.shown);
@@ -349,6 +372,13 @@ mod tests {
         let files = collect(sources(), None, &state);
         assert_eq!(files.iter().map(|f| f.shown.as_str()).collect::<Vec<_>>(), ["b.rs", "a.rs"]);
         assert_eq!(files[0].list, [&warning, &error]);
+        let mut files = files;
+        assert_eq!(index_rows(&mut files, &state.collapsed), 5);
+        assert_eq!(visible_rows(&files, 2..5).collect::<Vec<_>>(), [Row::Item(0, 1), Row::File(1), Row::Item(1, 0)]);
+        assert_eq!(index_rows(&mut files, &BTreeSet::from(["b.rs".into()])), 3);
+        assert_eq!(visible_rows(&files, 0..3).collect::<Vec<_>>(), [Row::File(0), Row::File(1), Row::Item(1, 0)]);
+        assert_eq!(visible_rows(&files, 1..2).next(), Some(Row::File(1)));
+        assert_eq!(visible_rows(&[], 0..0).next(), None);
         state.hide_errors = true;
         for query in ["   ", "B.RS", "c123", " RUST "] {
             state.query = query.into();

@@ -71,6 +71,28 @@ fn read_limited(mut input: impl Read, limit: u64, mut cancel: impl FnMut() -> bo
     }
 }
 
+/// Fingerprint a bounded regular file without allocating a second copy of its contents.
+pub(crate) fn disk_content_digest(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = open_regular(path)?;
+    if file.metadata()?.len() > MAX_FILE_BYTES { return Err(size_error()); }
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                if total > MAX_FILE_BYTES { return Err(size_error()); }
+                digest.update(&buffer[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(digest.finish().as_ref().try_into().expect("SHA-256 has 32 bytes"))
+}
+
 pub(crate) fn read_regular(path: &Path, cancel: impl FnMut() -> bool) -> io::Result<Vec<u8>> {
     let file = open_regular(path)?;
     if file.metadata()?.len() > MAX_FILE_BYTES { return Err(size_error()); }
@@ -368,21 +390,7 @@ impl Document {
             return true;
         }
         let Some(expected) = self.disk_digest.as_ref() else { return true };
-        let compare = || -> io::Result<bool> {
-            let mut file = open_regular(path)?.take(metadata.len().min(MAX_FILE_BYTES).saturating_add(1));
-            let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-            let mut buffer = [0u8; 16 * 1024];
-            loop {
-                match file.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(n) => digest.update(&buffer[..n]),
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(digest.finish().as_ref() != expected.as_ref())
-        };
-        compare().unwrap_or(true)
+        !disk_content_digest(path).is_ok_and(|digest| digest.as_slice() == expected.as_ref())
     }
 
     /// 未編集のドキュメントをディスクの内容に更新する。読み直したら true。

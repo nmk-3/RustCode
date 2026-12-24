@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use super::icons::{self, BUTTON_SIZE, Icon};
-use super::ops::{Op, Target};
+use super::ops::{Op, PublishTarget, Target};
 use super::panel::{elided, format};
 use super::status::Branch;
 use super::GitState;
@@ -139,12 +139,12 @@ impl Dialog {
         Self::confirm(mark("History Has Diverged"), body, Some((mark("Merge and Pull"), Op::Pull { merge: true })))
     }
 
-    pub fn publish(remote: &str, branch: &str) -> Self {
+    pub fn publish(target: Box<PublishTarget>) -> Self {
         let body = tf(
             "Branch {branch} does not exist on the remote yet.\nPublish it to {remote}?",
-            &[("branch", &branch), ("remote", &remote)],
+            &[("branch", &target.branch), ("remote", &target.remote)],
         );
-        Self::confirm(mark("Publish Branch"), body, Some((mark("Publish"), Op::Push { publish: true })))
+        Self::confirm(mark("Publish Branch"), body, Some((mark("Publish"), Op::Publish(target))))
     }
 
     pub fn mark_resolved(paths: Vec<String>) -> Self {

@@ -352,8 +352,8 @@ pub(super) fn accept_in(
     let (insert, select) = if item.snippet {
         let before = &text[..ops::byte_of(text, start)];
         let current = before.rsplit('\n').next().unwrap_or("");
-        let indent: String = current.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
-        let expanded = snippet::expand(&item.insert_text, &indent);
+        let indent_end = current.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        let expanded = snippet::expand(&item.insert_text, &current[..indent_end])?;
         (expanded.text, expanded.select)
     } else {
         let end = item.insert_text.chars().count();

@@ -59,7 +59,10 @@ use runtime::process::ProcessRuntime;
 use runtime::rhai::Script;
 use settings::PluginSettings;
 
-pub use install::{TemplateKind, create_template_of, install_from_folder};
+pub use install::TemplateKind;
+pub(crate) use install::{create_template_checked, install_from_folder_checked};
+#[cfg(test)]
+pub use install::{create_template_of, install_from_folder};
 #[cfg(test)]
 use install::create_template;
 pub(crate) use queries::SettingsSection;
@@ -67,6 +70,7 @@ pub(crate) use consent::{ReviewRequest, review_body};
 
 const MAX_PLUGINS: usize = 200;
 const MAX_LOG_LINES: usize = 1_000;
+const PERMISSION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const PERMISSIONS_FILE: &str = "plugin-permissions.json";
 const SETTINGS_FILE: &str = "plugin-settings.json";
 
@@ -175,6 +179,7 @@ struct Plugin {
     state: SharedState,
     /// 有効で、承認されていて、読み込みに成功したものだけ Some。
     runtime: Option<Box<dyn Runtime>>,
+    _storage_owner: Option<std::fs::File>,
     change_failures: u32,
     /// 非同期の結果を受け取る関数の、続けての失敗の回数。
     async_failures: u32,
@@ -201,6 +206,7 @@ impl Plugin {
             info: Rc::default(),
             state: SharedState::default(),
             runtime: None,
+            _storage_owner: None,
             change_failures: 0,
             async_failures: 0,
         }
@@ -223,7 +229,7 @@ impl Plugin {
 
     /// 承認されるまで、コードを実行しない。
     fn awaiting_approval(&self) -> bool {
-        self.enabled && self.manifest.is_some() && self.error.is_none() && !self.approval.allows_running()
+        self.enabled && self.manifest.is_some() && self.error.is_none() && matches!(self.approval, Approval::Needed | Approval::Changed)
     }
 }
 
@@ -254,6 +260,7 @@ pub struct PluginHost {
     log: Vec<String>,
     services: SharedServices,
     permissions: PermissionStore,
+    permission_check_due: Option<std::time::Instant>,
     views: Vec<ViewInfo>,
     menus: Menus,
     contributions: RefCell<Option<(u64, Rc<EditorContributions>)>>,
@@ -289,6 +296,7 @@ impl Default for PluginHost {
             log: Vec::new(),
             services: Rc::new(RefCell::new(services)),
             permissions: PermissionStore::default(),
+            permission_check_due: None,
             views: Vec::new(),
             menus: Menus::default(),
             contributions: RefCell::new(None),
@@ -351,7 +359,17 @@ impl PluginHost {
             stores.insert((plugin.id.clone(), plugin.folder_identity()), std::mem::take(&mut plugin.state.borrow_mut().memory));
         }
         self.plugins.clear();
+        self.permission_check_due = None;
+        self.permissions.refresh();
 
+        let owner_scan = {
+            let mut services = self.services.borrow_mut();
+            // Persistent values may have changed in a different running editor.
+            if services.env.storage_dir.is_some() {
+                services.storage.clear();
+            }
+            services.settings.begin_scan()
+        };
         let list = |root: &Path| {
             let mut listed = false;
             let folders: Vec<PathBuf> = match std::fs::read_dir(root) {
@@ -359,10 +377,14 @@ impl PluginHost {
                     listed = true;
                     entries
                         // 途中で読めなかったら、一覧は不完全なので、承認を捨てない。
-                        .filter_map(|e| e.inspect_err(|_| listed = false).ok())
-                        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-                        .map(|e| e.path())
-                        .filter(|p| p.is_dir())
+                        .filter_map(|entry| {
+                            let entry = entry.inspect_err(|_| listed = false).ok()?;
+                            if entry.file_name().to_string_lossy().starts_with('.') { return None; }
+                            let path = entry.path();
+                            // A failed metadata lookup is not evidence of removal.
+                            std::fs::metadata(&path).inspect_err(|_| listed = false).ok()?
+                                .is_dir().then_some(path)
+                        })
                         .collect()
                 }
                 // フォルダー自体がない(外付けのドライブが外れているときなど)間は、承認を捨てない。
@@ -393,8 +415,14 @@ impl PluginHost {
                 self.log_line(&e);
             }
             // 消したプラグインの設定と保存した値も、承認と同じように引き継がせない。
-            let gone = self.services.borrow_mut().settings.retain_folders(&present);
-            self.retire_values(gone);
+            if let Ok(scan) = &owner_scan {
+                let gone = self.services.borrow().settings.absent_owners(&present);
+                for id in gone {
+                    if let Err(e) = self.claim_storage_owner(scan, &id, None) {
+                        self.log_line(&crate::tr!("[{id}] Load error: {error}", id = id, error = e));
+                    }
+                }
+            }
         }
         {
             // 読み込まないものも、ほかのプラグインから守る。
@@ -446,9 +474,19 @@ impl PluginHost {
             plugin.manifest = Some(manifest.clone());
             // 同じ ID を名乗る別のフォルダーに、設定と保存した値を引き継がせない。
             if claimed.insert(plugin.id.clone()) {
-                let replaced = self.services.borrow_mut().settings.claim(&plugin.id, &plugin.folder_identity());
-                if replaced {
-                    self.retire_values(vec![plugin.id.clone()]);
+                let lease = owner_scan.as_ref().map_err(|e| e.to_string()).and_then(|scan| {
+                    self.claim_storage_owner(scan, &plugin.id, Some(&plugin.folder_identity())).map_err(|e| e.to_string())
+                });
+                match lease {
+                    Ok(lease) => plugin._storage_owner = lease,
+                    Err(e) => {
+                        self.log_line(&crate::tr!("[{id}] Load error: {error}", id = plugin.id, error = e));
+                        // No runtime, contributions or settings section for an unbound owner.
+                        plugin.manifest = None;
+                        plugin.error = Some(e);
+                        self.plugins.push(plugin);
+                        continue;
+                    }
                 }
             }
             if let Some(store) = stores.remove(&(plugin.id.clone(), plugin.folder_identity())) {
@@ -465,6 +503,7 @@ impl PluginHost {
             }
             self.plugins.push(plugin);
         }
+        drop(owner_scan);
         for index in 0..self.plugins.len() {
             self.start(index);
         }
@@ -476,17 +515,18 @@ impl PluginHost {
         self.drain_log();
     }
 
-    /// 持ち主がいなくなった ID の、保存した値(`storage.*`)を使われないようにする。
-    /// 利用者のデータなので消さずに、名前を変えて残す。
-    fn retire_values(&mut self, ids: Vec<String>) {
+    /// Bind the ID to its folder before the plugin or its settings are exposed.
+    fn claim_storage_owner(
+        &mut self, scan: &settings::OwnerScan, id: &str, folder: Option<&str>,
+    ) -> std::io::Result<Option<std::fs::File>> {
         let mut services = self.services.borrow_mut();
-        for id in ids {
-            services.storage.remove(&id);
-            if let Some(dir) = &services.env.storage_dir {
-                let file = api::storage_path(dir, &id);
-                let _ = std::fs::rename(&file, file.with_extension("json.old"));
-            }
+        let Services { settings, env, .. } = &mut *services;
+        let (lease, retired) = settings.claim(scan, env.storage_dir.as_deref(), id, folder)?;
+        if retired {
+            services.storage.remove(id);
+            services.storage_next.remove(id);
         }
+        Ok(lease)
     }
 
     /// 有効で承認されたプラグインのコードを読み込む。
@@ -499,6 +539,9 @@ impl PluginHost {
         let Some(manifest) = plugin.manifest.clone() else { return };
         if !plugin.enabled || plugin.error.is_some() {
             return;
+        }
+        if plugin.approval == Approval::Granted && self.permissions.persistent() {
+            self.permission_check_due.get_or_insert_with(|| std::time::Instant::now() + PERMISSION_CHECK_INTERVAL);
         }
         let granted = match plugin.approval {
             Approval::Granted => manifest.permissions.clone(),

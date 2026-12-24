@@ -1,6 +1,5 @@
 //! 確認ダイアログと、閉じたあとのフォーカス(担当: design エージェント)。
 use crate::i18n::{t, tf};
-use std::path::PathBuf;
 
 use eframe::egui::{self, Align, Layout, RichText, Sense, vec2};
 
@@ -14,7 +13,7 @@ pub(crate) enum Dialog {
     CloseDirty(u64),
     Quit,
     /// `close` は、保存できたらタブも閉じる(閉じる途中で出た確認)。
-    Overwrite { id: u64, close: bool },
+    Overwrite { id: u64, close: bool, review: super::files::OverwriteReview },
     NewPlugin(NewPluginForm),
     Shortcut(super::shortcut_dialog::ShortcutForm),
     ResetShortcuts,
@@ -22,7 +21,7 @@ pub(crate) enum Dialog {
     Permission { request: ReviewRequest, since: f64 },
     About,
     /// フォルダーを信頼するかの確認。
-    Trust(PathBuf),
+    Trust(crate::trust::FolderReview),
 }
 
 /// LSP の確認と同じコンパクトな警告表示。文章の右端を返す。
@@ -303,24 +302,23 @@ impl App {
                             None => {}
                         }
                     }
-                    Dialog::Trust(root) => {
+                    Dialog::Trust(review) => {
                         let detail = format!(
                             "{}\n\n{}",
-                            root.display(),
+                            review.canonical,
                             t("Trusting a folder lets language servers (including build scripts and macros) and git hooks and filters run without asking. Only trust folders whose authors you trust.")
                         );
                         let text_right = compact_warning_heading(ui, &theme, &t("Do you trust this folder?"), &detail);
                         match aligned_confirmation_buttons(ui, &theme, text_right, &[&t("Trust"), &t("Cancel")]) {
                             Some(0) => {
                                 keep = false;
-                                let root = root.clone();
-                                self.grant_trust(&root);
+                                self.grant_folder_review(review);
                             }
                             Some(_) => keep = false,
                             None => {}
                         }
                     }
-                    Dialog::Overwrite { id, close } => {
+                    Dialog::Overwrite { id, close, review } => {
                         let Some(i) = self.index_of(*id) else {
                             keep = false;
                             return;
@@ -331,11 +329,22 @@ impl App {
                             &tf("{name} was changed outside the editor. Overwrite it?", &[("name", &self.docs[i].name())]),
                             &crate::shortcuts::native_hint(t("Overwriting discards the outside changes. If you reload instead, you can get your edits back with Undo (Ctrl+Z).")),
                         );
-                        match aligned_confirmation_buttons(ui, &theme, text_right, &[&t("Overwrite"), &t("Reload from Disk"), &t("Cancel")]) {
+                        let choice = aligned_confirmation_buttons(ui, &theme, text_right, &[&t("Overwrite"), &t("Reload from Disk"), &t("Cancel")]);
+                        if matches!(choice, Some(0 | 1)) && !review.matches(&self.docs[i]) {
+                            // The earlier click cannot authorize an overwrite/reload of a different version.
+                            // Leave both copies alone and cancel any queued close.
+                            keep = false;
+                            cancelled = true;
+                            let reason = std::io::Error::from(std::io::ErrorKind::Interrupted);
+                            self.notify(if choice == Some(0) { tf("Cannot save: {error}", &[("error", &reason)]) }
+                                else { tf("Cannot reload: {error}", &[("error", &reason)]) });
+                            return;
+                        }
+                        match choice {
                             Some(0) => {
                                 keep = false;
                                 let (id, close) = (*id, *close);
-                                if !self.save(i, false, true) {
+                                if !self.save_at(i, review.target().to_owned(), true, false) {
                                     // 保存できなければ、残りも閉じない。
                                     cancelled = true;
                                 } else if close {
@@ -427,6 +436,33 @@ impl App {
 mod quit_design_tests {
     use super::*;
     use super::super::tests::Harness;
+
+    #[test]
+    fn stale_overwrite_choice_preserves_new_disk_contents_and_local_edits() {
+        use eframe::egui::{Event, PointerButton};
+        let dir = crate::paths::TempDir::new("stale-overwrite");
+        let path = dir.file("note.txt", "original");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&path));
+        let i = h.app.active_text_doc().unwrap();
+        h.app.docs[i].text = "local edits".into();
+        std::fs::write(&path, "external v1").unwrap();
+        assert!(!h.app.save(i, false, false));
+        h.idle();
+        h.idle();
+        let pos = h.text_position("Overwrite").unwrap();
+        std::fs::write(&path, "external v2").unwrap();
+        h.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            h.frame(vec![Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.docs[i].text, "local edits");
+        assert!(h.app.docs[i].is_dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external v2");
+    }
 
     #[test]
     fn quit_file_list_counts_every_dirty_document_but_formats_only_visible_names() {

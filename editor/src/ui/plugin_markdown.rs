@@ -2,6 +2,7 @@
 //!
 //! 画像は読み込まない。リンクは http(s) と mailto だけで、押したあと行き先を見せて確認する
 //! (通信の権限がないプラグインが、リンクの URL に内容を入れて送らせないように)。
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -21,7 +22,7 @@ pub(crate) struct Span {
     pub italic: bool,
     pub strike: bool,
     pub code: bool,
-    pub link: Option<String>,
+    pub link: Option<Arc<str>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -68,15 +69,15 @@ impl Builder {
     }
 
     fn push(&mut self, text: &str, code: bool) {
-        let span = Span { text: text.to_owned(), code: code || self.style.code, ..self.style.clone() };
-        match self.spans.last_mut() {
-            Some(last)
-                if (last.bold, last.italic, last.strike, last.code, &last.link)
-                    == (span.bold, span.italic, span.strike, span.code, &span.link) =>
-            {
-                last.text.push_str(&span.text);
-            }
-            _ => self.spans.push(span),
+        let style = &self.style;
+        let code = code || style.code;
+        if let Some(last) = self.spans.last_mut()
+            && last.bold == style.bold && last.italic == style.italic
+            && last.strike == style.strike && last.code == code && last.link == style.link
+        {
+            last.text.push_str(text);
+        } else {
+            self.spans.push(Span { text: text.to_owned(), code, ..style.clone() });
         }
     }
 }
@@ -84,6 +85,9 @@ impl Builder {
 pub(crate) fn parse(text: &str) -> Vec<Block> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut b = Builder::default();
+    // A reference link may appear in several blocks. Keep one destination per widget,
+    // rather than one long string per occurrence (or per style change within a link).
+    let mut destinations = HashSet::<Arc<str>>::new();
     let mut code: Option<(String, String)> = None;
     let mut table: Option<Vec<Vec<String>>> = None;
     for event in Parser::new_ext(text, options) {
@@ -165,7 +169,15 @@ pub(crate) fn parse(text: &str) -> Vec<Block> {
             Event::End(TagEnd::Emphasis) => b.style.italic = false,
             Event::Start(Tag::Strikethrough) => b.style.strike = true,
             Event::End(TagEnd::Strikethrough) => b.style.strike = false,
-            Event::Start(Tag::Link { dest_url, .. }) => b.style.link = Some(dest_url.into_string()),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                let url: &str = &dest_url;
+                let shared = destinations.get(url).cloned().unwrap_or_else(|| {
+                    let owned = Arc::<str>::from(url);
+                    destinations.insert(Arc::clone(&owned));
+                    owned
+                });
+                b.style.link = Some(shared);
+            }
             Event::End(TagEnd::Link) => b.style.link = None,
             Event::End(TagEnd::Paragraph | TagEnd::Item) => b.flush(),
             Event::Text(t) => match &mut code {
@@ -237,7 +249,7 @@ fn spans_ui(ui: &mut egui::Ui, theme: &Theme, spans: &[Span], size: f32, heading
         }
         match &span.link {
             Some(url) => {
-                if ui.add(egui::Link::new(text)).on_hover_text(url).clicked() {
+                if ui.add(egui::Link::new(text)).on_hover_text(url.as_ref()).clicked() {
                     ui.data_mut(|d| d.insert_temp(id, url.clone()));
                 }
             }
@@ -311,7 +323,7 @@ pub(crate) fn show(ui: &mut egui::Ui, theme: &Theme, id: egui::Id, text: &str) {
         }
     }
     // 押されたリンクの確認。
-    if let Some(url) = ui.data(|d| d.get_temp::<String>(link_id)) {
+    if let Some(url) = ui.data(|d| d.get_temp::<Arc<str>>(link_id)) {
         let mut close = false;
         Frame::new()
             .stroke(Stroke::new(1.0, theme.warning))
@@ -323,17 +335,17 @@ pub(crate) fn show(ui: &mut egui::Ui, theme: &Theme, id: egui::Id, text: &str) {
                 let question =
                     if usable { t("Open this plugin link in your browser?") } else { t("This link cannot be opened.") };
                 ui.add(egui::Label::new(&*question).wrap());
-                ui.add(egui::Label::new(RichText::new(&url).monospace().small()).wrap().selectable(true));
+                ui.add(egui::Label::new(RichText::new(url.as_ref()).monospace().small()).wrap().selectable(true));
                 ui.horizontal(|ui| {
                     if usable && ui.button(t("Open")).clicked() {
-                        ui.ctx().open_url(OpenUrl::new_tab(&url));
+                        ui.ctx().open_url(OpenUrl::new_tab(url.as_ref()));
                         close = true;
                     }
                     close |= ui.button(t("Close")).clicked();
                 });
             });
         if close {
-            ui.data_mut(|d| d.remove::<String>(link_id));
+            ui.data_mut(|d| d.remove::<Arc<str>>(link_id));
         }
     }
 }
@@ -347,6 +359,17 @@ mod tests {
             Block::Text { spans, .. } => spans.iter().map(|s| s.text.as_str()).collect(),
             _ => String::new(),
         }
+    }
+
+    #[test]
+    fn formatted_link_spans_share_one_destination() {
+        let blocks = parse("[plain **bold** *italic*][manual]\n\n[again][manual]\n\n[manual]: https://example.org/");
+        let Block::Text { spans, .. } = &blocks[0] else { panic!("expected text") };
+        assert!(spans.len() >= 3);
+        let link = spans[0].link.as_ref().unwrap();
+        assert!(spans.iter().all(|span| Arc::ptr_eq(link, span.link.as_ref().unwrap())));
+        let Block::Text { spans: again, .. } = &blocks[1] else { panic!("expected reference link") };
+        assert!(Arc::ptr_eq(link, again[0].link.as_ref().unwrap()));
     }
 
     #[test]

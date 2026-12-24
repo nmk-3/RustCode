@@ -193,18 +193,27 @@ pub fn load(root: &Path, trust: &Trust) -> Result<Load, String> {
         .and_then(|b| String::from_utf8_lossy(&b).trim().parse().ok())
         .unwrap_or(0);
     let merging = exec::read(&top, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok().then(|| {
-        let message = exec::read(&top, &["rev-parse", "--git-path", "MERGE_MSG"])
-            .ok()
-            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-            .filter(|p| cfg!(unix) || !p.starts_with('/'))
-            .and_then(|p| std::fs::read_to_string(top.join(p)).ok())
-            .unwrap_or_default();
-        message.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n").trim().to_owned()
+        if verify_top(&top, &git_dir).is_err() { return String::new(); }
+        merge_message(&top, trust.trusted_now(&top)).unwrap_or_default()
     });
 
     let remotes = exec::read(&top, &["remote"]).is_ok_and(|names| !names.is_empty());
 
     Ok(Some(Box::new(Snapshot { top, opened, canonical_opened: root, git_dir, head, entries, marks, branches, history, stashes, remotes, merging })))
+}
+
+/// Keep merge mode even if Git's suggested message is unavailable. Use the fixed
+/// per-worktree file, not a second independently resolved, arbitrary filename.
+fn merge_message(top: &Path, trusted: bool) -> Option<String> {
+    const MAX_MESSAGE_BYTES: u64 = 256 * 1024;
+    // Git for MSYS can report paths through its own mount table (e.g. /tmp).
+    // Resolve .git as a directory or a bounded gitdir pointer, using native paths.
+    let dir = real_root(&exec::own_git_dir(top)?).ok()?;
+    // External admin dirs (linked worktrees / separate Git dirs) are legitimate,
+    // but don't import their text without trust in the selected repository.
+    if !trusted && !dir.starts_with(top) { return None; }
+    let message = exec::read_metadata_text(&dir.join("MERGE_MSG"), MAX_MESSAGE_BYTES).ok()?;
+    Some(message.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n").trim().to_owned())
 }
 
 /// `cdup`("../../" の形)の分だけ上のフォルダー。
@@ -393,6 +402,21 @@ fn parse_name_status(bytes: &[u8]) -> Vec<CommitFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_prefill_is_bounded_and_external_worktree_metadata_requires_trust() {
+        let temp = tempfile::tempdir().unwrap();
+        let top = real_root(temp.path()).unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let admin = real_root(external.path()).unwrap();
+        std::fs::write(top.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        let message = admin.join("MERGE_MSG");
+        std::fs::write(&message, "Merge notes\n# context\n").unwrap();
+        assert_eq!(merge_message(&top, false), None);
+        assert_eq!(merge_message(&top, true).as_deref(), Some("Merge notes"));
+        std::fs::OpenOptions::new().write(true).open(&message).unwrap().set_len(256 * 1024 + 1).unwrap();
+        assert_eq!(merge_message(&top, true), None);
+    }
 
     #[test]
     fn name_status_with_renames_and_japanese_names() {
