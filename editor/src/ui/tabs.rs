@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Order, Panel, Rect, Sense, Stroke, StrokeKind, pos2,
+    self, Color32, CornerRadius, CursorIcon, FontId, Id, Order, Panel, Rect, Sense, Stroke, StrokeKind, pos2,
     vec2,
     scroll_area::ScrollBarVisibility,
 };
@@ -16,6 +16,23 @@ use crate::plugin::contrib::{MenuContext, MenuItem, MenuLocation};
 
 pub(crate) const HEIGHT: f32 = 36.0;
 const MAX_TITLE: f32 = 240.0;
+const COMPACT_PADDING: f32 = 26.0;
+const GIT_MARK_WIDTH: f32 = 16.0;
+
+/// Reserve enough space for a complete compact tab, not just its title fragment.
+fn tab_arrow_width(rail_width: f32, marked: bool) -> f32 {
+    let ideal = if rail_width < 160.0 { 18.0_f32 } else { 26.0_f32 };
+    let minimum = 2.0 * COMPACT_PADDING + if marked { GIT_MARK_WIDTH } else { 0.0 } + 1.0;
+    let preferred = ideal.min(((rail_width - minimum) * 0.5).max(0.0));
+    // Keep the scroll arrows usable if that requires sacrificing the Git badge.
+    preferred.max(12.0_f32.min(((rail_width - 41.0) * 0.5).max(0.0)))
+}
+
+fn tab_padding(strip_width: f32) -> f32 {
+    if strip_width < 140.0 {
+        COMPACT_PADDING.min(((strip_width - 1.0) * 0.5).max(20.0))
+    } else { 34.0 }
+}
 
 /// タブの列で行った操作。描き終えてから適用する。
 pub(super) enum TabOp {
@@ -41,7 +58,7 @@ struct TabView {
     dirty: bool,
     color: Option<Color32>,
     /// git の状態の 1 文字。
-    mark: Option<&'static str>,
+    mark: Option<crate::git::FileStatus>,
     path: Option<PathBuf>,
     icon: TabIcon,
 }
@@ -72,7 +89,7 @@ impl App {
                     view.icon = TabIcon::File(view.title.clone());
                     if let Some(git) = doc.path.as_deref().and_then(status) {
                         view.color = Some(git.color(&self.theme));
-                        view.mark = Some(git.letter());
+                        view.mark = Some(git);
                     }
                 }
             }
@@ -223,10 +240,10 @@ impl App {
                     left -= name.size().x + 68.0 + if view.mark.is_some() { 16.0 } else { 0.0 };
                     left < 0.0
                 });
-                let arrow = if rail.width() < 160.0 { 18.0 } else { 26.0 };
+                let marked = views.iter().any(|(_, view)| view.mark.is_some());
+                let arrow = tab_arrow_width(rail.width(), marked);
                 let strip = if overflow { rail.shrink2(vec2(arrow, 0.0)) } else { rail };
-                let compact = strip.width() < 140.0;
-                let padding = if compact { 26.0 } else { 34.0 };
+                let padding = tab_padding(strip.width());
                 let output = ui.scope_builder(egui::UiBuilder::new().max_rect(strip), |ui| {
                     ui.shrink_clip_rect(strip);
                     // 縦のホイールでも横に送る。
@@ -252,7 +269,10 @@ impl App {
                                     } else {
                                         theme.tab_inactive_fg
                                     });
-                                    let mark_width = if view.mark.is_some() { 16.0 } else { 0.0 };
+                                    // In a severely constrained split, preserve the close button
+                                    // and icon before reserving room for a status badge.
+                                    let show_mark = view.mark.is_some() && strip.width() >= padding * 2.0 + GIT_MARK_WIDTH + 1.0;
+                                    let mark_width = if show_mark { GIT_MARK_WIDTH } else { 0.0 };
                                     let limit = (strip.width() - padding * 2.0 - mark_width).clamp(1.0, MAX_TITLE);
                                     let galley = widgets::fit(ui.painter(), &view.title, font, title_color, limit);
                                     let shortened = galley.elided;
@@ -317,14 +337,16 @@ impl App {
                                     painter
                                         .with_clip_rect(clip.intersect(painter.clip_rect()))
                                         .galley(text_at, galley, title_color);
-                                    if let Some(mark) = view.mark {
-                                        painter.text(
-                                            pos2(text_at.x + text_width + 6.0, rect.center().y + 1.0),
-                                            Align2::LEFT_CENTER,
-                                            mark,
-                                            FontId::proportional(11.0),
-                                            title_color,
-                                        );
+                                    let mut mark_drawn = false;
+                                    if show_mark && let Some(mark) = view.mark {
+                                        let galley = painter.layout_no_wrap(mark.letter().to_owned(), FontId::proportional(11.0), title_color);
+                                        let at = pos2(text_at.x + text_width + 6.0, rect.center().y + 1.0 - galley.size().y * 0.5);
+                                        // A partially visible tab can straddle the scroll clip.
+                                        // Show the full badge or leave its status to the tooltip.
+                                        if painter.clip_rect().contains_rect(Rect::from_min_size(at, galley.size())) {
+                                            painter.galley(at, galley, title_color);
+                                            mark_drawn = true;
+                                        }
                                     }
 
                                     // ×。出入りはなめらかに、ホバーで丸い背景が付く。
@@ -367,7 +389,14 @@ impl App {
                                     drop(close);
                                     let response = match &view.path {
                                         Some(path) if dragging.is_none() => {
-                                            response.on_hover_text(path.display().to_string())
+                                            if !mark_drawn && let Some(mark) = view.mark {
+                                                response.on_hover_ui(|ui| {
+                                                    ui.label(path.display().to_string());
+                                                    ui.label(format!("Git: {}", mark.describe()));
+                                                })
+                                            } else {
+                                                response.on_hover_text(path.display().to_string())
+                                            }
                                         }
                                         None if shortened && dragging.is_none() => response.on_hover_text(&view.title),
                                         _ => response,
@@ -409,7 +438,7 @@ impl App {
                     }
                     output
                 }).inner;
-                if overflow {
+                if overflow && arrow > 1.0 {
                     tab_scroll_buttons(ui, theme, salt, rail, &output);
                 }
             });
@@ -476,13 +505,11 @@ fn tab_menu(
     if let Some(path) = &view.path {
         ui.separator();
         item(ui, &t("Copy Path"), "", TabOp::CopyText(path.display().to_string()));
-        if let Some(relative) = root.and_then(|r| path.strip_prefix(r).ok()) {
+        if let Some(relative) = root.and_then(|r| crate::paths::explorer_relative(path, r)) {
             item(ui, &t("Copy Relative Path"), "", TabOp::CopyText(relative.display().to_string()));
-        }
-        if root.is_some_and(|r| path.starts_with(r)) {
             item(ui, &t("Reveal in Explorer View"), "", TabOp::Reveal(path.clone()));
         }
-        item(ui, &crate::explorer::reveal_label(), "", TabOp::RevealInWindows(path.clone()));
+        item(ui, &crate::explorer::reveal_label(false), "", TabOp::RevealInWindows(path.clone()));
     }
 }
 
@@ -529,5 +556,30 @@ fn tab_scroll_buttons(
             ui.ctx().data_mut(|d| d.insert_temp(request, target.clamp(0.0, max)));
             ui.ctx().request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_tab_rails_leave_room_for_close_and_scroll_controls() {
+        for marked in [false, true] {
+            for rail in [41.0_f32, 55.0, 65.0, 80.0, 91.0, 120.0, 140.0, 160.0, 320.0] {
+                let arrow = tab_arrow_width(rail, marked);
+                let strip = rail - 2.0 * arrow;
+                let padding = tab_padding(strip);
+                assert!(strip >= 2.0 * padding + 1.0, "rail {rail}, strip {strip}, padding {padding}");
+                if rail >= 65.0 {
+                    assert!(arrow >= 12.0);
+                }
+                if marked && strip >= 2.0 * padding + GIT_MARK_WIDTH + 1.0 {
+                    assert!(strip - 2.0 * padding - GIT_MARK_WIDTH >= 1.0);
+                }
+            }
+        }
+        assert_eq!(tab_arrow_width(320.0, true), 26.0);
+        assert_eq!(tab_padding(320.0), 34.0);
     }
 }

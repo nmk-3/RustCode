@@ -33,7 +33,7 @@ use syntect::parsing::SyntaxReference;
 use self::analysis::{Analysis, Lang};
 use self::find::{FindAction, FindState, GotoResult, GotoState};
 use self::highlight::HighlightCache;
-pub(crate) use self::highlight::{builtin_themes, syntax_set as builtin_syntax_set};
+pub(crate) use self::highlight::{diff_syntax_theme, syntax_set as builtin_syntax_set};
 pub use self::highlight::{code_job, language_names, language_of_token};
 
 /// 言語の割り当て表(色分けの代わりの構文と、コメントの形)にある、すべての拡張子とファイル名。
@@ -866,6 +866,16 @@ impl EditorView {
         self.last_doc.is_some_and(|id| ctx.memory(|m| m.has_focus(editor_id(self.salt, id))))
     }
 
+    pub(crate) fn focused_find_field(&self, ctx: &egui::Context, document: u64) -> Option<Id> {
+        if self.last_doc != Some(document) || self.goto.is_some() { return None; }
+        self.find.focused_field(ctx)
+    }
+
+    pub(crate) fn find_field_text(&self, document: u64, field: Id) -> Option<&str> {
+        if self.last_doc != Some(document) || self.goto.is_some() { return None; }
+        self.find.field_text(field)
+    }
+
     /// ドキュメントの選択とスクロール位置。
     pub fn position_of(&self, doc_id: u64) -> Option<ViewPosition> {
         self.docs.get(&doc_id).map(|v| ViewPosition { sel: v.sel, offset: v.offset })
@@ -1163,6 +1173,14 @@ impl EditorView {
         }
 
         let focused = modal_free && ui.memory(|m| m.has_focus(id));
+        // App shortcuts are handled before drawing. A leftover modified Tab must not
+        // reach TextEdit's unconditional multiline Tab handler, even during IME or
+        // after a Paste/cursor event that stops our usual key processing.
+        if cfg!(target_os = "macos") && modal_free {
+            ui.input_mut(|i| i.events.retain(|event| !matches!(event,
+                Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if modifiers.ctrl || modifiers.command
+            )));
+        }
         let was_composing = view.composing;
         let ime_event = view.track_ime(ui, focused);
         // 確定を待っていた書き換えを、次の描画で反映する。
@@ -1225,7 +1243,7 @@ impl EditorView {
         // ---- 本文 -------------------------------------------------------
         let style = Style {
             syntax,
-            theme_name: &theme.syntax,
+            theme_name: theme.syntax_key(),
             color: theme.text,
             font: font.clone(),
             line_height,
@@ -1260,10 +1278,11 @@ impl EditorView {
         let scrolled = area.show(&mut child, |ui| {
             // 背景の強調は文字の下に描くので、先に場所を確保する。
             let background = ui.painter().add(Shape::Noop);
+            let margin = Margin { left: 4, right: 16, top: 2, bottom: 2 };
             let output = TextEdit::multiline(text)
                 .id(id)
                 .font(font.clone())
-                .frame(Frame::NONE.inner_margin(Margin { left: 4, right: 16, top: 2, bottom: 2 }))
+                .frame(Frame::NONE.inner_margin(margin))
                 .desired_width(f32::INFINITY)
                 .desired_rows(1)
                 .min_size(vec2(0.0, text_rect.height()))
@@ -1277,12 +1296,17 @@ impl EditorView {
                 .layouter(&mut layouter)
                 .show(ui);
             // 最後の行を画面の上の方まで送れるようにする。
-            let extra = (text_rect.height() - line_height * 2.0).max(0.0);
-            let below = ui.allocate_response(vec2((text_rect.width() - 20.0).max(0.0), extra), Sense::click());
+            // A short document already has empty space inside TextEdit's minimum height.
+            // Count that space towards the scroll tail instead of adding a second viewport.
+            let text_bottom = output.galley_pos.y + output.galley.size().y + f32::from(margin.bottom);
+            let unused = (output.response.response.rect.bottom() - text_bottom).max(0.0);
+            let extra = (text_rect.height() - line_height * 2.0 - unused).max(0.0);
+            let below_clicked = extra > 0.0
+                && ui.allocate_response(vec2((text_rect.width() - 20.0).max(0.0), extra), Sense::click()).clicked();
 
             let has_focus = ui.memory(|m| m.has_focus(id));
             let mut state = output.state.clone();
-            if below.clicked() {
+            if below_clicked {
                 sel = Sel::caret(text.chars().count());
                 state.cursor.set_char_range(Some(cursor_range(sel)));
                 state.clone().store(ui.ctx(), id);

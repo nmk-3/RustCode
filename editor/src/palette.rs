@@ -85,6 +85,27 @@ const MAX_SHOWN: usize = 300;
 const ROW: f32 = 32.0;
 const LIST_HEIGHT: f32 = 420.0;
 
+// Leave code visible during live theme preview on short/small windows. Other
+// palettes keep their normal dimensions, as does Themes on a large screen.
+fn compact_theme_preview(mode: Mode, screen: Rect) -> bool {
+    mode == Mode::Themes && (screen.height() < 560.0 || screen.width() < 740.0)
+}
+
+fn palette_width(mode: Mode, screen: Rect) -> f32 {
+    let width = (screen.width() - 40.0).min(680.0);
+    if compact_theme_preview(mode, screen) { width.min(screen.width() * 0.80) } else { width }
+}
+
+fn palette_list_height(mode: Mode, screen: Rect) -> f32 {
+    let height = LIST_HEIGHT.min(screen.height() - 140.0).max(ROW * 3.0);
+    if compact_theme_preview(mode, screen) {
+        let rows = (screen.height() * 0.32 / ROW).floor().clamp(3.0, 5.0);
+        height.min(rows * ROW)
+    } else {
+        height
+    }
+}
+
 pub fn workspace_files(root: &Path) -> Vec<Item> {
     ignore::WalkBuilder::new(root)
         .hidden(false)
@@ -317,7 +338,7 @@ impl Palette {
 
         let query_id = Id::unique("palette_query");
         let screen = ctx.content_rect();
-        let width = (screen.width() - 40.0).min(680.0);
+        let width = palette_width(mode, screen);
         let mut changed = false;
         // 開くとき、少し上から降りてくる(動いている間だけ再描画する)。
         let open_id = Id::unique("palette_open");
@@ -433,7 +454,7 @@ impl Palette {
         follow: bool,
         colored_folders: bool,
     ) -> Option<usize> {
-        let height = LIST_HEIGHT.min(ui.ctx().content_rect().height() - 140.0).max(ROW * 3.0);
+        let height = palette_list_height(mode, ui.ctx().content_rect());
         let count = self.found.len();
         // Area は前のフレームの大きさに縮めるので、一覧が増えたときの高さを指定しておく。
         let mut area =
@@ -649,6 +670,21 @@ mod tests {
 
     fn score(query: &str, text: &str) -> Option<usize> {
         FuzzyQuery::new(query).find(text).map(|f| f.0)
+    }
+
+    #[test]
+    fn small_theme_preview_leaves_more_editor_visible_without_changing_other_palettes() {
+        for screen in [vec2(640.0, 400.0), vec2(800.0, 500.0)] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, screen);
+            assert!(palette_width(Mode::Themes, screen) <= screen.width() * 0.8);
+            assert!(palette_list_height(Mode::Themes, screen) <= 5.0 * ROW);
+            assert!(palette_list_height(Mode::Themes, screen) >= 3.0 * ROW);
+            assert!(palette_list_height(Mode::Themes, screen) < palette_list_height(Mode::Commands, screen));
+            assert_eq!(palette_width(Mode::Commands, screen), (screen.width() - 40.0).min(680.0));
+        }
+        let large = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        assert_eq!(palette_width(Mode::Themes, large), 680.0);
+        assert_eq!(palette_list_height(Mode::Themes, large), LIST_HEIGHT);
     }
 
     #[test]

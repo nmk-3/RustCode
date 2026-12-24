@@ -78,8 +78,8 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("view.focusFirstGroup", mark("View: Focus Left Editor Group"), "Ctrl+1"),
     ("view.focusSecondGroup", mark("View: Focus Right Editor Group"), "Ctrl+2"),
     ("view.closeEditorGroup", mark("View: Close Editor Group"), ""),
-    ("view.nextTab", mark("View: Next Editor"), "Ctrl+Tab"),
-    ("view.previousTab", mark("View: Previous Editor"), "Ctrl+Shift+Tab"),
+    ("view.nextTab", mark("View: Next Editor"), if cfg!(target_os = "macos") { "Control+Tab" } else { "Ctrl+Tab" }),
+    ("view.previousTab", mark("View: Previous Editor"), if cfg!(target_os = "macos") { "Control+Shift+Tab" } else { "Ctrl+Shift+Tab" }),
     ("view.toggleSidebar", mark("View: Toggle Sidebar"), "Ctrl+B"),
     ("view.toggleTerminal", mark("View: Toggle Terminal"), "Ctrl+J"),
     ("view.togglePanel", mark("View: Toggle Panel"), ""),
@@ -233,7 +233,8 @@ pub(crate) fn parse_shortcut(text: &str) -> Option<KeyboardShortcut> {
             key = Some(Key::from_name(part).or_else(|| Key::from_name(&part.to_ascii_uppercase()))?);
         }
     }
-    let key = key?;
+    // Ctrl や Shift そのものをキーにすると、押すたびに動いてしまう。
+    let key = key.filter(|&key| !crate::shortcuts::is_modifier_key(key))?;
     let name = key.name();
     let is_function_key = name.len() > 1 && name.starts_with('F') && name[1..].parse::<u8>().is_ok();
     // 修飾キーなしの 1 文字は入力を妨げるので認めない。

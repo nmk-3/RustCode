@@ -24,6 +24,17 @@ pub(crate) fn syntax_set() -> &'static SyntaxSet {
     SET.get_or_init(two_face::syntax::extra_newlines)
 }
 
+/// Use the editor's cached, contrast-adjusted palette for Light Modern. Other
+/// diff palettes retain their original built-in-only lookup and fallback.
+pub(crate) fn diff_syntax_theme(name: &str, dark: bool) -> Option<&'static Theme> {
+    if name == crate::theme::READABLE_LIGHT_SYNTAX {
+        return theme(name);
+    }
+    let themes = &builtin_themes().themes;
+    let fallback = if dark { "base16-ocean.dark" } else { "InspiredGitHub" };
+    themes.get(name).or_else(|| themes.get(fallback))
+}
+
 /// The shared built-in color table. Each view retains its own fallback policy.
 pub(crate) fn builtin_themes() -> &'static ThemeSet {
     static SET: OnceLock<ThemeSet> = OnceLock::new();
@@ -32,6 +43,30 @@ pub(crate) fn builtin_themes() -> &'static ThemeSet {
 
 /// syntect の組み込み、なければ two-face の同梱テーマ(名前で指定する)。
 fn theme(name: &str) -> Option<&'static Theme> {
+    // Correct the built-in Light Modern palette once, rather than recomputing
+    // contrast on every span. The original named theme remains available to plugins.
+    if name == crate::theme::READABLE_LIGHT_SYNTAX {
+        static READABLE: OnceLock<Option<Theme>> = OnceLock::new();
+        return READABLE.get_or_init(|| {
+            let mut palette = theme("OneHalfLight")?.clone();
+            // Also protect text on the slightly darker active editor line.
+            let background = Color32::from_gray(245);
+            let default = palette.settings.foreground;
+            for item in &mut palette.scopes {
+                if let Some(color) = &mut item.style.foreground
+                    && Some(*color) != default
+                {
+                    let readable = crate::theme::ensure_contrast(
+                        Color32::from_rgb(color.r, color.g, color.b), background, 4.5,
+                    );
+                    color.r = readable.r();
+                    color.g = readable.g();
+                    color.b = readable.b();
+                }
+            }
+            Some(palette)
+        }).as_ref();
+    }
     static EXTRA: OnceLock<EmbeddedLazyThemeSet> = OnceLock::new();
     let set = builtin_themes();
     set.themes.get(name).or_else(|| {
@@ -522,6 +557,42 @@ mod tests {
         assert_eq!(name("a.unknown-ext"), "Plain Text");
         assert_eq!(syntax_for(None, "").name, "Plain Text");
         assert_eq!(syntax_for_token("rust").map(|s| s.name.as_str()), Some("Rust"));
+    }
+
+    #[test]
+    fn light_modern_code_colors_are_readable_without_altering_plugin_themes() {
+        let builtin = crate::theme::Theme::builtin().into_iter().find(|t| t.name == "Light Modern").unwrap();
+        let mut custom = builtin.clone();
+        custom.name = "My light theme".to_owned();
+        assert_eq!(custom.syntax_key(), "OneHalfLight");
+        assert_ne!(builtin.syntax_key(), custom.syntax_key());
+        assert!(std::ptr::eq(theme(builtin.syntax_key()).unwrap(), theme(builtin.syntax_key()).unwrap()));
+        let syntax = syntax_for(Some(Path::new("contrast.rs")), "");
+        let mut old = HighlightCache::new(syntax, custom.syntax_key(), builtin.text);
+        let mut corrected = HighlightCache::new(syntax, builtin.syntax_key(), builtin.text);
+        let text = "fn main() { let message = \"日本語\"; }\n// readable comment\n";
+        old.set_text(text);
+        corrected.set_text(text);
+        finish(&mut old);
+        finish(&mut corrected);
+        assert!(corrected.matches(syntax, builtin.syntax_key(), builtin.text));
+        assert!(!corrected.matches(syntax, custom.syntax_key(), builtin.text));
+        assert!(old.lines().flat_map(|(_, spans)| spans).any(|&(_, color)| {
+            crate::theme::contrast(color, builtin.editor_bg) < 4.5
+        }));
+        let backgrounds = [builtin.editor_bg, builtin.line_highlight, builtin.layer(crate::theme::Layer::Raised)];
+        for (_, spans) in corrected.lines() {
+            assert!(!spans.is_empty());
+            for &(_, color) in spans {
+                for background in backgrounds {
+                    assert!(crate::theme::contrast(color, background) >= 4.5, "{color:?} on {background:?}");
+                }
+            }
+        }
+        // The same internal key is used by Markdown code blocks.
+        let job = code_job("rust", text, builtin.syntax_key(), builtin.text, FontId::monospace(14.0));
+        assert_eq!(job.text, text);
+        assert!(job.sections.iter().all(|s| crate::theme::contrast(s.format.color, builtin.editor_bg) >= 4.5));
     }
 
     #[test]

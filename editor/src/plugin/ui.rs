@@ -60,6 +60,8 @@ impl PluginHost {
                     let mut matching = self.plugins.iter().filter(|p| {
                         needle.is_empty()
                             || [&p.name, &p.id, &p.description].iter().any(|s| s.to_lowercase().contains(&needle))
+                            || p.manifest.as_ref().is_some_and(|m| m.contributes.translations.iter()
+                                .any(|spec| spec.name.to_lowercase().contains(&needle) || spec.language.to_lowercase().contains(&needle)))
                     }).peekable();
                     if matching.peek().is_none() {
                         ui.add(egui::Label::new(RichText::new(crate::tr!("No results")).color(theme.text_dim)).wrap());
@@ -94,6 +96,47 @@ fn color_of(name: &str) -> egui::Color32 {
     egui::Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8)
 }
 
+// Only a single-purpose, single-language pack can use its own language
+// name as the display title. General plugins keep their declared identity.
+fn single_pack_name(plugin: &Plugin) -> Option<&str> {
+    let m = plugin.manifest.as_deref()?;
+    let c = &m.contributes;
+    let [language] = c.translations.as_slice() else { return None };
+    // A pack with an unrelated declared name must not lose that identity.
+    m.name.split_once(" / ").filter(|(_, native)| native.starts_with(&language.name))?;
+    (m.runtime == super::manifest::RuntimeKind::Rhai
+        && m.main.is_none() && m.command.is_empty() && m.permissions.is_empty()
+        && m.commands.is_empty() && m.settings.is_empty() && m.themes.is_empty()
+        && c.commands.is_empty() && c.themes.is_empty() && c.views.is_empty()
+        && c.menus.is_empty() && c.snippets.is_empty() && c.languages.is_empty()
+        && c.keybindings.is_empty()).then_some(language.name.as_str())
+}
+
+fn card_identity(plugin: &Plugin) -> String {
+    let mut identity = plugin.name.clone();
+    if !plugin.id.is_empty() {
+        identity.push('\n');
+        identity.push_str(&plugin.id);
+    }
+    if !plugin.author.is_empty() {
+        identity.push('\n');
+        identity.push_str(&plugin.author);
+    }
+    identity
+}
+
+fn card_title(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, title: &str) {
+    let font = theme::semibold(ui.ctx(), 13.0);
+    let mut job = egui::text::LayoutJob::simple(title.to_owned(), font, theme.text, ui.available_width().max(1.0));
+    job.wrap.max_rows = 2;
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    let response = ui.add(egui::Label::new(galley).show_tooltip_when_elided(false));
+    if elided || title != plugin.name {
+        response.on_hover_text(card_identity(plugin));
+    }
+}
+
 fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, registered: &[super::PluginCommand], actions: &mut Vec<AppAction>) {
     let failed = plugin.error.is_some() || plugin.runtime_error.is_some();
     let border = if failed { theme.error.gamma_multiply(0.7) } else { theme.border_soft() };
@@ -104,14 +147,17 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, registered: &[super::
         .inner_margin(12.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let pack = single_pack_name(plugin);
+            let title = pack.unwrap_or(&plugin.name);
             ui.horizontal(|ui| {
                 // 名前の 1 文字目を使ったアイコン。
-                let (rect, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
+                let size = if ui.available_width() < 190.0 { 30.0 } else { 38.0 };
+                let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
                 let fill = if plugin.enabled { color_of(&plugin.name) } else { theme.widget_bg };
                 ui.painter().rect_filled(rect, 9.0, fill);
                 // 上から下へ、わずかに明るくして厚みを出す。
                 ui.painter().rect_filled(rect.with_max_y(rect.center().y), egui::CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 }, egui::Color32::from_white_alpha(if plugin.enabled { 22 } else { 6 }));
-                let initial: String = plugin.name.chars().take(1).collect();
+                let initial: String = title.chars().take(1).collect();
                 let font = theme::semibold(ui.ctx(), 16.0);
                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, initial, font, if plugin.enabled { egui::Color32::WHITE } else { theme.text_dim });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -120,34 +166,48 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, registered: &[super::
                     let response = ui
                         .add_enabled_ui(!plugin.id.is_empty(), |ui| widgets::toggle(ui, theme, &mut enabled, &plugin.name))
                         .inner
-                        .on_hover_text(if plugin.enabled { crate::tr!("Disable") } else { crate::tr!("Enable") }.into_owned());
+                        .on_hover_ui(|ui| {
+                            ui.label(if plugin.enabled { crate::tr!("Disable") } else { crate::tr!("Enable") });
+                            if pack.is_some() { ui.label(card_identity(plugin)); }
+                        });
                     if response.changed() {
                         actions.push(AppAction::SetPluginEnabled { id: plugin.id.clone(), enabled });
                     }
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        let font = theme::semibold(ui.ctx(), 13.0);
-                        ui.add(egui::Label::new(RichText::new(&plugin.name).font(font)).truncate());
-                        let mut meta = Vec::new();
-                        if !plugin.version.is_empty() {
-                            meta.push(format!("v{}", plugin.version));
-                        }
-                        if !plugin.author.is_empty() {
-                            meta.push(plugin.author.clone());
-                        }
-                        if plugin.manifest.as_ref().is_some_and(|m| !m.contributes.translations.is_empty()) {
-                            meta.push(crate::tr!("Language Pack").into_owned());
-                        }
-                        if !plugin.enabled {
-                            meta.push(crate::tr!("Disabled").into_owned());
-                        }
-                        let meta = RichText::new(meta.join(" · ")).small().color(theme.text_dim);
-                        ui.add(egui::Label::new(meta).truncate());
-                    });
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| card_title(ui, theme, plugin, title));
                 });
             });
+            // Show category and state before version/author and across the full
+            // card width, not squeezed between the icon and the switch.
+            let mut meta = Vec::new();
+            if plugin.manifest.as_ref().is_some_and(|m| !m.contributes.translations.is_empty()) {
+                meta.push(crate::tr!("Language Pack").into_owned());
+            }
+            if !plugin.enabled {
+                meta.push(crate::tr!("Disabled").into_owned());
+            }
+            if !plugin.version.is_empty() {
+                meta.push(format!("v{}", plugin.version));
+            }
+            if !plugin.author.is_empty() {
+                meta.push(plugin.author.clone());
+            }
+            if !meta.is_empty() {
+                let text = meta.join(" · ");
+                ui.add(egui::Label::new(RichText::new(&text).small().color(theme.text_dim)).truncate());
+            }
             if !plugin.description.is_empty() {
                 ui.add_space(4.0);
-                ui.add(egui::Label::new(&plugin.description).wrap());
+                // Bilingual language packs use ' / ' to separate descriptions.
+                // Render each as a paragraph rather than letting the separator
+                // and next language wrap mid-line. Keep the full original on hover.
+                if pack.is_some()
+                    && let Some((first, second)) = plugin.description.split_once(" / ")
+                {
+                    ui.add(egui::Label::new(first).wrap()).on_hover_text(&plugin.description);
+                    ui.add(egui::Label::new(second).wrap()).on_hover_text(&plugin.description);
+                } else {
+                    ui.add(egui::Label::new(&plugin.description).wrap());
+                }
             }
             for error in plugin.error.iter().chain(plugin.runtime_error.iter()) {
                 ui.add_space(4.0);
@@ -194,10 +254,11 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, registered: &[super::
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let has_settings = plugin.manifest.as_ref().is_some_and(|m| !m.settings.is_empty());
-                if plugin.enabled && has_settings && ui.link(RichText::new(crate::tr!("Settings")).small()).clicked() {
+                let link_color = theme.accent_text(theme.raised(theme.side_bar, 0.04));
+                if plugin.enabled && has_settings && ui.link(RichText::new(crate::tr!("Settings")).small().color(link_color)).clicked() {
                     actions.push(AppAction::OpenPluginSettings(plugin.id.clone()));
                 }
-                if ui.link(RichText::new(crate::tr!("Open Source")).small()).clicked() {
+                if ui.link(RichText::new(crate::tr!("Open Source")).small().color(link_color)).clicked() {
                     let dir = &plugin.dir;
                     // 後に開いたほうが前に出るので、定義を先にする。
                     for name in ["plugin.toml", "main.rhai", "main.py", "main.js", "main.mjs", "main.ts"] {
@@ -253,4 +314,32 @@ fn language_chip(ui: &mut egui::Ui, theme: &Theme, emblem: &filetype::Emblem, na
     filetype::paint_emblem(ui.painter(), icon, emblem, theme::mix(fill, theme.side_bar, 0.5));
     ui.painter().galley(pos2(icon.right() + 5.0, rect.center().y - galley.size().y / 2.0), galley, ink);
     response.on_hover_text(crate::tr!("Language: {name}", name = name));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_single_purpose_language_packs_use_the_native_language_name() {
+        let doc = r#"id = "demo"
+name = "Chinese (Simplified) Language Pack / 简体中文"
+[[contributes.translations]]
+language = "zh-CN"
+name = "简体中文"
+file = "zh-CN.json"
+"#;
+        let mut plugin = Plugin::new("demo".into(), std::path::PathBuf::from("demo"), "Demo".into());
+        plugin.manifest = Some(Rc::new(toml::from_str(doc).unwrap()));
+        assert_eq!(single_pack_name(&plugin), Some("简体中文"));
+        let unrelated = doc.replace("Chinese (Simplified) Language Pack / 简体中文", "My own unique plugin");
+        plugin.manifest = Some(Rc::new(toml::from_str(&unrelated).unwrap()));
+        assert_eq!(single_pack_name(&plugin), None);
+        let scripted = format!("main = \"main.rhai\"\n{doc}");
+        plugin.manifest = Some(Rc::new(toml::from_str(&scripted).unwrap()));
+        assert_eq!(single_pack_name(&plugin), None);
+        let multiple = format!("{doc}\n[[contributes.translations]]\nlanguage = \"ja\"\nname = \"日本語\"\nfile = \"ja.json\"\n");
+        plugin.manifest = Some(Rc::new(toml::from_str(&multiple).unwrap()));
+        assert_eq!(single_pack_name(&plugin), None);
+    }
 }

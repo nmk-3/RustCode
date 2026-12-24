@@ -88,6 +88,18 @@ impl Snapshot {
         super::relative(&self.top, &self.mapped(path))
     }
 
+    /// `mapped` の逆。git の操作に使う実体の場所を、フォルダーを開いたときの名前に直す。
+    /// エディターで開くときはこちらを使う。実体の名前のままだと、リンクや割り当てドライブで
+    /// 開いたフォルダーでは、名前の変更や削除にタブが付いてこない。
+    pub(super) fn as_opened(&self, path: PathBuf) -> PathBuf {
+        if self.opened != self.canonical_opened
+            && let Ok(rel) = path.strip_prefix(&self.canonical_opened)
+        {
+            return self.opened.join(rel);
+        }
+        path
+    }
+
     /// 修正の対象を特定できないときと、マージの途中では、修正を選べない。
     pub(super) fn amendable_head(&self) -> Option<&Commit> {
         self.history.first().filter(|_| !self.head.unborn && self.merging.is_none())

@@ -199,7 +199,7 @@ impl App {
             .frame(frame)
             .backdrop_color(theme.modal_backdrop())
             .show(ctx, |ui| {
-                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => 380.0, Dialog::Quit => 356.0, Dialog::Shortcut(_) => 368.0, Dialog::ResetShortcuts => 330.0, _ => 420.0 });
+                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => (ctx.content_rect().width() - 40.0).clamp(1.0, 380.0), Dialog::Quit => 356.0, Dialog::Shortcut(_) => 368.0, Dialog::ResetShortcuts => 330.0, _ => 420.0 });
                 match &mut dialog {
                     Dialog::CloseDirty(id) => {
                         let id = *id;
@@ -329,7 +329,7 @@ impl App {
                             ui,
                             &theme,
                             &tf("{name} was changed outside the editor. Overwrite it?", &[("name", &self.docs[i].name())]),
-                            &t("Overwriting discards the outside changes. If you reload instead, you can get your edits back with Undo (Ctrl+Z)."),
+                            &crate::shortcuts::native_hint(t("Overwriting discards the outside changes. If you reload instead, you can get your edits back with Undo (Ctrl+Z).")),
                         );
                         match aligned_confirmation_buttons(ui, &theme, text_right, &[&t("Overwrite"), &t("Reload from Disk"), &t("Cancel")]) {
                             Some(0) => {

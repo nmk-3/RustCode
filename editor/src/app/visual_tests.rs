@@ -824,3 +824,49 @@ fn the_new_plugin_and_other_dialogs_fit_and_are_readable() {
     failures.dedup();
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+#[test]
+fn watermark_shortcut_ink_is_readable_on_its_badge() {
+    let ws = Workspace::new("watermark-shortcut");
+    let mut h = harness_with(&ws);
+    h.app.close_all();
+    let builtin = Theme::builtin().into_iter().find(|theme| theme.name == "Light Modern").unwrap();
+    let key = crate::shortcuts::shown(&h.app.settings.shortcut_overrides, "workbench.commandPalette").into_owned();
+    for theme in [Theme::dark_modern(), builtin] {
+        h.app.settings.theme.clone_from(&theme.name);
+        h.app.apply_theme(&h.ctx);
+        let shot = audit::settle(&mut h, NORMAL, 1.0);
+        let item = shot.find(&key).expect("workspace shortcut badge");
+        let ratio = item.worst_contrast().expect("painted badge background");
+        assert!(ratio >= 4.49, "{}: {ratio}", theme.name);
+    }
+}
+
+#[test]
+fn recent_folder_names_and_paths_have_ellipsis_on_the_welcome_page() {
+    let ws = Workspace::new("recent-ellipsis");
+    let mut h = harness_with(&ws);
+    let parent = ws.0.join("long-parent-directory-used-to-test-the-welcome-page-ellipsis-instead-of-clipping");
+    let name = "long-project-name-for-welcome-page-ellipsis-with-enough-text-to-overflow-even-without-language-icons-日本語-文字列-追加テスト";
+    let folder = parent.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let short = parent.join("compact-project");
+    std::fs::create_dir_all(&short).unwrap();
+    for marker in ["Cargo.toml", "package.json", "pyproject.toml"] {
+        // These files must not reserve language icon space in the recent row.
+        std::fs::write(short.join(marker), "").unwrap();
+    }
+    h.app.settings.recent_folders = vec![folder, short];
+    let ctx = h.ctx.clone();
+    h.app.run_command("view.welcome", Some(&ctx));
+    // Keep the narrow page tall enough to actually show the recent rows below the cards.
+    for size in [NORMAL, vec2(640.0, 1000.0)] {
+        let shot = audit::settle(&mut h, size, 1.0);
+        for label in [name, parent.to_str().unwrap()] {
+            assert!(shot.items.iter().any(|i| i.text == label && i.elided && i.visible().is_positive()),
+                "{size:?}: {label} should be elided");
+        }
+        assert!(shot.items.iter().any(|i| i.text == "compact-project" && !i.elided && i.visible().is_positive()),
+            "{size:?}: the short project name should fit");
+    }
+}

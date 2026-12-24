@@ -43,6 +43,18 @@ impl FindState {
     fn replacement_id(&self) -> Id {
         Id::unique(("rustcode-find-replacement", self.salt))
     }
+
+    pub(super) fn focused_field(&self, ctx: &egui::Context) -> Option<Id> {
+        let focus = ctx.memory(|m| m.focused())?;
+        self.field_text(focus).map(|_| focus)
+    }
+
+    pub(super) fn field_text(&self, id: Id) -> Option<&str> {
+        if !self.open { return None; }
+        if id == self.query_id() { Some(&self.query) }
+        else if self.replace_visible && id == self.replacement_id() { Some(&self.replacement) }
+        else { None }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -129,8 +141,6 @@ pub(super) fn docked_text_top(area: Rect, replace: bool, line_height: f32) -> f3
 #[derive(Clone, Copy)]
 enum Icon {
     Expand(bool),
-    Text(&'static str),
-    WholeWord,
     Up,
     Down,
     Close,
@@ -145,9 +155,6 @@ fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let line = |a: (f32, f32), b: (f32, f32)| {
         painter.line_segment([at(a.0, a.1), at(b.0, b.1)], stroke);
     };
-    let text = |pos, label: &str, size| {
-        painter.text(pos, Align2::CENTER_CENTER, label, egui::FontId::proportional(size), color);
-    };
     let outline = |x: f32, y: f32, w: f32, h: f32| {
         let rect = Rect::from_min_size(at(x, y), vec2(w, h));
         painter.rect_stroke(rect, 1.0, stroke, StrokeKind::Middle);
@@ -161,13 +168,6 @@ fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 line((-2.0, -4.0), (2.0, 0.0));
                 line((2.0, 0.0), (-2.0, 4.0));
             }
-        }
-        Icon::Text(label) => text(c, label, 12.0),
-        Icon::WholeWord => {
-            text(at(0.0, -1.5), "ab", 11.0);
-            line((-7.0, 4.0), (-7.0, 6.5));
-            line((-7.0, 6.5), (7.0, 6.5));
-            line((7.0, 6.5), (7.0, 4.0));
         }
         Icon::Up => {
             line((0.0, 6.0), (0.0, -5.0));
@@ -255,14 +255,14 @@ fn field(
     let builder = UiBuilder::new().max_rect(rect.shrink2(vec2(1.0, 1.0))).id_salt(id);
     let mut child = ui.new_child(builder);
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
-    TextEdit::singleline(text)
+    let edit = TextEdit::singleline(text)
         .id(id)
         .frame(Frame::NONE.inner_margin(Margin { left: 6, right, top: 0, bottom: 0 }))
         .desired_width(f32::INFINITY)
         .min_size(vec2(0.0, rect.height() - 2.0))
         .align(Align2::LEFT_CENTER)
-        .hint_text(hint.to_owned())
-        .show(&mut child)
+        .hint_text(hint.to_owned());
+    crate::ui::search_menu_edit::show(&mut child, id, edit)
 }
 
 /// Alt+C などの切り替え。Windows では同時に届く文字入力も取り除く。
@@ -364,15 +364,16 @@ pub fn find_widget(
         output.response.request_focus();
     }
 
+    use crate::search::SearchOption;
     let toggles = [
-        (Icon::Text("Aa"), crate::shortcuts::native_hint(t("Match Case (Alt+C)")), state.options.match_case),
-        (Icon::WholeWord, crate::shortcuts::native_hint(t("Match Whole Word (Alt+W)")), state.options.whole_word),
-        (Icon::Text(".*"), crate::shortcuts::native_hint(t("Use Regular Expression (Alt+R)")), state.options.regex),
+        (SearchOption::Case, crate::shortcuts::native_hint(t("Match Case (Alt+C)")), state.options.match_case),
+        (SearchOption::Word, crate::shortcuts::native_hint(t("Match Whole Word (Alt+W)")), state.options.whole_word),
+        (SearchOption::Regex, crate::shortcuts::native_hint(t("Use Regular Expression (Alt+R)")), state.options.regex),
     ];
-    for (i, (icon, tip, on)) in toggles.into_iter().enumerate() {
+    for (i, (option, tip, on)) in toggles.into_iter().enumerate() {
         let x = input.right() - 3.0 - (3 - i) as f32 * 23.0;
         let area = Rect::from_min_size(pos2(x, input.top() + 3.0), vec2(22.0, ROW - 6.0));
-        if button(ui, area, theme, ButtonSpec { id: id(&tip), icon, tip: &tip, on, enabled: true }) {
+        if crate::search::option_button(ui, area, theme, id(&tip), option, &tip, on) {
             toggle(&mut state.options, i);
             actions.push(FindAction::Changed);
             refocus = true;

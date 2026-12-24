@@ -10,7 +10,7 @@ mod files;
 mod http;
 mod process;
 mod system;
-pub(crate) use system::storage_path;
+pub(crate) use system::{read_clipboard_text, storage_path};
 #[cfg(test)]
 mod tests;
 mod window;

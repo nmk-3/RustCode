@@ -441,6 +441,81 @@ fn notification_history_opens_and_clears_recent_messages() {
 }
 
 #[test]
+fn open_notification_history_never_draws_a_duplicate_toast() {
+    let mut h = harness();
+    h.app.chrome.notification_history.clear();
+    h.app.toasts.clear();
+    h.app.notify("Unique test notification.");
+    let created = h.app.toasts[0].1;
+    let bell = pos2(1200.0 - 18.0, 800.0 - 13.0);
+    click(&mut h, bell);
+    let shown = frame(&mut h, Vec::new()).0;
+    assert!(shown.iter().any(|(t, _)| t == "Notifications"));
+    assert_eq!(shown.iter().filter(|(t, _)| t == "Unique test notification.").count(), 1);
+    assert_eq!(h.app.toasts[0].1, created); // opening history did not dismiss or reset the timer
+    h.app.notify("Second notice while open.");
+    let shown = frame(&mut h, Vec::new()).0;
+    assert_eq!(shown.iter().filter(|(t, _)| t == "Second notice while open.").count(), 1);
+    assert_eq!(h.app.toasts.len(), 2);
+    assert_eq!(h.app.chrome.notification_history.len(), 2);
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    // 履歴を開いている間に届いた通知は、閉じたあとに初めて描かれる。
+    // 登場の動きの 1 コマ目は完全に透明(何も描かない)なので、1 コマ進めてから確かめる。
+    frame(&mut h, Vec::new());
+    let shown = frame(&mut h, Vec::new()).0;
+    assert!(!shown.iter().any(|(t, _)| t == "Notifications"));
+    assert!(shown.iter().any(|(t, _)| t == "Second notice while open."));
+    click(&mut h, bell);
+    for (_, at) in &mut h.app.toasts {
+        *at -= std::time::Duration::from_secs(9);
+    }
+    h.idle();
+    assert!(h.app.toasts.is_empty());
+    assert_eq!(h.app.chrome.notification_history.len(), 2);
+}
+
+#[test]
+fn toast_close_button_is_at_the_right_end_of_the_card() {
+    let mut h = harness();
+    h.app.toasts.clear();
+    h.app.notify("Plugins reloaded.");
+    // 登場の動きが終わるまで待つ。
+    for _ in 0..6 {
+        frame(&mut h, Vec::new());
+    }
+    let card = egui::AreaState::load(&h.ctx, egui::Id::unique("toasts")).unwrap().rect();
+    // 並びは左から「種類のアイコン・本文・閉じる」。左端を押しても閉じない。
+    click(&mut h, pos2(card.left() + 30.0, card.top() + 23.0));
+    assert_eq!(h.app.toasts.len(), 1, "the left end is the icon, not the close button: {card:?}");
+    click(&mut h, pos2(card.right() - 22.0, card.top() + 23.0));
+    assert!(h.app.toasts.is_empty(), "{card:?}");
+}
+
+#[test]
+fn multiple_long_toasts_stay_on_screen_and_keep_full_history() {
+    let mut app = super::App::with_settings(crate::settings::Settings::default());
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 400.0));
+    let long = "a long line of text with a path /tmp/fixture\n".repeat(200);
+    for i in 0..5 {
+        app.notify(format!("{i} {long}"));
+    }
+    for n in 0..6 {
+        let mut output = ctx.run_ui(RawInput {
+            screen_rect: Some(screen), time: Some(f64::from(n) * 0.1), ..Default::default()
+        }, |ui| app.toasts(ui.ctx()));
+        output.textures_delta.clear();
+    }
+    assert!(app.toasts.len() < 5 && !app.toasts.is_empty());
+    assert_eq!(app.chrome.notification_history.len(), 5);
+    assert_eq!(app.chrome.notification_history.front().unwrap().message, format!("0 {long}"));
+    assert_eq!(app.chrome.notification_history.back().unwrap().message, format!("4 {long}"));
+    let rect = egui::AreaState::load(&ctx, egui::Id::unique("toasts")).unwrap().rect();
+    assert!(screen.contains(rect.min) && screen.contains(rect.max), "{rect:?}");
+    assert!(rect.bottom() <= screen.bottom() - 25.0, "{rect:?}");
+}
+
+#[test]
 fn notifications_keep_creation_order_limits_and_severity_after_dismissal() {
     use crate::ui::icons::Icon;
     let mut h = harness();

@@ -16,6 +16,24 @@ use crate::theme;
 pub(crate) const HEIGHT: f32 = 26.0;
 const PADDING: f32 = 8.0;
 
+// Popup::show can paint on its closing pass as well. Track the actual draw pass
+// instead of a persistent open flag, which could be stale when hiding the status bar.
+fn notification_history_pass_id() -> Id { Id::unique("notification-history-pass") }
+
+impl App {
+    pub(super) fn notification_history_visible(&self, ctx: &egui::Context) -> bool {
+        let pass = ctx.cumulative_pass_nr();
+        let shown = ctx.data(|data| data.get_temp::<(u64, Option<usize>)>(notification_history_pass_id()));
+        let Some((_, last)) = shown.filter(|(shown_pass, _)| *shown_pass == pass) else { return false };
+        // Arc pointer identity is only a change marker, never dereferenced. It
+        // detects arrivals after drawing the status bar even at the 50-item limit.
+        if last != self.chrome.notification_history.back().map(|n| std::sync::Arc::as_ptr(n) as usize) {
+            ctx.request_repaint();
+        }
+        true
+    }
+}
+
 /// アイコン(任意)と文字の区画。
 struct Segment<'a> {
     id: &'a str,
@@ -378,6 +396,8 @@ impl App {
             let width = (ui.ctx().content_rect().width() - 24.0).clamp(1.0, 377.0);
             ui.set_width(width);
             let history = &self.chrome.notification_history;
+            let drawn = (ui.ctx().cumulative_pass_nr(), history.back().map(|n| std::sync::Arc::as_ptr(n) as usize));
+            ui.ctx().data_mut(|data| data.insert_temp(notification_history_pass_id(), drawn));
             let empty = history.is_empty();
             ui.horizontal(|ui| {
                 let title_width = if empty { ui.available_width() } else { ui.available_width() * 0.55 };
@@ -431,27 +451,56 @@ fn notification_path_line(line: &str) -> bool {
             && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'))
 }
 
-/// 通知本文と独立したパス行を描く。元の文字列は変更せず、選択・コピーも可能。
-fn notification_message(ui: &mut egui::Ui, theme: &theme::Theme, message: &str) {
-    if !message.lines().any(notification_path_line) {
-        ui.add(egui::Label::new(RichText::new(message).size(13.0).color(theme.text)).wrap().selectable(true));
+/// Accept an absolute path on its own line or at a clear trailing boundary.
+/// Quoted paths can contain spaces. Never split a URL or guess where a path
+/// ends in the middle of prose. Slices borrow the message retained in history.
+fn notification_path_parts(line: &str) -> Option<(&str, &str)> {
+    let end = line.trim_end();
+    if notification_path_line(end) {
+        return Some(("", line));
+    }
+    if let Some(quote @ ('"' | '\'')) = end.chars().next_back() {
+        let (prefix, path) = end.strip_suffix(quote)?.rsplit_once(quote)?;
+        return ((prefix.is_empty() || prefix.ends_with(char::is_whitespace)) && notification_path_line(path))
+            .then(|| (prefix.trim_end(), &line[prefix.len()..]));
+    }
+    let tail = end.split_whitespace().next_back()?;
+    if tail.len() < 2 || !notification_path_line(tail) {
+        return None;
+    }
+    let start = end.len() - tail.len();
+    Some((line[..start].trim_end(), &line[start..]))
+}
+
+fn notification_message(ui: &mut egui::Ui, theme: &theme::Theme, message: &str, card_fill: egui::Color32) {
+    let body = |ui: &mut egui::Ui, text: &str| {
+        ui.add(egui::Label::new(RichText::new(text).size(13.0).color(theme.text)).wrap().selectable(true));
+    };
+    if !message.lines().any(|line| notification_path_parts(line).is_some()) {
+        body(ui, message);
         return;
     }
+    let fill = theme.raised(card_fill, 0.065);
+    let edge = theme::ensure_contrast(theme.border_strong(), fill, 1.65);
+    let ink = theme::ensure_contrast(theme.text, fill, 4.5);
     for line in message.lines() {
-        if notification_path_line(line) {
-            Frame::new()
-                .fill(theme.popup_bg)
-                .stroke(Stroke::new(1.0, theme.border_strong()))
-                .corner_radius(theme::tokens::radius::XS)
-                .inner_margin(egui::Margin::symmetric(6, 3))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(line).monospace().size(12.0).color(theme.text))
-                        .wrap().selectable(true));
-                });
-        } else {
-            ui.add(egui::Label::new(RichText::new(line).size(13.0).color(theme.text)).wrap().selectable(true));
+        let Some((prefix, path)) = notification_path_parts(line) else {
+            body(ui, line);
+            continue;
+        };
+        if !prefix.is_empty() {
+            body(ui, prefix);
         }
+        Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0, edge))
+            .corner_radius(theme::tokens::radius::XS)
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(path).monospace().size(12.0).color(ink))
+                    .wrap().selectable(true));
+            });
     }
 }
 
@@ -470,7 +519,7 @@ fn notification_card(ui: &mut egui::Ui, theme: &theme::Theme, message: &str, kin
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
-            notification_message(ui, theme, message);
+            notification_message(ui, theme, message, fill);
         }).response;
     let rect = response.rect;
     let painter = ui.painter().with_clip_rect(rect);
@@ -543,6 +592,19 @@ mod notification_tests {
                 assert!(response.rect.width() <= 181.0, "{:?}", response.rect);
             }
         });
+    }
+
+    #[test]
+    fn notification_box_splits_only_a_trailing_absolute_path() {
+        let win = r"D:\projects\長いフォルダー\src\config_loader.rs";
+        let message = format!("エラー: 保存できません。 (os error 5) {win}");
+        assert_eq!(notification_path_parts(&message), Some(("エラー: 保存できません。 (os error 5)", win)));
+        assert_eq!(notification_path_parts("Not found: /home/user/file.rs"), Some(("Not found:", "/home/user/file.rs")));
+        assert_eq!(notification_path_parts(r#"Missing "C:\My Folder\file.rs""#), Some(("Missing", r#""C:\My Folder\file.rs""#)));
+        assert_eq!(notification_path_parts("/Users/Name/My File.rs"), Some(("", "/Users/Name/My File.rs")));
+        assert_eq!(notification_path_parts(r"Cannot save C:\work\file.rs right now."), None);
+        assert_eq!(notification_path_parts("See https://example.com/file.rs"), None);
+        assert_eq!(notification_path_parts("打开项目"), None);
     }
 
     #[test]

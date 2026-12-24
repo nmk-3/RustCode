@@ -9,6 +9,7 @@ use eframe::egui;
 use super::{App, Dialog, TabContent};
 use crate::document::Document;
 use crate::plugin::PluginEvent;
+#[cfg(not(target_os = "macos"))]
 use crate::plugin::inside;
 use crate::ui::View;
 
@@ -296,13 +297,16 @@ impl App {
             let Some(path) = doc.path.as_deref() else { continue };
             #[cfg(target_os = "macos")]
             let path = self.files.spellings.get(&doc.id).and_then(Option::as_deref).unwrap_or(path);
-            if inside(path, from) {
-                let rest: PathBuf = path.components().skip(from.components().count()).collect();
-                let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
-                #[cfg(target_os = "macos")]
-                self.files.remember_spelling(doc.id, &new);
-                doc.path = Some(new);
-            }
+            #[cfg(target_os = "macos")]
+            let Some(rest) = crate::paths::explorer_relative(path, from) else { continue };
+            #[cfg(not(target_os = "macos"))]
+            let rest: PathBuf = if inside(path, from) {
+                path.components().skip(from.components().count()).collect()
+            } else { continue };
+            let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+            #[cfg(target_os = "macos")]
+            self.files.remember_spelling(doc.id, &new);
+            doc.path = Some(new);
         }
     }
 
@@ -315,7 +319,11 @@ impl App {
             let Some(path) = doc.path.as_deref() else { continue };
             #[cfg(target_os = "macos")]
             let path = self.files.spellings.get(&doc.id).and_then(Option::as_deref).unwrap_or(path);
-            if inside(path, deleted) {
+            #[cfg(target_os = "macos")]
+            let affected = crate::paths::explorer_relative(path, deleted).is_some();
+            #[cfg(not(target_os = "macos"))]
+            let affected = inside(path, deleted);
+            if affected {
                 #[cfg(target_os = "macos")]
                 self.files.spellings.insert(doc.id, None);
                 doc.mark_unsaved();
@@ -562,6 +570,80 @@ mod case_tests {
         std::fs::remove_file(&target).unwrap();
         h.app.file_deleted(&target);
         assert!(h.app.docs[i].is_dirty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_as_and_explorer_moves_follow_both_system_spellings() {
+        let temp = tempfile::Builder::new().prefix("rustcode-tab-alias-").tempdir_in("/tmp").unwrap();
+        let physical = temp.path().canonicalize().unwrap();
+        let short = crate::paths::mac_system_alias(&physical).unwrap();
+        assert_eq!(short.canonicalize().unwrap(), physical);
+        for (n, (root, alias)) in [(&physical, &short), (&short, &physical)].into_iter().enumerate() {
+            let folder_name = format!("folder-{n}");
+            let renamed_name = format!("renamed-{n}");
+            let from = root.join(&folder_name);
+            let moved = root.join(&renamed_name);
+            std::fs::create_dir(&from).unwrap();
+            let source = alias.join(&folder_name).join("old.txt");
+            let mut h = Harness::new();
+            h.app.explorer.set_root(root.clone());
+            h.app.new_file();
+            let i = h.app.active_text_doc().unwrap();
+            h.app.docs[i].text = "saved".into();
+            assert!(h.app.save_at(i, source.clone(), false, true));
+            assert_eq!(h.app.docs[i].path.as_deref(), Some(source.as_path()));
+
+            // The selected folder is spelled differently from the saved tab,
+            // and the old folder no longer exists when the rename event is sent.
+            std::fs::rename(&from, &moved).unwrap();
+            h.app.file_renamed(&from, &moved);
+            assert_eq!(h.app.docs[i].path.as_deref(), Some(moved.join("old.txt").as_path()));
+
+            // Exercise a file rename through the other spelling as well.
+            let old = alias.join(&renamed_name).join("old.txt");
+            let new = alias.join(&renamed_name).join("new.txt");
+            std::fs::rename(&old, &new).unwrap();
+            h.app.file_renamed(&old, &new);
+            assert_eq!(h.app.docs[i].path.as_deref(), Some(new.as_path()));
+            h.app.docs[i].text = "updated".into();
+            assert!(h.app.save_at(i, new.clone(), false, false));
+            assert_eq!(std::fs::read(&new).unwrap(), b"updated");
+            assert!(!old.exists() && !source.exists(), "saving must not recreate the old name");
+
+            let deleted = moved.join("new.txt");
+            std::fs::remove_file(&deleted).unwrap();
+            h.app.file_deleted(&deleted);
+            assert!(h.app.docs[i].is_dirty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_spellings_keep_unrelated_symlink_and_hardlink_entries_distinct() {
+        let temp = tempfile::Builder::new().prefix("rustcode-tab-alias-links-").tempdir_in("/tmp").unwrap();
+        let physical = temp.path().canonicalize().unwrap();
+        let short = crate::paths::mac_system_alias(&physical).unwrap();
+        let folder = physical.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let original = folder.join("Note.txt");
+        std::fs::write(&original, "content").unwrap();
+        let hard = short.join("Other.txt");
+        std::fs::hard_link(&original, &hard).unwrap();
+        let link = short.join("Alias");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        let linked_file = link.join("Note.txt");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&hard));
+        let hard_index = h.app.active_text_doc().unwrap();
+        assert!(h.app.open_file(&linked_file));
+        let link_index = h.app.active_text_doc().unwrap();
+        let target = physical.join("moved");
+        std::fs::rename(&folder, &target).unwrap();
+        h.app.file_renamed(&folder, &target);
+        assert_eq!(h.app.docs[hard_index].path.as_deref(), Some(hard.as_path()));
+        assert_eq!(h.app.docs[link_index].path.as_deref(), Some(linked_file.as_path()));
+        assert_eq!(std::fs::read(&hard).unwrap(), b"content");
     }
 
     #[cfg(target_os = "macos")]

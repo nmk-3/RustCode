@@ -22,6 +22,50 @@ const ROW_HEIGHT: f32 = 22.0;
 /// 入力が止まってから検索を始めるまでの時間。
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
+#[derive(Clone, Copy)]
+pub(crate) enum SearchOption {
+    Case,
+    Word,
+    Regex,
+}
+
+/// Shared Aa / whole-word / .* controls for Find and Workspace Search.
+/// Their input and shortcut behavior belongs to the calling view.
+pub(crate) fn option_button(
+    ui: &mut egui::Ui, rect: egui::Rect, theme: &Theme, id: Id,
+    option: SearchOption, tip: &str, on: bool,
+) -> bool {
+    let response = ui.interact(rect, id, Sense::click())
+        .on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter();
+    if on {
+        painter.rect(rect, 4.0, theme.accent.gamma_multiply(0.35),
+            egui::Stroke::new(1.0, theme.focus_border), egui::StrokeKind::Inside);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 4.0, theme.raised(theme.popup_bg, 0.1));
+    }
+    if response.has_focus() {
+        widgets::focus_ring(painter, theme, rect.shrink(2.0), 4.0);
+    }
+    let color = theme.text;
+    let center = rect.center();
+    match option {
+        SearchOption::Case | SearchOption::Regex => {
+            let label = if matches!(option, SearchOption::Case) { "Aa" } else { ".*" };
+            painter.text(center, egui::Align2::CENTER_CENTER, label, FontId::proportional(12.0), color);
+        }
+        SearchOption::Word => {
+            painter.text(center + vec2(0.0, -1.5), egui::Align2::CENTER_CENTER, "ab", FontId::proportional(11.0), color);
+            let stroke = egui::Stroke::new(1.3, color);
+            for (a, b) in [((-7.0, 4.0), (-7.0, 6.5)), ((-7.0, 6.5), (7.0, 6.5)), ((7.0, 6.5), (7.0, 4.0))] {
+                painter.line_segment([center + vec2(a.0, a.1), center + vec2(b.0, b.1)], stroke);
+            }
+        }
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, tip));
+    response.clicked()
+}
+
 /// 検索語の入力欄。
 pub fn query_id() -> Id {
     Id::unique("search_query")
@@ -99,6 +143,8 @@ enum Row {
 }
 
 impl SearchPanel {
+    pub(crate) fn query_text(&self) -> &str { &self.query }
+
     /// 次の描画で検索ボックスにフォーカスする。
     pub fn focus(&mut self) {
         self.focus_requested = true;
@@ -143,12 +189,12 @@ impl SearchPanel {
     fn inputs(&mut self, ui: &mut egui::Ui, theme: &Theme) -> bool {
         let id = query_id();
         let mut enter = false;
-        let mut output = egui::TextEdit::singleline(&mut self.query)
+        let edit = egui::TextEdit::singleline(&mut self.query)
             .id(id)
             .hint_text(crate::i18n::t("Search"))
             .margin(vec2(8.0, 4.0))
-            .desired_width(f32::INFINITY)
-            .show(ui);
+            .desired_width(f32::INFINITY);
+        let mut output = crate::ui::search_menu_edit::show(ui, id, edit);
         let response = &output.response.response;
         if std::mem::take(&mut self.focus_requested) {
             response.request_focus();
@@ -168,18 +214,13 @@ impl SearchPanel {
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            ui.spacing_mut().button_padding = vec2(7.0, 1.0);
-            for (value, label, tip) in [
-                (&mut self.case_sensitive, "Aa", crate::i18n::mark("Match Case")),
-                (&mut self.whole_word, "ab", crate::i18n::mark("Match Whole Word")),
-                (&mut self.use_regex, ".*", crate::i18n::mark("Use Regular Expression")),
-            ] {
-                let color = if *value { theme.text } else { theme.text_dim };
-                let stroke = egui::Stroke::new(1.0, if *value { theme.accent } else { egui::Color32::TRANSPARENT });
-                let button = egui::Button::new(egui::RichText::new(label).size(12.0).color(color))
-                    .fill(if *value { theme.accent.gamma_multiply(0.3) } else { egui::Color32::TRANSPARENT })
-                    .stroke(stroke);
-                if ui.add(button).on_hover_text(crate::i18n::t_dyn(tip)).clicked() {
+            for (index, (value, option, tip)) in [
+                (&mut self.case_sensitive, SearchOption::Case, crate::i18n::mark("Match Case")),
+                (&mut self.whole_word, SearchOption::Word, crate::i18n::mark("Match Whole Word")),
+                (&mut self.use_regex, SearchOption::Regex, crate::i18n::mark("Use Regular Expression")),
+            ].into_iter().enumerate() {
+                let (_, rect) = ui.allocate_space(vec2(22.0, 20.0));
+                if option_button(ui, rect, theme, id.with(("option", index)), option, &crate::i18n::t_dyn(tip), *value) {
                     *value = !*value;
                     changed = true;
                 }
@@ -287,13 +328,14 @@ impl SearchPanel {
             ui.label(egui::RichText::new(text).small().color(theme.text_dim));
             // Wrap whole link widgets to the next row, not the last glyph of a link.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            if self.job.is_none() && ui.link(egui::RichText::new(crate::i18n::t("Search Again")).small()).clicked() {
+            let link_color = theme.accent_text(theme.side_bar);
+            if self.job.is_none() && ui.link(egui::RichText::new(crate::i18n::t("Search Again")).small().color(link_color)).clicked() {
                 refresh = true;
             }
             if !self.results.is_empty() {
                 let collapsed = self.results.iter().all(|r| r.collapsed);
                 let label = if collapsed { crate::i18n::t("Expand") } else { crate::i18n::t("Collapse") };
-                if ui.link(egui::RichText::new(label).small()).clicked() {
+                if ui.link(egui::RichText::new(label).small().color(link_color)).clicked() {
                     for result in &mut self.results {
                         result.collapsed = !collapsed;
                     }
@@ -366,22 +408,20 @@ impl SearchPanel {
                         }
                         Row::Match(f, m) => {
                             let hit = &self.results[f].matches[m];
-                            let font = FontId::proportional(12.5);
-                            let mut marked = format(font.clone(), theme.text);
-                            marked.background = theme.find_match_current;
-                            let Range { start, end } = hit.highlight;
-                            let mut job = LayoutJob::default();
-                            job.append(&hit.preview[..start], 0.0, format(font.clone(), theme.text_dim));
-                            job.append(&hit.preview[start..end], 0.0, marked);
-                            job.append(&hit.preview[end..], 0.0, format(font, theme.text_dim));
-                            let galley = ui.painter().layout_job(job);
-                            let at = pos2(rect.left() + 34.0, y - galley.size().y / 2.0);
-                            ui.painter().galley(at, galley, theme.text);
+                            let left = rect.left() + 34.0;
+                            let room = (rect.right() - 4.0 - left).max(1.0);
+                            let galley = match_galley(ui.painter(), theme, hit, room);
+                            let at = pos2(left, y - galley.size().y / 2.0);
+                            ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(at, galley, theme.text);
                         }
                     }
                     let resp = match *row {
                         Row::File(f) => resp.on_hover_text(self.results[f].path.display().to_string()),
-                        Row::Match(f, m) => resp.on_hover_text(crate::i18n::tf("Line {line}", &[("line", &self.results[f].matches[m].line)])),
+                        Row::Match(f, m) => resp.on_hover_ui(|ui| {
+                            let hit = &self.results[f].matches[m];
+                            ui.label(crate::i18n::tf("Ln {line}, Col {col}", &[("line", &hit.line), ("col", &hit.col)]));
+                            ui.add(egui::Label::new(&hit.preview).wrap());
+                        }),
                     };
                     if resp.clicked() {
                         clicked = Some(*row);
@@ -403,6 +443,37 @@ impl SearchPanel {
     }
 }
 
+fn match_galley(painter: &egui::Painter, theme: &Theme, hit: &Match, width: f32) -> Arc<egui::Galley> {
+    let font = FontId::proportional(12.5);
+    let mut marked = format(font.clone(), theme.text);
+    marked.background = theme.find_match_current;
+    let plain = format(font.clone(), theme.text_dim);
+    let Range { start, end } = hit.highlight;
+    let build = |from, ellipsis, truncate| {
+        let mut job = LayoutJob::default();
+        if ellipsis { job.append("…", 0.0, plain.clone()); }
+        job.append(&hit.preview[from..start], 0.0, plain.clone());
+        job.append(&hit.preview[start..end], 0.0, marked.clone());
+        job.append(&hit.preview[end..], 0.0, plain.clone());
+        if truncate {
+            job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
+        }
+        painter.layout_job(job)
+    };
+    let full = build(0, false, false);
+    if full.size().x <= width {
+        return full;
+    }
+
+    // Use the actual font (including proportional/CJK fallback glyphs) rather
+    // than a guessed character count. Do at most one additional layout for a
+    // visible result row; the search worker's bounded preview stays unchanged.
+    let ellipsis = painter.layout_no_wrap("…".into(), font, theme.text_dim).size().x;
+    let (from, show_ellipsis) = engine::fit_preview_start(hit, width, ellipsis,
+        |index| full.pos_from_cursor(egui::text::CCursor::new(index)).left());
+    build(from, show_ellipsis, true)
+}
+
 fn format(font: FontId, color: egui::Color32) -> TextFormat {
     TextFormat { font_id: font, color, ..Default::default() }
 }
@@ -410,6 +481,27 @@ fn format(font: FontId, color: egui::Color32) -> TextFormat {
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+
+    #[test]
+    fn result_galley_keeps_match_glyphs_on_screen_with_narrow_prefix() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark_modern();
+        let prefix = "W".repeat(24);
+        let hit = Match {
+            line: 1, col: 25,
+            preview: format!("{prefix}MARK{}", "suffix".repeat(12)),
+            highlight: prefix.len()..prefix.len() + 4,
+        };
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for width in [100.0, 160.0, 230.0] {
+                let galley = match_galley(ui.painter(), &theme, &hit, width);
+                assert!(galley.size().x <= width + 1.0);
+                let painted: String = galley.rows[0].glyphs.iter().map(|glyph| glyph.chr).collect();
+                assert!(painted.contains("MARK"), "{width}: {painted}");
+            }
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn saturated_readers_keep_only_the_latest_pending_search() {

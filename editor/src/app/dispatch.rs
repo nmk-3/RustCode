@@ -517,7 +517,18 @@ impl App {
         let in_terminal = self.terminal.has_focus();
         let plugins = self.plugins.keybindings().iter().map(|(key, id)| (*key, id.as_str()));
         let overrides = &self.settings.shortcut_overrides;
-        let allowed = |key: &KeyboardShortcut, id: &str| shortcut_allowed(key, id, in_other_field, in_terminal);
+        // A tab switch cannot move an active IME composition to another editor.
+        #[cfg(target_os = "macos")]
+        let tab_switch_blocked = self.is_composing()
+            || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
+            || self.native_menus.as_ref().is_some_and(|menus| !menus.root_is_interactive());
+        #[cfg(not(target_os = "macos"))]
+        let tab_switch_blocked = false;
+        let allowed = |key: &KeyboardShortcut, id: &str| {
+            !(tab_switch_blocked && (crate::shortcuts::tab_cycle(id)
+                || (key.logical_key == Key::Tab && key.modifiers.ctrl)))
+                && shortcut_allowed(key, id, in_other_field, in_terminal)
+        };
         let custom = crate::shortcuts::custom_bindings(overrides).filter(|(key, id)| allowed(key, id));
         let defaults = BUILTIN_SHORTCUTS
             .iter()
@@ -533,7 +544,39 @@ impl App {
                     && !crate::shortcuts::default_available(overrides, id)
             })
         };
-        let Some((id, defer)) = ctx.input_mut(|input| take_shortcut(input, custom, defaults, retired)) else {
+        let chosen = ctx.input_mut(|input| take_shortcut(input, custom, defaults, retired));
+        // egui の入力欄は Ctrl+H / K / U / W を「消す」操作にし、Alt の組み合わせは文字入力になる。
+        // 割り当てを移した元のキーがコードの入力欄へ届くと本文が変わるので、ここで取り除く
+        // (ほかの入力欄はそのまま)。Shift や Alt を足した押し方も、移す前は同じコマンドだった。
+        if self.groups.iter().any(|g| g.editor.has_focus(ctx)) {
+            let moved = |modifiers: Modifiers, key: Key| {
+                BUILTIN_SHORTCUTS.iter().any(|(binding, id)| {
+                    binding.logical_key == key
+                        && mac_command_control_match(modifiers, binding.modifiers)
+                        && modifiers.matches_logically(binding.modifiers)
+                        && !crate::shortcuts::default_available(overrides, id)
+                })
+            };
+            ctx.input_mut(|input| {
+                let mut skip_text = false;
+                input.events.retain(|event| {
+                    if std::mem::take(&mut skip_text) && matches!(event, egui::Event::Text(_)) {
+                        return false;
+                    }
+                    let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { return true };
+                    if overrides.is_empty() || !moved(*modifiers, *key) {
+                        return true;
+                    }
+                    // macOS の Option は文字を打つキーなので、そのまま。
+                    if modifiers.alt && !modifiers.ctrl && !cfg!(target_os = "macos") {
+                        skip_text = true;
+                        return false;
+                    }
+                    !(modifiers.ctrl && matches!(key, Key::H | Key::K | Key::U | Key::W))
+                });
+            });
+        }
+        let Some((id, defer)) = chosen else {
             return;
         };
         // 同じフレームでショートカットより前に打った文字は、まだ本文に入っていない。先に入れてから
@@ -571,6 +614,12 @@ fn shortcut_allowed(key: &KeyboardShortcut, id: &str, in_other_field: bool, in_t
         return false;
     }
 
+    // Keep both directions of physical Control+Tab available to the terminal itself.
+    #[cfg(target_os = "macos")]
+    if in_terminal && key.logical_key == Key::Tab && key.modifiers.ctrl {
+        return false;
+    }
+
     const TO_EDITOR: &[&str] =
         &["markdown.preview", "editor.showHover", "editor.previousProblem", "git.previousChange"];
     (!in_other_field || !EDITOR_KEY_COMMANDS.contains(&id))
@@ -596,7 +645,7 @@ fn take_shortcut<'a>(
     for (at, event) in input.events.iter().enumerate() {
         let egui::Event::Key { key, modifiers, pressed: true, .. } = event else { continue };
         let incoming = KeyboardShortcut::new(*modifiers, *key);
-        if crate::shortcuts::native_hide(incoming) { continue; }
+        if crate::shortcuts::native_hide(incoming) || crate::shortcuts::native_app_switch(incoming) { continue; }
         let following = &input.events[at + 1..];
         if crate::shortcuts::text_producing_chord(*modifiers, following) {
             continue;
@@ -610,7 +659,11 @@ fn take_shortcut<'a>(
                     return None;
                 }
                 defaults.clone()
-                    .filter(|(k, _)| same_key(k) && modifiers.matches_logically(k.modifiers))
+                    .filter(|(k, _)| same_key(k) && if cfg!(target_os = "macos") && *key == Key::Tab {
+                        modifiers.matches_exact(k.modifiers)
+                    } else {
+                        modifiers.matches_logically(k.modifiers)
+                    })
                     .min_by_key(|(k, _)| std::cmp::Reverse(u8::from(k.modifiers.shift) + u8::from(k.modifiers.alt)))
             });
         let Some((binding, id)) = binding else { continue };
@@ -707,6 +760,26 @@ mod tests {
             input.events = vec![key_event(Key::Z, Modifiers::ALT), text];
             assert_eq!(take_shortcut(&mut input, wrap.into_iter(), wrap.into_iter(), |_| false), None);
             assert_eq!(input.events.len(), 2);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_tab_cycle_does_not_intercept_terminal_or_system_application_switch() {
+        for (id, chord) in [("view.nextTab", "Control+Tab"), ("view.previousTab", "Control+Shift+Tab")] {
+            let key = parse_shortcut(chord).unwrap();
+            assert!(shortcut_allowed(&key, id, false, false));
+            assert!(!shortcut_allowed(&key, id, true, true));
+            assert!(!shortcut_allowed(&key, "plugin.sample.command", true, true));
+            assert!(shortcut_allowed(&parse_shortcut("Control+Shift+F10").unwrap(), id, true, true));
+        }
+        let keys = [("view.nextTab", "Ctrl+Tab"), ("view.previousTab", "Ctrl+Shift+Tab")]
+            .map(|(id, chord)| (parse_shortcut(chord).unwrap(), id));
+        for modifiers in [CTRL, CTRL | Modifiers::SHIFT] {
+            let mut input = egui::InputState::default();
+            input.events.push(key_event(Key::Tab, modifiers));
+            assert_eq!(take_shortcut(&mut input, keys.into_iter(), keys.into_iter(), |_| false), None);
+            assert_eq!(input.events.len(), 1);
         }
     }
 

@@ -67,7 +67,6 @@ use crate::theme::{self, Theme};
 use crate::trust::Trust;
 use crate::ui::{BottomTab, ChromeState, PendingInput, PluginDialogs, View};
 
-#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MenuInputTarget {
     group: u64,
@@ -75,6 +74,45 @@ pub(crate) struct MenuInputTarget {
     document: Option<u64>,
     field: Option<egui::Id>,
 }
+pub(crate) struct SearchMenuTarget {
+    destination: MenuInputTarget,
+    workspace: Option<PathBuf>,
+    text: String,
+    selection: Option<egui::text::CCursorRange>,
+}
+
+pub(crate) enum InlineMenuOwner {
+    Ordinary { destination: MenuInputTarget, origin: Option<egui::Id> },
+    Search(SearchMenuTarget),
+    Blocked,
+}
+
+#[derive(Default)]
+pub(crate) struct InlineMenuFocus {
+    pub(crate) buttons: Vec<egui::Id>,
+    pub(crate) layers: Vec<egui::LayerId>,
+}
+
+impl InlineMenuFocus {
+    fn allows(&self, ctx: &egui::Context, origin: Option<egui::Id>) -> bool {
+        ctx.memory(|m| m.focused()).is_none_or(|id| Some(id) == origin
+            || self.buttons.contains(&id)
+            || ctx.read_response(id).is_some_and(|r| self.layers.contains(&r.layer_id)))
+    }
+}
+
+pub(crate) struct InlineMenuSession {
+    pub(crate) owner: InlineMenuOwner,
+    pub(crate) focus: InlineMenuFocus,
+}
+
+struct InlineSearchEdit {
+    target: SearchMenuTarget,
+    command: crate::ui::search_menu_edit::Command,
+    focus: InlineMenuFocus,
+    ready: bool,
+}
+
 pub struct App {
     #[cfg(target_os = "macos")]
     native_quit: Option<objc2::rc::Retained<crate::macos_quit::QuitTarget>>,
@@ -88,6 +126,10 @@ pub struct App {
     pub(crate) native_menus: Option<crate::macos_menu::NativeMenus>,
     #[cfg(target_os = "macos")]
     menu_input_target: Option<MenuInputTarget>,
+    #[cfg(target_os = "macos")]
+    native_search_edit: Option<(MenuInputTarget, crate::ui::search_menu_edit::Command)>,
+    inline_menu: Option<InlineMenuSession>,
+    inline_search_edit: Option<InlineSearchEdit>,
     pub(crate) settings: Settings,
     updates: crate::update::Updater,
     pub(crate) theme: Theme,
@@ -294,6 +336,10 @@ impl App {
             native_menus: None,
             #[cfg(target_os = "macos")]
             menu_input_target: None,
+            #[cfg(target_os = "macos")]
+            native_search_edit: None,
+            inline_menu: None,
+            inline_search_edit: None,
             settings,
             updates: crate::update::Updater::default(),
             theme: Theme::dark_modern(),
@@ -426,16 +472,248 @@ impl App {
         ctx.request_repaint();
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn native_search_field(&self, ctx: &egui::Context) -> Option<egui::Id> {
+        let sidebar_id = crate::search::query_id();
+        if !self.chrome.zen && self.sidebar == Some(View::Search) && ctx.memory(|m| m.has_focus(sidebar_id)) {
+            return Some(sidebar_id);
+        }
+        if self.panel_covers_editor() { return None; }
+        let document = self.docs[self.active_text_doc()?].id;
+        self.group().editor.focused_find_field(ctx, document)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn queue_native_search_edit(&mut self, ctx: &egui::Context, command: crate::ui::search_menu_edit::Command) {
+        if Self::quiet_native_search_input(ctx) && self.native_search_field(ctx).is_some() {
+            self.native_search_edit = Some((self.menu_input_destination(ctx), command));
+            ctx.request_repaint();
+        }
+    }
+
+    fn quiet_native_search_input(ctx: &egui::Context) -> bool {
+        // Reject competing input in both the menu-click and the delivery pass, even
+        // if another handler already consumed it. Passive movement/release is safe.
+        ctx.input(|i| i.focused && !i.viewport().close_requested() && !i.pointer.any_down()
+            && i.raw.dropped_files.is_empty()
+            && i.raw.events.iter().all(|e| matches!(e,
+                egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::MouseMoved(_)
+                | egui::Event::WindowFocused(true) | egui::Event::Key { pressed: false, .. }
+                // ペンや指が浮いて動くだけでも届く(押した操作は PointerButton で別に断る)。
+                | egui::Event::Touch { .. }
+                | egui::Event::PointerButton { pressed: false, .. })))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_native_search_edit(&mut self, ctx: &egui::Context) -> Option<egui::Id> {
+        let (target, command) = self.native_search_edit.take()?;
+        let id = self.native_search_field(ctx)?;
+        if !Self::quiet_native_search_input(ctx) || target.field != Some(id) || target != self.menu_input_destination(ctx)
+            || self.modal_open(ctx) || self.explorer.delete_dialog_open() || self.is_composing()
+            || self.terminal.has_focus() || self.quit_confirmed || self.mac_close.parked
+            || self.mac_close.requested.is_some() || self.mac_close.prompt.is_some()
+            || self.chrome.pending_input.is_some()
+            || self.native_menus.as_ref().is_some_and(|m| !m.root_is_interactive())
+        { return None; }
+        crate::ui::search_menu_edit::stage(ctx, id, command);
+        Some(id)
+    }
+
     pub(crate) fn menu_input_destination(&self, ctx: &egui::Context) -> MenuInputTarget {
         let document = self.active_text_doc().map(|i| self.docs[i].id);
+        let field = if document.is_none() { ctx.memory(|m| m.focused()) } else { None };
+        let field = self.native_search_field(ctx).or(field);
         MenuInputTarget {
             group: self.group().salt,
             tab: self.group().active_tab().map(|tab| tab.key),
             document,
-            field: if document.is_none() { ctx.memory(|m| m.focused()) } else { None },
+            field,
         }
     }
+    fn search_menu_field_text(&self, field: egui::Id) -> Option<&str> {
+        if field == crate::search::query_id() {
+            return (!self.chrome.zen && self.sidebar == Some(View::Search)).then(|| self.search.query_text());
+        }
+        if self.panel_covers_editor() { return None; }
+        self.group().editor.find_field_text(self.docs[self.active_text_doc()?].id, field)
+    }
+
+    fn can_edit_search_menu(&self, ctx: &egui::Context, field: egui::Id) -> bool {
+        !self.modal_open(ctx) && !self.explorer.delete_dialog_open() && !self.quit_confirmed
+            && !self.is_composing() && !self.terminal.has_focus()
+            && !crate::ui::search_menu_edit::composing(ctx, field)
+            && self.chrome.pending_input.is_none()
+            && ctx.input(|i| i.focused && !i.viewport().close_requested())
+    }
+
+    fn search_menu_target_valid(&self, ctx: &egui::Context, target: &SearchMenuTarget) -> bool {
+        let Some(field) = target.destination.field else { return false };
+        let mut destination = self.menu_input_destination(ctx);
+        // A menu can take focus without changing the document/field it was opened for.
+        destination.field = Some(field);
+        destination == target.destination && target.workspace.as_deref() == self.explorer.root()
+            && self.search_menu_field_text(field) == Some(target.text.as_str())
+            && self.can_edit_search_menu(ctx, field)
+    }
+
+    fn inline_menu_input_safe(ctx: &egui::Context) -> bool {
+        ctx.input(|i| {
+            let mut pressed = 0;
+            let mut released = 0;
+            let mut click_pos: Option<egui::Pos2> = None;
+            i.focused && !i.viewport().close_requested() && i.raw.dropped_files.is_empty()
+                && i.raw.events.iter().all(|event| match event {
+                    egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::MouseMoved(_)
+                    | egui::Event::MouseWheel { .. } | egui::Event::WindowFocused(true)
+                    // タッチ画面では、下のマウス代わりのイベントと一緒に届く。
+                    | egui::Event::Touch { .. }
+                    | egui::Event::Key { pressed: false, .. } => true,
+                    egui::Event::PointerButton { button: egui::PointerButton::Primary, pos, pressed: down, .. } => {
+                        // Only one mouse click per pass; another click could change the target.
+                        if *down { pressed += 1; } else { released += 1; }
+                        let same = click_pos.is_none_or(|p| p.distance(*pos) <= 6.0);
+                        click_pos = Some(*pos);
+                        pressed <= 1 && released <= 1 && same
+                    }
+                    _ => false,
+                })
+        })
+    }
+
+    fn inline_body_menu_valid(&self, ctx: &egui::Context, destination: MenuInputTarget,
+        origin: Option<egui::Id>, focus: &InlineMenuFocus) -> bool {
+        let mut current = self.menu_input_destination(ctx);
+        current.field = destination.field;
+        current == destination && self.active_text_doc().is_some() && !self.modal_open(ctx)
+            && !self.explorer.delete_dialog_open() && !self.terminal.has_focus()
+            && self.native_search_field(ctx).is_none() && focus.allows(ctx, origin)
+    }
+
+    pub(crate) fn begin_inline_menu(&mut self, ctx: &egui::Context, bar: egui::Rect) -> InlineMenuSession {
+        use InlineMenuOwner::*;
+        if let Some(mut session) = self.inline_menu.take() {
+            let valid = match &session.owner {
+                Search(target) => self.search_menu_target_valid(ctx, target)
+                    && Self::inline_menu_input_safe(ctx)
+                    && session.focus.allows(ctx, target.destination.field),
+                Ordinary { destination, origin } => self.inline_body_menu_valid(ctx, *destination, *origin, &session.focus),
+                Blocked => false,
+            };
+            if !valid { session.owner = Blocked; }
+            return session;
+        }
+        // Capture before the title bar consumes the initial press (not the later menu item release).
+        // No query/selection copy in ordinary idle frames.
+        let opening_press = ctx.input(|i| i.raw.events.iter().any(|event| matches!(event,
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pos, .. } if bar.contains(*pos))));
+        let owner = if let Some(field) = self.native_search_field(ctx) {
+            if opening_press && Self::inline_menu_input_safe(ctx) && self.can_edit_search_menu(ctx, field)
+                && let Some(text) = self.search_menu_field_text(field)
+                && text.len() <= 16 * 1024 * 1024
+                && let Some(state) = egui::text_edit::TextEditState::load(ctx, field)
+            {
+                Search(SearchMenuTarget { destination: self.menu_input_destination(ctx),
+                    workspace: self.explorer.root().map(PathBuf::from), text: text.to_owned(),
+                    selection: state.cursor.char_range() })
+            } else { Blocked }
+        } else if self.terminal.has_focus() || self.typing_elsewhere(ctx) || self.active_text_doc().is_none() {
+            // Unknown/unsupported inputs are not an instruction to edit a background document.
+            // Keyboard and explicit editor-context commands retain their own existing dispatch.
+            Blocked
+        } else {
+            Ordinary { destination: self.menu_input_destination(ctx), origin: ctx.memory(|m| m.focused()) }
+        };
+        InlineMenuSession { owner, focus: InlineMenuFocus::default() }
+    }
+
+    pub(crate) fn inline_menu_command_enabled(owner: &InlineMenuOwner, id: &str, otherwise: bool) -> bool {
+        let Some(command) = crate::ui::search_menu_edit::Command::from_id(id) else { return otherwise };
+        match owner {
+            InlineMenuOwner::Search(target) => !command.needs_selection() || target.selection.is_some_and(|r| !r.is_empty()),
+            InlineMenuOwner::Blocked => false,
+            InlineMenuOwner::Ordinary { .. } => otherwise,
+        }
+    }
+
+    pub(crate) fn finish_inline_menu(&mut self, ctx: &egui::Context, mut session: InlineMenuSession,
+        focus: InlineMenuFocus, still_open: bool, actions: &mut Vec<AppAction>, start: usize) {
+        use crate::ui::search_menu_edit::Command;
+        // Accept focus in either the previous menu layer or the layer drawn in this pass.
+        session.focus.buttons.extend(focus.buttons.iter().copied());
+        session.focus.layers.extend(focus.layers.iter().copied());
+        let valid = match &session.owner {
+            InlineMenuOwner::Search(target) => self.search_menu_target_valid(ctx, target)
+                && Self::inline_menu_input_safe(ctx)
+                && session.focus.allows(ctx, target.destination.field),
+            InlineMenuOwner::Ordinary { destination, origin } => self.inline_body_menu_valid(ctx, *destination, *origin, &session.focus),
+            InlineMenuOwner::Blocked => false,
+        };
+        if !valid { session.owner = InlineMenuOwner::Blocked; }
+        let mut search_command = None;
+        let tail = actions.split_off(start);
+        for action in tail {
+            if let AppAction::RunCommand(id) = &action
+                && let Some(command) = Command::from_id(id)
+                && !matches!(session.owner, InlineMenuOwner::Ordinary { .. })
+            {
+                // Deliberately consume invalid/stale search edits: never fall through to the document.
+                if Self::inline_menu_command_enabled(&session.owner, id, false) {
+                    search_command = Some(command);
+                }
+            } else { actions.push(action); }
+        }
+        match (search_command, session.owner) {
+            (Some(command), InlineMenuOwner::Search(target)) => {
+                self.inline_search_edit = Some(InlineSearchEdit { target, command, focus: session.focus, ready: false });
+            }
+            (_, owner) if still_open => {
+                // Save only the current menu IDs, not a growing history of menu widgets.
+                self.inline_menu = Some(InlineMenuSession { owner, focus });
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_inline_search_selection(&mut self, ctx: &egui::Context, no_other_actions: bool) {
+        let Some(mut edit) = self.inline_search_edit.take() else { return };
+        let Some(field) = edit.target.destination.field else { return };
+        if edit.ready || !no_other_actions || !Self::inline_menu_input_safe(ctx)
+            || !self.search_menu_target_valid(ctx, &edit.target) || !edit.focus.allows(ctx, Some(field)) { return; }
+        // A menu click may have dismissed TextEdit's selection. Restore exactly the captured
+        // cursor only after validating the text and document; never read from a different field.
+        let Some(mut state) = egui::text_edit::TextEditState::load(ctx, field) else { return };
+        state.cursor.set_char_range(edit.target.selection);
+        state.store(ctx, field);
+        ctx.memory_mut(|m| m.request_focus(field));
+        edit.ready = true;
+        self.inline_search_edit = Some(edit);
+        ctx.request_repaint();
+    }
+
+    fn prepare_inline_search_edit(&mut self, ctx: &egui::Context) -> Option<egui::Id> {
+        self.prepare_inline_search_edit_with(ctx, crate::ui::search_menu_edit::Command::event)
+    }
+
+    fn prepare_inline_search_edit_with(&mut self, ctx: &egui::Context,
+        event: impl FnOnce(crate::ui::search_menu_edit::Command) -> Result<Option<egui::Event>, String>) -> Option<egui::Id> {
+        let edit = self.inline_search_edit.take()?;
+        let field = edit.target.destination.field?;
+        if !edit.ready || !Self::quiet_native_search_input(ctx) || !self.search_menu_target_valid(ctx, &edit.target)
+            || self.native_search_field(ctx) != Some(field) || !edit.command.available(ctx, field) { return None; }
+        let state = egui::text_edit::TextEditState::load(ctx, field)?;
+        if state.cursor.char_range() != edit.target.selection { return None; }
+        match event(edit.command) {
+            Ok(Some(event)) if Self::quiet_native_search_input(ctx)
+                && self.search_menu_target_valid(ctx, &edit.target)
+                && self.native_search_field(ctx) == Some(field)
+                && egui::text_edit::TextEditState::load(ctx, field).is_some_and(|s| s.cursor.char_range() == edit.target.selection) => {
+                    crate::ui::search_menu_edit::stage_event(ctx, field, event); Some(field)
+                }
+            Ok(Some(_)) => None,
+            Ok(None) => None,
+            Err(error) => { self.notify(error); None }
+        }
+    }
+
     /// メニューの編集操作を、本文にフォーカスが移ってから送る。
     fn send_pending_input(&mut self, ctx: &egui::Context) {
         let Some((input, wait)) = self.chrome.pending_input.take() else { return };
@@ -570,6 +848,9 @@ impl App {
         self.send_pending_input(&ctx);
 
         self.yield_to_dialog(&ctx);
+        #[cfg(target_os = "macos")]
+        let native_search_id = self.prepare_native_search_edit(&ctx);
+        let inline_search_id = self.prepare_inline_search_edit(&ctx);
         let mut actions = Vec::new();
         let mut intel = Vec::new();
         // 画面の部品。パネルは先に足したものほど外側になる。
@@ -589,6 +870,10 @@ impl App {
         if !self.panel_covers_editor() {
             self.editor_area(ui, &mut actions, &mut intel);
         }
+        // If the target field was not rendered, discard its command in this pass.
+        #[cfg(target_os = "macos")]
+        if let Some(id) = native_search_id { crate::ui::search_menu_edit::clear(&ctx, id); }
+        if let Some(id) = inline_search_id { crate::ui::search_menu_edit::clear(&ctx, id); }
         self.window_resize_handles(&ctx);
         self.plugin_dialogs(&ctx, &mut actions);
         #[cfg(target_os = "macos")]
@@ -597,6 +882,7 @@ impl App {
         } else {
             self.update_native_menus(&ctx, &mut actions);
         }
+        self.finish_inline_search_selection(&ctx, actions.is_empty());
         let ran_command =
             actions.iter().any(|a| matches!(a, AppAction::RunCommand(_) | AppAction::PluginCommand { .. }));
         for action in actions {
@@ -686,6 +972,7 @@ impl App {
                 self.guard_dirty_window_close(&ctx);
             }
             self.finish_native_close_frame(&ctx);
+            self.reply_to_native_quit_if_decided();
         }
     }
 }
@@ -711,6 +998,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe calls only logic (not ui) for an occluded/minimized root window.
         self.mac_window_logic(ctx);
+        self.reply_to_native_quit_if_decided();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

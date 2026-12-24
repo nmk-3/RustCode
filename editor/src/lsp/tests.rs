@@ -234,6 +234,83 @@ fn poll_until(
 }
 
 #[test]
+fn lsp_only_admits_documents_of_the_current_workspace() {
+    let temp = TempDir::new("workspace-membership");
+    let root = temp.0.join("project");
+    let neighbor = temp.0.join("project-extra");
+    for dir in [&root, &neighbor] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("main.rs"), "").unwrap();
+    }
+    let here = root.join("main.rs");
+    let outside = neighbor.join("main.rs");
+    let ctx = egui::Context::default();
+    let mut service = LanguageService::default();
+    service.specs.found.insert(ServerKind::Rust, fake("unused", &[]));
+    service.configure(true, Some(&root), &ctx);
+    assert!(service.handles(&here));
+    assert!(!service.handles(&outside));
+    assert!(!service.did_open(&outside, 1, "outside buffer"));
+    assert!(service.docs.is_empty());
+    assert!(service.did_open(&here, 1, "inside buffer"));
+    assert_eq!(service.docs.len(), 1);
+    service.configure(true, Some(&neighbor), &ctx);
+    assert!(service.docs.is_empty(), "the next server must not replay the previous workspace");
+    assert!(!service.handles(&here));
+    assert!(service.handles(&outside));
+}
+
+#[cfg(unix)]
+#[test]
+fn lsp_rechecks_document_membership_for_links_before_accepting_text() {
+    use std::os::unix::fs::symlink;
+    let temp = TempDir::new("workspace-links");
+    let root = temp.0.join("project");
+    std::fs::create_dir(&root).unwrap();
+    let here = root.join("local.rs");
+    let outside = temp.0.join("outside.rs");
+    for path in [&here, &outside] { std::fs::write(path, "").unwrap(); }
+    let link = root.join("view.rs");
+    symlink(&here, &link).unwrap();
+    let mut service = LanguageService::default();
+    service.configure(true, Some(&root), &egui::Context::default());
+    service.specs.found.insert(ServerKind::Rust, fake("unused", &[]));
+    assert!(service.handles(&link));
+    service.did_open(&link, 1, "inside");
+    std::fs::remove_file(&link).unwrap();
+    symlink(&outside, &link).unwrap();
+    // The UI's previous positive result cannot authorize new content.
+    assert!(!service.did_change(&link, 2, "external buffer"));
+    assert_eq!(service.docs[&key(&link)].text.as_str(), "inside");
+    service.did_close(&link);
+    service.did_open(&link, 1, "external buffer");
+    assert!(service.docs.is_empty());
+    std::fs::remove_file(&outside).unwrap();
+    service.did_open(&link, 1, "dangling link");
+    assert!(service.docs.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn lsp_workspace_membership_resolves_junctions() {
+    let temp = TempDir::new("workspace-junction");
+    let root = temp.0.join("project");
+    let outside = temp.0.join("other");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("main.rs"), "").unwrap();
+    let link = root.join("linked");
+    let junction = std::process::Command::new("cmd").args(["/C", "mklink", "/J"])
+        .arg(&link).arg(&outside).output().unwrap();
+    assert!(junction.status.success(), "{}", String::from_utf8_lossy(&junction.stderr));
+    let mut service = LanguageService::default();
+    service.configure(true, Some(&root), &egui::Context::default());
+    service.did_open(&link.join("main.rs"), 1, "external buffer");
+    assert!(service.docs.is_empty());
+    std::fs::remove_dir(link).unwrap();
+}
+
+#[test]
 fn without_discovery_or_a_folder_nothing_is_started() {
     let ctx = egui::Context::default();
     let mut service = LanguageService::default();

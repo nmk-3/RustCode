@@ -9,6 +9,7 @@ mod panel;
 mod plugin_dialogs;
 mod plugin_markdown;
 pub(crate) mod plugin_widgets;
+pub(crate) mod search_menu_edit;
 mod settings_page;
 mod shortcut_settings;
 mod sidebar;

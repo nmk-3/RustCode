@@ -25,6 +25,7 @@ impl App {
             .frame(egui::Frame::new().fill(self.theme.title_bar))
             .show(ui, |ui| {
                 let bar = ui.max_rect();
+                let menu_session = self.begin_inline_menu(ui.ctx(), bar);
                 ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, self.theme.border_soft()));
                 // 何もない所はウィンドウの移動と最大化。ボタンはこの上に重ねる。
                 // タイトルバーを押しても、入力先は変えない(あとで戻す)。
@@ -62,7 +63,7 @@ impl App {
                     let compact = bar.width() < COMPACT_WIDTH;
                     let area = Rect::from_min_max(pos2(left, bar.top() + 5.0), pos2(right.max(left), bar.bottom() - 5.0));
                     ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
-                        left = self.menu_bar(ui, compact, actions);
+                        left = self.menu_bar(ui, compact, actions, menu_session);
                     });
                 }
 
@@ -143,10 +144,18 @@ impl App {
     }
 
     /// メニューの列。右端の位置を返す。
-    fn menu_bar(&mut self, ui: &mut egui::Ui, compact: bool, actions: &mut Vec<AppAction>) -> f32 {
+    fn menu_bar(&mut self, ui: &mut egui::Ui, compact: bool, actions: &mut Vec<AppAction>,
+        session: crate::app::InlineMenuSession) -> f32 {
         let app: &App = self;
         let checked = |id: &str| app.menu_checked(id);
-        let enabled = app.menu_enabled();
+        let ordinary_enabled = app.menu_enabled();
+        let enabled = |id: &str| Self::inline_menu_command_enabled(&session.owner, id, ordinary_enabled(id));
+        let start = actions.len();
+        let mut focus = crate::app::InlineMenuFocus::default();
+        let record_focus = !matches!(&session.owner, crate::app::InlineMenuOwner::Blocked)
+            && (egui::Popup::is_any_open(ui.ctx()) || ui.input(|i| i.pointer.any_down()
+                || i.raw.events.iter().any(|event| matches!(event, egui::Event::PointerButton { .. }))));
+        let mut still_open = false;
         let mut right = ui.max_rect().left();
         ui.visuals_mut().override_text_color = Some(app.theme.title_text);
         MenuBar::new().ui(ui, |ui| {
@@ -154,25 +163,35 @@ impl App {
             ui.spacing_mut().button_padding = vec2(8.0, 2.0);
             if compact {
                 let response = ui.menu_button("≡", |ui| {
+                    if record_focus { focus.layers.push(ui.layer_id()); }
                     for (title, entries) in menus::MENUS {
                         SubMenuButton::new(t_dyn(title)).ui(ui, |ui| {
+                            if record_focus { focus.layers.push(ui.layer_id()); }
                             menus::set_file_menu_height(ui, title);
                             menus::items_with(ui, &app.theme, entries, &checked, &enabled, &app.settings.shortcut_overrides, actions);
                         });
                     }
                 });
                 right = response.response.rect.right();
+                if record_focus { focus.buttons.push(response.response.id); }
+                still_open |= response.response.is_pointer_button_down_on()
+                    || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response.response));
                 return;
             }
             for (title, entries) in menus::MENUS {
                 let response = ui.menu_button(t_dyn(title), |ui| {
+                    if record_focus { focus.layers.push(ui.layer_id()); }
                     ui.visuals_mut().override_text_color = Some(app.theme.text);
                     menus::set_file_menu_height(ui, title);
                     menus::items_with(ui, &app.theme, entries, &checked, &enabled, &app.settings.shortcut_overrides, actions);
                 });
                 right = response.response.rect.right();
+                if record_focus { focus.buttons.push(response.response.id); }
+                still_open |= response.response.is_pointer_button_down_on()
+                    || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response.response));
             }
         });
+        self.finish_inline_menu(ui.ctx(), session, focus, still_open, actions, start);
         right
     }
 

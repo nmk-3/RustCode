@@ -15,11 +15,14 @@ use objc2::runtime::NSObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSApplicationWillFinishLaunchingNotification, NSView};
 use objc2_foundation::{
-    NSAppleEventDescriptor, NSAppleEventManager, NSNotification, NSNotificationCenter, NSURL,
+    NSAppleEventDescriptor, NSAppleEventManager, NSAppleEventManagerSuspensionID,
+    NSNotification, NSNotificationCenter, NSURL,
 };
 
 const CORE: u32 = u32::from_be_bytes(*b"aevt");
 const OPEN_DOCUMENTS: u32 = u32::from_be_bytes(*b"odoc");
+const QUIT: u32 = u32::from_be_bytes(*b"quit");
+const USER_CANCELED: i32 = -128;
 const REOPEN: u32 = u32::from_be_bytes(*b"rapp");
 const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
 const ERROR_NUMBER: u32 = u32::from_be_bytes(*b"errn");
@@ -73,6 +76,9 @@ struct State {
     window: RefCell<Weak<Window>>,
     reopen_installed: Cell<bool>,
     wake: Cell<bool>,
+    quit_pending: Cell<bool>,
+    // At most one sender may wait for the Save/Discard/Cancel decision.
+    quit_reply: Cell<Option<NSAppleEventManagerSuspensionID>>,
 }
 
 /// AppKit panels run nested event loops; never replay a command after the panel closes.
@@ -97,6 +103,12 @@ pub(crate) fn surface(window: &Window) {
     window.set_minimized(false);
     window.focus_window();
     window.request_redraw();
+}
+
+fn cancel_reply(reply: Option<&NSAppleEventDescriptor>) {
+    if let Some(reply) = reply {
+        reply.setParamDescriptor_forKeyword(&NSAppleEventDescriptor::descriptorWithInt32(USER_CANCELED), ERROR_NUMBER);
+    }
 }
 
 impl State {
@@ -139,6 +151,30 @@ define_class!(
         #[unsafe(method(reopenApplication:reply:))]
         fn reopen(&self, _event: &NSAppleEventDescriptor, _reply: Option<&NSAppleEventDescriptor>) {
             self.ivars().wake_window();
+        }
+
+        // The Dock's ordinary Quit sends kAEQuitApplication, not our menu item's action.
+        // Never terminate from this callback: an editor frame still has to consume queued input.
+        #[unsafe(method(quitApplication:reply:))]
+        fn quit(&self, _event: &NSAppleEventDescriptor, reply: Option<&NSAppleEventDescriptor>) {
+            let state = self.ivars();
+            let Some(window) = state.window.borrow().upgrade() else { cancel_reply(reply); return; };
+            if state.quit_pending.get() || state.quit_reply.get().is_some() || native_panel_owns_input(&window) {
+                cancel_reply(reply);
+                return;
+            }
+            if reply.is_some() {
+                let id = NSAppleEventManager::sharedAppleEventManager().suspendCurrentAppleEvent();
+                if id.is_null() { cancel_reply(reply); return; }
+                state.quit_reply.set(Some(id));
+            }
+            state.quit_pending.set(true);
+            // An ordered-out root may not get a redraw until surfaced; never lose the request.
+            if window.is_visible() == Some(false) || window.is_minimized() == Some(true) {
+                surface(&window);
+            }
+            if let Some(ctx) = state.ctx.borrow().as_ref() { ctx.request_repaint_of(egui::ViewportId::ROOT); }
+            window.request_redraw();
         }
 
         #[unsafe(method(openDocuments:reply:))]
@@ -193,6 +229,9 @@ impl Documents {
                 NSAppleEventManager::sharedAppleEventManager().setEventHandler_andSelector_forEventClass_andEventID(
                     &self.0, sel!(reopenApplication:reply:), CORE, REOPEN,
                 );
+                NSAppleEventManager::sharedAppleEventManager().setEventHandler_andSelector_forEventClass_andEventID(
+                    &self.0, sel!(quitApplication:reply:), CORE, QUIT,
+                );
             }
             state.reopen_installed.set(true);
         }
@@ -206,6 +245,25 @@ impl Documents {
     pub(crate) fn begin_parking(&self) {
         // Old Dock clicks are not a request to reopen this newly closed window.
         self.0.ivars().wake.set(self.has_pending());
+    }
+
+    /// Consume once, rechecking native ownership in case a sheet opened after the event.
+    pub(crate) fn take_quit(&self) -> bool {
+        self.0.ivars().quit_pending.replace(false)
+            && self.window().is_some_and(|w| !native_panel_owns_input(&w))
+    }
+
+    pub(crate) fn finish_quit_reply(&self, accepted: bool) {
+        // An AppKit panel can deliver an event from inside an editor frame, after logic ran.
+        if self.0.ivars().quit_pending.get() { return; }
+        let Some(id) = self.0.ivars().quit_reply.take() else { return; };
+        let manager = NSAppleEventManager::sharedAppleEventManager();
+        // SAFETY: a nonnull ID from this manager, only for events with replies. Taking the
+        // ID before resuming ensures that reentrant requests cannot complete the same one twice.
+        unsafe {
+            if !accepted { cancel_reply(Some(&manager.replyAppleEventForSuspensionID(id))); }
+            manager.resumeWithSuspensionID(id);
+        }
     }
 
     pub(crate) fn take_wake(&self) -> bool {
@@ -224,6 +282,9 @@ impl Documents {
 impl Drop for Documents {
     fn drop(&mut self) {
         if self.0.ivars().reopen_installed.get() {
+            NSAppleEventManager::sharedAppleEventManager().removeEventHandlerForEventClass_andEventID(CORE, QUIT);
+            self.0.ivars().quit_pending.set(false);
+            self.finish_quit_reply(false);
             NSAppleEventManager::sharedAppleEventManager().removeEventHandlerForEventClass_andEventID(CORE, REOPEN);
         }
         if self.0.ivars().installed.get() {

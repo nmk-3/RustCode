@@ -26,6 +26,12 @@ pub(crate) struct Context<'a> {
     pub(super) writable: bool,
 }
 
+// Use the same font and horizontal padding as the compact buttons. This
+// allows localized filters and Reset All to share a row only when they fit.
+pub(super) fn compact_button_width(ui: &egui::Ui, text: &str) -> f32 {
+    (ui.painter().layout_no_wrap(text.to_owned(), crate::theme::Scale::Body.font(ui.ctx()), ui.visuals().text_color()).size().x + 16.0).max(60.0)
+}
+
 pub(super) fn draw(
     ui: &mut egui::Ui,
     theme: &Theme,
@@ -35,7 +41,9 @@ pub(super) fn draw(
     filter: &mut Filter,
     actions: &mut Vec<AppAction>,
 ) {
-    ui.add_space(8.0);
+    let compact = ui.available_width() < 400.0 || ui.clip_rect().height() < 300.0;
+    let help = t("Change keybindings for commands. Changes take effect immediately.");
+    ui.add_space(if compact { 2.0 } else { 8.0 });
     let title = |ui: &mut egui::Ui| {
         ui.add(egui::Label::new(RichText::new(t("Keyboard Shortcuts")).strong().size(15.0)).wrap());
     };
@@ -59,7 +67,21 @@ pub(super) fn draw(
         }
     };
     let width = ui.available_width();
-    if width >= 300.0 {
+    if compact {
+        let reset_width = compact_button_width(ui, &t("Reset all")).min((width * 0.48).max(1.0));
+        let title_width = (width - reset_width - ui.spacing().item_spacing.x).max(1.0);
+        ui.horizontal(|ui| {
+            let title = t("Keyboard Shortcuts");
+            let galley = widgets::fit(ui.painter(), &title, crate::theme::semibold(ui.ctx(), 14.0), theme.text, title_width);
+            let (rect, response) = ui.allocate_exact_size(vec2(title_width, 24.0), Sense::hover());
+            ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(
+                pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, theme.text,
+            );
+            response.on_hover_text(format!("{title}\n{help}"));
+            ui.allocate_ui_with_layout(vec2(reset_width, 24.0), Layout::right_to_left(Align::Center),
+                |ui| reset(ui, actions));
+        });
+    } else if width >= 300.0 {
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 vec2(width * 0.65, 26.0),
@@ -76,44 +98,53 @@ pub(super) fn draw(
         title(ui);
         reset(ui, actions);
     }
-    ui.add(
-        egui::Label::new(
-            RichText::new(t(
-                "Change keybindings for commands. Changes take effect immediately.",
-            ))
-            .color(theme.text_dim),
-        )
-        .wrap(),
-    );
+    if !compact {
+        ui.add(egui::Label::new(RichText::new(help).color(theme.text_dim)).wrap());
+    }
     if !context.writable {
         ui.add(egui::Label::new(RichText::new(t("settings.json has a syntax error. Settings will not be rewritten until you fix and save it.")).color(theme.warning)).wrap());
     }
-    ui.add_space(8.0);
+    ui.add_space(if compact { 2.0 } else { 8.0 });
     let labels = [
         t("All Commands").into_owned(),
         t("Assigned").into_owned(),
         t("Modified").into_owned(),
     ];
     let filters = [Filter::All, Filter::Assigned, Filter::Modified];
-    ui.horizontal_wrapped(|ui| {
-        for (index, label) in labels.iter().enumerate() {
-            if widgets::compact_button_variant(
-                ui,
-                theme,
-                label,
-                if *filter == filters[index] {
-                    widgets::Variant::Primary
-                } else {
-                    widgets::Variant::Secondary
-                },
-            )
-            .clicked()
-            {
-                *filter = filters[index];
+    let filter_width = labels.iter().map(|label| compact_button_width(ui, label)).sum::<f32>()
+        + ui.spacing().item_spacing.x * 2.0;
+    if compact && filter_width > width {
+        let index = filters.iter().position(|value| *value == *filter).unwrap_or(0);
+        egui::ComboBox::from_id_salt("shortcut-filter")
+            .selected_text(&labels[index])
+            .width(width.min(220.0))
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (index, label) in labels.iter().enumerate() {
+                    ui.selectable_value(filter, filters[index], label);
+                }
+            });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            for (index, label) in labels.iter().enumerate() {
+                if widgets::compact_button_variant(
+                    ui,
+                    theme,
+                    label,
+                    if *filter == filters[index] {
+                        widgets::Variant::Primary
+                    } else {
+                        widgets::Variant::Secondary
+                    },
+                )
+                .clicked()
+                {
+                    *filter = filters[index];
+                }
             }
-        }
-    });
-    ui.add_space(10.0);
+        });
+    }
+    ui.add_space(if compact { 4.0 } else { 10.0 });
     let wide = ui.available_width() >= 540.0;
     if wide {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());

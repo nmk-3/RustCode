@@ -23,6 +23,13 @@ impl Lifecycle {
         // Replayed native close events must not downgrade an explicit Quit.
         if self.requested != Some(Intent::Quit) { self.requested = Some(intent); }
     }
+    /// None means that an input frame or the user's confirmation is still pending.
+    fn quit_outcome(&self, confirmed: bool) -> Option<bool> {
+        if confirmed { Some(true) }
+        else if self.requested == Some(Intent::Quit) || self.prompt == Some(Intent::Quit) { None }
+        else { Some(false) }
+    }
+
     fn after_input(&mut self, blocked: bool, dirty: bool) -> Decision {
         match self.requested.take() {
             None => Decision::Nothing,
@@ -51,7 +58,10 @@ impl App {
     }
 
     pub(super) fn mac_window_logic(&mut self, ctx: &egui::Context) {
-        let quit = self.native_quit.as_ref().is_some_and(|q| q.take_request());
+        let menu_quit = self.native_quit.as_ref().is_some_and(|q| q.take_request());
+        let dock_quit = self.finder_documents.as_ref().is_some_and(|d| d.take_quit());
+        // Consume both even if the menu and Dock sent the same request before this frame.
+        let quit = menu_quit || dock_quit;
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if !quit && !close_requested && !self.mac_close.parked { return; }
         if !self.can_park() {
@@ -66,13 +76,24 @@ impl App {
                 self.confirm_close(ctx);
                 return;
             }
-            if self.finder_documents.as_ref().is_some_and(|d| d.take_wake()) {
+            let command = self.native_menus.as_ref().and_then(|m| m.take_parked_command());
+            let finder_wake = self.finder_documents.as_ref().is_some_and(|d| d.take_wake());
+            if finder_wake || command.is_some() {
+                if let Some(menus) = &self.native_menus { menus.suspend(); }
                 self.mac_close.parked = false;
                 self.mac_close.first_visible_pass = true;
                 self.start_plugins(ctx);
                 self.apply_theme(ctx);
                 self.emit(PluginEvent::Startup);
                 self.surface_for_close(ctx);
+                // If Finder supplied a document concurrently, let that request win. Never replay
+                // a parked action after focus changes or after a plug-in opens a modal.
+                if !finder_wake && let Some(id) = command && !self.modal_open(ctx)
+                    && !self.explorer.delete_dialog_open() && !self.is_composing()
+                    && self.native_menus.as_ref().is_some_and(|menus| menus.root_is_interactive())
+                {
+                    self.run_command(id, Some(ctx));
+                }
             } else {
                 if close_requested {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -89,6 +110,12 @@ impl App {
                 self.surface_for_close(ctx);
             }
         }
+    }
+
+    pub(super) fn reply_to_native_quit_if_decided(&self) {
+        if let Some(d) = &self.finder_documents
+            && let Some(accepted) = self.mac_close.quit_outcome(self.quit_confirmed)
+        { d.finish_quit_reply(accepted); }
     }
 
     pub(super) fn finish_native_close_frame(&mut self, ctx: &egui::Context) {
@@ -111,7 +138,7 @@ impl App {
             return;
         };
         let mut idle = self.idle_window_state();
-        if let Some(menus) = &self.native_menus { menus.suspend(); }
+        if let Some(menus) = &self.native_menus { menus.begin_parking(); }
         idle.native_menus = self.native_menus.take();
         idle.native_quit = self.native_quit.take();
         idle.finder_documents = self.finder_documents.take();
@@ -192,6 +219,21 @@ mod tests {
             lifecycle.prompt = None;
             assert_eq!(lifecycle.after_input(false, true), Decision::Nothing);
         }
+    }
+
+    #[test]
+    fn external_quit_reply_waits_for_unsaved_decision_and_cancel_never_acknowledges_exit() {
+        let mut lifecycle = Lifecycle::default();
+        lifecycle.request(Intent::Quit);
+        assert_eq!(lifecycle.quit_outcome(false), None);
+        assert_eq!(lifecycle.after_input(false, true), Decision::Prompt);
+        assert_eq!(lifecycle.quit_outcome(false), None);
+        lifecycle.prompt = None; // Cancel
+        assert_eq!(lifecycle.quit_outcome(false), Some(false));
+        lifecycle.request(Intent::Quit);
+        assert_eq!(lifecycle.after_input(true, false), Decision::Nothing); // modal/IME
+        assert_eq!(lifecycle.quit_outcome(false), Some(false));
+        assert_eq!(lifecycle.quit_outcome(true), Some(true));
     }
 
     #[test]

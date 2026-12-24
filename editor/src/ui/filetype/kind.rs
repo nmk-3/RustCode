@@ -138,6 +138,7 @@ impl Kind {
     }
 
     /// 名前や拡張子を特定できなかったときの、汎用の絵か。
+    #[cfg(test)]
     pub(crate) fn is_generic(self) -> bool {
         matches!(self, Self::Other | Self::Text)
     }

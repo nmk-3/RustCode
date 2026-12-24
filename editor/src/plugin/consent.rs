@@ -135,30 +135,27 @@ impl PluginHost {
 
 /// 確認の画面の本文(見出しとボタンを除く)。
 pub(crate) fn review_body(ui: &mut egui::Ui, theme: &Theme, request: &ReviewRequest) {
-    // 低いウィンドウでも、下のボタンが画面の外に出ないようにする。
-    let height = (ui.ctx().content_rect().height() - 220.0).clamp(80.0, 360.0);
-    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-        if request.changed {
-            let text = crate::tr!("The permissions or the command to run have changed since you last approved this plugin.");
-            ui.add(egui::Label::new(RichText::new(text).color(theme.warning)).wrap());
-            ui.add_space(6.0);
-        }
-        for &permission in &request.permissions {
-            let color = if permission.high_risk() { theme.warning } else { theme.text };
-            let title = format!("{} ({})", crate::i18n::t_dyn(permission.title()), permission.name());
-            let font = theme::semibold(ui.ctx(), 13.0);
-            ui.add(egui::Label::new(RichText::new(title).font(font).color(color)).wrap());
-            ui.add(egui::Label::new(RichText::new(crate::i18n::t_dyn(permission.description())).color(theme.text_dim)).wrap());
-            ui.add_space(8.0);
-        }
-        if !request.command.is_empty() {
-            ui.label(crate::tr!("This will start the following program."));
-            ui.add(egui::Label::new(RichText::new(command_line(&request.command)).monospace()).wrap().selectable(true));
-            ui.add_space(6.0);
-        }
-        let folder = crate::tr!("Location: {path}", path = visible_text(&request.folder.display().to_string()));
-        ui.add(egui::Label::new(RichText::new(folder).small().color(theme.text_dim)).wrap());
-    });
+    // The caller scrolls this along with the potentially long review heading.
+    if request.changed {
+        let text = crate::tr!("The permissions or the command to run have changed since you last approved this plugin.");
+        ui.add(egui::Label::new(RichText::new(text).color(theme.warning)).wrap());
+        ui.add_space(6.0);
+    }
+    for &permission in &request.permissions {
+        let color = if permission.high_risk() { theme.warning } else { theme.text };
+        let title = format!("{} ({})", crate::i18n::t_dyn(permission.title()), permission.name());
+        let font = theme::semibold(ui.ctx(), 13.0);
+        ui.add(egui::Label::new(RichText::new(title).font(font).color(color)).wrap());
+        ui.add(egui::Label::new(RichText::new(crate::i18n::t_dyn(permission.description())).color(theme.text_dim)).wrap());
+        ui.add_space(8.0);
+    }
+    if !request.command.is_empty() {
+        ui.label(crate::tr!("This will start the following program."));
+        ui.add(egui::Label::new(RichText::new(command_line(&request.command)).monospace()).wrap().selectable(true));
+        ui.add_space(6.0);
+    }
+    let folder = crate::tr!("Location: {path}", path = visible_text(&request.folder.display().to_string()));
+    ui.add(egui::Label::new(RichText::new(folder).small().color(theme.text_dim)).wrap());
 }
 
 /// 拡張機能のカードに出す、権限と承認の状態。

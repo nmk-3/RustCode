@@ -1,11 +1,8 @@
-//! ようこそページ。大きな操作カードと、言語の絵つきの最近のフォルダー。
-use std::path::Path;
-
+//! ようこそページ。大きな操作カードと最近のフォルダー。
 use eframe::egui::{
-    self, Align2, CursorIcon, FontId, Id, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2,
+    self, CursorIcon, FontId, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2,
 };
 
-use super::filetype::{self, Kind};
 use super::icons::{self, Icon};
 use super::widgets;
 use crate::app::App;
@@ -34,59 +31,6 @@ const LEARN: &[(Icon, &str, &str, &str)] = &[
     (Icon::Menu, mark("Keyboard Shortcuts"), mark("Every action and its keys"), "help.shortcuts"),
 ];
 
-
-/// プロジェクトの印になるファイル名と、その言語。
-const MARKERS: &[(&str, Kind)] = &[
-    ("Cargo.toml", Kind::Rust),
-    ("tsconfig.json", Kind::TypeScript),
-    ("deno.json", Kind::TypeScript),
-    ("package.json", Kind::JavaScript),
-    ("pyproject.toml", Kind::Python),
-    ("requirements.txt", Kind::Python),
-    ("setup.py", Kind::Python),
-    ("go.mod", Kind::Go),
-    ("pom.xml", Kind::Java),
-    ("build.gradle", Kind::Java),
-    ("build.gradle.kts", Kind::Kotlin),
-    ("CMakeLists.txt", Kind::Cpp),
-    ("Gemfile", Kind::Ruby),
-    ("composer.json", Kind::Php),
-    ("Package.swift", Kind::Swift),
-    ("Dockerfile", Kind::Dockerfile),
-];
-
-/// フォルダーの直下を見て、使っていそうな言語を最大 3 つ返す。
-fn project_kinds(dir: &Path) -> Vec<Kind> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let names: Vec<String> = entries.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    let mut kinds: Vec<Kind> = Vec::new();
-    for (marker, kind) in MARKERS {
-        if names.iter().any(|n| n == marker) && !kinds.contains(kind) {
-            // TypeScript があれば JavaScript の印は重ねない。
-            if *kind == Kind::JavaScript && kinds.contains(&Kind::TypeScript) {
-                continue;
-            }
-            kinds.push(*kind);
-        }
-    }
-    // 印がなければ、拡張子から推す。
-    if kinds.is_empty() {
-        for name in &names {
-            let kind = filetype::kind_of_file(name);
-            let data = matches!(
-                kind,
-                Kind::Lock | Kind::GitIgnore | Kind::License | Kind::Readme | Kind::Image | Kind::Archive | Kind::Font
-                    | Kind::Audio | Kind::Video | Kind::Binary | Kind::Log | Kind::Csv | Kind::Markdown | Kind::Json
-                    | Kind::Toml | Kind::Yaml
-            );
-            if !kind.is_generic() && !data && !kinds.contains(&kind) {
-                kinds.push(kind);
-            }
-        }
-    }
-    kinds.truncate(3);
-    kinds
-}
 
 impl App {
     pub(super) fn welcome(&mut self, ui: &mut egui::Ui, actions: &mut Vec<AppAction>) {
@@ -167,8 +111,7 @@ impl App {
         for folder in folders.iter().take(MAX_RECENT) {
             let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned();
             let parent = folder.parent().map(|p| p.display().to_string()).unwrap_or_default();
-            let kinds = project_kinds_cached(ui.ctx(), folder);
-            if recent_row(ui, &self.theme, &name, &parent, &kinds, self.settings.colored_folders).on_hover_text(folder.display().to_string()).clicked() {
+            if recent_row(ui, &self.theme, &name, &parent, self.settings.colored_folders).on_hover_text(folder.display().to_string()).clicked() {
                 chosen = Some(folder.clone());
             }
         }
@@ -190,26 +133,6 @@ impl App {
             ui.add_space(6.0);
         }
     }
-}
-
-/// フォルダーの言語を、一度だけ調べて覚えておく。
-fn project_kinds_cached(ctx: &egui::Context, folder: &Path) -> Vec<Kind> {
-    let id = Id::unique(("project-kinds", folder));
-    if let Some(found) = ctx.data(|d| d.get_temp::<Vec<Kind>>(id)) {
-        return found;
-    }
-    // 応答しないネットワークドライブなどで画面が固まらないように、別のスレッドで調べる。
-    ctx.data_mut(|d| d.insert_temp(id, Vec::<Kind>::new()));
-    let (ctx, folder) = (ctx.clone(), folder.to_path_buf());
-    // スレッドを作れなければ、言語の絵を出さないだけ。
-    let _ = std::thread::Builder::new().name("project-kinds".into()).spawn(move || {
-        let kinds = project_kinds(&folder);
-        if !kinds.is_empty() {
-            ctx.data_mut(|d| d.insert_temp(id, kinds));
-            ctx.request_repaint();
-        }
-    });
-    Vec::new()
 }
 
 fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str) {
@@ -282,8 +205,8 @@ fn action_card(
     response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-/// 最近のフォルダーの 1 行: フォルダーの絵、名前、場所、言語の絵。
-fn recent_row(ui: &mut egui::Ui, theme: &Theme, name: &str, parent: &str, kinds: &[Kind], colored_folders: bool) -> egui::Response {
+/// 最近のフォルダーの 1 行: フォルダーの絵、名前、場所。
+fn recent_row(ui: &mut egui::Ui, theme: &Theme, name: &str, parent: &str, colored_folders: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     let hover = widgets::ease(ui.ctx(), response.id.with("hover"), response.hovered() || response.has_focus());
     let painter = ui.painter();
@@ -291,29 +214,22 @@ fn recent_row(ui: &mut egui::Ui, theme: &Theme, name: &str, parent: &str, kinds:
         painter.rect_filled(rect, tokens::radius::MD, theme.hover.gamma_multiply(hover));
     }
     super::filetype::paint_folder(painter, pos2(rect.left() + 22.0, rect.center().y), 22.0, name, false, colored_folders);
-    // 右端の言語の絵。
-    let mut right = rect.right() - 12.0;
-    let bg = filetype::background(theme.dark);
-    for kind in kinds.iter().rev() {
-        let at = Rect::from_center_size(pos2(right - 8.0, rect.center().y), vec2(16.0, 16.0));
-        filetype::paint_kind(painter, at, *kind, bg);
-        right -= 22.0;
-    }
-    let text_right = right - 6.0;
+    let text_right = rect.right() - 12.0;
     let clip = painter.with_clip_rect(
         Rect::from_min_max(pos2(rect.left() + 40.0, rect.top()), pos2(text_right.max(rect.left() + 44.0), rect.bottom()))
             .intersect(painter.clip_rect()),
     );
-    let title = Scale::Label.font(ui.ctx());
-    let color = widgets::blend(theme.text, theme.accent_text(theme.editor_bg), hover);
-    clip.text(pos2(rect.left() + 44.0, rect.center().y - 8.0), Align2::LEFT_CENTER, name, title, color);
-    clip.text(
-        pos2(rect.left() + 44.0, rect.center().y + 9.0),
-        Align2::LEFT_CENTER,
-        parent,
-        FontId::proportional(tokens::text_size::CAPTION + 0.5),
-        theme.text_dim,
-    );
+    let x = rect.left() + 44.0;
+    let room = text_right - x;
+    if room > 0.0 {
+        let color = widgets::blend(theme.text, theme.accent_text(theme.editor_bg), hover);
+        let title = widgets::fit(&clip, name, Scale::Label.font(ui.ctx()), color, room);
+        clip.galley(pos2(x, rect.center().y - 8.0 - title.size().y / 2.0), title, color);
+        let path = widgets::fit(
+            &clip, parent, FontId::proportional(tokens::text_size::CAPTION + 0.5), theme.text_dim, room,
+        );
+        clip.galley(pos2(x, rect.center().y + 9.0 - path.size().y / 2.0), path, theme.text_dim);
+    }
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -347,22 +263,6 @@ fn card(ui: &mut egui::Ui, theme: &Theme, icon: Icon, title: &str, description: 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn project_languages_come_from_marker_files() {
-        let dir = std::env::temp_dir().join(format!("rustcode-welcome-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for name in ["Cargo.toml", "package.json", "tsconfig.json", "pyproject.toml", "go.mod"] {
-            std::fs::write(dir.join(name), "").unwrap();
-        }
-        let kinds = project_kinds(&dir);
-        assert_eq!(kinds.len(), 3);
-        assert!(kinds.contains(&Kind::Rust));
-        // TypeScript があれば JavaScript は重ねない。
-        assert!(!kinds.contains(&Kind::JavaScript));
-        std::fs::remove_dir_all(&dir).ok();
-        assert!(project_kinds(&dir).is_empty());
-    }
 
     #[test]
     fn every_tip_and_start_card_has_a_shortcut_or_command() {

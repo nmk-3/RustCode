@@ -8,10 +8,14 @@ use eframe::egui;
 use super::App;
 use crate::editor::EditorRequest;
 use crate::editor::intel::{IntelCommand, IntelRequest, ResolveToken};
-use crate::lsp::{LspEvent, Pos, RequestId};
+use crate::lsp::{LanguageService, LspEvent, Pos, RequestId};
 
 /// これより大きい本文は言語サーバーに送らない(打鍵のたびに全文を送るため)。
 const MAX_SYNC_BYTES: usize = 3 * 1024 * 1024;
+
+fn syncable(lsp: &LanguageService, doc: &crate::document::Document) -> bool {
+    doc.text.len() <= MAX_SYNC_BYTES && lsp.owns_buffer_source(doc.lsp_source.as_deref())
+}
 
 #[derive(Default)]
 pub(crate) struct LspGlue {
@@ -195,9 +199,8 @@ impl App {
     /// 開いた・変わった・閉じたドキュメントを伝える。
     fn lsp_sync(&mut self) {
         let (lsp, synced, docs) = (&mut self.lsp, &mut self.lsp_glue.synced, &self.docs);
-        let wanted = |doc: &crate::document::Document| doc.text.len() <= MAX_SYNC_BYTES;
         synced.retain(|id, (path, _)| {
-            let still = docs.iter().any(|d| d.id == *id && d.path.as_ref() == Some(path) && wanted(d))
+            let still = docs.iter().any(|d| d.id == *id && d.path.as_ref() == Some(path) && syncable(lsp, d))
                 && lsp.handles(path);
             if !still {
                 lsp.did_close(path);
@@ -205,15 +208,17 @@ impl App {
             still
         });
         for doc in docs {
-            let Some(path) = doc.path.as_ref().filter(|p| lsp.handles(p) && wanted(doc)) else { continue };
+            let Some(path) = doc.path.as_ref().filter(|p| syncable(lsp, doc) && lsp.handles(p)) else { continue };
             match synced.get_mut(&doc.id) {
                 None => {
-                    lsp.did_open(path, version(doc.revision), &doc.text);
-                    synced.insert(doc.id, (path.clone(), doc.revision));
+                    if lsp.did_open(path, version(doc.revision), &doc.text) {
+                        synced.insert(doc.id, (path.clone(), doc.revision));
+                    }
                 }
                 Some((_, revision)) if *revision != doc.revision => {
-                    *revision = doc.revision;
-                    lsp.did_change(path, version(doc.revision), &doc.text);
+                    if lsp.did_change(path, version(doc.revision), &doc.text) {
+                        *revision = doc.revision;
+                    }
                 }
                 Some(_) => {}
             }
@@ -301,6 +306,32 @@ mod tests {
     use crate::app::tests::Harness;
     use crate::editor::EditorRequest;
     use crate::lsp::LanguageService;
+
+    #[cfg(unix)]
+    #[test]
+    fn external_buffer_does_not_become_syncable_when_its_link_moves_inside() {
+        use std::os::unix::fs::symlink;
+        use crate::document::Document;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let external = temp.path().join("one.rs");
+        let local = root.join("two.rs");
+        std::fs::write(&external, "external text").unwrap();
+        std::fs::write(&local, "local text").unwrap();
+        let alias = root.join("alias.rs");
+        symlink(&external, &alias).unwrap();
+        let mut doc = Document::open(1, &alias).unwrap();
+        let mut service = LanguageService::default();
+        service.configure(true, Some(&root), &eframe::egui::Context::default());
+        assert!(!super::syncable(&service, &doc));
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&local, &alias).unwrap();
+        assert!(!super::syncable(&service, &doc)); // the buffer still contains the external bytes
+        doc.reload().unwrap();
+        assert_eq!(doc.text, "local text");
+        assert!(super::syncable(&service, &doc));
+    }
 
     #[test]
     fn definition_reply_requires_the_original_active_text_tab_and_group() {

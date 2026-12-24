@@ -361,7 +361,7 @@ impl Painter<'_> {
         let job = layout
             .code
             .entry(index)
-            .or_insert_with(|| code_job(language, text, &theme.syntax, theme.text, FontId::monospace(size)))
+            .or_insert_with(|| code_job(language, text, theme.syntax_key(), theme.text, FontId::monospace(size)))
             .clone();
         let frame = Frame::new()
             .fill(theme.layer(crate::theme::Layer::Raised))

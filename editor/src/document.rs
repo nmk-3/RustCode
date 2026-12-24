@@ -87,6 +87,8 @@ pub struct Document {
     /// セッション内で一意。egui の Id(カーソルや undo の保存先)に使う。
     pub id: u64,
     pub path: Option<PathBuf>,
+    // Physical source of this buffer for LSP disclosure checks; never used to save or rename it.
+    pub(crate) lsp_source: Option<PathBuf>,
     pub untitled_name: String,
     /// 改行は常に "\n"。保存時に `crlf` に従って戻す。
     pub text: String,
@@ -128,6 +130,7 @@ impl Document {
         Self {
             id,
             path: None,
+            lsp_source: None,
             untitled_name: format!("Untitled-{number}"),
             text: String::new(),
             saved_text: Arc::default(),
@@ -146,7 +149,9 @@ impl Document {
     }
 
     pub fn open(id: u64, path: &Path) -> io::Result<Self> {
-        let mut bytes = read_regular(path, || false)?;
+        // Read the resolved target we record, not a second lookup of the user-facing alias.
+        let lsp_source = path.canonicalize().ok();
+        let mut bytes = read_regular(lsp_source.as_deref().unwrap_or(path), || false)?;
         // Keep the digest of the exact disk bytes, even if the buffer is reused below.
         let disk_digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
         let (raw, encoding) = decode(&bytes)
@@ -177,6 +182,7 @@ impl Document {
             original_lines,
             id,
             path: Some(path.to_path_buf()),
+            lsp_source,
             untitled_name: String::new(),
             saved_text: snapshot.clone(),
             seen_text: snapshot,
@@ -241,6 +247,7 @@ impl Document {
             self.original_lines = irregular_lines(&bytes);
         }
         self.path = Some(path.to_path_buf());
+        self.lsp_source = path.canonicalize().ok();
         update_snapshot(&mut self.saved_text, &self.text, &self.seen_text);
         self.saved_format = Some((self.encoding, self.crlf));
         self.disk_stamp = disk_stamp(path);
@@ -461,6 +468,8 @@ fn write_file_with(
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let (temp, mut file) = create(path)?;
+    #[cfg(target_os = "macos")]
+    let mut added_provenance = None;
     let written = (|| {
         #[cfg(unix)]
         if let Some(original) = &original {
@@ -474,7 +483,7 @@ fn write_file_with(
         #[cfg(unix)]
         if let Some(original) = &original {
             #[cfg(target_os = "macos")]
-            original.mac_metadata.apply_to(&file)?;
+            { added_provenance = original.mac_metadata.apply_to(&file)?; }
             original.copy_mode(&file)?;
         }
         file.sync_all()
@@ -502,7 +511,7 @@ fn write_file_with(
     if let Some(original) = &original {
         // Keep both descriptors through the last check. Never publish a recovery
         // copy with uncertain metadata; an actual rename failure still retains it.
-        let checked = original.verify_pair(requested, path, &temp, &file);
+        let checked = original.verify_pair(requested, path, &temp, &file, added_provenance.as_deref());
         if let Err(error) = checked {
             remove_our_temp(&temp, &file);
             return Err(error);
@@ -602,12 +611,14 @@ impl SaveTarget {
     }
 
     #[cfg(target_os = "macos")]
-    fn verify_pair(&self, requested: &Path, path: &Path, temp: &Path, replacement: &std::fs::File) -> io::Result<()> {
+    fn verify_pair(
+        &self, requested: &Path, path: &Path, temp: &Path, replacement: &std::fs::File, added_provenance: Option<&[u8]>,
+    ) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         let before = replacement.metadata()?;
         // Read the potentially expensive attribute snapshots first. Check path
         // identity and both descriptors' current timestamps after those reads.
-        self.mac_metadata.verify(replacement)?;
+        self.mac_metadata.verify_with_added_provenance(replacement, added_provenance)?;
         self.mac_metadata.verify(&self.handle)?;
         self.verify(requested, path)?;
         let held = replacement.metadata()?;

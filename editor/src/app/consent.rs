@@ -23,14 +23,23 @@ impl App {
     ) -> bool {
         let unknown = t("Unknown");
         let author: &str = if request.author.is_empty() { &unknown } else { &request.author };
-        compact_warning_heading(
-            ui,
-            theme,
-            &tf("Allow permissions for plugin \"{name}\"?", &[("name", &request.name)]),
-            &tf("ID: {id} · Author: {author}\nThis plugin will not run until you allow it.", &[("id", &request.id), ("author", &author)]),
-        );
-        ui.add_space(8.0);
-        plugin::review_body(ui, theme, request);
+        // The name and author can each be up to 80 characters. Scroll the whole
+        // review, not just the permission list, keeping both actions reachable.
+        let reserve = if ui.available_width() < 180.0 { 116.0 } else { 86.0 };
+        let height = (ctx.content_rect().height() - reserve).clamp(16.0, 490.0);
+        egui::ScrollArea::vertical()
+            .id_salt(("permission-review", &request.id, since.to_bits()))
+            .max_height(height).auto_shrink([false, true])
+            .show(ui, |ui| {
+                compact_warning_heading(
+                    ui,
+                    theme,
+                    &tf("Allow permissions for plugin \"{name}\"?", &[("name", &request.name)]),
+                    &tf("ID: {id} · Author: {author}\nThis plugin will not run until you allow it.", &[("id", &request.id), ("author", &author)]),
+                );
+                ui.add_space(8.0);
+                plugin::review_body(ui, theme, request);
+            });
         ui.add_space(10.0);
         let waited = ctx.input(|i| i.time) - since;
         let ready = waited >= ALLOW_DELAY;
@@ -55,5 +64,73 @@ impl App {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Dialog;
+    use crate::plugin::permission::Permission;
+
+    // Run the actual modal and locate the two rendered button labels, including
+    // clipping. The fixture is never installed or executed.
+    fn visible_text_center(shapes: &[egui::epaint::ClippedShape], label: &str, screen: egui::Rect) -> Option<egui::Pos2> {
+        fn find(shape: &egui::Shape, label: &str, clip: egui::Rect) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let rect = text.visual_bounding_rect();
+                    (clip.contains(rect.min) && clip.contains(rect.max)).then(|| rect.center())
+                }
+                egui::Shape::Vec(items) => items.iter().find_map(|item| find(item, label, clip)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|item| find(&item.shape, label, screen.intersect(item.clip_rect)))
+    }
+
+    #[test]
+    fn long_permission_review_keeps_both_actions_inside_small_window() {
+        for size in [vec2(640.0, 400.0), vec2(320.0, 260.0)] {
+            let mut app = App::with_settings(crate::settings::Settings::default());
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let request = ReviewRequest {
+                id: "p".repeat(64),
+                name: "長い".repeat(40),
+                author: "作者".repeat(40),
+                permissions: vec![
+                    Permission::WorkspaceRead, Permission::WorkspaceWrite, Permission::Fs,
+                    Permission::Process, Permission::Network, Permission::Clipboard,
+                ],
+                command: vec!["not-executed".to_owned(), "argument".repeat(100)],
+                changed: true,
+                folder: std::path::PathBuf::from("/workspace").join("directory".repeat(20)),
+            };
+            app.dialog = Some(Dialog::Permission { request, since: 0.0 });
+            let render = |app: &mut App, time, events| {
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), focused: true, events, ..Default::default()
+                }, |ui| app.dialogs(ui.ctx()))
+            };
+            let mut deny = egui::Pos2::ZERO;
+            for i in 0..6 {
+                let mut output = render(&mut app, f64::from(i) * 0.1, Vec::new());
+                output.textures_delta.clear();
+                if i == 5 {
+                    assert!(visible_text_center(&output.shapes, "Allow", screen).is_some(), "{size:?}");
+                    deny = visible_text_center(&output.shapes, "Don't Allow", screen).expect("visible deny action");
+                }
+            }
+            // The safe action works even before the approval delay has elapsed.
+            for (i, pressed) in [true, false].into_iter().enumerate() {
+                let mut output = render(&mut app, 0.51 + i as f64 * 0.01, vec![
+                    egui::Event::PointerMoved(deny),
+                    egui::Event::PointerButton { pos: deny, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ]);
+                output.textures_delta.clear();
+            }
+            assert!(app.dialog.is_none(), "deny must be reachable without scrolling at {size:?}");
+        }
     }
 }

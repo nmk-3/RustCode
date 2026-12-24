@@ -62,6 +62,7 @@ fn reject_non_plain_acl(acl: &Acl) -> io::Result<()> {
 const MAX_NAMES_BYTES: usize = 64 * 1024;
 const MAX_VALUE_BYTES: usize = 1024 * 1024;
 const MAX_ATTRIBUTES: usize = 256;
+const PROVENANCE: &CStr = c"com.apple.provenance";
 const ALLOWED_FLAGS: u32 = libc::UF_HIDDEN | libc::UF_NODUMP;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -130,7 +131,7 @@ impl SaveMetadata {
         let mut remaining = MAX_VALUE_BYTES;
         for name in names(&list) {
             let name = name?;
-            if !copyable(name) || attrs.len() >= MAX_ATTRIBUTES {
+            if (name != PROVENANCE && !copyable(name)) || attrs.len() >= MAX_ATTRIBUTES {
                 return Err(denied("Cannot safely preserve this file's macOS extended attributes"));
             }
             let mut value = Vec::new();
@@ -141,14 +142,35 @@ impl SaveMetadata {
         Ok(Self { flags, attrs })
     }
 
-    pub(crate) fn apply_to(&self, target: &File) -> io::Result<()> {
-        let existing = Self::read(target)?;
+    // Gatekeeper can stamp newly created files. Never synthesize, copy, or remove that
+    // opaque value. Preserve a source stamp byte-for-byte; if only the new inode is
+    // stamped, pin its own value for the final check without changing the source snapshot.
+    fn take_added_provenance(&self, staged: &mut Self) -> io::Result<Option<Vec<u8>>> {
+        if let Some(original) = self.attrs.get(PROVENANCE) {
+            if staged.attrs.get(PROVENANCE) != Some(original) {
+                return Err(denied("Cannot preserve the file's macOS provenance"));
+            }
+            return Ok(None);
+        }
+        let added = staged.attrs.remove(PROVENANCE);
+        if let Some(value) = &added
+            && (self.attrs.len() >= MAX_ATTRIBUTES
+                || self.attrs.values().map(Vec::len).sum::<usize>() + value.len() > MAX_VALUE_BYTES)
+        {
+            return Err(denied("macOS file metadata exceeds the safe copy limit"));
+        }
+        Ok(added)
+    }
+
+    pub(crate) fn apply_to(&self, target: &File) -> io::Result<Option<Vec<u8>>> {
+        let mut existing = Self::read(target)?;
+        let added = self.take_added_provenance(&mut existing)?;
         if existing.flags & !self.flags != 0 || existing.attrs.iter().any(|(k, v)| self.attrs.get(k) != Some(v)) {
             // Never remove or weaken additional security metadata inherited by the temporary file.
             return Err(denied("The temporary file has different macOS metadata"));
         }
         for (name, value) in &self.attrs {
-            if existing.attrs.contains_key(name) { continue; }
+            if name.as_c_str() == PROVENANCE || existing.attrs.contains_key(name) { continue; }
             // SAFETY: live descriptor, NUL-terminated name and readable value bytes (empty values are valid).
             let result = unsafe {
                 libc::fsetxattr(target.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0, libc::XATTR_CREATE)
@@ -159,26 +181,37 @@ impl SaveMetadata {
             // SAFETY: live descriptor and only ordinary user-settable flags validated at capture.
             if unsafe { libc::fchflags(target.as_raw_fd(), self.flags) } != 0 { return Err(io::Error::last_os_error()); }
         }
-        Ok(())
+        Ok(added)
     }
 
     pub(crate) fn verify(&self, file: &File) -> io::Result<()> {
+        self.verify_with_added_provenance(file, None)
+    }
+
+    pub(crate) fn verify_with_added_provenance(&self, file: &File, added: Option<&[u8]>) -> io::Result<()> {
         let changed = || io::Error::other("macOS file metadata changed during save");
         if check_access_and_flags(file)? != self.flags { return Err(changed()); }
         // Darwin does not promise a listing order. Compare exact names (including count)
         // before reading any values. One extra name is enough to reject a changed file.
         let list = name_list(file)?;
-        let mut actual: Vec<_> = names(&list).take(self.attrs.len() + 1).collect::<io::Result<_>>()?;
+        let count = self.attrs.len() + usize::from(added.is_some());
+        let mut actual: Vec<_> = names(&list).take(count + 1).collect::<io::Result<_>>()?;
+        if actual.len() != count { return Err(changed()); }
         actual.sort_unstable();
+        if added.is_some() {
+            let index = actual.binary_search(&PROVENANCE).map_err(|_| changed())?;
+            actual.remove(index);
+        }
         if actual.into_iter().ne(self.attrs.keys().map(CString::as_c_str)) { return Err(changed()); }
 
         // Compare one value at a time instead of rebuilding the entire snapshot.
         // Keep the size query even for resource forks, which support partial reads.
-        let largest = self.attrs.values().map(Vec::len).max().unwrap_or(0);
-        let mut scratch = Vec::with_capacity(largest);
-        for (name, expected) in &self.attrs {
+        let values = self.attrs.iter().map(|(k, v)| (k.as_c_str(), v.as_slice()))
+            .chain(added.map(|value| (PROVENANCE, value)));
+        let mut scratch = Vec::with_capacity(values.clone().map(|(_, v)| v.len()).max().unwrap_or(0));
+        for (name, expected) in values {
             read_value(file, name, &mut scratch, expected.len())?;
-            if scratch != *expected { return Err(changed()); }
+            if scratch != expected { return Err(changed()); }
         }
         Ok(())
     }
@@ -305,6 +338,50 @@ mod tests {
         set_attr(&original, c"com.rustcode.extra", b"different");
         assert!(SaveMetadata::read(&original).unwrap().apply_to(&temp).is_err());
         assert_eq!(SaveMetadata::read(&temp).unwrap(), before);
+    }
+
+    #[test]
+    fn provenance_must_be_preserved_but_is_never_written_by_the_editor() {
+        fn snapshot(stamp: Option<&[u8]>) -> SaveMetadata {
+            let attrs = stamp.map(|value| (PROVENANCE.to_owned(), value.to_vec())).into_iter().collect();
+            SaveMetadata { flags: 0, attrs }
+        }
+        for (original, staged, allowed) in [
+            (None, None, true), (None, Some(&b"new"[..]), true),
+            (Some(&b"old"[..]), Some(&b"old"[..]), true),
+            (Some(&b"old"[..]), None, false), (Some(&b"old"[..]), Some(&b"new"[..]), false),
+        ] {
+            let subject = snapshot(original);
+            let result = subject.take_added_provenance(&mut snapshot(staged));
+            assert_eq!(result.is_ok(), allowed);
+            if let Ok(added) = result {
+                assert_eq!(added.as_deref(), staged.filter(|_| original.is_none()));
+            }
+        }
+        assert!(!copyable(PROVENANCE));
+    }
+
+    #[test]
+    fn atomic_resave_preserves_the_actual_system_stamp() {
+        let dir = crate::paths::TempDir::new("mac-resave");
+        let path = dir.0.join("editor.txt");
+        crate::document::write_file(&path, b"first").unwrap();
+        let mut original = SaveMetadata::read(&File::open(&path).unwrap()).unwrap();
+        for contents in [b"second".as_slice(), b"third"] {
+            crate::document::write_file(&path, contents).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), contents);
+            original.verify(&File::open(&path).unwrap()).unwrap();
+        }
+        // Validate replacement-only tracking using the real OS-issued stamp when present;
+        // exercise the policy matrix above on systems that do not stamp test files.
+        if let Some(stamp) = original.attrs.remove(PROVENANCE) {
+            let file = File::open(path).unwrap();
+            assert!(original.verify(&file).is_err());
+            original.verify_with_added_provenance(&file, Some(&stamp)).unwrap();
+            let mut wrong = stamp;
+            wrong.push(0);
+            assert!(original.verify_with_added_provenance(&file, Some(&wrong)).is_err());
+        }
     }
 
     #[test]

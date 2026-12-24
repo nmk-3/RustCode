@@ -224,6 +224,7 @@ impl App {
         let center = rect.center();
         let painter = ui.painter();
         let faint = self.theme.raised(self.theme.editor_bg, 0.09);
+        let key_ink = crate::theme::ensure_contrast(self.theme.text_dim, faint, 4.5);
         let logo = egui::Rect::from_center_size(center - vec2(0.0, 90.0), vec2(110.0, 110.0));
         if rect.height() > 340.0 {
             icons::app_logo(painter, logo);
@@ -246,7 +247,7 @@ impl App {
         };
         let keys = rows.map(|(_, id)| {
             let key = crate::shortcuts::shown(&self.settings.shortcut_overrides, id);
-            painter.layout_no_wrap(key.into_owned(), FontId::proportional(11.5), self.theme.text_dim)
+            painter.layout_no_wrap(key.into_owned(), FontId::proportional(11.5), key_ink)
         });
         let widest = keys.iter().map(|k| k.size().x).fold(0.0, f32::max);
         let key_x = (center.x + 12.0).min(rect.right() - widest - 20.0);
@@ -262,7 +263,7 @@ impl App {
             painter.galley(pos2(key_x - gap - text.size().x, y - text.size().y / 2.0), text, self.theme.text_dim);
             let cap = egui::Rect::from_min_size(pos2(key_x, y - 10.0), galley.size() + vec2(12.0, 5.0));
             painter.rect_filled(cap, 4.0, faint);
-            painter.galley(cap.center() - galley.size() / 2.0, galley, self.theme.text_dim);
+            painter.galley(cap.center() - galley.size() / 2.0, galley, key_ink);
         }
     }
 }

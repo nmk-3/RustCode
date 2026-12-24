@@ -20,8 +20,9 @@ impl App {
         let Some(path) = self.index_of(doc).and_then(|i| self.docs[i].path.clone()) else { return };
         let salt = group.salt;
         let root = self.explorer.root().map(Path::to_path_buf);
-        let base = root.as_deref().filter(|r| path.starts_with(r));
-        let shown = base.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(&path);
+        let relative = root.as_deref().and_then(|r| crate::paths::explorer_relative(&path, r));
+        let base = root.as_deref().filter(|_| relative.is_some());
+        let shown = relative.unwrap_or(&path);
 
         // (表示名, そこまでのパス)。
         let mut at = base.map_or_else(PathBuf::new, Path::to_path_buf);

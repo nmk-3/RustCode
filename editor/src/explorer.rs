@@ -171,6 +171,16 @@ struct WatchRoot {
     physical: Option<PathBuf>,
 }
 
+fn watch_file_keys(paths: &[PathBuf]) -> HashSet<String> {
+    let mut keys = HashSet::with_capacity(paths.len());
+    for path in paths {
+        keys.insert(path_key(path));
+        #[cfg(target_os = "macos")]
+        if let Some(alias) = crate::paths::mac_system_alias(path) { keys.insert(path_key(&alias)); }
+    }
+    keys
+}
+
 impl WatchRoot {
     fn native(&self) -> &Path {
         #[cfg(target_os = "macos")]
@@ -360,13 +370,22 @@ fn folder_menu(ui: &mut egui::Ui, dir: &Path, ops: &mut Vec<Op>) {
     }
 }
 
-pub(crate) fn reveal_label() -> std::borrow::Cow<'static, str> {
-    if cfg!(target_os = "macos") { crate::i18n::t("Reveal in Finder") } else { crate::i18n::t("Reveal in File Explorer") }
+pub(crate) fn reveal_label(is_directory: bool) -> std::borrow::Cow<'static, str> {
+    if cfg!(target_os = "macos") {
+        crate::i18n::t("Reveal in Finder")
+    } else if cfg!(target_os = "linux") {
+        // xdg-open opens directories; it does not select a file in the desktop file manager.
+        if is_directory { crate::i18n::t("Open Folder in File Manager") } else { crate::i18n::t("Open Containing Folder") }
+    } else {
+        crate::i18n::t("Reveal in File Explorer")
+    }
 }
 
 pub(crate) fn file_manager_error(error: &std::io::Error) -> String {
     if cfg!(target_os = "macos") {
         crate::i18n::tf("Cannot launch Finder: {error}", &[("error", &error)])
+    } else if cfg!(target_os = "linux") {
+        crate::i18n::tf("Cannot launch File Manager: {error}", &[("error", &error)])
     } else {
         crate::i18n::tf("Cannot launch File Explorer: {error}", &[("error", &error)])
     }
@@ -405,7 +424,7 @@ fn entry_menu(ui: &mut egui::Ui, root: &Path, entry: &Entry, menus: &Menus, ops:
         ops.push(Op::CopyText(relative.display().to_string()));
         ui.close();
     }
-    if ui.button(reveal_label()).clicked() {
+    if ui.button(reveal_label(entry.is_dir)).clicked() {
         ops.push(Op::Reveal(entry.path.clone()));
         ui.close();
     }
@@ -609,9 +628,8 @@ impl Explorer {
 
     pub(crate) fn reveal_while_editing(&mut self, path: &Path, is_dir: bool, active: Option<&Path>) {
         let Some(root) = self.root.clone() else { return };
-        if !path.starts_with(&root) { return; }
+        if !self.reveal_entry(&root, path, is_dir) { return; }
         self.collapsed = false;
-        self.reveal_entry(&root, path, is_dir);
         // An explicit reveal must survive the next frame, until the document actually changes.
         self.last_active = active.map(Path::to_path_buf);
     }
@@ -699,8 +717,9 @@ impl Explorer {
             return;
         }
         self.watched_files = files.map(Path::to_path_buf).collect();
+        let keys = watch_file_keys(&self.watched_files);
         if let Ok(mut touched) = self.touched.lock() {
-            touched.files = self.watched_files.iter().map(|p| path_key(p)).collect();
+            touched.files = keys;
         }
     }
 
@@ -818,16 +837,24 @@ impl Explorer {
             return;
         }
         self.last_active = active.map(Path::to_path_buf);
-        let Some(active) = active.filter(|p| p.starts_with(root)) else { return };
+        let Some(active) = active else { return };
         self.reveal_entry(root, active, false);
     }
 
-    fn reveal_entry(&mut self, root: &Path, path: &Path, is_dir: bool) {
+    fn reveal_entry(&mut self, root: &Path, path: &Path, is_dir: bool) -> bool {
+        // Store the tree's spelling, rather than the native file picker's alias.
+        let Some(relative) = crate::paths::explorer_relative(path, root) else { return false };
+        let mapped;
+        let path = if path.starts_with(root) { path } else {
+            mapped = root.join(relative);
+            &mapped
+        };
         for dir in path.ancestors().skip(1).take_while(|d| *d != root && d.starts_with(root)) {
             self.expanded.insert(dir.to_path_buf());
         }
         self.selected = Some((path.to_path_buf(), is_dir));
         self.scroll_to = Some(path.to_path_buf());
+        true
     }
 
     /// 新規作成の対象フォルダー: 選択中のフォルダー、または選択中のファイルの親。
@@ -1427,6 +1454,32 @@ mod tests {
             .collect()
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reveal_and_follow_system_alias_tabs_use_the_workspace_spelling() {
+        for (root, alias) in [
+            ("/tmp/work", "/private/tmp/work"),
+            ("/private/tmp/work", "/tmp/work"),
+        ] {
+            let root = PathBuf::from(root);
+            let alias = Path::new(alias);
+            let document = alias.join("docs/sub/Note.txt");
+            let shown = root.join("docs/sub/Note.txt");
+            let mut tree = Explorer::default();
+            tree.set_root(root.clone());
+            tree.follow_active(&root, Some(&document));
+            assert_eq!(tree.selected, Some((shown.clone(), false)));
+            assert_eq!(tree.scroll_to.as_ref(), Some(&shown));
+            assert!(tree.expanded.contains(&root.join("docs/sub")));
+            tree.collapsed = true;
+            tree.reveal_while_editing(&alias.join("docs"), true, Some(&document));
+            tree.follow_active(&root, Some(&document));
+            assert!(!tree.collapsed);
+            assert_eq!(tree.selected, Some((root.join("docs"), true)));
+            assert_eq!(tree.target_dir(&root), root.join("docs"));
+        }
+    }
+
     #[test]
     fn explicit_reveal_survives_following_the_same_document() {
         let root = PathBuf::from("project");
@@ -1621,6 +1674,30 @@ mod tests {
         let neighbour = Path::new("/private/tmp/actual-other/sub/gone");
         assert!(root.display_path(neighbour).is_none());
         assert!(super::listing::under_git(root.display_path(&native.join(".git/index")).unwrap().strip_prefix(&display).unwrap()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn watch_matches_system_aliases_with_a_physical_workspace() {
+        // Directly feed the path FSEvents supplies: a root-scoped initial scan
+        // or focus-triggered poll must not accidentally satisfy this assertion.
+        let display = Path::new("/tmp/rustcode-watch-alias");
+        let native = Path::new("/private/tmp/rustcode-watch-alias");
+        let root = super::WatchRoot { display: native.into(), physical: None };
+        let document = display.join("dir/ReadMe.txt");
+        let keys = super::watch_file_keys(std::slice::from_ref(&document));
+        assert!(root.touches(&native.join("dir/ReadMe.txt"), &keys));
+        assert!(!root.touches(&native.join("dir/readme.txt"), &keys));
+        assert!(!root.touches(&native.join("other/ReadMe.txt"), &keys));
+        assert!(crate::paths::mac_system_alias(Path::new("/private/tmp-other/f")).is_none());
+
+        // The chosen workspace may itself be reached through an ordinary symlink.
+        // In that case display_path already maps the root; registration must still
+        // cope with the tab using the other system spelling of this displayed root.
+        let root = super::WatchRoot { display: display.into(), physical: Some("/Volumes/actual".into()) };
+        let keys = super::watch_file_keys(&[native.join("dir/name")]);
+        assert!(root.touches(Path::new("/Volumes/actual/dir/name"), &keys));
+        assert!(!root.touches(Path::new("/Volumes/actual/dir/another-link"), &keys));
     }
 
     #[test]

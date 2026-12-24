@@ -101,6 +101,26 @@ impl Harness {
 }
 
 #[test]
+fn scroll_tail_counts_empty_space_already_inside_the_editor() {
+    // Set the same pending scroll position used by the minimap, then let egui
+    // clamp it to the layout's actual scroll extent. No cursor or text changes.
+    for (text, max, min) in [
+        (String::new(), 20.0, 0.0),
+        ("line\n".repeat(8), 220.0, 80.0),
+        ("line\n".repeat(100), 2040.0, 1840.0),
+    ] {
+        let mut h = Harness::new("scroll.txt", &text);
+        let initial = h.view.position_of(h.doc.id).unwrap().sel;
+        h.view.docs.get_mut(&h.doc.id).unwrap().pending_scroll = Some(100_000.0);
+        for _ in 0..3 { h.frame(Vec::new()); }
+        let pos = h.view.position_of(h.doc.id).unwrap();
+        assert!(pos.offset >= min && pos.offset <= max, "lines {}: {}", text.lines().count(), pos.offset);
+        assert_eq!(pos.sel, initial);
+        assert_eq!(h.doc.text, text);
+    }
+}
+
+#[test]
 fn typing_pairs_indents_and_undoes() {
     let mut h = Harness::new("a.rs", "");
     h.typed("fn f() ");
@@ -136,6 +156,27 @@ fn tab_indents_and_backspace_removes() {
     assert_eq!(h.doc.text, "(a\nb\n");
     h.key(Key::Backspace);
     assert_eq!(h.doc.text, "a\nb\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn modified_mac_tab_never_falls_back_to_indentation() {
+    let mut h = Harness::new("a.rs", "a\nb\n");
+    for modifiers in [Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT, Modifiers::COMMAND] {
+        h.key_with(Key::Tab, modifiers);
+        assert_eq!(h.doc.text, "a\nb\n");
+    }
+    // TextEdit also receives a Tab if a preceding paste bypasses our normal key handler.
+    h.frame(vec![Event::Paste("x".into()), Event::Key {
+        key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL,
+    }]);
+    assert_eq!(h.doc.text, "xa\nb\n");
+    h.frame(vec![Event::Ime(ImeEvent::Preedit { text: "に".into(), active_range_chars: None })]);
+    let composing = h.doc.text.clone();
+    h.key_with(Key::Tab, Modifiers::CTRL);
+    assert_eq!(h.doc.text, composing);
+    h.frame(vec![Event::Ime(ImeEvent::Commit("日".into()))]);
+    assert_eq!(h.doc.text, "x日a\nb\n");
 }
 
 #[test]

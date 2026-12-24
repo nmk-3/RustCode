@@ -1,4 +1,62 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+// Only these native root-level system symlinks are interchangeable. Verify the
+// link once; never resolve child entries, which may be moved, deleted, linked,
+// or have distinct names on a case-sensitive volume.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_system_alias(path: &Path) -> Option<PathBuf> {
+    const ALIASES: [(&str, &str); 3] =
+        [("/tmp", "/private/tmp"), ("/var", "/private/var"), ("/etc", "/private/etc")];
+    static VERIFIED: std::sync::OnceLock<[bool; ALIASES.len()]> = std::sync::OnceLock::new();
+    for (index, (short, physical)) in ALIASES.into_iter().enumerate() {
+        let (other, rest) = if let Ok(rest) = path.strip_prefix(short) {
+            (physical, rest)
+        } else if let Ok(rest) = path.strip_prefix(physical) {
+            (short, rest)
+        } else { continue };
+        let verified = VERIFIED.get_or_init(|| ALIASES.map(|(short, physical)| {
+            std::fs::read_link(short).is_ok_and(|target| Path::new("/").join(target) == Path::new(physical))
+        }));
+        return verified[index].then(|| Path::new(other).join(rest));
+    }
+    None
+}
+
+// A lexical relative path for Explorer entries, not a workspace-trust or
+// filesystem access check. Keep every child component, including its case and
+// symlink spelling, and accept the two verified system spellings on macOS.
+pub(crate) fn explorer_relative<'a>(path: &'a Path, base: &Path) -> Option<&'a Path> {
+    let relative = path.strip_prefix(base).ok();
+    #[cfg(target_os = "macos")]
+    let relative = relative.or_else(|| {
+        let alias = mac_system_alias(base)?;
+        path.strip_prefix(alias).ok()
+    }).filter(|relative| !relative.components().any(|c| matches!(c, std::path::Component::ParentDir)));
+    relative
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn explorer_relative_matches_only_the_verified_system_prefix() {
+    for (short, physical) in [("/tmp", "/private/tmp"), ("/var", "/private/var"), ("/etc", "/private/etc")] {
+        let short = Path::new(short);
+        let physical = Path::new(physical);
+        if mac_system_alias(short).is_none() { continue; }
+        for (root, alias) in [(short, physical), (physical, short)] {
+            let base = root.join("Workspace");
+            let alternate = alias.join("Workspace");
+            let file = alternate.join("Sub/Note.txt");
+            assert_eq!(explorer_relative(&file, &base), Some(Path::new("Sub/Note.txt")));
+            assert_eq!(explorer_relative(&alternate, &base), Some(Path::new("")));
+            assert!(explorer_relative(&alias.join("Workspace-other/Note.txt"), &base).is_none());
+            assert!(explorer_relative(&alias.join("workspace/Note.txt"), &base).is_none());
+            assert!(explorer_relative(&alternate.join("../outside.txt"), &base).is_none());
+            assert!(explorer_relative(&base.join("../outside.txt"), &base).is_none());
+        }
+    }
+    assert!(mac_system_alias(Path::new("/private/tmp-other/Note.txt")).is_none());
+    assert!(explorer_relative(Path::new("/Users/elsewhere/Note.txt"), Path::new("/private/tmp/work")).is_none());
+}
 
 /// 読み取り用の配布資材の場所。
 #[cfg(target_os = "linux")]

@@ -124,7 +124,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{Key, Modifiers};
+    use eframe::egui::{Event, Key, Modifiers, PointerButton};
 
     use super::*;
     use crate::app::tests::Harness;
@@ -139,6 +139,55 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("{what} が終わりません");
+    }
+
+    /// リンク(Windows はジャンクション)でフォルダーを開いても、ソース管理から開くタブは
+    /// 開いたときの名前を使う。実体の名前で開くと、名前の変更や削除にタブが付いてこない。
+    #[test]
+    fn source_control_opens_files_by_the_spelling_of_the_opened_folder() {
+        let temp = crate::paths::TempDir::new("git-link");
+        let real = temp.0.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(&real).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        for (name, value) in
+            [("user.name", "テスト"), ("user.email", "test@example.com"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")]
+        {
+            git(&["config", name, value]);
+        }
+        std::fs::write(real.join("note.txt"), "一行目\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "最初"]);
+        std::fs::write(real.join("note.txt"), "一行目を変更\n").unwrap();
+        let link = temp.0.join("link");
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let mut h = Harness::new();
+        h.app.explorer.set_root(link.clone());
+        h.app.git_root_changed();
+        until(&mut h, "状態の読み込み", |h| h.app.git.change_count() == 1);
+        let ctx = h.ctx.clone();
+        h.app.run_command("view.scm", Some(&ctx));
+        h.idle();
+        let row = h.text_position("note.txt").expect("変更の一覧の行");
+        for pressed in [true, false] {
+            h.frame(vec![
+                Event::PointerMoved(row),
+                Event::PointerButton { pos: row, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]);
+        }
+        h.idle();
+        assert!(matches!(h.app.group().active_tab().unwrap().content, TabContent::Diff(_)));
+        assert_eq!(h.app.active_path(), Some(link.join("note.txt").as_path()));
     }
 
     #[test]

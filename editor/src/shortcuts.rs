@@ -31,10 +31,18 @@ pub(crate) fn label<'a>(overrides: &'a Overrides, id: &str) -> &'a str {
     if default_available(overrides, id) { shortcut_label(id) } else { "" }
 }
 
-/// A pre-existing custom chord wins over the two defaults introduced in the Mac preview.
+/// A pre-existing custom chord wins over defaults introduced during the Mac preview.
+fn mac_changed_default(id: &str) -> bool {
+    cfg!(target_os = "macos") && matches!(id, "edit.gotoLine" | "edit.replace" | "view.nextTab" | "view.previousTab")
+}
+
+pub(crate) fn tab_cycle(id: &str) -> bool {
+    matches!(id, "view.nextTab" | "view.previousTab")
+}
+
 pub(crate) fn default_available(overrides: &Overrides, id: &str) -> bool {
     !overrides.contains_key(id)
-        && !(cfg!(target_os = "macos") && matches!(id, "edit.gotoLine" | "edit.replace")
+        && !(mac_changed_default(id)
             && overrides.values().any(|saved| saved == shortcut_label(id)))
 }
 
@@ -196,6 +204,15 @@ pub(crate) fn captured(modifiers: Modifiers, key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(modifiers, key)
 }
 
+/// Ctrl や Shift そのものは、割り当てるキーにしない(押すたびにコマンドが動いてしまう)。
+pub(crate) fn is_modifier_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight
+            | Key::AltLeft | Key::AltRight | Key::SuperLeft | Key::SuperRight
+    )
+}
+
 /// A settings entry has one key, strictly normalized, not a sequence or malformed chord.
 fn parse_user(value: &str) -> Option<KeyboardShortcut> {
     if value.len() > 64 {
@@ -229,11 +246,16 @@ pub(crate) enum Conflict {
     Plugin(String),
 }
 
-/// Windows egui-winit emits a clipboard event, not a pressed key, for these aliases.
+/// macOS owns Command+Tab for switching applications, not editor tabs.
+pub(crate) fn native_app_switch(key: KeyboardShortcut) -> bool {
+    cfg!(target_os = "macos") && key.logical_key == Key::Tab && key.modifiers.command
+}
+
+/// OS/backend-owned chords must not be advertised as RustCode shortcuts.
 pub(crate) fn backend_consumed(key: KeyboardShortcut) -> bool {
-    cfg!(windows)
+    native_app_switch(key) || (cfg!(windows)
         && ((key.logical_key == Key::Insert && (key.modifiers.command || key.modifiers.shift))
-            || (key.logical_key == Key::Delete && key.modifiers.shift))
+            || (key.logical_key == Key::Delete && key.modifiers.shift)))
 }
 
 /// Keep other built-in default keys reserved even after reassignment, so every individual reset
@@ -257,7 +279,7 @@ fn validate_binding(id: &str, value: &str, overrides: &Overrides, plugins: &[(Ke
     if let Some((_, other)) = BUILTIN_SHORTCUTS
         .iter()
         .find(|(binding, other)| *binding == key && *other != id)
-        && !(loading && cfg!(target_os = "macos") && matches!(*other, "edit.replace" | "edit.gotoLine"))
+        && !(loading && mac_changed_default(other))
     {
         return Err(Conflict::Command((*other).to_owned()));
     }
@@ -384,6 +406,33 @@ mod tests {
         assert_eq!(shown(&values, "edit.gotoLine"), "Control+G");
         assert!(matches!(validate("file.new", "Ctrl+Alt+F", &Overrides::new(), &[]), Err(Conflict::Command(_))));
         assert_eq!(validate("file.save", "Cmd+H", &Overrides::new(), &[]), Err(Conflict::Protected));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_tab_shortcuts_use_physical_control_and_preserve_existing_assignments() {
+        let mut values = Overrides::from([
+            ("file.new".into(), "Control+Tab".into()),
+            ("file.open".into(), "Control+Shift+Tab".into()),
+            ("view.nextTab".into(), "Ctrl+Tab".into()),
+        ]);
+        sanitize(&mut values);
+        assert_eq!(values.len(), 2);
+        assert_eq!(shown(&values, "file.new"), "Control+Tab");
+        assert_eq!(shown(&values, "file.open"), "Control+Shift+Tab");
+        assert_eq!(shown(&values, "view.nextTab"), "");
+        assert_eq!(shown(&values, "view.previousTab"), "");
+        values.clear();
+        assert_eq!(shown(&values, "view.nextTab"), "Control+Tab");
+        assert_eq!(shown(&values, "view.previousTab"), "Control+Shift+Tab");
+        for id in ["file.new", "view.nextTab", "view.previousTab"] {
+            for chord in ["Cmd+Tab", "Cmd+Shift+Tab"] {
+                assert_eq!(validate(id, chord, &values, &[]), Err(Conflict::Protected));
+                assert!(backend_consumed(parse_user(chord).unwrap()));
+            }
+        }
+        assign(&mut values, "view.nextTab", "Control+Tab", &[]).unwrap();
+        assert!(values.is_empty());
     }
 
     #[test]

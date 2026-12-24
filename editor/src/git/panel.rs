@@ -1,6 +1,5 @@
 //! サイドバーの「ソース管理」。
 use std::collections::HashSet;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -358,7 +357,7 @@ impl GitState {
         }
         for entry in entries.iter().take(MAX_ROWS) {
             let selected = self.panel.selected.as_ref().is_some_and(|(s, rel)| *s == section && *rel == entry.rel);
-            if change_row(ui, theme, &snapshot.top, section, entry, selected, actions) {
+            if change_row(ui, theme, snapshot, section, entry, selected, actions) {
                 self.panel.selected = Some((section, entry.rel.clone()));
             }
         }
@@ -407,7 +406,7 @@ impl GitState {
             });
             if self.expanded.as_deref() == Some(commit.id.as_str()) {
                 let files = self.commit_files.get(&commit.id).cloned().flatten();
-                commit_file_rows(ui, theme, &snapshot.top, &commit.id, files, i == last, actions);
+                commit_file_rows(ui, theme, snapshot, &commit.id, files, i == last, actions);
             }
         }
     }
@@ -417,7 +416,7 @@ impl GitState {
 fn commit_file_rows(
     ui: &mut egui::Ui,
     theme: &Theme,
-    top: &Path,
+    snapshot: &Snapshot,
     id: &str,
     files: Option<CommitFiles>,
     last: bool,
@@ -476,7 +475,7 @@ fn commit_file_rows(
         };
         if response.on_hover_text(tip).clicked() {
             actions.push(AppAction::OpenCommitDiff {
-                path: top.join(&file.rel),
+                path: snapshot.as_opened(snapshot.top.join(&file.rel)),
                 orig: file.orig.clone(),
                 id: id.to_owned(),
             });
@@ -711,7 +710,7 @@ fn section_header(
 fn change_row(
     ui: &mut egui::Ui,
     theme: &Theme,
-    top: &Path,
+    snapshot: &Snapshot,
     section: Section,
     entry: &Entry,
     selected: bool,
@@ -721,7 +720,9 @@ fn change_row(
     if !ui.is_rect_visible(rect) {
         return false;
     }
-    let path = top.join(entry.rel.trim_end_matches('/'));
+    let path = snapshot.top.join(entry.rel.trim_end_matches('/'));
+    // git の操作は `path`(実体の場所)、エディターで開くのは `shown`(開いたフォルダーの名前)。
+    let shown = snapshot.as_opened(path.clone());
     let staged = section == Section::Staged;
     let status = if staged { entry.index } else { entry.work }.unwrap_or(FileStatus::Modified);
     let response = ui.interact(rect, Id::unique(("git-row", section, &entry.rel)), Sense::click());
@@ -787,14 +788,14 @@ fn change_row(
     };
     let paths = vec![path.clone()];
     let act = |icon: Icon| match icon {
-        Icon::OpenFile => AppAction::OpenFile(path.clone()),
+        Icon::OpenFile => AppAction::OpenFile(shown.clone()),
         Icon::Minus => AppAction::Git(GitAction::Unstage(paths.clone())),
         Icon::Discard => AppAction::Git(GitAction::Discard(paths.clone())),
         _ => AppAction::Git(GitAction::Stage(paths.clone())),
     };
     response.context_menu(|ui| {
         if section != Section::Conflicts && ui.button(t("Open Changes")).clicked() {
-            actions.push(AppAction::OpenDiff { path: path.clone(), staged });
+            actions.push(AppAction::OpenDiff { path: shown.clone(), staged });
         }
         for (icon, tip) in buttons {
             if ui.button(t_dyn(tip)).clicked() {
@@ -812,8 +813,8 @@ fn change_row(
     } else if response.clicked() {
         // 競合は、エディターで直す。
         actions.push(match section {
-            Section::Conflicts => AppAction::OpenFile(path.clone()),
-            _ => AppAction::OpenDiff { path: path.clone(), staged },
+            Section::Conflicts => AppAction::OpenFile(shown.clone()),
+            _ => AppAction::OpenDiff { path: shown.clone(), staged },
         });
         return true;
     }

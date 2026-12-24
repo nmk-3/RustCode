@@ -197,9 +197,9 @@ fn screen_menu_height(ui: &egui::Ui) -> f32 {
     (ui.ctx().content_rect().height() - 60.0).max(120.0)
 }
 
-/// Only File opts out of the popup's default height. Other menus keep their original budget.
+/// File and Edit opt out of the default popup height. Other menus keep their original budget.
 pub(crate) fn set_file_menu_height(ui: &mut egui::Ui, title_key: &str) {
-    if title_key == "File" {
+    if matches!(title_key, "File" | "Edit") {
         ui.set_max_height(screen_menu_height(ui));
     }
 }
@@ -215,11 +215,40 @@ pub(crate) fn items_with(
     actions: &mut Vec<AppAction>,
 ) {
     let width = menu_width(ui, entries, overrides);
-    ui.set_width(width);
     ui.spacing_mut().item_spacing.y = 0.0;
     // 画面が低いときは、メニューの中をスクロールする。
     let height = screen_menu_height(ui);
-    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+    let needed: f32 = entries.iter().map(|entry| match entry { Separator => 11.0, Item(..) => ROW }).sum();
+    let scroll_hint = needed > height.min(ui.available_height());
+    let mut area = egui::ScrollArea::vertical().max_height(height);
+    let mut outer_width = width;
+    if scroll_hint {
+        // A visible non-overlay thumb signals the remaining items without
+        // covering the keyboard shortcuts on the right of each menu row.
+        {
+            let scroll = &mut ui.spacing_mut().scroll;
+            scroll.floating = false;
+            scroll.bar_width = 5.0;
+            scroll.bar_inner_margin = 5.0;
+            scroll.bar_outer_margin = 3.0;
+            scroll.foreground_color = false;
+        }
+        {
+            let v = ui.visuals_mut();
+            v.extreme_bg_color = theme.popup_bg;
+            v.widgets.inactive.bg_fill = crate::theme::ensure_contrast(
+                crate::theme::mix(theme.popup_bg, theme.text_dim, 0.78), theme.popup_bg, 3.0);
+            v.widgets.hovered.bg_fill = crate::theme::ensure_contrast(theme.text_dim, theme.popup_bg, 4.0);
+            v.widgets.active.bg_fill = theme.text;
+        }
+        area = area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+        // スクロールバーの分はメニューを広げる。行を削ると、いちばん長い項目が「…」になる。
+        outer_width = (width + ui.spacing().scroll.allocated_width())
+            .min((ui.ctx().content_rect().width() - 24.0).max(160.0));
+    }
+    ui.set_width(outer_width);
+    area.show(ui, |ui| {
+        let width = ui.available_width().min(width);
         for entry in entries {
             match *entry {
                 Separator => {
@@ -325,6 +354,72 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_menus_use_the_same_subtle_scrollbar() {
+        for name in ["Dark Modern", "Light Modern"] {
+            let theme = Theme::builtin().into_iter().find(|theme| theme.name == name).unwrap();
+            for title in ["File", "Edit"] {
+                let (_, entries) = MENUS.iter().find(|(key, _)| *key == title).unwrap();
+                let ctx = egui::Context::default();
+                theme.apply(&ctx);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    items(ui, &theme, entries, &Overrides::new(), &mut Vec::new());
+                    let scroll = &ui.spacing().scroll;
+                    assert!(!scroll.floating);
+                    assert_eq!(scroll.bar_width, 5.0);
+                    assert!(crate::theme::contrast(ui.visuals().widgets.inactive.bg_fill, theme.popup_bg) >= 2.99);
+                });
+                output.textures_delta.clear();
+            }
+            // Short menus retain the ordinary floating style and don't reserve track width.
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                items(ui, &theme, &[Item("edit.undo", "Undo")], &Overrides::new(), &mut Vec::new());
+                assert!(ui.spacing().scroll.floating);
+                assert_eq!(ui.spacing().scroll.bar_width, 10.0);
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn scrolling_edit_menu_does_not_cut_its_longest_name() {
+        use crate::i18n::{Pack, set_language, set_packs};
+        let long = "Закомментировать/раскомментировать строку".to_owned();
+        let table = [("Toggle Line Comment".to_owned(), long.clone())].into_iter().collect();
+        set_packs(vec![Pack { language: "xx".into(), name: "X".into(), table }]);
+        set_language("xx");
+        let ctx = egui::Context::default();
+        let theme = Theme::builtin().remove(0);
+        let (_, entries) = MENUS.iter().find(|(title, _)| *title == "Edit").unwrap();
+        let mut found = None;
+        // 低い画面なので、縦のスクロールバーが出る。
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| items(ui, &theme, entries, &Overrides::new(), &mut Vec::new()));
+            output.textures_delta.clear();
+            found = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == long => Some(t.galley.elided),
+                _ => None,
+            });
+        }
+        assert_eq!(found, Some(false));
+        set_language("en");
+        set_packs(vec![]);
+    }
+
+    #[test]
     fn every_menu_item_runs_an_existing_command() {
         let entries = MENUS.iter().flat_map(|m| m.1).chain(MANAGE);
         for entry in entries {
@@ -340,7 +435,8 @@ mod tests {
         for (height, menu, last, initially_visible) in [
             (800.0, "File", "Exit", true),
             (400.0, "File", "Exit", false),
-            (800.0, "Edit", "Trim Trailing Whitespace", false),
+            (800.0, "Edit", "Trim Trailing Whitespace", true),
+            (400.0, "Edit", "Trim Trailing Whitespace", false),
             (800.0, "View", "Reset Zoom", false),
         ] {
             let (_, entries) = MENUS.iter().find(|(title, _)| *title == menu).unwrap();

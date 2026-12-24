@@ -20,6 +20,11 @@ struct TargetState {
     root: Retained<NSWindow>,
     ctx: egui::Context,
     pending: Cell<Option<usize>>,
+    parked: Cell<bool>,
+    // The application's original menu auto-enables system items. Validate only
+    // our Settings item against the same desired state as the custom submenus.
+    settings_tag: Cell<Option<isize>>,
+    settings_enabled: Cell<bool>,
 }
 
 define_class!(
@@ -31,10 +36,18 @@ define_class!(
     struct MenuTarget;
     impl MenuTarget {
         // Every item with this action is an NSMenuItem created by NativeMenus.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, sender: &NSMenuItem) -> bool {
+            let state = self.ivars();
+            state.settings_tag.get() == Some(sender.tag()) && state.settings_enabled.get()
+                && self.root_is_interactive()
+        }
+
         #[unsafe(method(rustCodeSelectMenuItem:))]
         fn select(&self, sender: &NSMenuItem) {
             let state = self.ivars();
-            if !sender.isEnabled() || state.pending.get().is_some() || !self.root_is_interactive() {
+            let interactive = if state.parked.get() { self.parked_is_interactive() } else { self.root_is_interactive() };
+            if !sender.isEnabled() || state.pending.get().is_some() || !interactive {
                 return;
             }
             if let Ok(index) = usize::try_from(sender.tag()) {
@@ -46,6 +59,14 @@ define_class!(
 );
 
 impl MenuTarget {
+    /// Only the active app with no other window, sheet or modal may reopen its parked root.
+    fn parked_is_interactive(&self) -> bool {
+        let root = &self.ivars().root;
+        let app = NSApplication::sharedApplication(self.mtm());
+        app.isActive() && !root.isVisible() && !root.isMiniaturized() && app.keyWindow().is_none()
+            && app.modalWindow().is_none() && root.attachedSheet().is_none()
+    }
+
     /// Validate both when clicked and when dispatched: native panels can run nested
     /// event loops, and focus can move or the root can disappear between frames.
     fn root_is_interactive(&self) -> bool {
@@ -64,6 +85,11 @@ impl MenuTarget {
     }
 }
 
+// Do not run arbitrary editor commands against the replacement idle session.
+fn parked_command(id: &str) -> bool {
+    matches!(id, "file.new" | "file.open")
+}
+
 struct CommandItem {
     id: &'static str,
     label: &'static str,
@@ -78,6 +104,57 @@ impl CommandItem {
             self.item.setEnabled(value);
         }
     }
+}
+
+const FULLSCREEN_ID: &str = "mac.window.toggleFullScreen";
+
+impl CommandItem {
+    fn new(mtm: MainThreadMarker, target: &MenuTarget, index: usize, id: &'static str, label: &'static str) -> Self {
+        let item = NSMenuItem::new(mtm);
+        item.setTag(index as isize);
+        item.setEnabled(false);
+        // Visual hints only: eframe remains the sole shortcut dispatcher.
+        item.setKeyEquivalent(&NSString::from_str(""));
+        // SAFETY: the target's selector takes this NSMenuItem and is retained by NativeMenus.
+        unsafe {
+            item.setAction(Some(sel!(rustCodeSelectMenuItem:)));
+            item.setTarget(Some(target));
+        }
+        Self { id, label, item, enabled: Cell::new(false), checked: Cell::new(false) }
+    }
+}
+
+// Use the customary macOS order and symbols, but don't register a second key equivalent.
+fn symbol_hint(hint: &str) -> String {
+    let (mut ctrl, mut option, mut shift, mut cmd) = (false, false, false, false);
+    let mut key = "";
+    for part in hint.split('+') {
+        match part {
+            "Control" => ctrl = true,
+            "Option" => option = true,
+            "Shift" => shift = true,
+            "Cmd" => cmd = true,
+            part => key = part,
+        }
+    }
+    if key.is_empty() { return hint.to_owned(); }
+    let mut out = String::new();
+    for (has, symbol) in [(ctrl, '⌃'), (option, '⌥'), (shift, '⇧'), (cmd, '⌘')] {
+        if has { out.push(symbol); }
+    }
+    out.push_str(match key {
+        "Up" => "↑", "Down" => "↓", "Left" => "←", "Right" => "→",
+        "Tab" => "⇥", "Enter" => "↩", "Backspace" => "⌫", "Delete" => "⌦",
+        "Esc" | "Escape" => "⎋",
+        _ => key,
+    });
+    out
+}
+
+struct AppSettingsMenu {
+    menu: Retained<NSMenu>,
+    separator: Retained<NSMenuItem>,
+    index: usize,
 }
 
 struct Group {
@@ -95,6 +172,8 @@ pub(crate) struct NativeMenus {
     context: RefCell<NativeMenuContext>,
     revision: Cell<Option<u64>>,
     overrides: RefCell<Overrides>,
+    app_settings: Option<AppSettingsMenu>,
+    fullscreen: Cell<Option<bool>>,
 }
 
 impl NativeMenus {
@@ -109,13 +188,32 @@ impl NativeMenus {
         let bar = NSApplication::sharedApplication(mtm).mainMenu()?;
         // Don't install over an absent/incomplete application menu; retain the egui fallback.
         if bar.numberOfItems() == 0 { return None; }
-        bar.itemAtIndex(0)?.submenu()?;
+        let app_menu = bar.itemAtIndex(0)?.submenu()?;
         let this = MenuTarget::alloc(mtm).set_ivars(TargetState {
-            root, ctx: cc.egui_ctx.clone(), pending: Cell::new(None),
+            root, ctx: cc.egui_ctx.clone(), pending: Cell::new(None), parked: Cell::new(false),
+            settings_tag: Cell::new(None), settings_enabled: Cell::new(false),
         });
         // SAFETY: NSObject initializer; all Rust ivars were set in the allocation above.
         let target: Retained<MenuTarget> = unsafe { msg_send![super(this), init] };
         let mut items = Vec::new();
+        // Place Settings under the Application menu, after the standard About divider.
+        // Leave unfamiliar/system menus intact and keep the File entry as the fallback.
+        let standard_about = (0..app_menu.numberOfItems())
+            .find(|&i| app_menu.itemAtIndex(i).is_some_and(|item| item.action() == Some(sel!(orderFrontStandardAboutPanel:))));
+        let app_settings = standard_about.and_then(|about| {
+            let slot = about + 1;
+            if slot >= app_menu.numberOfItems() { return None; }
+            let divider = app_menu.itemAtIndex(slot)?;
+            if !divider.isSeparatorItem() { return None; }
+            let index = items.len();
+            let command = CommandItem::new(mtm, &target, index, "view.settings", i18n::mark("Settings"));
+            let separator = NSMenuItem::separatorItem(mtm);
+            target.ivars().settings_tag.set(Some(index as isize));
+            app_menu.insertItem_atIndex(&command.item, slot + 1);
+            app_menu.insertItem_atIndex(&separator, slot + 2);
+            items.push(command);
+            Some(AppSettingsMenu { menu: app_menu.clone(), separator, index })
+        });
         let mut groups = Vec::with_capacity(MENUS.len());
         for &(label, entries) in MENUS {
             let title = NSString::from_str(&i18n::t_dyn(label));
@@ -123,27 +221,30 @@ impl NativeMenus {
             header.setTitle(&title);
             let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &title);
             submenu.setAutoenablesItems(false);
+            let mut separator_pending = false;
             for &entry in entries {
                 match entry {
-                    Entry::Separator => submenu.addItem(&NSMenuItem::separatorItem(mtm)),
+                    Entry::Separator => separator_pending = true,
                     // Quit already belongs to the application menu (and uses RustCode's safe target).
                     Entry::Item("workbench.quit", _) => {}
+                    Entry::Item("view.settings", _) if app_settings.is_some() => {}
+                    Entry::Item("help.about", _) if standard_about.is_some() => {}
                     Entry::Item(id, label) => {
-                        let item = NSMenuItem::new(mtm);
-                        item.setTag(items.len() as isize);
-                        item.setEnabled(false); // Fail closed until the first UI state snapshot.
-                        // Empty key equivalents are deliberate. Keep eframe's actual shortcuts,
-                        // remaps, clipboard, IME, and terminal routing as the sole keyboard path.
-                        item.setKeyEquivalent(&NSString::from_str(""));
-                        // SAFETY: signature is declared above; target is retained by NativeMenus.
-                        unsafe {
-                            item.setAction(Some(sel!(rustCodeSelectMenuItem:)));
-                            item.setTarget(Some(&target));
+                        if separator_pending && submenu.numberOfItems() > 0 {
+                            submenu.addItem(&NSMenuItem::separatorItem(mtm));
                         }
-                        submenu.addItem(&item);
-                        items.push(CommandItem { id, label, item, enabled: Cell::new(false), checked: Cell::new(false) });
+                        separator_pending = false;
+                        let command = CommandItem::new(mtm, &target, items.len(), id, label);
+                        submenu.addItem(&command.item);
+                        items.push(command);
                     }
                 }
+            }
+            if label == "View" {
+                submenu.addItem(&NSMenuItem::separatorItem(mtm));
+                let command = CommandItem::new(mtm, &target, items.len(), FULLSCREEN_ID, i18n::mark("Enter Full Screen"));
+                submenu.addItem(&command.item);
+                items.push(command);
             }
             header.setSubmenu(Some(&submenu));
             groups.push(Group { label, header, submenu });
@@ -152,24 +253,44 @@ impl NativeMenus {
         for (n, group) in groups.iter().enumerate() {
             bar.insertItem_atIndex(&group.header, (n + 1) as isize);
         }
-        Some(Self { bar, groups, items, target, context: RefCell::default(), revision: Cell::new(None), overrides: RefCell::default() })
+        Some(Self {
+            bar, groups, items, target, context: RefCell::default(), revision: Cell::new(None),
+            overrides: RefCell::default(), app_settings, fullscreen: Cell::new(None),
+        })
     }
 
-    /// Stop accepting commands when the last window is ordered out into the Dock.
+    /// Stop accepting commands while an editor confirmation/close is pending.
     pub(crate) fn suspend(&self) {
         self.target.ivars().pending.take();
+        self.target.ivars().parked.set(false);
+        self.target.ivars().settings_enabled.set(false);
         for item in &self.items { item.set_enabled(false); }
+    }
+
+    pub(crate) fn begin_parking(&self) {
+        self.target.ivars().pending.take();
+        self.target.ivars().parked.set(true);
+        self.target.ivars().settings_enabled.set(false);
+        for item in &self.items { item.set_enabled(parked_command(item.id)); }
+    }
+
+    pub(crate) fn take_parked_command(&self) -> Option<&'static str> {
+        let index = self.target.ivars().pending.take()?;
+        let item = self.items.get(index)?;
+        (self.target.ivars().parked.get() && self.target.parked_is_interactive() && parked_command(item.id))
+            .then_some(item.id)
     }
 
     pub(crate) fn root_is_interactive(&self) -> bool {
         self.target.root_is_interactive()
     }
 
-    fn sync_titles(&self, overrides: &Overrides) {
+    fn sync_titles(&self, overrides: &Overrides, fullscreen: bool) {
+        let fullscreen_changed = self.fullscreen.replace(Some(fullscreen)) != Some(fullscreen);
         let revision = i18n::revision();
         let new_language = self.revision.replace(Some(revision)) != Some(revision);
         let mut saved = self.overrides.borrow_mut();
-        if !new_language && *saved == *overrides { return; }
+        if !new_language && !fullscreen_changed && *saved == *overrides { return; }
         if new_language {
             for group in &self.groups {
                 let title = NSString::from_str(&i18n::t_dyn(group.label));
@@ -178,16 +299,26 @@ impl NativeMenus {
             }
         }
         for item in &self.items {
+            if item.id == FULLSCREEN_ID {
+                if new_language || fullscreen_changed {
+                    let text = if fullscreen { i18n::t("Exit Full Screen") } else { i18n::t("Enter Full Screen") };
+                    item.item.setTitle(&NSString::from_str(&text));
+                }
+                continue;
+            }
             // Another command can claim a Mac default: compare effective hints, not map entries.
             if !new_language && shortcuts::label(&saved, item.id) == shortcuts::label(overrides, item.id) {
                 continue;
             }
             let mut text = i18n::t_dyn(item.label);
+            if item.id == "view.settings" && self.app_settings.is_some() {
+                text.push('…');
+            }
             let hint = shortcuts::shown(overrides, item.id);
             // Visual hint only: registering a second OS-level accelerator would steal keys.
             if !hint.is_empty() {
                 text.push_str("    ");
-                text.push_str(&hint);
+                text.push_str(&symbol_hint(&hint));
             }
             item.item.setTitle(&NSString::from_str(&text));
         }
@@ -197,6 +328,11 @@ impl NativeMenus {
 
 impl Drop for NativeMenus {
     fn drop(&mut self) {
+        if let Some(settings) = &self.app_settings {
+            let item = &self.items[settings.index].item;
+            if settings.menu.indexOfItem(item) >= 0 { settings.menu.removeItem(item); }
+            if settings.menu.indexOfItem(&settings.separator) >= 0 { settings.menu.removeItem(&settings.separator); }
+        }
         for group in &self.groups {
             if self.bar.indexOfItem(&group.header) >= 0 { self.bar.removeItem(&group.header); }
         }
@@ -205,7 +341,7 @@ impl Drop for NativeMenus {
 
 impl App {
     /// Dispatch native clicks at the same point as in-window menu actions, not in an AppKit callback.
-    pub(crate) fn update_native_menus(&self, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
+    pub(crate) fn update_native_menus(&mut self, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
         let Some(menus) = &self.native_menus else { return };
         // Clicks arrive between frames. A file drop, deferred action or tab switch may
         // already have changed the intended document, workspace or terminal this frame.
@@ -214,15 +350,30 @@ impl App {
         ) {
             menus.target.ivars().pending.take();
         }
-        menus.sync_titles(&self.settings.shortcut_overrides);
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        menus.sync_titles(&self.settings.shortcut_overrides, fullscreen);
         let available = !self.modal_open(ctx) && !self.explorer.delete_dialog_open()
             && !self.is_composing() && !self.quit_confirmed && !ctx.input(|i| i.viewport().close_requested());
-        let other_focus = self.typing_elsewhere(ctx) || self.terminal.has_focus();
+        let terminal_focus = self.terminal.has_focus();
+        let search_field = self.native_search_field(ctx);
+        let other_focus = search_field.is_some() || self.typing_elsewhere(ctx) || terminal_focus;
         let menu_enabled = self.menu_enabled();
-        let enabled = |id| available && menu_enabled(id)
-            && (!other_focus || !crate::ui::menus::targets_editor(id));
+        let enabled = |id| {
+            if !available { return false; }
+            if other_focus && crate::ui::menus::targets_editor(id) {
+                // Only the six ordinary text operations are valid in search/replacement
+                // fields. Line/format/navigation commands must stay disabled.
+                return !terminal_focus && search_field.is_some_and(|field|
+                    crate::ui::search_menu_edit::Command::from_id(id).is_some_and(|command| command.available(ctx, field)));
+            }
+            menu_enabled(id)
+        };
         for item in &menus.items {
-            item.set_enabled(enabled(item.id));
+            let value = enabled(item.id);
+            if item.id == "view.settings" && menus.app_settings.is_some() {
+                menus.target.ivars().settings_enabled.set(value);
+            }
+            item.set_enabled(value);
             let checked = self.menu_checked(item.id).unwrap_or(false);
             if item.checked.replace(checked) != checked { item.item.setState(isize::from(checked)); }
         }
@@ -231,7 +382,36 @@ impl App {
         if let Some(item) = menus.target.ivars().pending.take().and_then(|i| menus.items.get(i))
             && actions.is_empty() && enabled(item.id) && menus.root_is_interactive()
         {
-            actions.push(AppAction::RunCommand(item.id.into()));
+            let id = item.id;
+            if id == FULLSCREEN_ID {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+            } else if search_field.is_some() && let Some(command) = crate::ui::search_menu_edit::Command::from_id(id) {
+                self.queue_native_search_edit(ctx, command);
+            } else {
+                actions.push(AppAction::RunCommand(id.into()));
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_hints_use_modifier_symbols_without_changing_the_binding() {
+        assert_eq!(symbol_hint("Cmd+Shift+Z"), "⇧⌘Z");
+        assert_eq!(symbol_hint("Control+Shift+Tab"), "⌃⇧⇥");
+        assert_eq!(symbol_hint("Cmd+Option+F"), "⌥⌘F");
+        assert_eq!(symbol_hint("Option+Right"), "⌥→");
+        assert_eq!(symbol_hint("F12"), "F12");
+        assert_eq!(symbol_hint(""), "");
+    }
+
+    #[test]
+    fn parked_menu_only_allows_file_new_and_open() {
+        let ids: Vec<_> = MENUS.iter().flat_map(|(_, entries)| entries.iter()).filter_map(|item|
+            if let Entry::Item(id, _) = *item && parked_command(id) { Some(id) } else { None }
+        ).collect();
+        assert_eq!(ids, ["file.new", "file.open"]);
     }
 }

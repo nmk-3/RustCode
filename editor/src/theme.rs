@@ -537,7 +537,19 @@ const PAPER: Base = Base {
     warning: 0x92600a,
 };
 
+// Internal cache key, not a plugin syntax-theme name.
+pub(crate) const READABLE_LIGHT_SYNTAX: &str = "rustcode:light-modern-readable";
+
 impl Theme {
+    /// Only the built-in Light Modern uses the contrast-corrected syntax palette.
+    pub(crate) fn syntax_key(&self) -> &str {
+        if self.name == LIGHT_MODERN.name && self.syntax == LIGHT_MODERN.syntax {
+            READABLE_LIGHT_SYNTAX
+        } else {
+            &self.syntax
+        }
+    }
+
     /// 組み込みテーマ。先頭が既定。
     pub fn builtin() -> Vec<Theme> {
         vec![

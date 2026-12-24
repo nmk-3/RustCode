@@ -126,7 +126,7 @@ impl App {
                     {
                         return true;
                     }
-                    if *pressed && !*repeat {
+                    if *pressed && !*repeat && !shortcuts::is_modifier_key(*key) {
                         form.candidate = Some(Candidate::Chord(shortcuts::display(shortcuts::captured(*modifiers, *key))));
                         changed = true;
                     }
@@ -155,7 +155,11 @@ impl App {
 
     fn shortcut_error(&self, error: Conflict) -> String {
         match error {
-            Conflict::Invalid => t("Use Ctrl, Alt, or a function key.").into_owned(),
+            Conflict::Invalid => if cfg!(target_os = "macos") {
+                t("Use Cmd, Control, Option, or a function key.").into_owned()
+            } else {
+                t("Use Ctrl, Alt, or a function key.").into_owned()
+            },
             Conflict::Protected => t("This shortcut is reserved.").into_owned(),
             Conflict::Command(id) => tf(
                 "Already used by {command}",
@@ -492,6 +496,22 @@ mod tests {
             assert!(matches!(h.app.dialog, Some(Dialog::Shortcut(_))));
             assert!(h.app.settings.shortcut_overrides.is_empty());
         }
+    }
+
+    #[test]
+    fn a_modifier_key_alone_is_not_a_shortcut() {
+        let mut h = Harness::new();
+        h.app.open_shortcut_dialog("file.new");
+        h.idle();
+        for (key, modifiers) in [(Key::ControlLeft, CTRL), (Key::AltRight, Modifiers::ALT), (Key::ShiftLeft, Modifiers::SHIFT)] {
+            h.press(key, modifiers);
+            h.idle();
+            assert!(matches!(&h.app.dialog, Some(Dialog::Shortcut(form)) if form.candidate.is_none()), "{key:?}");
+        }
+        // 保存されていた場合も、読み込みで使わない。プラグインの割り当ても同じ読み方をする。
+        h.app.settings.shortcut_overrides.insert("file.new".into(), "Ctrl+ControlLeft".into());
+        assert_eq!(shortcuts::custom_bindings(&h.app.settings.shortcut_overrides).count(), 0);
+        assert!(crate::commands::parse_shortcut("Ctrl+ShiftLeft").is_none());
     }
 
     #[test]

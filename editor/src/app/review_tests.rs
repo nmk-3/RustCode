@@ -499,6 +499,47 @@ fn reassigned_save_as_old_key_does_not_save_the_current_file() {
 }
 
 #[test]
+fn reassigned_old_keys_do_not_delete_text_in_the_editor() {
+    let mut h = Harness::new();
+    h.text("alpha beta");
+    h.idle();
+    // egui の入力欄は Ctrl+W / H / K / U を「消す」操作にする。割り当てを移した元のキーは、何もしない。
+    for (id, chord) in [("file.close", "Ctrl+F4"), ("edit.replace", "Ctrl+F6"),
+        ("edit.deleteLine", "Ctrl+F7"), ("view.output", "Ctrl+F9"),
+        ("view.toggleWordWrap", "Ctrl+F11"), ("editor.formatDocument", "Ctrl+F12")] {
+        crate::shortcuts::assign(&mut h.app.settings.shortcut_overrides, id, chord, &[]).unwrap();
+    }
+    for (key, modifiers, before) in [
+        (Key::W, CTRL, Key::End),
+        (Key::H, CTRL, Key::End),
+        (Key::K, CTRL | Modifiers::SHIFT, Key::Home),
+        (Key::U, CTRL | Modifiers::SHIFT, Key::End),
+        // Shift や Alt を足した押し方も、移す前は同じコマンドだった。
+        (Key::H, CTRL | Modifiers::SHIFT, Key::End),
+        (Key::W, CTRL | Modifiers::SHIFT, Key::End),
+        (Key::W, CTRL | Modifiers::ALT, Key::End),
+    ] {
+        h.press(before, Modifiers::NONE);
+        h.idle();
+        h.press(key, modifiers);
+        h.idle();
+        assert_eq!(h.doc(0), "alpha beta", "{key:?} {modifiers:?}");
+    }
+    assert_eq!(h.app.docs.len(), 1, "the old close key no longer closes either");
+    // Alt の組み合わせは文字も一緒に届く。移した元のキーなら、選んでいる本文を書き換えない
+    // (macOS の Option は文字を打つキーなので、そのまま)。
+    if !cfg!(target_os = "macos") {
+        for (key, modifiers, text) in [(Key::Z, Modifiers::ALT, "z"), (Key::F, Modifiers::ALT | Modifiers::SHIFT, "F")] {
+            h.press(Key::A, CTRL);
+            h.idle();
+            h.frame(vec![key_event(key, modifiers), Event::Text(text.into())]);
+            h.idle();
+            assert_eq!(h.doc(0), "alpha beta", "{key:?}");
+        }
+    }
+}
+
+#[test]
 fn altgr_text_cannot_fall_through_to_default_save() {
     let temp = TempDir::new("altgr-default-save");
     let file = temp.file("original.txt", "original");

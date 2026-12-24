@@ -219,7 +219,7 @@ impl DiffView {
         rel: String,
         entry: Option<Entry>,
     ) {
-        let wanted: Wanted = (epoch, theme.syntax.clone(), theme.dark, theme.text);
+        let wanted: Wanted = (epoch, theme.syntax_key().to_owned(), theme.dark, theme.text);
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.loading || slot.asked.as_ref() == Some(&wanted) {
             return;
@@ -249,80 +249,101 @@ impl DiffView {
         actions: &mut Vec<AppAction>,
     ) {
         let count = data.hunks.len();
-        ui.allocate_ui(vec2(ui.available_width(), 30.0), |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.add_space(10.0);
-                // 右側のボタンの分を残して、左の表示は切り詰める。
-                let room = (ui.available_width() - 210.0).max(0.0);
-                ui.allocate_ui(vec2(room, 24.0), |ui| {
-                    ui.set_width(room);
-                    // 狭いときに、右側のボタンに重ねない。
-                    ui.shrink_clip_rect(ui.max_rect());
-                    ui.horizontal_centered(|ui| {
-                        let (icon, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
-                        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
-                        crate::ui::filetype::paint_file(ui.painter(), icon.center(), 16.0, &name);
-                        ui.label(RichText::new(format!("+{}", data.added)).color(theme.git_added));
-                        ui.label(RichText::new(format!("−{}", data.removed)).color(theme.git_deleted));
-                        let sides = match self.source {
-                            Source::Work => t("Staged ↔ Working Tree"),
-                            Source::Staged => t("Last Commit ↔ Staged"),
-                            Source::Commit { .. } => t("Parent Commit ↔ This Commit"),
-                        };
-                        let text = format!("{rel}  ·  {sides}");
-                        let label = egui::Label::new(RichText::new(text).color(theme.text_dim)).truncate();
-                        ui.add(label);
-                    });
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.add_space(6.0);
-                    let paths = vec![self.path.clone()];
-                    if self.source == Source::Staged {
-                        if entry.is_some_and(|e| e.index.is_some())
-                            && icons::button(ui, theme, Icon::Minus, &t("Unstage File")).clicked()
-                        {
-                            actions.push(AppAction::Git(GitAction::Unstage(paths)));
-                        }
-                    } else if entry.is_some_and(|e| e.work.is_some()) {
-                        if icons::button(ui, theme, Icon::Plus, &t("Stage File")).clicked() {
-                            actions.push(AppAction::Git(GitAction::Stage(paths.clone())));
-                        }
-                        if icons::button(ui, theme, Icon::Discard, &t("Discard File Changes")).clicked() {
-                            actions.push(AppAction::Git(GitAction::Discard(paths)));
-                        }
-                    }
-                    if data.exists && icons::button(ui, theme, Icon::OpenFile, &t("Open File")).clicked() {
-                        actions.push(AppAction::OpenFile(self.path.clone()));
-                    }
-                    ui.separator();
-                    let (icon, tip) = if inline {
-                        (Icon::SideBySide, t("View Side by Side"))
-                    } else {
-                        (Icon::Inline, t("View Inline"))
-                    };
-                    if icons::button(ui, theme, icon, &tip).clicked() {
-                        self.inline = Some(!inline);
-                        self.jump = (count > 0).then_some(self.current.min(count.saturating_sub(1)));
-                    }
-                    ui.add_enabled_ui(count > 0, |ui| {
-                        if icons::button(ui, theme, Icon::Down, &t("Next Change")).clicked() {
-                            self.current = (self.current + 1) % count.max(1);
-                            self.jump = Some(self.current);
-                        }
-                        if icons::button(ui, theme, Icon::Up, &t("Previous Change")).clicked() {
-                            self.current = (self.current + count.max(1) - 1) % count.max(1);
-                            self.jump = Some(self.current);
-                        }
-                    });
-                    if count > 0 {
-                        let position = format!("{}/{count}", self.current.min(count - 1) + 1);
-                        ui.label(RichText::new(position).small().color(theme.text_dim));
-                    }
-                });
-            });
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        let sides = match self.source {
+            Source::Work => t("Staged ↔ Working Tree"),
+            Source::Staged => t("Last Commit ↔ Staged"),
+            Source::Commit { .. } => t("Parent Commit ↔ This Commit"),
+        };
+        let text = format!("{rel}  ·  {sides}");
+        let added = format!("+{}", data.added);
+        let removed = format!("−{}", data.removed);
+
+        // Draw the actual controls first. Their count depends on the source and
+        // file status, and the change counter can grow to several digits.
+        let mut right = ui.new_child(egui::UiBuilder::new().id_salt("diff-toolbar-right").max_rect(bar)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)));
+        right.set_clip_rect(bar.intersect(ui.clip_rect()));
+        right.spacing_mut().item_spacing.x = 2.0;
+        right.add_space(6.0);
+        let paths = vec![self.path.clone()];
+        if self.source == Source::Staged {
+            if entry.is_some_and(|e| e.index.is_some())
+                && icons::button(&mut right, theme, Icon::Minus, &t("Unstage File")).clicked()
+            {
+                actions.push(AppAction::Git(GitAction::Unstage(paths)));
+            }
+        } else if entry.is_some_and(|e| e.work.is_some()) {
+            if icons::button(&mut right, theme, Icon::Plus, &t("Stage File")).clicked() {
+                actions.push(AppAction::Git(GitAction::Stage(paths.clone())));
+            }
+            if icons::button(&mut right, theme, Icon::Discard, &t("Discard File Changes")).clicked() {
+                actions.push(AppAction::Git(GitAction::Discard(paths)));
+            }
+        }
+        if data.exists && icons::button(&mut right, theme, Icon::OpenFile, &t("Open File")).clicked() {
+            actions.push(AppAction::OpenFile(self.path.clone()));
+        }
+        right.separator();
+        let (icon, tip) = if inline {
+            (Icon::SideBySide, t("View Side by Side"))
+        } else {
+            (Icon::Inline, t("View Inline"))
+        };
+        let layout_button = icons::button(&mut right, theme, icon, &tip);
+        if layout_button.clicked() {
+            self.inline = Some(!inline);
+            self.jump = (count > 0).then_some(self.current.min(count.saturating_sub(1)));
+        }
+        right.add_enabled_ui(count > 0, |ui| {
+            if icons::button(ui, theme, Icon::Down, &t("Next Change")).clicked() {
+                self.current = (self.current + 1) % count.max(1);
+                self.jump = Some(self.current);
+            }
+            if icons::button(ui, theme, Icon::Up, &t("Previous Change")).clicked() {
+                self.current = (self.current + count.max(1) - 1) % count.max(1);
+                self.jump = Some(self.current);
+            }
         });
+        let position = (count > 0).then(|| format!("{}/{count}", self.current.min(count - 1) + 1));
+        let summary = format!("{text}\n{added}  {removed} {}", position.as_deref().unwrap_or(""));
+        if let Some(position) = &position {
+            let font = egui::TextStyle::Small.resolve(right.style());
+            let width = right.painter().layout_no_wrap(position.clone(), font, theme.text_dim).size().x;
+            if right.available_width() >= width + 4.0 {
+                right.label(RichText::new(position).small().color(theme.text_dim));
+            }
+        }
+
+        // Bound the left label to the real leftover width, not a guessed 210px.
+        // All information remains available from the toolbar even in a split.
+        let left_edge = bar.left() + 10.0;
+        let right_edge = right.min_rect().left() - 4.0;
+        drop(right);
+        let labelled = right_edge - left_edge >= 12.0;
+        if labelled {
+            let rect = Rect::from_min_max(pos2(left_edge, bar.top()), pos2(right_edge, bar.bottom()));
+            let mut left = ui.new_child(egui::UiBuilder::new().id_salt("diff-toolbar-left").max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)));
+            left.set_clip_rect(rect.intersect(ui.clip_rect()));
+            left.spacing_mut().item_spacing.x = 4.0;
+            if left.available_width() >= 36.0 {
+                let (icon, _) = left.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+                crate::ui::filetype::paint_file(left.painter(), icon.center(), 16.0, &name);
+            }
+            let font = egui::TextStyle::Body.resolve(left.style());
+            let style = |color| TextFormat { font_id: font.clone(), color, ..Default::default() };
+            let mut info = LayoutJob::default();
+            info.append(&added, 0.0, style(theme.git_added));
+            info.append(&removed, 4.0, style(theme.git_deleted));
+            info.append(&text, 4.0, style(theme.text_dim));
+            left.add(egui::Label::new(info).truncate().show_tooltip_when_elided(false)).on_hover_text(&summary);
+        }
+        // The layout toggle also offers the complete information if no label fits.
+        if !labelled {
+            layout_button.on_hover_text(summary);
+        }
     }
 
     fn body(
@@ -804,9 +825,7 @@ fn highlight(rel: &str, lines: &[&str], bytes: usize, wanted: &Wanted) -> Vec<Li
     if lines.is_empty() || bytes > MAX_HIGHLIGHT_BYTES {
         return plain();
     }
-    let themes = &crate::editor::builtin_themes().themes;
-    let fallback = if *dark { "base16-ocean.dark" } else { "InspiredGitHub" };
-    let Some(theme) = themes.get(theme_name).or_else(|| themes.get(fallback)) else { return plain() };
+    let Some(theme) = crate::editor::diff_syntax_theme(theme_name, *dark) else { return plain() };
     let set = crate::editor::builtin_syntax_set();
     let name = rel.rsplit('/').next().unwrap_or(rel);
     let extension = name.rsplit_once('.').map_or(name, |(_, e)| e);
@@ -846,6 +865,97 @@ fn copy_side<T>(inline: bool, left: bool, old: Option<T>, new: Option<T>) -> Opt
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn narrow_toolbar_keeps_the_actual_stage_control_and_change_counter_in_bounds() {
+        let theme = crate::theme::Theme::dark_modern();
+        let rel = "src/main.rs";
+        let entry = Entry {
+            rel: rel.into(), orig: None, index: Some(FileStatus::Modified),
+            work: Some(FileStatus::Modified), submodule: false,
+        };
+        let data = Data {
+            exists: true, added: 1234567, removed: 7654321,
+            hunks: (0..1200).map(|i| Hunk { old: i..i + 1, new: i..i + 1 }).collect(),
+            ..Default::default()
+        };
+        for width in [200.0, 260.0, 640.0] {
+            let ctx = egui::Context::default();
+            let path = PathBuf::from(rel);
+            let mut view = DiffView::new(path.clone(), Source::Work);
+            let mut actions = Vec::new();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 200.0));
+            let mut frame = |events| {
+                let input = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                        view.toolbar(ui, &theme, rel, Some(&entry), &data, false, &mut actions);
+                    });
+                });
+                output.textures_delta.clear();
+                output
+            };
+            let _ = frame(Vec::new());
+            let output = frame(Vec::new());
+            let mut labels = Vec::new();
+            fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, clip, out)),
+                    egui::Shape::Text(text) => {
+                        let shown = text.visual_bounding_rect().intersect(clip);
+                        if shown.is_positive() {
+                            out.push((text.galley.text().to_owned(), shown));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for shape in output.shapes {
+                collect(&shape.shape, shape.clip_rect, &mut labels);
+            }
+            assert!(labels.iter().all(|(_, rect)| screen.expand(1.0).contains_rect(*rect)), "{width}");
+            if let (Some(left), Some(right)) = (
+                labels.iter().find(|(text, _)| text.contains(rel)),
+                labels.iter().find(|(text, _)| text == "1/1200"),
+            ) {
+                assert!(left.1.right() <= right.1.left() + 1.0, "{width}: {labels:?}");
+            }
+            if width == 640.0 {
+                assert!(labels.iter().any(|(text, _)| text.contains(rel)));
+                assert!(labels.iter().any(|(text, _)| text == "1/1200"));
+            }
+            let at = pos2(width - 19.0, 15.0);
+            let click = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(vec![egui::Event::PointerMoved(at), click(true)]);
+            let _ = frame(vec![click(false)]);
+            // No repository commands are executed: exercise only the toolbar's
+            // emitted action, including the split-sized width.
+            assert!(matches!(&actions[..], [AppAction::Git(GitAction::Stage(paths))] if paths.as_slice() == std::slice::from_ref(&path)), "{width}: {actions:?}");
+        }
+    }
+
+    #[test]
+    fn light_modern_diff_matches_editor_syntax_for_comment_keyword_and_string() {
+        let theme = Theme::builtin().into_iter().find(|t| t.name == "Light Modern").unwrap();
+        let wanted = (0, theme.syntax_key().to_owned(), theme.dark, theme.text);
+        let code = "let message = \"Hello\"; // comment";
+        let lines = highlight("src/main.rs", &[code], code.len(), &wanted);
+        let job = crate::editor::code_job("rust", code, theme.syntax_key(), theme.text, FontId::monospace(14.0));
+        for token in ["let", "Hello", "comment"] {
+            let pos = code.find(token).unwrap();
+            let editor = job.sections.iter()
+                .find(|s| (s.byte_range.start.0..s.byte_range.end.0).contains(&pos))
+                .expect("editor highlighted the token").format.color;
+            let mut end = 0;
+            let diff = lines[0].spans.iter().find_map(|&(len, color)| {
+                end += len as usize;
+                (pos < end).then_some(color)
+            });
+            assert_eq!(diff, Some(editor), "{token}");
+        }
+    }
+
     #[test]
     fn copy_uses_the_opening_side_not_a_nonempty_neighbor() {
         let old = Some("old");

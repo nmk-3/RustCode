@@ -275,37 +275,66 @@ impl SettingsPage {
         let width = (area.width() - inset * 2.0).clamp(1.0, MAX_WIDTH);
         let left = area.left() + (area.width() - width) / 2.0;
         let short = area.height() < 240.0;
-        let top = area.top() + if short { 6.0 } else { 16.0 };
+        let shortcuts = self.category == Some(Category::Shortcuts);
+        let compact_shortcuts = shortcuts && (area.height() < 390.0 || width < 400.0);
+        let compact = short || compact_shortcuts;
+        let nav = width >= 600.0;
+        let top = area.top() + if compact { 6.0 } else { 16.0 };
         let column = Rect::from_min_max(pos2(left, top), pos2(left + width, area.bottom()));
+        // 高さや幅で配置が変わっても、検索欄の ID(=入力先)は変えない。分割した画面とは重ならない。
+        let search_id = ui.scope_id().with("settings-search");
         ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
-            if !short {
+            if !compact {
                 let font = Scale::Heading.font(ui.ctx());
                 ui.label(RichText::new(t("Settings")).font(font));
                 ui.add_space(8.0);
             }
-            let search = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text(if self.category == Some(Category::Shortcuts) { t("Search keyboard shortcuts") } else { t("Search settings") })
-                    .margin(vec2(8.0, 5.0))
-                    .desired_width(f32::INFINITY),
-            );
-            if search.changed() {
-                self.only_plugin = None;
+            let mut search = |ui: &mut egui::Ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .id(search_id)
+                        .hint_text(if shortcuts { t("Search keyboard shortcuts") } else { t("Search settings") })
+                        .margin(vec2(8.0, 5.0))
+                        .desired_width(f32::INFINITY),
+                );
+                if response.changed() {
+                    self.only_plugin = None;
+                }
+            };
+            let switch_label = if shortcuts { t("All Settings") } else { t("Keyboard Shortcuts") };
+            let switch_width = super::shortcut_settings::compact_button_width(ui, &switch_label);
+            let room = ui.available_width();
+            let gap = ui.spacing().item_spacing.x;
+            let mut switch = false;
+            // In a short shortcut pane, put navigation beside search when both
+            // translated controls fit. Preserve a usable search field and fall
+            // back to a separate navigation row for longer translations.
+            let combined = compact_shortcuts && !nav && room - switch_width - gap >= 110.0;
+            if combined {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(room - switch_width - gap, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        search(ui);
+                    });
+                    ui.allocate_ui_with_layout(vec2(switch_width, 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        switch = widgets::compact_button_variant(ui, theme, &switch_label, widgets::Variant::Ghost).clicked();
+                    });
+                });
+            } else {
+                search(ui);
             }
-            ui.add_space(if short { 3.0 } else { 10.0 });
+            ui.add_space(if compact { 3.0 } else { 10.0 });
             widgets::divider(ui, theme);
 
-            let nav = width >= 600.0;
-            if !nav {
-                let shortcuts = self.category == Some(Category::Shortcuts);
-                if widgets::compact_button_variant(ui, theme, &if shortcuts { t("All Settings") } else { t("Keyboard Shortcuts") }, widgets::Variant::Ghost).clicked() {
-                    if shortcuts {
-                        self.category = None;
-                        self.query.clear();
-                        self.reset_scroll = true;
-                    } else {
-                        self.show_shortcuts();
-                    }
+            if !nav && !combined {
+                switch = widgets::compact_button_variant(ui, theme, &switch_label, widgets::Variant::Ghost).clicked();
+            }
+            if switch {
+                if shortcuts {
+                    self.category = None;
+                    self.query.clear();
+                    self.reset_scroll = true;
+                } else {
+                    self.show_shortcuts();
                 }
             }
             ui.horizontal_top(|ui| {

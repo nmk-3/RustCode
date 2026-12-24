@@ -23,6 +23,31 @@ pub struct Match {
     pub highlight: Range<usize>,
 }
 
+/// A left-trimmed preview beginning at a valid UTF-8 boundary, with space
+/// for the match (or its leading part) and a trailing elision marker.
+/// x_at measures character positions in the UI's unwrapped, styled galley.
+pub(super) fn fit_preview_start(
+    hit: &Match, width: f32, ellipsis_width: f32, x_at: impl Fn(usize) -> f32,
+) -> (usize, bool) {
+    let prefix = &hit.preview[..hit.highlight.start];
+    let start = prefix.chars().count();
+    if start == 0 { return (0, false); }
+    let end = start + hit.preview[hit.highlight.clone()].chars().count();
+    let match_start = x_at(start);
+    let match_width = (x_at(end) - match_start).max(0.0);
+    // Reserve the suffix marker when the preview continues past the match.
+    // A match wider than the row gets the whole row instead of context.
+    let suffix = if hit.highlight.end < hit.preview.len() { ellipsis_width } else { 0.0 };
+    let budget = (width - match_width - suffix).max(0.0);
+    if match_start <= budget { return (0, false); }
+    for (index, (byte, _)) in prefix.char_indices().enumerate().skip(1) {
+        if match_start - x_at(index) + ellipsis_width <= budget {
+            return (byte, true);
+        }
+    }
+    (hit.highlight.start, ellipsis_width <= budget)
+}
+
 #[derive(Debug)]
 pub struct FileHit {
     pub path: PathBuf,
@@ -313,6 +338,24 @@ mod tests {
         // 字下げは表示しない。
         let (text, hl) = preview("\t  let x = 1;", 7, 7, 1, (3, 3));
         assert_eq!((text.as_str(), &text[hl]), ("let x = 1;", "x"));
+    }
+
+    #[test]
+    fn narrow_preview_prioritizes_the_match_at_valid_utf8_boundaries() {
+        let line = format!("{}目印suffix", "あ".repeat(80));
+        let hits = search_text(&line, &Needle::new("目印", true), 10, &AtomicBool::new(false));
+        let hit = &hits[0];
+        let x_at = |n| hit.preview.chars().take(n).map(|c| if c.is_ascii() { 6.0 } else { 12.0 }).sum::<f32>();
+        let (from, ellipsis) = fit_preview_start(hit, 140.0, 12.0, x_at);
+        assert!(ellipsis && from > 0 && from < hit.highlight.start);
+        assert!(hit.preview.is_char_boundary(from));
+        let skipped = hit.preview[..from].chars().count();
+        let end = hit.preview[..hit.highlight.end].chars().count();
+        assert!(x_at(end) - x_at(skipped) + 24.0 <= 140.0);
+        assert_eq!(fit_preview_start(hit, 36.0, 12.0, x_at), (hit.highlight.start, false));
+        assert_eq!(fit_preview_start(hit, 1000.0, 12.0, x_at), (0, false));
+        // Search navigation still uses the original document column.
+        assert_eq!(hit.col, 81);
     }
 
     #[test]

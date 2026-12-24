@@ -164,6 +164,11 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
     }))
 }
 
+/// User-initiated UI reads use the same bounded OS clipboard reader; this is not a plugin API method.
+pub(crate) fn read_clipboard_text(max: usize) -> Result<String, HostError> {
+    clipboard::read_text(max)
+}
+
 #[cfg(windows)]
 mod clipboard {
     use std::ffi::c_void;

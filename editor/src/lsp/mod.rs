@@ -13,6 +13,7 @@ mod discover;
 mod problems;
 mod process;
 mod protocol;
+mod scope;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -188,6 +189,7 @@ struct FileDiagnostics {
 pub struct LanguageService {
     enabled: bool,
     root: Option<PathBuf>,
+    scope: scope::DocumentScope,
     ctx: Option<egui::Context>,
     specs: Specs,
     servers: BTreeMap<ServerKind, Server>,
@@ -219,6 +221,7 @@ impl Default for LanguageService {
         Self {
             enabled: false,
             root: None,
+            scope: scope::DocumentScope::default(),
             ctx: None,
             // テストでは、明示しない限りサーバーを探さない(起動もしない)。
             specs: Specs { wanted: !cfg!(test), ..Specs::default() },
@@ -253,6 +256,8 @@ impl LanguageService {
                 self.trust_dismissed = false;
                 self.asked.set(None);
                 self.blocked = None;
+                self.scope.reset(root);
+                self.docs.retain(|_, doc| self.scope.contains_now(&doc.path));
             }
             self.enabled = enabled;
             self.root = root.map(Path::to_path_buf);
@@ -291,7 +296,7 @@ impl LanguageService {
             return false;
         }
         let Some((kind, _)) = language_of(path) else { return false };
-        if !self.specs.found.contains_key(&kind) {
+        if !self.specs.found.contains_key(&kind) || !self.scope.contains_cached(path) {
             return false;
         }
         let trusted = self.trusted();
@@ -299,6 +304,11 @@ impl LanguageService {
             self.asked.set(Some(kind));
         }
         trusted
+    }
+
+    /// The source was resolved when read or saved. Never resolve it again as a new alias.
+    pub(crate) fn owns_buffer_source(&self, source: Option<&Path>) -> bool {
+        source.is_some_and(|path| self.scope.contains_recorded(path))
     }
 
     fn trusted(&self) -> bool {
@@ -330,11 +340,12 @@ impl LanguageService {
         }
     }
 
-    pub fn did_open(&mut self, path: &Path, _version: i32, text: &str) {
-        let Some((kind, language)) = language_of(path) else { return };
+    pub fn did_open(&mut self, path: &Path, version: i32, text: &str) -> bool {
+        let Some((kind, language)) = language_of(path) else { return false };
+        if !self.scope.contains_now(path) { return false; }
         let key = text::key(path);
         if self.docs.contains_key(&key) {
-            self.did_change(path, _version, text);
+            if !self.did_change(path, version, text) { return false; }
         } else {
             let text = Arc::new(text.to_owned());
             let doc = Doc {
@@ -352,12 +363,13 @@ impl LanguageService {
             self.docs.insert(key.clone(), doc);
         }
         self.send_open(&key);
+        true
     }
 
     fn send_open(&mut self, key: &str) {
         let Some(doc) = self.docs.get_mut(key) else { return };
         let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready) else { return };
-        if doc.opened == Some(server.generation) {
+        if doc.opened == Some(server.generation) || !self.scope.contains_now(&doc.path) {
             return;
         }
         doc.opened = Some(server.generation);
@@ -377,12 +389,11 @@ impl LanguageService {
         );
     }
 
-    pub fn did_change(&mut self, path: &Path, _version: i32, text: &str) {
+    pub fn did_change(&mut self, path: &Path, _version: i32, text: &str) -> bool {
         let key = text::key(path);
-        let Some(doc) = self.docs.get_mut(&key) else { return };
-        if doc.text.as_str() == text {
-            return;
-        }
+        let Some(doc) = self.docs.get_mut(&key) else { return false };
+        if !self.scope.contains_now(path) { return false; }
+        if doc.text.as_str() == text { return true; }
         // 新しい診断が届くまで、行の増減に合わせて位置をずらす。
         if let Some(file) = self.diagnostics.get_mut(&key) {
             let shift = LineShift::between(&doc.text, text);
@@ -394,6 +405,7 @@ impl LanguageService {
         doc.text = Arc::new(text.to_owned());
         let now = Instant::now();
         doc.changed = Some((doc.changed.map_or(now, |c| c.0), now));
+        true
     }
 
     /// 待たせている変更を今すぐ送る。
@@ -403,7 +415,7 @@ impl LanguageService {
             return;
         }
         let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready) else { return };
-        if doc.opened != Some(server.generation) || doc.sent == doc.text {
+        if doc.opened != Some(server.generation) || doc.sent == doc.text || !self.scope.contains_now(&doc.path) {
             return;
         }
         doc.previous = std::mem::replace(&mut doc.sent, doc.text.clone());
@@ -451,7 +463,7 @@ impl LanguageService {
         self.flush(&key);
         let Some(doc) = self.docs.get(&key) else { return };
         let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready) else { return };
-        if doc.opened == Some(server.generation) {
+        if doc.opened == Some(server.generation) && self.scope.contains_now(&doc.path) {
             server.link.notify(
                 "textDocument/didSave",
                 json!({"textDocument": {"uri": text::path_to_uri(&doc.path)}}),
@@ -503,18 +515,16 @@ impl LanguageService {
         else {
             return;
         };
-        if !self.trust.trusted_now(&root) { return; }
+        if !self.trust.trusted_now(&root) || !self.scope.same_root(&root) { return; }
+        let Some(first) = self.docs.values().find(|d| d.kind == kind && self.scope.contains_now(&d.path)) else { return };
         let name = spec.name;
         let mut program = spec.program.clone();
         let mut options = Value::Null;
         if kind == ServerKind::Rust {
             let target = discover::cargo_target_dir(&root).into_os_string();
             program.env.push(("CARGO_TARGET_DIR".into(), target));
-            let linked = self
-                .docs
-                .values()
-                .find(|d| d.kind == kind)
-                .and_then(|d| discover::detached_cargo_project(&root, &d.path));
+            let linked = discover::detached_cargo_project(&root, &first.path)
+                .filter(|manifest| self.scope.contains_now(manifest));
             options = protocol::rust_settings(linked.as_deref());
         }
         self.generation += 1;
@@ -700,7 +710,7 @@ impl LanguageService {
         let Some(server) = self.servers.get_mut(&kind) else { return };
         let Some(mut pending) = server.pending.remove(&id) else { return };
         if let Some(error) = message.get("error") {
-            let unchanged = self.docs.values().any(|d| Arc::ptr_eq(&d.text, &pending.text));
+            let unchanged = self.docs.values().any(|d| Arc::ptr_eq(&d.text, &pending.text) && self.scope.contains_now(&d.path));
             if error["code"] == protocol::CONTENT_MODIFIED && pending.retries < MAX_RETRIES && unchanged {
                 pending.retries += 1;
                 server.link.request(id, pending.request.method(), pending.params.clone());
@@ -883,6 +893,7 @@ impl LanguageService {
         request: Request,
         params: impl FnOnce(&Capabilities, String, &LineIndex) -> Value,
     ) -> Option<RequestId> {
+        if !self.enabled || self.docs.is_empty() || !self.scope.contains_now(path) { return None; }
         let key = text::key(path);
         self.flush(&key);
         let doc = self.docs.get(&key)?;

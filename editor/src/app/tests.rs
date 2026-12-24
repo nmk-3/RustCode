@@ -509,6 +509,60 @@ fn auto_save_writes_after_typing_stops() {
 }
 
 #[test]
+fn tab_cycle_keeps_document_contents_and_dirty_state() {
+    let mut h = Harness::new();
+    h.text("alpha");
+    h.app.new_file();
+    h.idle();
+    h.text("beta");
+    h.app.new_file();
+    h.idle();
+    let snapshot = |h: &Harness| h.app.docs.iter().enumerate()
+        .map(|(i, d)| (d.text.clone(), h.app.changed_after_save(i))).collect::<Vec<_>>();
+    let before = snapshot(&h);
+    let modifier = if cfg!(target_os = "macos") { Modifiers::CTRL } else { CTRL };
+    assert_eq!(h.app.group().active, 2);
+    for (mods, tab) in [(modifier, 0), (modifier, 1), (modifier | Modifiers::SHIFT, 0), (modifier | Modifiers::SHIFT, 2)] {
+        h.press(Key::Tab, mods);
+        h.idle();
+        assert_eq!(h.app.group().active, tab);
+        assert_eq!(snapshot(&h), before);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_tab_cycle_respects_remaps_and_active_composition() {
+    let mut h = Harness::new();
+    h.text("alpha");
+    h.app.new_file();
+    h.idle();
+    h.text("beta");
+    crate::shortcuts::assign(&mut h.app.settings.shortcut_overrides, "view.nextTab", "Control+F10", &[]).unwrap();
+    h.press(Key::Tab, Modifiers::CTRL);
+    h.idle();
+    assert_eq!(h.app.group().active, 1);
+    assert_eq!(h.doc(1), "beta");
+    h.press(Key::F10, Modifiers::CTRL);
+    h.idle();
+    assert_eq!(h.app.group().active, 0);
+    h.frame(vec![Event::Ime(egui::ImeEvent::Preedit { text: "に".into(), active_range_chars: None }),
+        key_event(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT)]);
+    assert_eq!(h.app.group().active, 0);
+    let composing = h.doc(0).to_owned();
+    h.press(Key::F10, Modifiers::CTRL);
+    assert_eq!(h.app.group().active, 0);
+    assert_eq!(h.doc(0), composing);
+    h.frame(vec![Event::Ime(egui::ImeEvent::Commit("日".into()))]);
+    h.idle();
+    assert_eq!(h.doc(0), "alpha日");
+    assert_eq!(h.doc(1), "beta");
+    h.press(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT);
+    h.idle();
+    assert_eq!(h.app.group().active, 1);
+}
+
+#[test]
 fn every_builtin_shortcut_parses_and_is_unique() {
     let mut seen = Vec::new();
     let mut ids = std::collections::HashSet::new();
@@ -727,6 +781,347 @@ fn tracking_the_same_active_file_preserves_mru_order_and_moves_a_reopened_file_t
     assert_eq!(&h.app.recent_files[..2], ["新規", "file17"]);
     assert_eq!(h.app.recent_files.len(), 50);
     assert!(!h.app.recent_files.iter().any(|p| p == "file49"));
+}
+
+// Exercise the same pointer-driven title menu as the actual application. The clipboard
+// write commands emitted by the headless Harness are not sent to the OS clipboard.
+fn click_inline_label(h: &mut Harness, label: &str) {
+    let label = crate::i18n::t_dyn(label);
+    let pos = h.text_position(&label).unwrap_or_else(|| panic!("menu label not visible: {label}"));
+    let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary,
+        pressed, modifiers: Modifiers::NONE };
+    h.frame(vec![Event::PointerMoved(pos), button(true)]);
+    h.frame(vec![button(false)]);
+}
+
+fn choose_inline_edit(h: &mut Harness, menu: &str, item: &str) {
+    click_inline_label(h, menu);
+    h.idle();
+    click_inline_label(h, item);
+}
+
+#[test]
+fn inline_menu_edit_search_uses_the_original_field_and_never_the_body() {
+    let mut h = Harness::new();
+    h.text("original contentCANARY");
+    h.app.request(EditorRequest::Find);
+    h.idle();
+    h.text("query");
+    h.time += 2.0;
+    h.idle();
+    h.text("x");
+    h.time += 2.0;
+    h.idle();
+    let field = h.app.native_search_field(&h.ctx).expect("find focus");
+    let dirty = h.app.changed_after_save(0);
+    choose_inline_edit(&mut h, "Edit", "Undo");
+    assert!(h.app.inline_search_edit.is_some(), "menu selected a search edit");
+    h.idle();
+    assert_eq!(h.app.search_menu_field_text(field), Some("query"));
+    assert_eq!(h.doc(0), "original contentCANARY");
+    choose_inline_edit(&mut h, "Edit", "Redo");
+    h.idle();
+    assert_eq!(h.app.search_menu_field_text(field), Some("queryx"));
+    choose_inline_edit(&mut h, "Selection", "Select All");
+    h.idle();
+    assert!(crate::ui::search_menu_edit::Command::Cut.available(&h.ctx, field));
+    choose_inline_edit(&mut h, "Edit", "Copy");
+    h.idle();
+    assert_eq!(h.app.search_menu_field_text(field), Some("queryx"));
+    assert!(crate::ui::search_menu_edit::Command::Cut.available(&h.ctx, field));
+    choose_inline_edit(&mut h, "Edit", "Cut");
+    h.idle();
+    assert_eq!(h.app.search_menu_field_text(field), Some(""));
+    choose_inline_edit(&mut h, "Edit", "Paste");
+    assert!(h.app.inline_search_edit.is_some());
+    // Inject a deterministic clipboard result into the production delivery path, without
+    // reading/replacing the real clipboard or relying on a graphical CI session.
+    let ctx = h.ctx.clone();
+    h.time += 0.05;
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
+        time: Some(h.time), focused: true, ..Default::default() };
+    let mut output = ctx.run_ui(raw, |ui| {
+        let id = h.app.prepare_inline_search_edit_with(ui.ctx(), |cmd| cmd.event_with(|| Ok("paste-only".into())));
+        assert_eq!(id, Some(field));
+        h.app.draw(ui);
+        crate::ui::search_menu_edit::clear(ui.ctx(), field);
+    });
+    output.textures_delta.clear();
+    assert_eq!(h.app.search_menu_field_text(field), Some("paste-only"));
+    assert_eq!(h.app.native_search_field(&ctx), Some(field));
+    assert_eq!(h.doc(0), "original contentCANARY");
+    assert_eq!(h.app.changed_after_save(0), dirty);
+    assert!(h.app.chrome.pending_input.is_none());
+}
+
+#[test]
+fn shortcut_search_keeps_the_focus_when_the_window_gets_short() {
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    h.app.run_command("help.shortcuts", Some(&ctx));
+    h.idle();
+    let hint = h.text_position(&crate::i18n::t("Search keyboard shortcuts")).expect("search box");
+    let button = |pressed| Event::PointerButton { pos: hint, button: egui::PointerButton::Primary,
+        pressed, modifiers: Modifiers::NONE };
+    h.frame(vec![Event::PointerMoved(hint), button(true)]);
+    h.frame(vec![button(false)]);
+    h.text("ab");
+    h.idle();
+    // 低くなると見出しを省くなど、配置が変わる。入力先は変わらない。
+    for events in [vec![], vec![], vec![Event::Text("cd".into())], vec![], vec![]] {
+        h.time += 0.05;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 420.0))),
+            time: Some(h.time), focused: true, events, ..Default::default() };
+        let app = &mut h.app;
+        let mut output = h.ctx.run_ui(raw, |ui| app.draw(ui));
+        output.textures_delta.clear();
+    }
+    h.idle();
+    assert!(h.text_position("abcd").is_some(), "the text typed after shrinking reaches the search box");
+}
+
+#[test]
+fn inline_menu_edit_also_works_from_a_touch_screen() {
+    let mut h = Harness::new();
+    h.text("body canary");
+    h.app.request(EditorRequest::Find);
+    h.idle();
+    h.text("query");
+    h.idle();
+    // タッチでは、Touch と、マウス代わりのイベントが同じコマに届く。
+    let tap = |h: &mut Harness, label: &str| {
+        let pos = h.text_position(&crate::i18n::t_dyn(label)).unwrap_or_else(|| panic!("menu label not visible: {label}"));
+        let touch = |phase| Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(1), phase, pos, force: None };
+        let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        h.frame(vec![touch(egui::TouchPhase::Start), Event::PointerMoved(pos), button(true)]);
+        h.frame(vec![touch(egui::TouchPhase::End), button(false), Event::PointerGone]);
+    };
+    tap(&mut h, "Edit");
+    h.idle();
+    tap(&mut h, "Paste");
+    assert!(h.app.inline_search_edit.is_some(), "Paste was offered to the find field");
+    assert_eq!(h.doc(0), "body canary");
+    // 次のコマ(欄へ届けるコマ)でペンや指が浮いて動いていても、取り消さない。
+    let ctx = h.ctx.clone();
+    h.time += 0.05;
+    let hover = Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(2),
+        phase: egui::TouchPhase::Move, pos: Pos2::new(5.0, 5.0), force: None };
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
+        time: Some(h.time), focused: true, events: vec![hover, Event::PointerMoved(Pos2::new(5.0, 5.0))],
+        ..Default::default() };
+    let mut field = None;
+    let mut output = ctx.run_ui(raw, |ui| {
+        field = h.app.prepare_inline_search_edit_with(ui.ctx(), |cmd| cmd.event_with(|| Ok("貼り付け".into())));
+        h.app.draw(ui);
+        if let Some(field) = field {
+            crate::ui::search_menu_edit::clear(ui.ctx(), field);
+        }
+    });
+    output.textures_delta.clear();
+    let field = field.expect("the edit is delivered while a pen hovers");
+    assert_eq!(h.app.search_menu_field_text(field), Some("query貼り付け"));
+}
+
+#[test]
+fn inline_menu_search_target_is_discarded_after_a_tab_switch_or_new_input() {
+    let mut h = Harness::new();
+    h.text("body canary");
+    h.app.request(EditorRequest::Find);
+    h.idle();
+    h.text("first query");
+    h.idle();
+    click_inline_label(&mut h, "Edit");
+    h.idle();
+    h.app.new_file();
+    h.idle();
+    click_inline_label(&mut h, "Undo");
+    h.idle();
+    assert_eq!(h.doc(0), "body canary");
+    assert_eq!(h.doc(1), "");
+    assert!(h.app.chrome.pending_input.is_none());
+    h.press(Key::Escape, Modifiers::NONE);
+    h.idle();
+    h.app.sidebar = Some(View::Search);
+    h.app.search.focus();
+    h.idle();
+    h.text("workspace");
+    h.idle();
+    choose_inline_edit(&mut h, "Edit", "Paste");
+    assert!(h.app.inline_search_edit.is_some());
+    h.text("!");
+    h.idle();
+    assert_eq!(h.app.search.query_text(), "workspace!");
+    assert_eq!(h.doc(1), "");
+    assert!(h.app.inline_search_edit.is_none());
+    assert!(h.app.chrome.pending_input.is_none());
+}
+
+#[test]
+fn inline_menu_edit_body_undo_keeps_its_existing_behavior() {
+    let mut h = Harness::new();
+    h.text("original");
+    h.time += 2.0;
+    h.idle();
+    h.text("-modified");
+    h.time += 2.0;
+    h.idle();
+    choose_inline_edit(&mut h, "Edit", "Undo");
+    h.idle();
+    assert_eq!(h.doc(0), "original");
+}
+
+#[test]
+fn inline_menu_pending_edit_is_dropped_for_modal_or_ime_input() {
+    let mut h = Harness::new();
+    h.text("body canary");
+    h.app.request(EditorRequest::Find);
+    h.idle();
+    h.text("query");
+    h.idle();
+    choose_inline_edit(&mut h, "Edit", "Paste");
+    assert!(h.app.inline_search_edit.is_some());
+    h.app.dialog = Some(Dialog::NewPlugin(Default::default()));
+    h.idle();
+    assert!(h.app.inline_search_edit.is_none());
+    h.press(Key::Escape, Modifiers::NONE);
+    h.idle();
+    h.app.request(EditorRequest::Find);
+    h.idle();
+    choose_inline_edit(&mut h, "Edit", "Paste");
+    assert!(h.app.inline_search_edit.is_some());
+    h.frame(vec![Event::Ime(egui::ImeEvent::Preedit { text: "に".into(), active_range_chars: None })]);
+    h.idle();
+    assert!(h.app.inline_search_edit.is_none());
+    assert!(h.app.chrome.pending_input.is_none());
+    assert_eq!(h.doc(0), "body canary");
+}
+
+#[test]
+fn inline_menu_edit_keeps_workspace_and_replacement_fields_separate() {
+    let mut h = Harness::new();
+    h.text("body remains");
+    h.app.request(EditorRequest::Replace);
+    h.idle();
+    h.text("query");
+    h.idle();
+    click_inline_label(&mut h, "Replace");
+    h.text("replacement");
+    h.idle();
+    let replacement = h.app.native_search_field(&h.ctx).expect("replace focus");
+    assert_eq!(h.app.search_menu_field_text(replacement), Some("replacement"));
+    choose_inline_edit(&mut h, "Selection", "Select All");
+    h.idle();
+    choose_inline_edit(&mut h, "Edit", "Cut");
+    h.idle();
+    assert_eq!(h.app.search_menu_field_text(replacement), Some(""));
+    assert!(h.text_position("query").is_some());
+    h.app.sidebar = Some(View::Search);
+    h.app.search.focus();
+    h.idle();
+    h.text("workspace query");
+    h.idle();
+    choose_inline_edit(&mut h, "Selection", "Select All");
+    h.idle();
+    choose_inline_edit(&mut h, "Edit", "Cut");
+    h.idle();
+    assert_eq!(h.app.search.query_text(), "");
+    assert_eq!(h.doc(0), "body remains");
+    assert!(h.text_position("query").is_some());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_menu_search_edits_do_not_touch_the_document_and_keep_focus() {
+    use crate::ui::search_menu_edit::Command;
+    let mut h = Harness::new();
+    h.text("document remains");
+    h.app.request(EditorRequest::Find);
+    h.idle();
+    h.text("needle field");
+    h.time += 2.0;
+    h.idle();
+    let ctx = h.ctx.clone();
+    let id = h.app.native_search_field(&ctx).expect("find input focused");
+    assert!(h.text_position("needle field").is_some());
+    let command = |h: &mut Harness, command| {
+        h.app.queue_native_search_edit(&ctx, command);
+        h.idle();
+        assert_eq!(h.app.native_search_field(&ctx), Some(id));
+        assert_eq!(h.doc(0), "document remains");
+    };
+    command(&mut h, Command::SelectAll);
+    assert!(Command::Cut.available(&ctx, id));
+    command(&mut h, Command::Copy);
+    assert!(h.text_position("needle field").is_some());
+    command(&mut h, Command::Cut);
+    assert!(h.text_position("needle field").is_none());
+    assert!(!Command::Cut.available(&ctx, id));
+    command(&mut h, Command::Undo);
+    assert!(h.text_position("needle field").is_some());
+    command(&mut h, Command::Redo);
+    assert!(h.text_position("needle field").is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_menu_search_edit_is_not_replayed_after_focus_or_modal_changes() {
+    use crate::ui::search_menu_edit::Command;
+    let mut h = Harness::new();
+    h.text("document stays");
+    h.app.request(EditorRequest::Find);
+    h.idle();
+    h.text("canary query");
+    h.idle();
+    let ctx = h.ctx.clone();
+    assert!(h.app.native_search_field(&ctx).is_some());
+    h.app.queue_native_search_edit(&ctx, Command::SelectAll);
+    h.press(Key::Escape, Modifiers::NONE);
+    h.idle();
+    assert!(h.app.native_search_edit.is_none());
+    assert_eq!(h.doc(0), "document stays");
+    h.app.request(EditorRequest::Find);
+    h.idle();
+    h.app.queue_native_search_edit(&ctx, Command::Cut);
+    h.app.dialog = Some(Dialog::NewPlugin(Default::default()));
+    h.idle();
+    assert!(h.app.native_search_edit.is_none());
+    h.press(Key::Escape, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.doc(0), "document stays");
+    assert!(h.app.native_search_edit.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_menu_cannot_move_a_pending_find_cut_into_workspace_search() {
+    use crate::ui::search_menu_edit::Command;
+    let mut h = Harness::new();
+    h.text("keep document");
+    h.app.request(EditorRequest::Find);
+    h.idle();
+    h.text("find needle");
+    h.idle();
+    let ctx = h.ctx.clone();
+    let find = h.app.native_search_field(&ctx).expect("find field focused");
+    h.app.queue_native_search_edit(&ctx, Command::SelectAll);
+    h.idle();
+    h.app.queue_native_search_edit(&ctx, Command::Cut);
+    h.app.sidebar = Some(crate::ui::View::Search);
+    h.app.search.focus();
+    h.idle();
+    assert_eq!(h.app.native_search_field(&ctx), Some(crate::search::query_id()));
+    assert!(h.text_position("find needle").is_some());
+    assert_ne!(find, crate::search::query_id());
+    h.text("workspace needle");
+    h.idle();
+    h.app.queue_native_search_edit(&ctx, Command::SelectAll);
+    h.idle();
+    h.app.queue_native_search_edit(&ctx, Command::Cut);
+    h.idle();
+    assert!(h.text_position("workspace needle").is_none());
+    assert!(h.text_position("find needle").is_some());
+    assert_eq!(h.doc(0), "keep document");
 }
 
 #[cfg(target_os = "macos")]
