@@ -8,7 +8,9 @@
 
 - **macOS desktop**: Open documents from Finder, reveal the selected file in Finder, and use native window controls and the macOS menu bar. The Window menu supports Minimize and Zoom; shortcut hints use the Mac key names.
 - **Editing on Mac**: Control-click opens context menus. Saving preserves supported extended attributes and file flags; when RustCode cannot safely preserve metadata, it leaves the original in place.
-- **Interface**: The default theme follows the system appearance unless you select a theme. Menus have slimmer scrollbars, the recent-folders list is simpler, and the Extensions list and permission prompts are easier to scan.
+- **Interface**: The default theme follows the system appearance unless you select a theme. Menus have slimmer scrollbars, the recent-folders list is simpler, and the View menu uses the available window height.
+- **Editor and settings**: Split editor proportions are preserved when resizing the window, and reopening a split starts with equal panes. Settings navigation adapts to translated labels, and the Reset All button stays clear of the scrollbar. Search the command palette by English or translated command names.
+- **Extensions and Git**: Compact, expandable extension cards show details on demand. Permission prompts have clearer descriptions, separators, and command and path boxes. Unavailable commit buttons are easier to distinguish in both light and dark themes. Fixed the malformed first line of the plugin guide.
 
 ### Install or update on Windows 10 or 11 (x64)
 
@@ -24,7 +26,7 @@ In **Apple menu → About This Mac**, check **Chip** or **Processor**. For Apple
 
 ### 日本語での更新方法
 
-v0.3.0 では Apple Silicon・Intel 向けに macOS プレビュー版を追加しました。Finder からファイルを開く操作、Mac 標準のウィンドウ操作やショートカット表記、Control＋クリックに対応しています。対応する拡張属性を保持できない場合は、元ファイルを置き換えません。各 OS で、既定の配色がシステム設定に従うようになり、メニュー、最近開いたフォルダー、拡張機能と権限確認の表示も改善しました。
+v0.3.0 では Apple Silicon・Intel 向けに macOS プレビュー版を追加しました。Finder からファイルを開く操作、Mac 標準のウィンドウ操作やショートカット表記、Control＋クリックに対応しています。対応する拡張属性を保持できない場合は、元ファイルを置き換えません。各 OS で、既定の配色がシステム設定に従うようになり、メニュー、最近開いたフォルダーの表示も改善しました。ウィンドウのサイズ変更時に分割エディターの比率を維持し、再分割時は左右を均等にします。設定一覧は翻訳後の文字幅に合わせ、リセットボタンとスクロールバーの重なりを解消しました。コマンドパレットでは翻訳された名前に加え英語でも検索できます。拡張機能カードの折りたたみ表示、権限確認、コミットできないときのボタンの見やすさを改善し、プラグインガイド冒頭の表の位置を修正しました。
 
 - **Windows**：v0.2.1 のインストーラー版は自動更新が有効ならダウンロード後に全ウィンドウを閉じて更新できます。手動なら Setup を今のインストール先に入れます。ポータブル版は ZIP をすべて展開してください。
 - **Linux**：x86-64・glibc 2.39 以上が対象です。SHA-256 を確認し、`tar.xz` を展開して `./rustcode` を実行してください。自動更新はありません。
