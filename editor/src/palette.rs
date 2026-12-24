@@ -65,6 +65,8 @@ pub struct Palette {
     composing: bool,
     selected: usize,
     items: Vec<Item>,
+    /// Canonical English titles for the built-in prefix of a command list. Other palettes need no per-item storage.
+    command_titles: Vec<&'static str>,
     /// 別スレッドで作っている一覧。
     loading: Option<Receiver<Vec<Item>>>,
     /// 最近使った value(新しい順)。一覧の先頭に出す。
@@ -187,6 +189,7 @@ impl Palette {
     pub fn open(&mut self, mode: Mode, items: Vec<Item>) {
         self.mode = Some(mode);
         self.items = items;
+        self.command_titles = Vec::new();
         self.loading = None;
         self.recent.clear();
         self.current.clear();
@@ -196,6 +199,11 @@ impl Palette {
         self.selected = 0;
         self.visible = 0..0;
         self.found_for = None;
+    }
+
+    pub fn open_commands(&mut self, items: Vec<Item>, titles: Vec<&'static str>) {
+        self.open(Mode::Commands, items);
+        self.command_titles = titles;
     }
 
     /// 一覧を別スレッドから受け取る。
@@ -268,23 +276,28 @@ impl Palette {
             .filter_map(|(i, item)| {
                 if query.letters.is_empty() {
                     let found = Found { item: i, in_detail: false, positions: Vec::new() };
-                    return Some((0, rank(&item.value), found));
+                    return Some(((false, 0), rank(&item.value), found));
                 }
                 let label = query.find(&item.label);
                 let found = |score, in_detail, positions| {
                     (score, rank(&item.value), Found { item: i, in_detail, positions })
                 };
                 match label {
-                    Some((score, positions)) => Some(found(score, false, positions)),
+                    Some((score, positions)) => Some(found((false, score), false, positions)),
                     // パスでも探せる。ラベルの一致より後ろに並べる。
                     None if by_path => {
-                        query.find(&item.detail).map(|(s, p)| found(s + 1_000_000, true, p))
+                        query.find(&item.detail).map(|(s, p)| found((false, s + 1_000_000), true, p))
                     }
-                    None => None,
+                    None => {
+                        // Search the English title only as a fallback. Its character positions do not refer to the visible label.
+                        let title = *self.command_titles.get(i)?;
+                        if title == item.label { return None; }
+                        query.find(title).map(|(s, _)| found((true, s), false, Vec::new()))
+                    }
                 }
             });
         // Item index breaks ties: a result outside a batch's top K cannot enter the final top K.
-        let order = |(score, recent, found): &(usize, usize, Found)| (*score, *recent, found.item);
+        let order = |(score, recent, found): &((bool, usize), usize, Found)| (*score, *recent, found.item);
         let mut scored = Vec::new();
         for candidate in matches {
             scored.push(candidate);
@@ -692,6 +705,32 @@ mod tests {
         assert!(score("main", "main.rs") < score("main", "my_admin.rs"));
         assert!(score("term", "表示: ターミナル term") < score("term", "toggle every row map"));
         assert_eq!(score("zz", "main.rs"), None);
+    }
+
+    #[test]
+    fn english_command_titles_are_fallbacks_not_duplicate_or_highlighted_labels() {
+        let item = |id: &str, label: &str| Item { value: id.into(), label: label.into(), detail: String::new() };
+        let mut palette = Palette::default();
+        palette.open_commands(
+            vec![item("preferences.theme", "基本設定: 配色テーマ"), item("plugin.example.theme", "Theme Preview")],
+            vec!["Preferences: Color Theme"],
+        );
+        palette.query = "tHeMe".into();
+        palette.update_matches();
+        assert_eq!(palette.found.iter().map(|f| f.item).collect::<Vec<_>>(), [1, 0]);
+        assert_eq!(palette.found[0].positions, [0, 1, 2, 3, 4]);
+        assert!(palette.found[1].positions.is_empty());
+        assert_eq!(palette.items[palette.found[1].item].value, "preferences.theme");
+        palette.query = "テーマ".into();
+        palette.update_matches();
+        assert_eq!(palette.found.len(), 1);
+        assert_eq!(palette.found[0].item, 0);
+        assert!(!palette.found[0].positions.is_empty());
+
+        palette.open(Mode::Files, vec![item("preferences.theme", "無題")]);
+        palette.query = "theme".into();
+        palette.update_matches();
+        assert!(palette.found.is_empty());
     }
 
     #[test]

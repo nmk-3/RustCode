@@ -69,7 +69,7 @@ impl PluginHost {
                     }
                     for plugin in matching {
                         ui.push_id(&plugin.dir, |ui| card(ui, theme, plugin, &self.commands, &mut actions));
-                        ui.add_space(8.0);
+                        ui.add_space(4.0);
                     }
                 }
             }
@@ -125,41 +125,56 @@ fn card_identity(plugin: &Plugin) -> String {
     identity
 }
 
-fn card_title(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, title: &str) {
-    let font = theme::semibold(ui.ctx(), 13.0);
-    let mut job = egui::text::LayoutJob::simple(title.to_owned(), font, theme.text, ui.available_width().max(1.0));
-    job.wrap.max_rows = 2;
-    let galley = ui.painter().layout_job(job);
-    let elided = galley.elided;
-    let response = ui.add(egui::Label::new(galley).show_tooltip_when_elided(false));
-    if elided || title != plugin.name {
-        response.on_hover_text(card_identity(plugin));
-    }
+// The header already shows the native language. Drop only the represented
+// native label (or one of the approved bundled bilingual names) from the
+// expanded title; never hide an arbitrary suffix in a third-party pack name.
+fn expanded_card_name<'a>(name: &'a str, pack: Option<&str>) -> &'a str {
+    let Some(pack) = pack else { return name };
+    let Some((english, native)) = name.split_once(" / ") else { return name };
+    let bundled_bilingual = matches!((english, native),
+        ("Chinese (Simplified) Language Pack", "\u{7b80}\u{4f53}\u{4e2d}\u{6587} \u{8bed}\u{8a00}\u{5305}")
+        | ("Chinese (Traditional) Language Pack", "\u{7e41}\u{9ad4}\u{4e2d}\u{6587} \u{8a9e}\u{8a00}\u{5957}\u{4ef6}")
+        | ("Japanese Language Pack", "\u{65e5}\u{672c}\u{8a9e} \u{8a00}\u{8a9e}\u{30d1}\u{30c3}\u{30af}")
+        | ("Korean Language Pack", "\u{d55c}\u{ad6d}\u{c5b4} \u{c5b8}\u{c5b4} \u{d329}"));
+    if native == pack || bundled_bilingual { english } else { name }
+}
+
+fn card_title(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, title: &str) -> egui::Response {
+    let galley = widgets::fit(
+        ui.painter(), title, theme::semibold(ui.ctx(), 13.0), theme.text, ui.available_width().max(1.0),
+    );
+    ui.add(egui::Label::new(galley).sense(Sense::click()).show_tooltip_when_elided(false))
+        .on_hover_ui(|ui| { ui.label(card_identity(plugin)); })
 }
 
 fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, registered: &[super::PluginCommand], actions: &mut Vec<AppAction>) {
+    let expand_id = ui.scope_id().with("extensions-detail");
+    let mut expanded: bool = ui.data_mut(|d| d.get_temp(expand_id).unwrap_or(false));
     let failed = plugin.error.is_some() || plugin.runtime_error.is_some();
     let border = if failed { theme.error.gamma_multiply(0.7) } else { theme.border_soft() };
     let shown = egui::Frame::new()
         .fill(theme.raised(theme.side_bar, 0.04))
         .stroke(Stroke::new(1.0, border))
         .corner_radius(theme::tokens::radius::MD)
-        .inner_margin(12.0)
+        .inner_margin(8.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
             let pack = single_pack_name(plugin);
             let title = pack.unwrap_or(&plugin.name);
             ui.horizontal(|ui| {
                 // 名前の 1 文字目を使ったアイコン。
-                let size = if ui.available_width() < 190.0 { 30.0 } else { 38.0 };
+                let size = 32.0;
                 let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
                 let fill = if plugin.enabled { color_of(&plugin.name) } else { theme.widget_bg };
-                ui.painter().rect_filled(rect, 9.0, fill);
-                // 上から下へ、わずかに明るくして厚みを出す。
-                ui.painter().rect_filled(rect.with_max_y(rect.center().y), egui::CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 }, egui::Color32::from_white_alpha(if plugin.enabled { 22 } else { 6 }));
+                ui.painter().rect_filled(rect, 7.0, fill);
                 let initial: String = title.chars().take(1).collect();
                 let font = theme::semibold(ui.ctx(), 16.0);
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, initial, font, if plugin.enabled { egui::Color32::WHITE } else { theme.text_dim });
+                let ink = if plugin.enabled { egui::Color32::WHITE } else { theme.text_dim };
+                // The native initial (including a CJK glyph) stays within the
+                // approved 32pt tile rather than bleeding into the title row.
+                ui.painter().with_clip_rect(rect.shrink(2.0).intersect(ui.clip_rect()))
+                    .text(rect.center(), Align2::CENTER_CENTER, initial, font, ink);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // 定義が壊れているものは ID が分からないので切り替えられない。
                     let mut enabled = plugin.enabled;
@@ -173,41 +188,63 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, registered: &[super::
                     if response.changed() {
                         actions.push(AppAction::SetPluginEnabled { id: plugin.id.clone(), enabled });
                     }
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| card_title(ui, theme, plugin, title));
+                    let icon = if expanded { crate::ui::icons::Icon::ChevronDown } else { crate::ui::icons::Icon::ChevronRight };
+                    let tip = if expanded { crate::tr!("Collapse") } else { crate::tr!("Expand") };
+                    if widgets::icon_button(ui, theme, icon, &tip).clicked() {
+                        expanded = !expanded;
+                    }
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        if card_title(ui, theme, plugin, title).clicked() {
+                            expanded = !expanded;
+                        }
+                        let meta = if plugin.manifest.as_ref().is_some_and(|m| !m.contributes.translations.is_empty()) {
+                            crate::tr!("Language Pack").into_owned()
+                        } else {
+                            plugin.author.clone()
+                        };
+                        if !meta.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(meta).small().color(theme.text_dim)).truncate());
+                        }
+                    });
                 });
             });
-            // Show category and state before version/author and across the full
-            // card width, not squeezed between the icon and the switch.
-            let mut meta = Vec::new();
-            if plugin.manifest.as_ref().is_some_and(|m| !m.contributes.translations.is_empty()) {
-                meta.push(crate::tr!("Language Pack").into_owned());
-            }
-            if !plugin.enabled {
-                meta.push(crate::tr!("Disabled").into_owned());
-            }
-            if !plugin.version.is_empty() {
-                meta.push(format!("v{}", plugin.version));
-            }
-            if !plugin.author.is_empty() {
-                meta.push(plugin.author.clone());
-            }
-            if !meta.is_empty() {
-                let text = meta.join(" · ");
-                ui.add(egui::Label::new(RichText::new(&text).small().color(theme.text_dim)).truncate());
-            }
-            if !plugin.description.is_empty() {
-                ui.add_space(4.0);
-                // Bilingual language packs use ' / ' to separate descriptions.
-                // Render each as a paragraph rather than letting the separator
-                // and next language wrap mid-line. Keep the full original on hover.
-                if pack.is_some()
-                    && let Some((first, second)) = plugin.description.split_once(" / ")
-                {
-                    ui.add(egui::Label::new(first).wrap()).on_hover_text(&plugin.description);
-                    ui.add(egui::Label::new(second).wrap()).on_hover_text(&plugin.description);
-                } else {
-                    ui.add(egui::Label::new(&plugin.description).wrap());
-                }
+            if expanded {
+                ui.add_space(6.0);
+                widgets::divider(ui, theme);
+                ui.add_space(3.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    let name = expanded_card_name(&plugin.name, pack);
+                    ui.add(egui::Label::new(RichText::new(name).size(13.0).color(theme.text)).wrap())
+                        .on_hover_ui(|ui| { ui.label(card_identity(plugin)); });
+                    let mut meta = Vec::new();
+                    if !plugin.version.is_empty() {
+                        meta.push(format!("v{}", plugin.version));
+                    }
+                    if !plugin.author.is_empty() {
+                        meta.push(plugin.author.clone());
+                    }
+                    if !plugin.enabled {
+                        meta.push(crate::tr!("Disabled").into_owned());
+                    }
+                    if !meta.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(meta.join(" · ")).size(11.5).color(theme.text_dim)).wrap());
+                    }
+                    if !plugin.description.is_empty() {
+                        ui.add_space(6.0);
+                        if pack.is_some()
+                            && let Some((first, second)) = plugin.description.split_once(" / ")
+                        {
+                            // Native description first; keep the English
+                            // reference visually separate and fully readable.
+                            ui.add(egui::Label::new(RichText::new(second).size(13.0).color(theme.text)).wrap());
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(RichText::new(first).size(11.5).color(theme.text_dim)).wrap());
+                        } else {
+                            ui.add(egui::Label::new(RichText::new(&plugin.description).size(13.0).color(theme.text)).wrap());
+                        }
+                    }
+                });
             }
             for error in plugin.error.iter().chain(plugin.runtime_error.iter()) {
                 ui.add_space(4.0);
@@ -251,25 +288,30 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, registered: &[super::
                     }
                 }
             }
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let has_settings = plugin.manifest.as_ref().is_some_and(|m| !m.settings.is_empty());
-                let link_color = theme.accent_text(theme.raised(theme.side_bar, 0.04));
-                if plugin.enabled && has_settings && ui.link(RichText::new(crate::tr!("Settings")).small().color(link_color)).clicked() {
-                    actions.push(AppAction::OpenPluginSettings(plugin.id.clone()));
-                }
-                if ui.link(RichText::new(crate::tr!("Open Source")).small().color(link_color)).clicked() {
-                    let dir = &plugin.dir;
-                    // 後に開いたほうが前に出るので、定義を先にする。
-                    for name in ["plugin.toml", "main.rhai", "main.py", "main.js", "main.mjs", "main.ts"] {
-                        let file = dir.join(name);
-                        if file.is_file() {
-                            actions.push(AppAction::OpenFile(file));
+            if expanded {
+                ui.add_space(6.0);
+                widgets::divider(ui, theme);
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    let has_settings = plugin.manifest.as_ref().is_some_and(|m| !m.settings.is_empty());
+                    let link_color = theme.accent_text(theme.raised(theme.side_bar, 0.04));
+                    if plugin.enabled && has_settings && ui.link(RichText::new(crate::tr!("Settings")).small().color(link_color)).clicked() {
+                        actions.push(AppAction::OpenPluginSettings(plugin.id.clone()));
+                    }
+                    if ui.link(RichText::new(crate::tr!("Open Source")).small().color(link_color)).clicked() {
+                        let dir = &plugin.dir;
+                        // 後に開いたほうが前に出るので、定義を先にする。
+                        for name in ["plugin.toml", "main.rhai", "main.py", "main.js", "main.mjs", "main.ts"] {
+                            let file = dir.join(name);
+                            if file.is_file() {
+                                actions.push(AppAction::OpenFile(file));
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
         });
+    ui.data_mut(|d| d.insert_temp(expand_id, expanded));
     // ホバーすると、縁がアクセント色に変わる。
     let hover = crate::ui::widgets::ease(ui.ctx(), shown.response.id.with("hover"), shown.response.contains_pointer());
     if hover > 0.0 && !failed {
@@ -319,6 +361,81 @@ fn language_chip(ui: &mut egui::Ui, theme: &Theme, emblem: &filetype::Emblem, na
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_expand_details_without_hiding_declared_identity() {
+        let canonical = "Japanese Language Pack / \u{65e5}\u{672c}\u{8a9e} \u{8a00}\u{8a9e}\u{30d1}\u{30c3}\u{30af}";
+        assert_eq!(expanded_card_name(canonical, Some("\u{65e5}\u{672c}\u{8a9e}")), "Japanese Language Pack");
+        let extra = "Demo Language Pack / Fran\u{e7}ais Extra";
+        assert_eq!(expanded_card_name(extra, Some("Fran\u{e7}ais")), extra);
+        assert_eq!(expanded_card_name(extra, None), extra);
+
+        // Exercise both a pure language pack and an ordinary plugin with
+        // settings. Keep the click semantics and the expanded-only links.
+        for is_pack in [true, false] {
+            let name = if is_pack { "French Language Pack / Fran\u{e7}ais" } else { "Demo settings plugin" };
+            let header = if is_pack { "Fran\u{e7}ais" } else { name };
+            let mut plugin = Plugin::new("demo".into(), std::path::PathBuf::from("demo"), name.into());
+            plugin.id = "demo".into();
+            plugin.version = "1.2.3".into();
+            plugin.author = "RustCode".into();
+            plugin.description = if is_pack { "English reference / Texte local" } else { "Plugin description" }.into();
+            let mut manifest = format!("id = \"demo\"\nname = \"{name}\"\n");
+            manifest.push_str(if is_pack {
+                "[[contributes.translations]]\nlanguage = \"fr\"\nname = \"Fran\u{e7}ais\"\nfile = \"fr.json\"\n"
+            } else {
+                "[[settings]]\nkey = \"level\"\ntype = \"number\"\ntitle = \"Level\"\ndefault = 3\n"
+            });
+            plugin.manifest = Some(Rc::new(toml::from_str(&manifest).unwrap()));
+
+            let ctx = egui::Context::default();
+            let theme = Theme::dark_modern();
+            theme.apply(&ctx);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 400.0));
+            let mut time = 0.0;
+            let mut draw = |events: Vec<egui::Event>| {
+                time += 0.05;
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), focused: true, events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    card(ui, &theme, &plugin, &[], &mut Vec::new());
+                });
+                output.textures_delta.clear();
+                output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            let has = |items: &[(String, Rect)], label: &str| items.iter().any(|(text, _)| text == label);
+            let source = crate::tr!("Open Source");
+            let settings = crate::tr!("Settings");
+            let mut collapsed = draw(Vec::new());
+            for _ in 0..3 { collapsed = draw(Vec::new()); }
+            assert!(has(&collapsed, header));
+            if is_pack {
+                assert!(has(&collapsed, &crate::tr!("Language Pack")));
+            }
+            assert!(!has(&collapsed, &source));
+            assert!(!has(&collapsed, "v1.2.3 \u{b7} RustCode"));
+            let pos = collapsed.iter().find(|(text, _)| text == header).unwrap().1.center();
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+            draw(vec![button(false)]);
+            let mut expanded = draw(vec![egui::Event::PointerMoved(pos2(299.0, 399.0))]);
+            for _ in 0..3 { expanded = draw(Vec::new()); }
+            assert!(has(&expanded, &source));
+            assert!(has(&expanded, "v1.2.3 \u{b7} RustCode"));
+            if is_pack {
+                assert!(has(&expanded, "French Language Pack"));
+                assert!(has(&expanded, "Texte local"));
+                assert!(has(&expanded, "English reference"));
+                assert!(!has(&expanded, &settings));
+            } else {
+                assert!(has(&expanded, "Plugin description"));
+                assert!(has(&expanded, &settings));
+            }
+            assert!(!expanded.iter().any(|(text, _)| text.starts_with("Permissions")));
+        }
+    }
 
     #[test]
     fn only_single_purpose_language_packs_use_the_native_language_name() {

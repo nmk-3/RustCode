@@ -91,18 +91,18 @@ impl App {
 
     /// コマンドの一覧。`only_keys` はキーのあるものだけ(ショートカットの一覧)。
     fn open_command_list(&mut self, only_keys: bool) {
-        let mut items: Vec<Item> = BUILTIN_COMMANDS
+        let (mut items, titles): (Vec<_>, Vec<_>) = BUILTIN_COMMANDS
             .iter()
             .filter(|c| c.0 != "workbench.commandPalette")
-            .map(|&(id, title, _)| Item {
-                label: crate::i18n::t_dyn(title),
-                detail: crate::shortcuts::shown(&self.settings.shortcut_overrides, id).into_owned(),
-                value: id.into(),
+            .filter_map(|&(id, title, _)| {
+                let detail = crate::shortcuts::shown(&self.settings.shortcut_overrides, id);
+                if only_keys && detail.is_empty() {
+                    return None;
+                }
+                let item = Item { label: crate::i18n::t_dyn(title), detail: detail.into_owned(), value: id.into() };
+                Some((item, title))
             })
-            .collect();
-        if only_keys {
-            items.retain(|i| !i.detail.is_empty());
-        }
+            .unzip();
         // プラグインのコマンドには、組み込みのコマンドと見分けられるように、プラグインの ID を先頭に付ける
         // (すでに「ID: 」で始まるものは、そのまま)。
         let plugin_of = |id: &str| id.strip_prefix("plugin.").and_then(|rest| rest.split('.').next()).unwrap_or("").to_owned();
@@ -115,7 +115,7 @@ impl App {
             };
             Item { label, detail: crate::shortcuts::native_label(&c.keybinding).into_owned(), value: c.id.clone() }
         }));
-        self.palette.open(Mode::Commands, items);
+        self.palette.open_commands(items, titles);
         if !only_keys {
             self.palette.set_recent(self.settings.recent_commands.clone());
         }

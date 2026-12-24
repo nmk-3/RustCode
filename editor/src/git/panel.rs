@@ -250,9 +250,10 @@ impl GitState {
                 commit |= primary_button(ui, theme, &label, Icon::Check, enabled, corner(true, false)).clicked();
             });
             let (rect, arrow) = ui.allocate_exact_size(vec2(26.0, 28.0), Sense::click());
-            let fill = button_fill(theme, &arrow, enabled);
+            // The menu is independent: Amend can still be chosen with no pending changes.
+            let (fill, foreground) = button_colors(theme, arrow.hovered(), true);
             ui.painter().rect_filled(rect, corner(false, true), fill);
-            icons::paint(ui.painter(), Icon::Chevron, rect.center(), theme.button_fg);
+            icons::paint(ui.painter(), Icon::Chevron, rect.center(), foreground);
             egui::Popup::menu(&arrow).show(|ui| {
                 ui.set_min_width(200.0);
                 let mut amend = self.panel.amend.is_some();
@@ -588,14 +589,13 @@ fn corner(left: bool, right: bool) -> CornerRadius {
     CornerRadius { nw: l, sw: l, ne: r, se: r }
 }
 
-fn button_fill(theme: &Theme, response: &Response, enabled: bool) -> Color32 {
+fn button_colors(theme: &Theme, hovered: bool, enabled: bool) -> (Color32, Color32) {
     if !enabled {
-        theme.button_bg.gamma_multiply(0.55)
-    } else if response.hovered() {
-        theme.button_bg.lerp_to_gamma(Color32::WHITE, 0.12)
-    } else {
-        theme.button_bg
+        let fill = theme.side_bar.lerp_to_gamma(theme.text, 0.10);
+        return (fill, crate::theme::ensure_contrast(theme.text_dim, fill, 4.5));
     }
+    let fill = if hovered { theme.button_bg.lerp_to_gamma(Color32::WHITE, 0.12) } else { theme.button_bg };
+    (fill, theme.button_fg)
 }
 
 /// 幅いっぱいの主ボタン。
@@ -624,20 +624,21 @@ fn paint_button(
     rounding: CornerRadius,
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-    ui.painter().rect_filled(rect, rounding, button_fill(theme, &response, enabled));
+    let (fill, foreground) = button_colors(theme, response.hovered(), enabled);
+    ui.painter().rect_filled(rect, rounding, fill);
     if response.has_focus() {
         let stroke = Stroke::new(1.0, theme.focus_border);
         ui.painter().rect_stroke(rect, rounding, stroke, StrokeKind::Outside);
     }
     let icon_width = if icon.is_some() { 20.0 } else { 0.0 };
-    let job = LayoutJob::single_section(text.to_owned(), format(13.0, theme.button_fg));
+    let job = LayoutJob::single_section(text.to_owned(), format(13.0, foreground));
     let galley = ui.painter().layout_job(elided(job, rect.width() - icon_width - 8.0));
     let left = rect.center().x - (galley.size().x + icon_width) / 2.0;
     if let Some(icon) = icon {
-        icons::paint(ui.painter(), icon, pos2(left + 7.0, rect.center().y), theme.button_fg);
+        icons::paint(ui.painter(), icon, pos2(left + 7.0, rect.center().y), foreground);
     }
     let at = pos2(left + icon_width, rect.center().y - galley.size().y / 2.0);
-    ui.painter().galley(at, galley, theme.button_fg);
+    ui.painter().galley(at, galley, foreground);
     response
 }
 
@@ -893,5 +894,21 @@ pub(super) fn relative_time(now: i64, time: i64) -> String {
         86_400..2_592_000 => tf("{count}d ago", &[("count", &(seconds / 86_400))]),
         2_592_000..31_536_000 => tf("{count}mo ago", &[("count", &(seconds / 2_592_000))]),
         _ => tf("{count}y ago", &[("count", &(seconds / 31_536_000))]),
+    }
+}
+
+#[cfg(test)]
+mod button_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_commit_is_distinct_and_readable_in_every_builtin_theme() {
+        for theme in Theme::builtin() {
+            let (fill, label) = button_colors(&theme, false, false);
+            assert!(crate::theme::contrast(label, fill) >= 4.5);
+            assert_eq!(button_colors(&theme, true, false), (fill, label));
+            assert_ne!(fill, theme.button_bg);
+            assert_eq!(button_colors(&theme, false, true), (theme.button_bg, theme.button_fg));
+        }
     }
 }

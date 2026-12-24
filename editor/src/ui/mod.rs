@@ -56,6 +56,7 @@ pub(crate) enum PendingInput {
 /// 画面だけの(保存しない)状態。
 #[derive(Default)]
 pub(crate) struct ChromeState {
+    editor_split: editor_area::EditorSplit,
     /// 本文と下部パネルだけを表示する。
     pub(crate) zen: bool,
     /// 下部パネルを画面いっぱいに広げる。

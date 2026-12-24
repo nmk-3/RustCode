@@ -141,21 +141,46 @@ pub(crate) fn review_body(ui: &mut egui::Ui, theme: &Theme, request: &ReviewRequ
         ui.add(egui::Label::new(RichText::new(text).color(theme.warning)).wrap());
         ui.add_space(6.0);
     }
-    for &permission in &request.permissions {
+    // Use a distinct, restrained foreground for supporting text.
+    // Keep even custom themes legible without changing the permission wording.
+    let description = theme::ensure_contrast(theme::mix(theme.text_dim, theme.text, 0.5), theme.popup_bg, 4.5);
+    for (index, &permission) in request.permissions.iter().enumerate() {
         let color = if permission.high_risk() { theme.warning } else { theme.text };
         let title = format!("{} ({})", crate::i18n::t_dyn(permission.title()), permission.name());
         let font = theme::semibold(ui.ctx(), 13.0);
         ui.add(egui::Label::new(RichText::new(title).font(font).color(color)).wrap());
-        ui.add(egui::Label::new(RichText::new(crate::i18n::t_dyn(permission.description())).color(theme.text_dim)).wrap());
-        ui.add_space(8.0);
+        ui.add(egui::Label::new(RichText::new(crate::i18n::t_dyn(permission.description())).color(description)).wrap());
+        if index + 1 < request.permissions.len() {
+            ui.add_space(3.0);
+            crate::ui::widgets::divider(ui, theme);
+            ui.add_space(3.0);
+        } else {
+            ui.add_space(8.0);
+        }
     }
     if !request.command.is_empty() {
         ui.label(crate::tr!("This will start the following program."));
-        ui.add(egui::Label::new(RichText::new(command_line(&request.command)).monospace()).wrap().selectable(true));
+        egui::Frame::new()
+            .fill(theme.raised(theme.popup_bg, 0.045))
+            .stroke(egui::Stroke::new(1.0, theme.border_soft()))
+            .corner_radius(4.0)
+            .inner_margin(6.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(command_line(&request.command)).monospace().color(theme.text)).wrap().selectable(true));
+            });
         ui.add_space(6.0);
     }
     let folder = crate::tr!("Location: {path}", path = visible_text(&request.folder.display().to_string()));
-    ui.add(egui::Label::new(RichText::new(folder).small().color(theme.text_dim)).wrap());
+    egui::Frame::new()
+        .fill(theme.raised(theme.popup_bg, 0.045))
+        .stroke(egui::Stroke::new(1.0, theme.border_soft()))
+        .corner_radius(4.0)
+        .inner_margin(6.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(folder).small().color(theme.text)).wrap().selectable(true));
+        });
 }
 
 /// 拡張機能のカードに出す、権限と承認の状態。

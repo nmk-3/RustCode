@@ -14,7 +14,10 @@ use crate::settings::Settings;
 use crate::theme::{self, Scale, Theme};
 
 const MAX_WIDTH: f32 = 920.0;
-const NAV_WIDTH: f32 = 170.0;
+const NAV_MIN_WIDTH: f32 = 170.0;
+const NAV_TEXT_LEFT: f32 = 12.0;
+// Keep labels clear of the theme's expanded 10pt floating scrollbar.
+const NAV_TEXT_RIGHT: f32 = 12.0;
 const MAX_PLUGIN_TEXT_BYTES: usize = 64 * 1024;
 
 /// 設定タブの表示状態(検索語など)。
@@ -339,16 +342,24 @@ impl SettingsPage {
             }
             ui.horizontal_top(|ui| {
                 if nav {
+                    let entries = Self::navigation_labels(ui, theme, !plugins.is_empty());
+                    let longest = entries.iter().map(|(_, label)| label.size().x).fold(0.0, f32::max);
+                    let nav_width = navigation_width(longest, width);
                     ui.vertical(|ui| {
-                        ui.set_width(NAV_WIDTH);
+                        ui.set_width(nav_width);
                         ui.add_space(8.0);
                         egui::ScrollArea::vertical().id_salt("settings-nav").auto_shrink(false).show(ui, |ui| {
-                            self.navigation(ui, theme, !plugins.is_empty());
+                            self.navigation(ui, theme, entries);
                         });
                     });
                     ui.add_space(12.0);
                 }
                 ui.vertical(|ui| {
+                    if self.category == Some(Category::Shortcuts) {
+                        // The floating scrollbar expands on hover. Keep it clear of Reset All and per-row actions.
+                        let style = &mut ui.spacing_mut().scroll;
+                        style.floating_allocated_width = style.floating_allocated_width.max(style.bar_width + 6.0);
+                    }
                     let mut scroll = egui::ScrollArea::vertical().id_salt("settings-content").auto_shrink(false);
                     if std::mem::take(&mut self.reset_scroll) {
                         scroll = scroll.vertical_scroll_offset(0.0);
@@ -362,12 +373,17 @@ impl SettingsPage {
         changed
     }
 
-    fn navigation(&mut self, ui: &mut egui::Ui, theme: &Theme, plugins: bool) {
-        let entries = std::iter::once((None, mark("All Settings")))
+    fn navigation_labels(ui: &egui::Ui, theme: &Theme, plugins: bool) -> Vec<(Option<Category>, std::sync::Arc<egui::Galley>)> {
+        std::iter::once((None, mark("All Settings")))
             .chain(Category::ALL.iter().map(|&c| (Some(c), c.title())))
-            .chain(plugins.then_some((Some(Category::Plugins), Category::Plugins.title())));
-        for (category, title) in entries {
-            let (rect, response) = ui.allocate_exact_size(vec2(NAV_WIDTH, 28.0), Sense::click());
+            .chain(plugins.then_some((Some(Category::Plugins), Category::Plugins.title())))
+            .map(|(category, title)| (category, ui.painter().layout_no_wrap(t_dyn(title), FontId::proportional(13.0), theme.text)))
+            .collect()
+    }
+
+    fn navigation(&mut self, ui: &mut egui::Ui, theme: &Theme, entries: Vec<(Option<Category>, std::sync::Arc<egui::Galley>)>) {
+        for (category, full) in entries {
+            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
             let selected = self.category == category;
             let hover = widgets::ease(ui.ctx(), response.id.with("hover"), response.hovered() && !selected);
             let on = widgets::ease(ui.ctx(), response.id.with("on"), selected);
@@ -379,15 +395,19 @@ impl SettingsPage {
                 ui.painter().rect_filled(bar, 1.5, theme.accent);
             }
             let color = widgets::blend(theme.text_dim, theme.text, on.max(hover));
-            let at = pos2(rect.left() + 12.0, rect.center().y);
-            let label = t_dyn(title);
-            let galley = widgets::fit(ui.painter(), &label, FontId::proportional(13.0), color, NAV_WIDTH - 16.0);
-            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, &label));
+            let at = pos2(rect.left() + NAV_TEXT_LEFT, rect.center().y);
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, full.text()));
             if response.has_focus() {
                 widgets::focus_ring(ui.painter(), theme, pill.shrink(2.0), 5.0);
             }
-            let response = if galley.elided { response.on_hover_text(label) } else { response };
-            ui.painter().galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
+            let room = rect.width() - NAV_TEXT_LEFT - NAV_TEXT_RIGHT;
+            let (galley, response) = if full.size().x > room {
+                let fitted = widgets::fit(ui.painter(), full.text(), FontId::proportional(13.0), color, room);
+                (fitted, response.on_hover_text(full.text()))
+            } else {
+                (full, response)
+            };
+            ui.painter().galley_with_override_text_color(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
             if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 let was_plugin_link = self.only_plugin.take().is_some();
                 self.reset_scroll |= self.category != category || was_plugin_link;
@@ -785,9 +805,55 @@ pub(crate) fn preview(painter: &egui::Painter, rect: Rect, theme: &Theme) {
     }
 }
 
+// Preserve the default width for short labels and leave at least two thirds for settings on narrow panes.
+fn navigation_width(longest_label: f32, pane_width: f32) -> f32 {
+    (longest_label.ceil() + NAV_TEXT_LEFT + NAV_TEXT_RIGHT).max(NAV_MIN_WIDTH).min(pane_width / 3.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_fits_translated_labels_without_crowding_narrow_panes() {
+        assert_eq!(navigation_width(105.0, 920.0), NAV_MIN_WIDTH);
+        assert!(navigation_width(189.5, 920.0) - NAV_TEXT_LEFT - NAV_TEXT_RIGHT >= 189.5);
+        assert_eq!(navigation_width(310.0, 600.0), 200.0);
+    }
+
+    #[test]
+    fn reset_all_leaves_room_for_the_expanded_settings_scrollbar() {
+        for width in [380.0, 1280.0] {
+            let ctx = egui::Context::default();
+            let theme = Theme::dark_modern();
+            theme.apply(&ctx);
+            let plugins = crate::plugin::PluginHost::default();
+            let context = super::super::shortcut_settings::Context { plugins: &plugins, writable: true };
+            let mut settings = Settings::default();
+            let mut page = SettingsPage::default();
+            page.show_shortcuts();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 650.0));
+            let mut right = 0.0;
+            let mut bar = 0.0;
+            let mut reset_right = None;
+            for frame in 0..6 {
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(frame) * 0.1), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let area = ui.available_rect_before_wrap();
+                    right = area.center().x + (area.width() - 48.0).min(MAX_WIDTH) * 0.5;
+                    bar = ui.spacing().scroll.bar_width;
+                    page.ui(ui, &theme, &mut settings, &[], &[], context, &mut Vec::new());
+                });
+                output.textures_delta.clear();
+                reset_right = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Reset all" => Some(text.visual_bounding_rect().right() + 8.0),
+                    _ => None,
+                });
+            }
+            let reset_right = reset_right.expect("Reset All should be visible");
+            assert!(right - reset_right >= bar + 2.0, "width={width} column={right} reset={reset_right} bar={bar}");
+        }
+    }
 
     #[test]
     fn rows_can_be_searched_and_reset() {

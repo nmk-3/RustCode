@@ -1,4 +1,3 @@
-| `[[contributes.translations]]` | 表示言語の言語パック(14 章)。`language` `name` `file`。コードを実行しないので権限も承認も要りません |
 # RustCode プラグインの作り方
 
 RustCode は、再コンパイルなしで機能を追加できるプラグインに対応しています。プラグインは **1 つのフォルダー**で、中に定義ファイル `plugin.toml` と、処理を書いたプログラムを置きます。
@@ -232,6 +231,7 @@ accent = "#59c2ff"
 | `[[contributes.menus]]` | 右クリックメニューやタブのボタンにコマンドを追加。`location` `command` `title` `extensions` `selection` `resource`。→ 7 章 |
 | `[[contributes.snippets]]` | 入力候補に出るスニペット(下記) |
 | `[[contributes.languages]]` | 新しい言語(下記) |
+| `[[contributes.translations]]` | 表示言語の言語パック(14 章)。`language` `name` `file`。コードを実行しないので権限も承認も要りません |
 | `[[contributes.keybindings]]` | コマンドにキーを割り当てる。`command`(コマンドの `id`)と `key` |
 
 #### スニペット

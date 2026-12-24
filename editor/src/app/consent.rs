@@ -26,21 +26,42 @@ impl App {
         // The name and author can each be up to 80 characters. Scroll the whole
         // review, not just the permission list, keeping both actions reachable.
         let reserve = if ui.available_width() < 180.0 { 116.0 } else { 86.0 };
-        let height = (ctx.content_rect().height() - reserve).clamp(16.0, 490.0);
-        egui::ScrollArea::vertical()
-            .id_salt(("permission-review", &request.id, since.to_bits()))
-            .max_height(height).auto_shrink([false, true])
-            .show(ui, |ui| {
-                compact_warning_heading(
-                    ui,
-                    theme,
-                    &tf("Allow permissions for plugin \"{name}\"?", &[("name", &request.name)]),
-                    &tf("ID: {id} · Author: {author}\nThis plugin will not run until you allow it.", &[("id", &request.id), ("author", &author)]),
-                );
-                ui.add_space(8.0);
-                plugin::review_body(ui, theme, request);
-            });
-        ui.add_space(10.0);
+        let height = (ctx.content_rect().height() - reserve).clamp(16.0, 560.0);
+        ui.scope(|ui| {
+            let scroll = &mut ui.spacing_mut().scroll;
+            scroll.floating = false;
+            scroll.bar_width = 5.0;
+            scroll.bar_inner_margin = 5.0;
+            scroll.bar_outer_margin = 3.0;
+            scroll.foreground_color = false;
+
+            let visuals = ui.visuals_mut();
+            visuals.extreme_bg_color = theme.popup_bg;
+            visuals.widgets.inactive.bg_fill = crate::theme::ensure_contrast(
+                crate::theme::mix(theme.popup_bg, theme.text_dim, 0.78), theme.popup_bg, 3.0);
+            visuals.widgets.hovered.bg_fill = crate::theme::ensure_contrast(theme.text_dim, theme.popup_bg, 4.0);
+            visuals.widgets.active.bg_fill = theme.text;
+
+            egui::ScrollArea::vertical()
+                .id_salt(("permission-review", &request.id, since.to_bits()))
+                .max_height(height).auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    compact_warning_heading(
+                        ui,
+                        theme,
+                        &tf("Allow permissions for plugin \"{name}\"?", &[("name", &request.name)]),
+                        &tf("ID: {id} · Author: {author}\nThis plugin will not run until you allow it.", &[("id", &request.id), ("author", &author)]),
+                    );
+                    ui.add_space(6.0);
+                    widgets::divider(ui, theme);
+                    ui.add_space(5.0);
+                    plugin::review_body(ui, theme, request);
+                });
+        });
+        ui.add_space(4.0);
+        widgets::divider(ui, theme);
+        ui.add_space(4.0);
         let waited = ctx.input(|i| i.time) - since;
         let ready = waited >= ALLOW_DELAY;
         if !ready {

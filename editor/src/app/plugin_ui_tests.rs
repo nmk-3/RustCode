@@ -423,6 +423,10 @@ fn the_extension_card_opens_the_settings_of_that_plugin() {
     );
     h.app.sidebar = Some(View::Extensions);
     h.idle();
+    assert!(h.text_position("Settings").is_none(), "collapsed cards hide detail links");
+    let title = h.text_position("試験").expect("plugin title");
+    click(&mut h, title);
+    h.idle();
     let link = h.text_position("Settings").expect("設定のあるプラグインのカードに出る");
     click(&mut h, link);
     h.idle();

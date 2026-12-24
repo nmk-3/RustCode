@@ -197,9 +197,9 @@ fn screen_menu_height(ui: &egui::Ui) -> f32 {
     (ui.ctx().content_rect().height() - 60.0).max(120.0)
 }
 
-/// File and Edit opt out of the default popup height. Other menus keep their original budget.
+/// Long top-level menus use the available screen height rather than the default popup height.
 pub(crate) fn set_file_menu_height(ui: &mut egui::Ui, title_key: &str) {
-    if matches!(title_key, "File" | "Edit") {
+    if matches!(title_key, "File" | "Edit" | "View") {
         ui.set_max_height(screen_menu_height(ui));
     }
 }
@@ -437,7 +437,8 @@ mod tests {
             (400.0, "File", "Exit", false),
             (800.0, "Edit", "Trim Trailing Whitespace", true),
             (400.0, "Edit", "Trim Trailing Whitespace", false),
-            (800.0, "View", "Reset Zoom", false),
+            (800.0, "View", "Reset Zoom", true),
+            (400.0, "View", "Reset Zoom", false),
         ] {
             let (_, entries) = MENUS.iter().find(|(title, _)| *title == menu).unwrap();
             let ctx = egui::Context::default();

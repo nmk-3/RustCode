@@ -16,6 +16,53 @@ use crate::explorer;
 /// 左右に分割しても、タブと検索欄を操作できる幅をそれぞれに残す。
 pub(super) const MIN_GROUP_WIDTH: f32 = 200.0;
 
+/// egui remembers the divider in points. Keep the user's preferred proportion
+/// across window/sidebar resizes, without replacing the native resize handle.
+#[derive(Clone, Copy, Default)]
+pub(super) struct EditorSplit {
+    right_group: Option<u64>,
+    last_width: f32,
+    ratio: f32,
+}
+
+impl EditorSplit {
+    fn show_left(
+        &mut self,
+        ui: &mut egui::Ui,
+        left_group: u64,
+        right_group: u64,
+        frame: Frame,
+        contents: impl FnOnce(&mut egui::Ui),
+    ) -> egui::Rect {
+        let width = ui.available_width();
+        let min = MIN_GROUP_WIDTH.min(width / 2.0);
+        let fresh = self.right_group != Some(right_group);
+        if fresh {
+            self.right_group = Some(right_group);
+            self.ratio = 0.5;
+        }
+        let target = (width * self.ratio).clamp(min, width - min);
+        let panel = Panel::left(("editor-group", left_group)).resizable(true).frame(frame);
+        let reflow = fresh || width != self.last_width;
+        let panel = if reflow {
+            panel.exact_size(target)
+        } else {
+            panel.default_size(target).size_range(min..=width - min)
+        };
+        let rect = panel.show(ui, |ui| {
+            // Oversized content must not move the divider; the panel owns its width.
+            ui.set_min_width(ui.available_width());
+            contents(&mut ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect())));
+        }).response.rect;
+        if !reflow && width > 0.0 && (rect.width() - target).abs() > 0.5 {
+            // A minimum-width clamp is temporary, not a new user preference.
+            self.ratio = (rect.width() / width).clamp(0.0, 1.0);
+        }
+        self.last_width = width;
+        rect
+    }
+}
+
 impl App {
     pub(crate) fn editor_area(
         &mut self,
@@ -27,14 +74,11 @@ impl App {
         let frame = Frame::new().fill(self.theme.editor_bg);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             if self.groups.len() == 2 {
-                let width = ui.available_width();
-                let min = MIN_GROUP_WIDTH.min(width / 2.0);
-                Panel::left(("editor-group", self.groups[0].salt))
-                    .resizable(true)
-                    .default_size(width / 2.0)
-                    .size_range(min..=width - min)
-                    .frame(frame)
-                    .show(ui, |ui| self.group_ui(ui, 0, actions, intel, &mut ops));
+                let mut split = self.chrome.editor_split;
+                split.show_left(ui, self.groups[0].salt, self.groups[1].salt, frame, |ui| {
+                    self.group_ui(ui, 0, actions, intel, &mut ops);
+                });
+                self.chrome.editor_split = split;
                 egui::CentralPanel::default()
                     .frame(frame)
                     .show(ui, |ui| self.group_ui(ui, 1, actions, intel, &mut ops));
@@ -265,5 +309,52 @@ impl App {
             painter.rect_filled(cap, 4.0, faint);
             painter.galley(cap.center() - galley.size() / 2.0, galley, key_ink);
         }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn native_split_drag_resize_and_reopen_keep_proportions() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+        let ctx = egui::Context::default();
+        let mut split = EditorSplit::default();
+        let mut draw = |width, right, events| {
+            let mut rect = Rect::NOTHING;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                rect = split.show_left(ui, 1, right, Frame::NONE, |ui| {
+                    // A long tab/content must not resize the user's split.
+                    ui.allocate_space(vec2(1600.0, 20.0));
+                });
+            });
+            output.textures_delta.clear();
+            rect
+        };
+        let expect = |rect: Rect, width: f32| assert!((rect.width() - width).abs() <= 1.0, "{rect:?}, expected {width}");
+        let initial = draw(1200.0, 2, vec![]);
+        expect(initial, 600.0);
+        expect(draw(800.0, 2, vec![]), 400.0);
+        let handle = pos2(400.0, 100.0);
+        let dragged = pos2(480.0, handle.y);
+        let button = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        draw(800.0, 2, vec![Event::PointerMoved(handle)]);
+        draw(800.0, 2, vec![button(handle, true)]);
+        draw(800.0, 2, vec![Event::PointerMoved(dragged)]);
+        draw(800.0, 2, vec![button(dragged, false)]);
+        expect(draw(800.0, 2, vec![]), 480.0);
+        expect(draw(1200.0, 2, vec![]), 720.0);
+        expect(draw(350.0, 2, vec![]), 175.0);
+        expect(draw(350.0, 2, vec![]), 175.0);
+        expect(draw(1200.0, 2, vec![]), 720.0);
+        expect(draw(1200.0, 3, vec![]), 600.0);
     }
 }
