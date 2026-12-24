@@ -23,7 +23,7 @@ pub(crate) fn editable(id: &str) -> bool {
 pub(crate) fn label<'a>(overrides: &'a Overrides, id: &str) -> &'a str {
     if let Some(saved) = overrides.get(id) {
         // Preserve pre-preview user settings without advertising system-owned shortcuts.
-        if cfg!(target_os = "macos") && matches!(saved.as_str(), "Ctrl+H" | "Ctrl+Alt+H") {
+        if cfg!(target_os = "macos") && matches!(saved.as_str(), "Ctrl+H" | "Ctrl+Alt+H" | "Ctrl+M" | "Ctrl+Control+F") {
             return "";
         }
         return saved;
@@ -251,9 +251,16 @@ pub(crate) fn native_app_switch(key: KeyboardShortcut) -> bool {
     cfg!(target_os = "macos") && key.logical_key == Key::Tab && key.modifiers.command
 }
 
+/// Only these exact chords are claimed by the native Window and View menus.
+pub(crate) fn native_window_key(key: KeyboardShortcut) -> bool {
+    let m = key.modifiers;
+    cfg!(target_os = "macos") && m.command && !m.shift && !m.alt
+        && matches!((key.logical_key, m.ctrl), (Key::M, false) | (Key::F, true))
+}
+
 /// OS/backend-owned chords must not be advertised as RustCode shortcuts.
 pub(crate) fn backend_consumed(key: KeyboardShortcut) -> bool {
-    native_app_switch(key) || (cfg!(windows)
+    native_app_switch(key) || native_window_key(key) || (cfg!(windows)
         && ((key.logical_key == Key::Insert && (key.modifiers.command || key.modifiers.shift))
             || (key.logical_key == Key::Delete && key.modifiers.shift)))
 }
@@ -297,7 +304,7 @@ fn validate_binding(id: &str, value: &str, overrides: &Overrides, plugins: &[(Ke
     {
         return Err(Conflict::Protected);
     }
-    if backend_consumed(key) {
+    if backend_consumed(key) && !(loading && native_window_key(key)) {
         return Err(Conflict::Protected);
     }
     if key.logical_key == Key::Escape
@@ -350,12 +357,30 @@ pub(crate) fn sanitize(overrides: &mut Overrides) {
 pub(crate) fn custom_bindings(overrides: &Overrides) -> impl Iterator<Item = (KeyboardShortcut, &str)> + Clone {
     overrides
         .iter()
-        .filter_map(|(id, text)| { let key = parse_user(text)?; (!native_hide(key)).then_some((key, id.as_str())) })
+        .filter_map(|(id, text)| { let key = parse_user(text)?; (!native_hide(key) && !native_window_key(key)).then_some((key, id.as_str())) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_window_chords_reserve_only_exact_keys_and_keep_legacy_settings() {
+        for chord in ["Cmd+M", "Control+Cmd+F"] {
+            let key = parse_user(chord).unwrap();
+            assert!(backend_consumed(key));
+            assert_eq!(validate("file.save", chord, &Overrides::new(), &[]), Err(Conflict::Protected));
+            let mut legacy = Overrides::from([("file.save".to_owned(), chord.to_owned())]);
+            sanitize(&mut legacy);
+            assert_eq!(legacy["file.save"], display(key));
+            assert_eq!(label(&legacy, "file.save"), "");
+            assert_eq!(custom_bindings(&legacy).count(), 0);
+        }
+        for chord in ["Cmd+F", "Control+F", "Cmd+Shift+M", "Cmd+Control+M", "Cmd+Control+Shift+F", "Cmd+Alt+M"] {
+            assert!(!native_window_key(parse_user(chord).unwrap()), "{chord}");
+        }
+    }
 
     #[test]
     fn normalized_and_mixed_case_shortcuts_round_trip_without_accepting_extra_parts() {

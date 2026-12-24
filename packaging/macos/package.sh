@@ -14,6 +14,10 @@ case "$(uname -m)" in
 esac
 version=$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' editor/Cargo.toml)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected one stable Cargo version.' >&2; exit 1; }
+if [[ -n ${RUSTCODE_RELEASE_TAG:-} && $RUSTCODE_RELEASE_TAG != "v$version" ]]; then
+    echo "Tag does not match editor/Cargo.toml (expected v$version)." >&2
+    exit 1
+fi
 out=${1:-dist}
 mkdir -p -- "$out"
 out="$(cd -- "$out" && pwd -P)"

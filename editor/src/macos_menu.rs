@@ -6,7 +6,7 @@ use eframe::egui;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSView, NSWindow};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem, NSView, NSWindow};
 use objc2_foundation::NSString;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -107,14 +107,25 @@ impl CommandItem {
 }
 
 const FULLSCREEN_ID: &str = "mac.window.toggleFullScreen";
+const MINIMIZE_ID: &str = "mac.window.minimize";
+const ZOOM_ID: &str = "mac.window.zoom";
 
 impl CommandItem {
     fn new(mtm: MainThreadMarker, target: &MenuTarget, index: usize, id: &'static str, label: &'static str) -> Self {
         let item = NSMenuItem::new(mtm);
         item.setTag(index as isize);
         item.setEnabled(false);
-        // Visual hints only: eframe remains the sole shortcut dispatcher.
-        item.setKeyEquivalent(&NSString::from_str(""));
+        // Only OS window operations have native equivalents. All editor commands
+        // still use eframe as their sole keyboard dispatcher.
+        let equivalent = match id {
+            FULLSCREEN_ID => Some(("f", NSEventModifierFlags::Control | NSEventModifierFlags::Command)),
+            MINIMIZE_ID => Some(("m", NSEventModifierFlags::Command)),
+            _ => None,
+        };
+        if let Some((key, flags)) = equivalent {
+            item.setKeyEquivalent(&NSString::from_str(key));
+            item.setKeyEquivalentModifierMask(flags);
+        }
         // SAFETY: the target's selector takes this NSMenuItem and is retained by NativeMenus.
         unsafe {
             item.setAction(Some(sel!(rustCodeSelectMenuItem:)));
@@ -163,6 +174,18 @@ struct Group {
     submenu: Retained<NSMenu>,
 }
 
+impl Group {
+    fn new(label: &'static str, mtm: MainThreadMarker) -> Self {
+        let title = NSString::from_str(&i18n::t_dyn(label));
+        let header = NSMenuItem::new(mtm);
+        header.setTitle(&title);
+        let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &title);
+        submenu.setAutoenablesItems(false);
+        header.setSubmenu(Some(&submenu));
+        Self { label, header, submenu }
+    }
+}
+
 pub(crate) struct NativeMenus {
     bar: Retained<NSMenu>,
     groups: Vec<Group>,
@@ -174,6 +197,8 @@ pub(crate) struct NativeMenus {
     overrides: RefCell<Overrides>,
     app_settings: Option<AppSettingsMenu>,
     fullscreen: Cell<Option<bool>>,
+    windows_menu: Option<Retained<NSMenu>>,
+    excluded_while_parked: Cell<bool>,
 }
 
 impl NativeMenus {
@@ -185,7 +210,8 @@ impl NativeMenus {
         // SAFETY: winit's borrowed AppKitWindowHandle promises a valid NSView on this
         // thread for the window handle's lifetime; window() returns an owned reference.
         let root = unsafe { handle.ns_view.cast::<NSView>().as_ref() }.window()?;
-        let bar = NSApplication::sharedApplication(mtm).mainMenu()?;
+        let app = NSApplication::sharedApplication(mtm);
+        let bar = app.mainMenu()?;
         // Don't install over an absent/incomplete application menu; retain the egui fallback.
         if bar.numberOfItems() == 0 { return None; }
         let app_menu = bar.itemAtIndex(0)?.submenu()?;
@@ -214,13 +240,21 @@ impl NativeMenus {
             items.push(command);
             Some(AppSettingsMenu { menu: app_menu.clone(), separator, index })
         });
-        let mut groups = Vec::with_capacity(MENUS.len());
+        let mut groups = Vec::with_capacity(MENUS.len() + 1);
+        let mut windows_menu = None;
         for &(label, entries) in MENUS {
-            let title = NSString::from_str(&i18n::t_dyn(label));
-            let header = NSMenuItem::new(mtm);
-            header.setTitle(&title);
-            let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &title);
-            submenu.setAutoenablesItems(false);
+            if label == "Help" && app.windowsMenu().is_none() {
+                let group = Group::new(i18n::mark("Window"), mtm);
+                for (id, title) in [(MINIMIZE_ID, i18n::mark("Minimize")), (ZOOM_ID, i18n::mark("Zoom"))] {
+                    let command = CommandItem::new(mtm, &target, items.len(), id, title);
+                    group.submenu.addItem(&command.item);
+                    items.push(command);
+                }
+                windows_menu = Some(group.submenu.clone());
+                groups.push(group);
+            }
+            let group = Group::new(label, mtm);
+            let submenu = &group.submenu;
             let mut separator_pending = false;
             for &entry in entries {
                 match entry {
@@ -246,14 +280,17 @@ impl NativeMenus {
                 submenu.addItem(&command.item);
                 items.push(command);
             }
-            header.setSubmenu(Some(&submenu));
-            groups.push(Group { label, header, submenu });
+            groups.push(group);
         }
         // Leave all pre-existing/system-owned items intact and in their relative order.
         for (n, group) in groups.iter().enumerate() {
             bar.insertItem_atIndex(&group.header, (n + 1) as isize);
         }
+        // AppKit owns the window list, checkmarks, titles and restore actions;
+        // never synthesize a second "current window" item.
+        if let Some(menu) = &windows_menu { app.setWindowsMenu(Some(menu)); }
         Some(Self {
+            windows_menu, excluded_while_parked: Cell::new(false),
             bar, groups, items, target, context: RefCell::default(), revision: Cell::new(None),
             overrides: RefCell::default(), app_settings, fullscreen: Cell::new(None),
         })
@@ -270,6 +307,11 @@ impl NativeMenus {
     pub(crate) fn begin_parking(&self) {
         self.target.ivars().pending.take();
         self.target.ivars().parked.set(true);
+        let root = &self.target.ivars().root;
+        if self.windows_menu.is_some() && !root.isExcludedFromWindowsMenu() {
+            root.setExcludedFromWindowsMenu(true);
+            self.excluded_while_parked.set(true);
+        }
         self.target.ivars().settings_enabled.set(false);
         for item in &self.items { item.set_enabled(parked_command(item.id)); }
     }
@@ -283,6 +325,12 @@ impl NativeMenus {
 
     pub(crate) fn root_is_interactive(&self) -> bool {
         self.target.root_is_interactive()
+    }
+
+    fn restore_window_list_membership(&self) {
+        if self.excluded_while_parked.replace(false) {
+            self.target.ivars().root.setExcludedFromWindowsMenu(false);
+        }
     }
 
     fn sync_titles(&self, overrides: &Overrides, fullscreen: bool) {
@@ -328,6 +376,13 @@ impl NativeMenus {
 
 impl Drop for NativeMenus {
     fn drop(&mut self) {
+        let app = NSApplication::sharedApplication(self.target.mtm());
+        if let Some(ours) = &self.windows_menu
+            && app.windowsMenu().is_some_and(|current| std::ptr::eq(&*current, &**ours))
+        {
+            app.setWindowsMenu(None);
+        }
+        self.restore_window_list_membership();
         if let Some(settings) = &self.app_settings {
             let item = &self.items[settings.index].item;
             if settings.menu.indexOfItem(item) >= 0 { settings.menu.removeItem(item); }
@@ -350,6 +405,7 @@ impl App {
         ) {
             menus.target.ivars().pending.take();
         }
+        menus.restore_window_list_membership();
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         menus.sync_titles(&self.settings.shortcut_overrides, fullscreen);
         let available = !self.modal_open(ctx) && !self.explorer.delete_dialog_open()
@@ -359,7 +415,7 @@ impl App {
         let other_focus = search_field.is_some() || self.typing_elsewhere(ctx) || terminal_focus;
         let menu_enabled = self.menu_enabled();
         let enabled = |id| {
-            if !available { return false; }
+            if !available || (fullscreen && matches!(id, MINIMIZE_ID | ZOOM_ID)) { return false; }
             if other_focus && crate::ui::menus::targets_editor(id) {
                 // Only the six ordinary text operations are valid in search/replacement
                 // fields. Line/format/navigation commands must stay disabled.
@@ -385,6 +441,10 @@ impl App {
             let id = item.id;
             if id == FULLSCREEN_ID {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+            } else if id == MINIMIZE_ID {
+                menus.target.ivars().root.performMiniaturize(None);
+            } else if id == ZOOM_ID {
+                menus.target.ivars().root.performZoom(None);
             } else if search_field.is_some() && let Some(command) = crate::ui::search_menu_edit::Command::from_id(id) {
                 self.queue_native_search_edit(ctx, command);
             } else {

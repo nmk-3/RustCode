@@ -645,7 +645,8 @@ fn take_shortcut<'a>(
     for (at, event) in input.events.iter().enumerate() {
         let egui::Event::Key { key, modifiers, pressed: true, .. } = event else { continue };
         let incoming = KeyboardShortcut::new(*modifiers, *key);
-        if crate::shortcuts::native_hide(incoming) || crate::shortcuts::native_app_switch(incoming) { continue; }
+        if crate::shortcuts::native_hide(incoming) || crate::shortcuts::native_app_switch(incoming)
+            || crate::shortcuts::native_window_key(incoming) { continue; }
         let following = &input.events[at + 1..];
         if crate::shortcuts::text_producing_chord(*modifiers, following) {
             continue;

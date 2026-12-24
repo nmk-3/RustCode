@@ -2,12 +2,12 @@
 
 # RustCode
 
-**Rust で作った Windows 向けの軽量なコードエディターです。**<br>
-ファイルを並べて編集し、PowerShell で実行して、Git の変更を同じ画面で確認できます。
+**Windows・Linux・macOS で使える、Rust 製の軽量なコードエディターです。**<br>
+ファイルを並べて編集し、内蔵ターミナルでコマンドを実行し、Git の変更を同じ画面で確認できます。
 
 [![CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml/badge.svg)](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platform: Windows & Linux preview](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x86__64%20(preview)-lightgrey)
+![Platforms: Windows, Linux preview, macOS preview](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20preview%20%7C%20macOS%20preview-lightgrey)
 
 **[最新版をダウンロード](https://github.com/nmk-3/RustCode/releases)** · [インストール](#インストール) · [プラグイン](#プラグイン) · [English](README.md)
 
@@ -17,17 +17,21 @@
 
 ## インストール
 
-Windows 10 / 11（x64）および Linux x86_64（プレビュー）向けです。[Releases](https://github.com/nmk-3/RustCode/releases) の **Assets** から環境に合わせてダウンロードします。
+Windows 10 / 11（x64）、Linux x86_64（プレビュー）、macOS（プレビュー）向けです。[Releases](https://github.com/nmk-3/RustCode/releases) の **Assets** から環境に合わせてダウンロードします。
 
 | 配布ファイル | 起動方法 |
 | --- | --- |
 | **Windows インストーラー（推奨）** · `RustCode-v…-windows-x64-setup.exe` | セットアップを実行し、スタートメニューの **RustCode** を開きます。管理者権限は不要です。デスクトップのショートカットは任意で作成できます。 |
 | **Windows ポータブル版** · `RustCode-v…-windows-x64.zip` | 書き込み可能なフォルダーにすべて展開し、`rustcode.exe` を実行します。`plugins` は exe の隣に置いてください。 |
 | **Linux x86_64（プレビュー）** · `RustCode-v…-linux-x86_64.tar.xz` | Ubuntu Desktop 24.04 / Debian 13（glibc 2.39 以上）向け。フォルダーごと展開して `./rustcode` を実行します。インストーラー・自動更新はありません。 |
+| **macOS Apple Silicon（プレビュー）** · `RustCode-v…-macos-arm64-preview.zip` | M シリーズのチップを搭載した Mac 用です。ZIP を検証し、`RustCode.app` を丸ごと展開します。 |
+| **macOS Intel（プレビュー）** · `RustCode-v…-macos-x86_64-preview.zip` | Intel プロセッサ搭載の Mac 用です。同じ手順で検証・展開します。 |
 
-インストーラーと本体にはコード署名がないため、Windows の SmartScreen が警告を表示することがあります。ダウンロードしたファイルの SHA-256 は、PowerShell の `Get-FileHash .\ファイル名.exe -Algorithm SHA256` で確認し、同名の `.sha256` と照合できます。**Source code** は[自分でビルドする方向け](#ソースからビルドする)です。
+**Mac で使うには**：「この Mac について」でチップまたはプロセッサを確認してください。ZIP と同名の `.sha256` をダウンロードし、`shasum -a 256 -c RustCode-v0.3.0-macos-arm64-preview.zip.sha256` で照合します（Intel は `arm64` を `x86_64` に、バージョンは入手したものに合わせてください）。ビルドの下限は macOS 14.0 で、すべてのバージョン・機種での動作を確認したものではありません。アドホック署名のみで Developer ID 署名・公証はなく、Gatekeeper により起動できない場合があります。更新は手動です。[macOS 版の詳細](packaging/macos/README.md)
 
-**最初の操作**　`Ctrl+Shift+O` でフォルダーを開き、`Ctrl+P` でファイルを検索します。コマンドの一覧は `Ctrl+Shift+P` で開けます。内容がわかるフォルダーだけを信頼してください。
+Windows のインストーラーと本体にはコード署名がないため、Windows の SmartScreen が警告を表示することがあります。ダウンロードしたファイルの SHA-256 は、PowerShell の `Get-FileHash .\ファイル名.exe -Algorithm SHA256` で確認し、同名の `.sha256` と照合できます。**Source code** は[自分でビルドする方向け](#ソースからビルドする)です。
+
+**最初の操作**　Mac では、ここにある 3 つのショートカットの `Ctrl` を `⌘` に読み替えてください。`Ctrl+Shift+O` でフォルダーを開き、`Ctrl+P` でファイルを検索します。コマンドの一覧は `Ctrl+Shift+P` で開けます。内容がわかるフォルダーだけを信頼してください。
 
 **更新・アンインストール**　インストーラー版は GitHub の安定版を自動で確認し（SHA-256 を検証）、最後の RustCode ウィンドウを閉じたときに適用します（**設定 → 更新**でオフにでき、**ヘルプ → 更新を確認**から手動でも確認できます）。RustCode を閉じて新しいインストーラーを上書き実行する方法でも更新できます。削除するときは Windows の「設定 → アプリ」を開きます。`data` 内の設定と `plugins` に自分で追加したプラグインは、インストール先（既定は `%LOCALAPPDATA%\Programs\RustCode`）に残ります。Windows ポータブル版の設定は展開先の `data` に、Linux 版の設定とデータは XDG の各ディレクトリに保存されます。どちらも自動更新は行いません。X11 では libxkbcommon-x11-0、ファイル選択にはポータルのバックエンドまたは zenity が必要です。
 
@@ -36,7 +40,7 @@ Windows 10 / 11（x64）および Linux x86_64（プレビュー）向けです�
 - **エディター** — 左右分割、ドラッグできるタブ、複数選択、正規表現の検索・置換、ミニマップ、パンくず、固定表示の見出し、Markdown プレビュー
 - **言語機能** — 言語サーバーによる入力候補、ホバー、定義へ移動、問題の表示、整形
 - **Git** — ステージ(ファイル単位・変更のかたまり単位)、コミット、ブランチ、退避、差分表示、取得・取り込み・送信
-- **ターミナルと実行** — PowerShell の統合ターミナル。F5 で開いているファイルやプロジェクトを実行
+- **ターミナルと実行** — Windows では PowerShell、macOS・Linux ではユーザーのシェルを使う内蔵ターミナル。F5 で開いているファイルやプロジェクトを実行
 - **プラグイン** — コマンド、画面、配色テーマ、言語、ひな形を追加。権限は利用者が許可
 - **11 の配色テーマ**と、ファイル・言語のアイコン
 - **英語以外に 9 言語**の表示
@@ -55,6 +59,8 @@ Windows 10 / 11（x64）および Linux x86_64（プレビュー）向けです�
 動作を確認している言語サーバーは、いまのところ `rust-analyzer` だけです。
 
 ## 主なキー操作
+
+表は Windows・Linux の既定値です。Mac の一般的な操作は `Ctrl` の代わりに `⌘` を使います。ファイル検索は `⌘P`、置換は `⌥⌘F`、フルスクリーンは `⌃⌘F` です。現在の割り当てはメニューで確認できます。
 
 | キー | 動作 |
 |---|---|
@@ -98,7 +104,9 @@ Windows 10 / 11（x64）および Linux x86_64（プレビュー）向けです�
 
 Linux x86_64 向けのソースビルドや配布アーカイブ作成（`packaging/linux/package.sh`）は [Linux 開発ビルドの手順](docs/releasing.md#linux-開発ビルド) を参照してください。
 
-Rust(stable、MSVC ツールチェーン)、Visual Studio の C++ ビルドツール、Windows SDK が必要です。
+macOS のネイティブビルドと ZIP の作成方法は [macOS プレビュー版の手順](packaging/macos/README.md)（`bash packaging/macos/package.sh`）を参照してください。
+
+Windows でビルドするには Rust(stable、MSVC ツールチェーン)、Visual Studio の C++ ビルドツール、Windows SDK が必要です。
 
 ```powershell
 git clone https://github.com/nmk-3/RustCode.git

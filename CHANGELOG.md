@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.3.0
+
+**RustCode now has a macOS preview for Apple Silicon and Intel. Windows and Linux builds are still available.**
+
+### What's changed
+
+- **macOS desktop**: Open documents from Finder, reveal the selected file in Finder, and use native window controls and the macOS menu bar. The Window menu supports Minimize and Zoom; shortcut hints use the Mac key names.
+- **Editing on Mac**: Control-click opens context menus. Saving preserves supported extended attributes and file flags; when RustCode cannot safely preserve metadata, it leaves the original in place.
+- **Interface**: The default theme follows the system appearance unless you select a theme. Menus have slimmer scrollbars, the recent-folders list is simpler, and the Extensions list and permission prompts are easier to scan.
+
+### Install or update on Windows 10 or 11 (x64)
+
+If you installed v0.2.1 with automatic updates enabled, close all RustCode windows after the update downloads, or use **Help → Check for Updates**. For a manual update, close RustCode and run **`RustCode-v0.3.0-windows-x64-setup.exe`** over the existing installation. For the portable version, extract **`RustCode-v0.3.0-windows-x64.zip`** to a writable folder. Both downloads have a matching `.sha256`; Windows may show a SmartScreen warning for these unsigned builds.
+
+### Install on Linux (x86-64 preview)
+
+On Ubuntu Desktop 24.04, Debian 13 or another x86-64 desktop with glibc 2.39+, verify and extract **`RustCode-v0.3.0-linux-x86_64.tar.xz`**, then run `./rustcode`. X11 needs `libxkbcommon-x11-0` on Ubuntu/Debian. File dialogs need a desktop portal with a file chooser backend or `zenity`. Wayland clipboard support depends on the compositor. Linux does not auto-update.
+
+### Install on macOS (Apple Silicon or Intel preview)
+
+In **Apple menu → About This Mac**, check **Chip** or **Processor**. For Apple Silicon, choose **`RustCode-v0.3.0-macos-arm64-preview.zip`**; for Intel, choose **`RustCode-v0.3.0-macos-x86_64-preview.zip`**. Download the matching `.sha256`, verify in the download folder with `shasum -a 256 -c RustCode-v0.3.0-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`), and extract the entire `RustCode.app` bundle. Both builds target macOS 14.0 or later; not every macOS version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may block launch. The preview does not auto-update.
+
+### 日本語での更新方法
+
+v0.3.0 では Apple Silicon・Intel 向けに macOS プレビュー版を追加しました。Finder からファイルを開く操作、Mac 標準のウィンドウ操作やショートカット表記、Control＋クリックに対応しています。対応する拡張属性を保持できない場合は、元ファイルを置き換えません。各 OS で、既定の配色がシステム設定に従うようになり、メニュー、最近開いたフォルダー、拡張機能と権限確認の表示も改善しました。
+
+- **Windows**：v0.2.1 のインストーラー版は自動更新が有効ならダウンロード後に全ウィンドウを閉じて更新できます。手動なら Setup を今のインストール先に入れます。ポータブル版は ZIP をすべて展開してください。
+- **Linux**：x86-64・glibc 2.39 以上が対象です。SHA-256 を確認し、`tar.xz` を展開して `./rustcode` を実行してください。自動更新はありません。
+- **Mac**：「この Mac について」でチップを確認し、Apple Silicon は `arm64`、Intel は `x86_64` のプレビュー ZIP を選んでください。同名の `.sha256` と照合してから展開します。ビルドの下限は macOS 14.0 で、すべてのバージョン・実機での動作を確認したものではありません。アドホック署名のみで Developer ID 署名・公証はなく、Gatekeeper により起動できない場合があります。自動更新はありません。
+
+[Full changelog](https://github.com/nmk-3/RustCode/compare/v0.2.1...v0.3.0) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v0.3.0/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
+
 ## v0.2.1
 
 **RustCode 0.2.1 adds customizable keyboard shortcuts, improves notifications and plugin management, fixes editor and interface interactions, and reduces memory use.**

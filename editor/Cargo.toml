@@ -1,6 +1,6 @@
 [package]
 name = "rustcode"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "A lightweight VS Code-like code editor with plugins, written in Rust"
 publish = false
@@ -37,7 +37,7 @@ winreg = "0.10"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSString", "NSURL", "objc2-core-services"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSCell", "NSWindow", "NSView"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder", "NSMenu", "NSMenuItem", "NSCell", "NSWindow", "NSView"] }
 arboard = { version = "3.7", default-features = false }
 libc = "0.2"
 

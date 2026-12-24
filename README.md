@@ -2,12 +2,12 @@
 
 # RustCode
 
-**A lightweight code editor for Windows, built with Rust.**<br>
-Edit side by side, run commands in PowerShell and review Git changes in one window.
+**A lightweight code editor built with Rust, for Windows, Linux and macOS.**<br>
+Edit side by side, run commands in the integrated terminal and review Git changes in one window.
 
 [![CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml/badge.svg)](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platform: Windows & Linux preview](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x86__64%20(preview)-lightgrey)
+![Platforms: Windows, Linux preview, macOS preview](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20preview%20%7C%20macOS%20preview-lightgrey)
 
 **[Download latest release](https://github.com/nmk-3/RustCode/releases)** · [Install](#install) · [Keyboard shortcuts](#keyboard-shortcuts) · [Plugins](#plugins) · [日本語](README.ja.md)
 
@@ -17,17 +17,21 @@ Edit side by side, run commands in PowerShell and review Git changes in one wind
 
 ## Install
 
-Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a download under **Assets** for Windows 10/11 (x64) or Linux x86-64 (preview).
+Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a download under **Assets** for Windows 10/11 (x64), Linux x86-64 (preview), or macOS (preview).
 
 | Download | First launch |
 | --- | --- |
 | **Windows Installer** · `RustCode-v…-windows-x64-setup.exe` | Run Setup and open **RustCode** from Start. Installs for your account without administrator access. The desktop shortcut is optional. |
 | **Windows Portable** · `RustCode-v…-windows-x64.zip` | Extract the entire ZIP to a writable folder and run `rustcode.exe`. Keep `plugins` next to the executable. |
 | **Linux x86-64 (preview)** · `RustCode-v…-linux-x86_64.tar.xz` | For Ubuntu Desktop 24.04 / Debian 13 (glibc 2.39+). Extract the archive and run `./rustcode`. No installer or automatic updates yet. |
+| **macOS Apple Silicon (preview)** · `RustCode-v…-macos-arm64-preview.zip` | For Macs with an Apple M-series chip. Verify the ZIP, then extract the entire `RustCode.app` bundle. |
+| **macOS Intel (preview)** · `RustCode-v…-macos-x86_64-preview.zip` | For Macs with an Intel processor. Verify and extract the ZIP as above. |
 
-The installer and editor are unsigned. Windows SmartScreen may show a warning. Use `Get-FileHash .\filename.exe -Algorithm SHA256` in PowerShell to compare a download with its `.sha256` file. GitHub’s **Source code** archives require [building from source](#building-from-source).
+**On Mac:** Check **Apple menu → About This Mac** for the chip or processor. Download the ZIP's matching `.sha256` and verify with `shasum -a 256 -c RustCode-v0.3.0-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; use the version you downloaded). Both builds target macOS 14.0 and later; not every version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized; Gatekeeper may block launch. Mac updates are manual. See the [macOS preview notes](packaging/macos/README.md).
 
-**First project** · Press `Ctrl+Shift+O` to open a folder. Use `Ctrl+P` to find a file or `Ctrl+Shift+P` to browse commands. Only trust folders whose contents you know.
+The Windows installer and editor are unsigned. Windows SmartScreen may show a warning. Use `Get-FileHash .\filename.exe -Algorithm SHA256` in PowerShell to compare a download with its `.sha256` file. GitHub’s **Source code** archives require [building from source](#building-from-source).
+
+**First project** · Use `⌘` instead of `Ctrl` for these three shortcuts on Mac. Press `Ctrl+Shift+O` to open a folder. Use `Ctrl+P` to find a file or `Ctrl+Shift+P` to browse commands. Only trust folders whose contents you know.
 
 **Updates and removal** · Installer builds check GitHub for stable updates automatically (verified with SHA-256) and apply them when you close the last RustCode window; turn this off in **Settings → Updates** or check manually via **Help → Check for Updates**. You can also close RustCode and run a new installer over the existing installation. Uninstall from **Settings → Apps**. Settings in `data` and your own plugin folders in `plugins` stay in the installation folder, normally `%LOCALAPPDATA%\Programs\RustCode`. The Windows portable copy keeps its settings alongside the executable. The Linux preview uses XDG settings and data directories. Neither auto-updates. On X11 install libxkbcommon-x11-0; the file chooser requires a desktop portal backend or zenity.
 
@@ -36,7 +40,7 @@ The installer and editor are unsigned. Windows SmartScreen may show a warning. U
 - **Editor** — split view, draggable tabs, multiple selections, regex find/replace, minimap, breadcrumbs, sticky headings, Markdown preview.
 - **Language support** — completions, hover, go to definition, diagnostics and formatting through language servers.
 - **Git** — stage (whole files or hunks), commit, branches, stash, side-by-side diffs, fetch / pull / push.
-- **Terminal and run** — built-in PowerShell terminal; F5 runs the open file or project.
+- **Terminal and run** — integrated terminal (PowerShell on Windows; your shell on macOS/Linux); F5 runs the open file or project.
 - **Plugins** — commands, panels, themes, languages and snippets, with explicit permissions.
 - **11 color themes** and file / language icons.
 - **9 display languages** besides English.
@@ -55,6 +59,8 @@ The installer and editor are unsigned. Windows SmartScreen may show a warning. U
 Only `rust-analyzer` has been tested so far.
 
 ## Keyboard shortcuts
+
+The table lists Windows/Linux defaults. On macOS, use `⌘` instead of `Ctrl` for common commands: `⌘P` opens a file, `⌥⌘F` opens Replace and `⌃⌘F` toggles full screen. The menus show the current bindings.
 
 | Key | Action |
 |---|---|
@@ -98,7 +104,9 @@ Guides: [PLUGINS.md](PLUGINS.md) · [Process plugins](docs/plugins-process.md) �
 
 For Linux x86_64 source builds and packaging (`packaging/linux/package.sh`), see the [Linux build and verification notes](docs/releasing.md#linux-開発ビルド).
 
-You need Rust (stable, MSVC toolchain), the Visual Studio C++ build tools and the Windows SDK.
+For a native Mac build, see [Build the macOS preview](packaging/macos/README.md) (`bash packaging/macos/package.sh`).
+
+For a Windows build, you need Rust (stable, MSVC toolchain), the Visual Studio C++ build tools and the Windows SDK.
 
 ```powershell
 git clone https://github.com/nmk-3/RustCode.git
