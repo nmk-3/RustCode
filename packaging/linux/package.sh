@@ -57,7 +57,20 @@ install -m 0644 -- LICENSE PLUGINS.md "$dir/"
 install -d -m 0755 -- "$dir/docs"
 install -m 0644 -- docs/plugins-ui.md docs/plugins-process.md "$dir/docs/"
 install -m 0644 -- packaging/linux/README.md "$dir/README.md"
+bash packaging/archive-metadata.sh "$version" "linux-x86_64" "$dir"
 (cd editor && cargo run --quiet --release --locked --target "$target" --example notices -- "$dir/THIRD-PARTY-NOTICES.txt" "$target")
+# The staging directory contains only packaging-owned files. Exclude the
+# separately validated marker and the checksum output itself.
+(cd "$dir" &&
+    find . -type f ! -path './rustcode-archive.json' ! -path './rustcode-payload.sha256' -printf '%P\0' |
+    LC_ALL=C sort -z |
+    xargs -0 -r sha256sum --binary -- |
+    sed 's/^\([0-9a-f]\{64\}\) \*/\1  /' > rustcode-payload.sha256
+)
+(( $(wc -c < "$dir/rustcode-payload.sha256") <= 16384 )) || {
+    echo "Archive payload manifest exceeds the updater's 16 KiB limit." >&2
+    exit 1
+}
 tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner -cf - "$name" |
     xz -6 -T1 > "$stage/$name.tar.xz"
 xz -t "$stage/$name.tar.xz"

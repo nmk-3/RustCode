@@ -94,6 +94,10 @@ const MAX_LANGUAGES: usize = 32;
 /// 訳してよい(どんな訳でも、押して起きるのは取りやめだけ)。
 /// ここの項目は、パックにあっても読み込まない。
 pub const LOCKED_KEYS: &[&str] = &[
+    // An update replaces executable code: a language pack must not disguise approval as Cancel.
+    "Update RustCode to {version}?",
+    "Install the verified update when you quit RustCode. The previous version is retained for recovery.",
+    "Download update",
     "Allow",
     "Don't Allow",
     "Unknown",
@@ -176,7 +180,7 @@ pub fn sanitize(text: &str) -> String {
     text.chars().filter(|&c| !is_hidden(c)).collect()
 }
 
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     (c.is_control() && c != '\n')
         || matches!(
             c,

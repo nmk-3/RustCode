@@ -920,6 +920,7 @@ impl App {
         self.lsp_frame(&ctx, intel);
         self.plugin_frame(&ctx);
 
+        self.queue_update_dialog(&ctx);
         self.dialogs(&ctx);
         #[cfg(target_os = "macos")]
         if self.mac_close.park_approved {

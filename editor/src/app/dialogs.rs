@@ -17,6 +17,8 @@ pub(crate) enum Dialog {
     NewPlugin(NewPluginForm),
     Shortcut(super::shortcut_dialog::ShortcutForm),
     ResetShortcuts,
+    UpdateConfirm { version: String, destination: String },
+    UpdateChangelog,
     /// プラグインの権限の確認。`since` は出した時刻。
     Permission { request: ReviewRequest, since: f64 },
     About,
@@ -106,6 +108,22 @@ fn aligned_confirmation_buttons(ui: &mut egui::Ui, theme: &Theme, text_right: f3
     }).inner
 }
 
+/// Show the destination literally, making control characters and invisible text visible.
+fn display_update_destination(path: &str) -> String {
+    if !path.chars().any(|c| c.is_control() || crate::i18n::is_hidden(c)) {
+        return path.to_owned();
+    }
+    let mut visible = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c.is_control() || crate::i18n::is_hidden(c) {
+            visible.extend(c.escape_unicode());
+        } else {
+            visible.push(c);
+        }
+    }
+    visible
+}
+
 /// Keep the exact count, but remember only documents whose names can be displayed.
 #[derive(Default)]
 struct QuitFileList {
@@ -186,19 +204,56 @@ impl App {
         }
     }
 
+    fn can_present_update(&self, ctx: &egui::Context) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.mac_close.parked || self.mac_close.park_approved || self.mac_close.requested.is_some()
+            || self.mac_close.prompt.is_some()
+            || self.native_menus.as_ref().is_some_and(|m| !m.root_is_interactive())
+        { return false; }
+
+        !self.quit_confirmed && !self.modal_open(ctx) && !self.explorer.delete_dialog_open()
+            && !self.is_composing()
+            // Other text fields can own OS preedit independently of the code editor.
+            && (ctx.output(|o| o.ime.is_none()) || self.groups.iter().any(|g| g.editor.has_focus(ctx)))
+            && !ctx.memory(|m| m.focused()).is_some_and(|id| crate::ui::search_menu_edit::composing(ctx, id))
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input(|i| i.focused && !i.viewport().close_requested() && !i.pointer.any_down()
+                && i.raw.dropped_files.is_empty() && i.raw.events.iter().all(|event| matches!(event,
+                    egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::MouseMoved(_)
+                    | egui::Event::WindowFocused(true))))
+    }
+
+    /// Never steal an existing confirmation or inherit the click that opened another control.
+    pub(super) fn queue_update_dialog(&mut self, ctx: &egui::Context) {
+        let notes = self.updates.changelog().is_some();
+        let offer = self.updates.offer();
+        if (notes || offer.is_some() && self.settings.auto_update && !self.settings_broken)
+            && self.can_present_update(ctx)
+        {
+            self.dialog = if notes {
+                Some(Dialog::UpdateChangelog)
+            } else {
+                offer.zip(self.updates.offer_destination()).map(|(v, destination)| Dialog::UpdateConfirm {
+                    version: v.to_owned(), destination,
+                })
+            };
+        }
+    }
+
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context) {
         // パネルの描画中に開いたダイアログのぶん。
         self.yield_to_dialog(ctx);
         let Some(mut dialog) = self.dialog.take() else { return };
         let mut keep = true;
         let mut cancelled = false;
+        let mut accept_update = false;
         let theme = self.theme.clone();
-        let frame = theme.popup_frame().inner_margin(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) | Dialog::Permission { .. } => 14.0, Dialog::Quit => 16.0, Dialog::Shortcut(_) | Dialog::ResetShortcuts => 16.0, _ => 20.0 });
+        let frame = theme.popup_frame().inner_margin(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) | Dialog::Permission { .. } => 14.0, Dialog::UpdateConfirm { .. } | Dialog::UpdateChangelog | Dialog::Quit => 16.0, Dialog::Shortcut(_) | Dialog::ResetShortcuts => 16.0, _ => 20.0 });
         let modal = egui::Modal::new(egui::Id::unique("dialog"))
             .frame(frame)
             .backdrop_color(theme.modal_backdrop())
             .show(ctx, |ui| {
-                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => (ctx.content_rect().width() - 40.0).clamp(1.0, 430.0), Dialog::Quit => 356.0, Dialog::Shortcut(_) => 368.0, Dialog::ResetShortcuts => 330.0, _ => 420.0 });
+                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => (ctx.content_rect().width() - 40.0).clamp(1.0, 430.0), Dialog::UpdateConfirm { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 360.0), Dialog::UpdateChangelog => (ctx.content_rect().width() - 48.0).clamp(1.0, 500.0), Dialog::Quit => 356.0, Dialog::Shortcut(_) => 368.0, Dialog::ResetShortcuts => 330.0, _ => 420.0 });
                 match &mut dialog {
                     Dialog::CloseDirty(id) => {
                         let id = *id;
@@ -366,6 +421,41 @@ impl App {
                             None => {}
                         }
                     }
+                    Dialog::UpdateConfirm { version, destination } => {
+                        if !self.settings.auto_update || self.settings_broken || self.updates.offer() != Some(version.as_str())
+                            || self.updates.offer_destination().as_deref() != Some(destination.as_str())
+                        {
+                            keep = false;
+                            return;
+                        }
+                        compact_warning_heading(ui, &theme,
+                            &tf("Update RustCode to {version}?", &[("version", &version.as_str())]),
+                            &t("Install the verified update when you quit RustCode. The previous version is retained for recovery."));
+                        ui.add_space(8.0);
+                        egui::Frame::new().fill(theme.widget_bg)
+                            .stroke(egui::Stroke::new(1.0, theme.widget_border))
+                            .corner_radius(4.0).inner_margin(8.0).show(ui, |ui| {
+                                egui::ScrollArea::vertical().id_salt("update_destination")
+                                    .max_height((ctx.content_rect().height() - 210.0).clamp(24.0, 95.0)).show(ui, |ui| {
+                                        ui.add(egui::Label::new(display_update_destination(destination)).wrap());
+                                    });
+                            });
+                        if let Some(index) = compact_confirmation_buttons(ui, &theme, &[&t("Download update"), &t("Cancel")]) {
+                            accept_update = index == 0;
+                            keep = false;
+                        }
+                    }
+                    Dialog::UpdateChangelog => {
+                        let Some(notes) = self.updates.changelog() else { keep = false; return };
+                        ui.heading(tf("What's new in RustCode {version}", &[("version", &env!("CARGO_PKG_VERSION"))]));
+                        ui.add_space(8.0);
+                        egui::ScrollArea::vertical().id_salt("release_notes")
+                            .max_height((ctx.content_rect().height() - 130.0).clamp(1.0, 360.0)).show(ui, |ui| {
+                                // Bundled release notes are display-only, never commands or active links.
+                                ui.add(egui::Label::new(notes).wrap());
+                            });
+                        keep = compact_confirmation_buttons(ui, &theme, &[&t("Close")]).is_none();
+                    }
                     Dialog::NewPlugin(form) => keep = self.new_plugin_dialog(ui, &theme, ctx, form),
                     Dialog::Shortcut(form) => keep = self.shortcut_dialog(ui, &theme, ctx, form),
                     Dialog::ResetShortcuts => {
@@ -407,6 +497,19 @@ impl App {
             });
         // Esc を取り除く呼び出しなので、一度だけ調べる。
         let dismissed = modal.should_close();
+        if !keep || dismissed {
+            match &dialog {
+                Dialog::UpdateConfirm { version, destination } if self.updates.offer() == Some(version.as_str())
+                    && self.updates.offer_destination().as_deref() == Some(destination.as_str()) => {
+                    let enabled = self.settings.auto_update && !self.settings_broken;
+                    if let Some(message) = self.updates.confirm(ctx, enabled, accept_update && !dismissed) {
+                        self.notify(message);
+                    }
+                }
+                Dialog::UpdateChangelog => { self.updates.acknowledge_changelog(); }
+                _ => {}
+            }
+        }
         if cancelled || dismissed {
             self.cancel_close_queue();
         }
@@ -462,6 +565,43 @@ mod quit_design_tests {
         assert_eq!(h.app.docs[i].text, "local edits");
         assert!(h.app.docs[i].is_dirty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "external v2");
+    }
+
+    #[test]
+    fn update_path_display_preserves_visible_text_and_escapes_hidden_characters() {
+        let path = r"C:\Users\RustCode 0.4.0";
+        assert_eq!(display_update_destination(path), path);
+        assert_eq!(display_update_destination("folder/日本語\u{202e}\n"), r"folder/日本語\u{202e}\u{a}");
+    }
+
+    #[test]
+    fn language_packs_cannot_disguise_update_approval() {
+        for label in [
+            "Update RustCode to {version}?",
+            "Install the verified update when you quit RustCode. The previous version is retained for recovery.",
+            "Download update",
+        ] {
+            assert!(crate::i18n::is_locked(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn update_dialog_waits_for_existing_modal_quit_and_editor_composition() {
+        let mut h = Harness::new();
+        h.idle();
+        assert!(h.app.can_present_update(&h.ctx));
+        h.app.dialog = Some(Dialog::Quit);
+        assert!(!h.app.can_present_update(&h.ctx));
+        h.app.dialog = None;
+        h.app.quit_confirmed = true;
+        assert!(!h.app.can_present_update(&h.ctx));
+        h.app.quit_confirmed = false;
+        h.text("a");
+        h.idle();
+        h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "ka".into(), active_range_chars: None })]);
+        h.idle();
+        assert!(h.app.is_composing());
+        assert!(!h.app.can_present_update(&h.ctx));
     }
 
     #[test]

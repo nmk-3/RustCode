@@ -56,6 +56,7 @@ install -m 0644 LICENSE PLUGINS.md "$resources/"
 install -m 0644 editor/assets/rustcode.icns "$resources/rustcode.icns"
 install -m 0644 docs/plugins-ui.md docs/plugins-process.md "$resources/docs/"
 install -m 0644 packaging/macos/README.md "$resources/README.md"
+bash packaging/archive-metadata.sh "$version" "macos-$arch" "$resources"
 (cd editor && cargo run --quiet --release --locked --target "$target" --example notices -- "$resources/THIRD-PARTY-NOTICES.txt" "$target")
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -96,7 +97,9 @@ plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 name="RustCode-v$version-macos-$arch-preview.zip"
-ditto -c -k --keepParent "$app" "$stage/$name"
+# Ship only the signed bundle's ordinary files and directories, not host
+# resource-fork sidecars (__MACOSX). Keep executable permissions in the ZIP.
+(cd "$stage" && /usr/bin/zip -q -X -r "$name" RustCode.app)
 (cd "$stage" && shasum -a 256 "$name" > "$name.sha256")
 mv -- "$stage/$name" "$stage/$name.sha256" "$out/"
 printf '%s\n' "$out/$name"

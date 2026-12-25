@@ -39,7 +39,6 @@ enum Category {
     Files,
     Language,
     Shortcuts,
-    #[cfg(windows)]
     Updates,
     /// プラグインが宣言した設定。
     Plugins,
@@ -52,7 +51,6 @@ impl Category {
         Self::Files,
         Self::Language,
         Self::Shortcuts,
-        #[cfg(windows)]
         Self::Updates,
     ];
 
@@ -63,7 +61,6 @@ impl Category {
             Self::Files => mark("Files"),
             Self::Language => mark("Language Server"),
             Self::Shortcuts => mark("Keyboard Shortcuts"),
-            #[cfg(windows)]
             Self::Updates => mark("Updates"),
             Self::Plugins => mark("Plugins"),
         }
@@ -191,11 +188,10 @@ const ROWS: &[Row] = &[
         "lsp_enabled",
         switch!(lsp_enabled),
     ),
-    #[cfg(windows)]
     row(
         Category::Updates,
         mark("Automatic Updates"),
-        mark("Installer only. Download stable releases from GitHub and install them when you close the last RustCode window."),
+        mark("Check for stable releases on GitHub. Archive editions ask before downloading and install approved updates when you quit RustCode. The Windows installer updates automatically."),
         "auto_update",
         switch!(auto_update),
     ),
@@ -859,10 +855,7 @@ mod tests {
     fn rows_can_be_searched_and_reset() {
         assert!(ROWS.iter().any(|r| r.matches("minimap")));
         assert!(ROWS.iter().any(|r| r.matches("wrap")));
-        #[cfg(windows)]
         assert!(ROWS.iter().any(|r| r.matches("auto_update") && r.category == Category::Updates));
-        #[cfg(not(windows))]
-        assert!(!ROWS.iter().any(|r| r.matches("auto_update")));
         assert!(!ROWS.iter().any(|r| r.matches("no such setting")));
         for row in ROWS {
             let mut settings = Settings::default();

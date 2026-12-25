@@ -42,7 +42,7 @@ pub struct Settings {
     /// フォルダーの名前で色を分ける（既定はオフ）。
     pub colored_folders: bool,
     pub lsp_enabled: bool,
-    /// インストーラー版の更新を取得し、最後のウィンドウを閉じたときに適用する。
+    /// 安定版の更新を確認する。アーカイブ版のダウンロードには毎回の同意が必要。
     pub auto_update: bool,
     /// 新しい順。
     #[serde(serialize_with = "stored_paths::serialize_many", deserialize_with = "stored_paths::deserialize_many")]

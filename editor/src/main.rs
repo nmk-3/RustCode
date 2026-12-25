@@ -48,6 +48,13 @@ fn window_viewport() -> egui::ViewportBuilder {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if let Some(code) = update::archive_helper_entry() {
+        std::process::exit(code);
+    }
+    if !update::preflight() {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if let Err(message) = linux_startup::check() {
         eprintln!("RustCode: {message}");

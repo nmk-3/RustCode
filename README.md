@@ -23,17 +23,29 @@ Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a downloa
 | --- | --- |
 | **Windows Installer** · `RustCode-v…-windows-x64-setup.exe` | Run Setup and open **RustCode** from Start. Installs for your account without administrator access. The desktop shortcut is optional. |
 | **Windows Portable** · `RustCode-v…-windows-x64.zip` | Extract the entire ZIP to a writable folder and run `rustcode.exe`. Keep `plugins` next to the executable. |
-| **Linux x86-64 (preview)** · `RustCode-v…-linux-x86_64.tar.xz` | For Ubuntu Desktop 24.04 / Debian 13 (glibc 2.39+). Extract the archive and run `./rustcode`. No installer or automatic updates yet. |
+| **Linux x86-64 (preview)** · `RustCode-v…-linux-x86_64.tar.xz` | For Ubuntu Desktop 24.04 / Debian 13 (glibc 2.39+). Extract the archive and run `./rustcode`. No installer is needed. |
 | **macOS Apple Silicon (preview)** · `RustCode-v…-macos-arm64-preview.zip` | For Macs with an Apple M-series chip. Verify the ZIP, then extract the entire `RustCode.app` bundle. |
 | **macOS Intel (preview)** · `RustCode-v…-macos-x86_64-preview.zip` | For Macs with an Intel processor. Verify and extract the ZIP as above. |
 
-**On Mac:** Check **Apple menu → About This Mac** for the chip or processor. Download the ZIP's matching `.sha256` and verify with `shasum -a 256 -c RustCode-v0.3.0-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; use the version you downloaded). Both builds target macOS 14.0 and later; not every version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized; Gatekeeper may block launch. Mac updates are manual. See the [macOS preview notes](packaging/macos/README.md).
+**On Mac:** Check **Apple menu → About This Mac** for the chip or processor. Download the ZIP's matching `.sha256` and verify with `shasum -a 256 -c RustCode-v0.3.0-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; use the version you downloaded). Both builds target macOS 14.0 and later; not every version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized; Gatekeeper may block launch. See the [macOS preview notes](packaging/macos/README.md).
 
 The Windows installer and editor are unsigned. Windows SmartScreen may show a warning. Use `Get-FileHash .\filename.exe -Algorithm SHA256` in PowerShell to compare a download with its `.sha256` file. GitHub’s **Source code** archives require [building from source](#building-from-source).
 
 **First project** · Use `⌘` instead of `Ctrl` for these three shortcuts on Mac. Press `Ctrl+Shift+O` to open a folder. Use `Ctrl+P` to find a file or `Ctrl+Shift+P` to browse commands. Only trust folders whose contents you know.
 
-**Updates and removal** · Installer builds check GitHub for stable updates automatically (verified with SHA-256) and apply them when you close the last RustCode window; turn this off in **Settings → Updates** or check manually via **Help → Check for Updates**. You can also close RustCode and run a new installer over the existing installation. Uninstall from **Settings → Apps**. Settings in `data` and your own plugin folders in `plugins` stay in the installation folder, normally `%LOCALAPPDATA%\Programs\RustCode`. The Windows portable copy keeps its settings alongside the executable. The Linux preview uses XDG settings and data directories. Neither auto-updates. On X11 install libxkbcommon-x11-0; the file chooser requires a desktop portal backend or zenity.
+**Updates and removal** · Installer builds check GitHub for stable updates automatically (verified with SHA-256) and apply them when you close the last RustCode window; turn this off in **Settings → Updates** or check manually via **Help → Check for Updates**. You can also close RustCode and run a new installer over the existing installation. Uninstall from **Settings → Apps**. Settings in `data` and your own plugin folders in `plugins` stay in the installation folder, normally `%LOCALAPPDATA%\Programs\RustCode`.
+
+**Archive updates** · Supported Windows ZIP, Linux and Mac builds ask before **each** update. Declining leaves your current copy unchanged. The updater verifies the new archive before applying it to the same installation path. It keeps at most one managed previous package for recovery instead of accumulating old installations. If an existing recovery backup cannot be verified, the update is refused without replacing your current package. Save your work and close RustCode to apply an approved update. Open RustCode again from its usual location; the first launch after a successful update shows that version’s release notes once. In-app updates require a recognized package in a user-writable location; they do not request administrator access. For older archives (including v0.3.0), custom builds or locations that cannot be updated safely, download and verify the matching package manually. Windows ZIP updates preserve `data` and separately added personal plugin folders; modified bundled files or unknown extra files may prevent an automatic update. Linux normally uses separate XDG directories, and Mac normally uses Application Support. For a manual update, back up the settings and personal plugins first. On Mac, Gatekeeper still applies.
+
+**Windows ZIP recovery** · If RustCode’s original folder is missing after an interrupted update, keep its adjacent private `.rustcode-updates-…` recovery folder intact. Identify the cache belonging to that exact installation, using the path reported by RustCode; do not guess if there are multiple caches. If the original installation is still present, open it normally instead of invoking the helper. If it is missing, close RustCode and all its helper processes, then use PowerShell (without administrator privileges):
+
+```powershell
+& '<affected cache path>\rustcode-archive-helper.exe' --internal-rustcode-archive-recover-v1
+```
+
+Replace the placeholder with the full path of the affected cache. Do not move the helper or add arguments. Wait for it to finish and check whether the original folder has been restored; if so, open the original RustCode normally. If recovery is refused or the original folder is still missing, preserve the entire cache and any remaining files and seek help before making changes. This recovery procedure does not guarantee recovery from hardware failure or power loss.
+
+On Linux/X11 install libxkbcommon-x11-0; the file chooser requires a desktop portal backend or zenity.
 
 ## Features
 

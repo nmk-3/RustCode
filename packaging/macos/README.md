@@ -28,9 +28,17 @@ build is an alternative to the prebuilt preview.
 Settings and plugins are stored separately from the application in
 `~/Library/Application Support/RustCode/{config,data,plugins}`. An explicit
 `RUSTCODE_HOME` selects a portable root, as on Linux. The language packs are read
-from the application bundle's Resources folder. Like the Linux preview, this preview
-does not auto-update. To upgrade, quit RustCode and replace the app bundle with
-the newly verified version; settings and user plugins are outside the bundle.
+from the application bundle's Resources folder. On supported archives in a
+folder you own, each update requires confirmation. The updater verifies the
+new archive, retains the existing application path, and keeps at most one
+managed previous bundle for recovery. It refuses to replace the current
+bundle if an existing recovery backup cannot be verified. Save your work and
+quit RustCode to apply an approved update. Open the usual app again; release
+notes appear once on the first launch after a successful update. For older archives such
+as v0.3.0, read-only bundles, or if macOS cannot safely apply an update, quit
+RustCode, verify the ZIP for your architecture, and install it manually in a
+writable location. Leave Gatekeeper
+enabled. You do not need administrator privileges to update a user-owned copy.
 
 The terminal uses the user's absolute executable SHELL, falling back to zsh,
 bash or sh. Run/build/test starts a separate /bin/sh process. The POSIX Job

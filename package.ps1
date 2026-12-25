@@ -56,8 +56,6 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $destination
     }
 
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [IO.Compression.ZipFile]::CreateFromDirectory($stage, "$tmp\$name.zip", 'Optimal', $true)
     $products = @("$name.zip")
     if (!$PortableOnly) {
         if (!$CompilerPath) { $CompilerPath = & "$PSScriptRoot\installer\Get-Compiler.ps1" -Directory $tmp }
@@ -65,6 +63,44 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "ISCC failed (exit $LASTEXITCODE)." }
         $products += "$name-setup.exe"
     }
+    # The installer has already consumed the common payload. The remaining files
+    # belong to the archive updater and must never be copied into a setup build.
+    $marker = [ordered]@{ version = $version; kind = 'windows-x64-zip' } | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText("$stage\rustcode-archive.json", $marker + [Environment]::NewLine)
+
+    # Record the exact bundled plugin bytes. Do not enumerate plugins from an
+    # installed or user-supplied directory, and do not include this in Setup.
+    [string[]] $pluginPaths = @(foreach ($file in $files) {
+        if ($file.StartsWith('plugins\', [StringComparison]::Ordinal)) { $file.Replace('\', '/') }
+    })
+    [Array]::Sort($pluginPaths, [StringComparer]::Ordinal)
+    $manifest = foreach ($relative in $pluginPaths) {
+        $hash = (Get-FileHash -LiteralPath (Join-Path $stage $relative) -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $relative"
+    }
+    [IO.File]::WriteAllText("$stage\rustcode-plugins.sha256", ($manifest -join "`n") + "`n")
+    $archiveNotes = $notes + [Environment]::NewLine
+    if ([Text.Encoding]::UTF8.GetByteCount($archiveNotes) -gt 64KB) {
+        throw "Archive release notes exceed the updater's 64 KiB limit."
+    }
+    [IO.File]::WriteAllText("$stage\RELEASE_NOTES.md", $archiveNotes)
+
+    # Hash every managed payload file for safe verification of a previous
+    # package. The marker is checked separately, and the hash list excludes itself.
+    [string[]] $payloadPaths = @($files | ForEach-Object { $_.Replace('\', '/') })
+    $payloadPaths += @('rustcode.exe', 'THIRD-PARTY-NOTICES.txt', 'RELEASE_NOTES.md', 'rustcode-plugins.sha256')
+    [Array]::Sort($payloadPaths, [StringComparer]::Ordinal)
+    $payloadManifest = foreach ($relative in $payloadPaths) {
+        $hash = (Get-FileHash -LiteralPath (Join-Path $stage $relative) -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $relative"
+    }
+    $payloadText = ($payloadManifest -join "`n") + "`n"
+    if ([Text.Encoding]::UTF8.GetByteCount($payloadText) -gt 16KB) {
+        throw "Archive payload manifest exceeds the updater's 16 KiB limit."
+    }
+    [IO.File]::WriteAllText("$stage\rustcode-payload.sha256", $payloadText)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($stage, "$tmp\$name.zip", 'Optimal', $true)
     foreach ($product in $products) {
         $hash = (Get-FileHash -LiteralPath "$tmp\$product" -Algorithm SHA256).Hash.ToLowerInvariant()
         Set-Content -LiteralPath "$tmp\$product.sha256" -Value "$hash  $product" -Encoding Ascii
