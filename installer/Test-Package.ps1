@@ -22,6 +22,31 @@ foreach ($file in $setup, $zip) {
     }
 }
 
+# These root files are created only after Setup is compiled in package.ps1.
+$archiveOnlyFiles = @('rustcode-archive.json', 'rustcode-plugins.sha256', 'RELEASE_NOTES.md', 'rustcode-payload.sha256')
+
+function Test-ArchiveOnlyFiles([string] $Folder, [switch] $Absent) {
+    foreach ($relative in $archiveOnlyFiles) {
+        $path = Join-Path $Folder $relative
+        if ($Absent) {
+            if (Test-Path -LiteralPath $path) { throw "Portable-only file in Setup: $relative" }
+        } elseif (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "Missing portable-only file: $relative"
+        }
+    }
+}
+
+function Test-InstallerPayload([string] $Portable, [string] $Install, [System.IO.FileInfo[]] $Files) {
+    Test-ArchiveOnlyFiles $Install -Absent
+    foreach ($file in $Files) {
+        $relative = $file.FullName.Substring($Portable.Length + 1)
+        if ($archiveOnlyFiles -ccontains $relative) { continue }
+        if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath (Join-Path $Install $relative)).Hash) {
+            throw "Installer payload differs from ZIP: $relative"
+        }
+    }
+}
+
 function Invoke-SilentSetup([string] $File, [string[]] $Options) {
     $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-') + $Options
     $result = Start-Process -FilePath $File -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
@@ -106,6 +131,7 @@ try {
     if ((Get-FileHash -LiteralPath "$portable\rustcode.exe").Hash -ne (Get-FileHash -LiteralPath "$dist\rustcode.exe").Hash) {
         throw 'The ZIP does not contain this build.'
     }
+    Test-ArchiveOnlyFiles $portable
     Write-Host "ZIP and checksums OK ($($files.Count) files, $($packs.Count) language packs)"
     if ($UpgradeFrom) {
         # 信頼できる旧版を指定した場合は、更新時に /DIR なしで同じ場所が選ばれることも試す。
@@ -131,12 +157,7 @@ try {
         throw 'Incorrect Installed apps registration.'
     }
     Test-Shortcuts
-    foreach ($file in $files) {
-        $relative = $file.FullName.Substring($portable.Length + 1)
-        if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath "$install\$relative").Hash) {
-            throw "Installer payload differs from ZIP: $relative"
-        }
-    }
+    Test-InstallerPayload $portable $install $files
     Write-Host 'Setup, registration, Start menu and file comparison OK'
     if ($Launch) { Test-AppLaunch $install; Test-AppLaunch $portable }
 
@@ -159,6 +180,7 @@ try {
         throw 'Reinstall did not restore the bundled files.'
     }
     Test-Shortcuts
+    Test-ArchiveOnlyFiles $install -Absent
     Test-UserData
     Write-Host 'In-place reinstall, shortcuts and user data OK'
     Invoke-SilentSetup $uninstaller @()
