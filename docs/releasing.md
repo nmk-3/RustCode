@@ -56,55 +56,20 @@ cargo run --manifest-path editor/Cargo.toml --locked
 
 The release workflow uses the same native Apple Silicon and Intel jobs as **macOS Preview**. Verify `RustCode-v0.3.1-macos-arm64-preview.zip` and `RustCode-v0.3.1-macos-x86_64-preview.zip` separately with their own sidecars. Keep both architectures alongside the Windows and Linux assets. See [the macOS build and Finder smoke-test instructions](../packaging/macos/README.md). Both builds target macOS 14.0; that is not evidence that every supported OS/hardware combination works.
 
-For the Windows ZIP and Linux tar.xz, check the top-level package directory for
-`rustcode-archive.json` and `RELEASE_NOTES.md`; for both Mac ZIPs, check
-`RustCode.app/Contents/Resources/`. The marker must contain the packaged Cargo
-version and the matching kind (`windows-x64-zip`, `linux-x86_64`, `macos-arm64`
-or `macos-x86_64`). The notes must contain only that release's CHANGELOG section (at most 64 KiB of UTF-8). Windows Setup installs the same `RELEASE_NOTES.md` but no archive markers or manifests.
-The Windows ZIP also includes `rustcode-plugins.sha256`, a sorted SHA-256 list
-for the bundled plugin files. Both the Windows ZIP and Linux tar.xz include
-`rustcode-payload.sha256`, a sorted SHA-256 list of every managed payload file
-except the marker and the payload list itself, including the release notes.
-Verify all digests and file paths before publishing. The Mac bundle uses its
-ad-hoc signature instead of an extra payload list. The Windows installer
-includes none of the archive markers or hash manifests. No new standalone
-release assets are needed. Before publishing, smoke-test confirmation and
-deferral, a successful same-path update to the matching architecture, and the
-one-time release notes on restart. Test a second update (at most one managed
-recovery backup remains), preservation of settings and personal plugins,
-and safe refusal if an unrecognized file or backup prevents the update.
-Test failure/rollback behavior as well as successful application; a static
-check or successful package build does not establish native updater behavior.
+## Archive update metadata and verification
+
+- **Archive marker and release notes:** Check the top-level package directory of the Windows ZIP and Linux `tar.xz`, and `RustCode.app/Contents/Resources/` of both Mac ZIPs, for `rustcode-archive.json` and `RELEASE_NOTES.md`. The marker must contain the packaged Cargo version and the matching kind (`windows-x64-zip`, `linux-x86_64`, `macos-arm64`, or `macos-x86_64`). `RELEASE_NOTES.md` must contain only that release's `CHANGELOG.md` section (at most 64 KiB of UTF-8).
+- **Hash manifests:** The Windows ZIP includes `rustcode-plugins.sha256` (sorted SHA-256 list for bundled plugin files). Both the Windows ZIP and Linux `tar.xz` include `rustcode-payload.sha256` (sorted SHA-256 list of every managed payload file except the marker and the payload list itself, including `RELEASE_NOTES.md`). The Mac bundle relies on its ad-hoc signature instead of an extra payload list. Windows Setup installs the same `RELEASE_NOTES.md` and includes none of the archive markers or hash manifests.
+- **Pre-release smoke tests:** No new standalone release assets are needed. Before publishing, verify all digests and file paths, then smoke-test update confirmation and deferral, a successful same-path update to the matching architecture, one-time release notes on restart, a second update (confirming at most one managed recovery backup remains), preservation of settings and personal plugins, safe refusal when an unrecognized file or backup prevents updating, and failure/rollback behavior. A static check or successful package build does not establish native updater behavior.
 
 ### Windows ZIP update recovery
 
-Windows needs a separate helper after RustCode exits. On a supported native
-Windows system, make disposable installs and test both the first and second
-same-path update, including the previous-package rotation, before releasing.
-Deliberately stop the update in a controlled test after the old package has
-been moved but before the original path is restored, with the recovery
-journal intact. From the affected installation's sibling owner-private
-`.rustcode-updates-<32 lowercase hex>` cache, run its own retained helper:
+Windows needs a separate helper after RustCode exits. On a supported native Windows system, make disposable installs and test both the first and second same-path update, including previous-package rotation, before releasing. Deliberately stop the update in a controlled test after the old package has been moved but before the original path is restored, with the recovery journal intact. From the affected installation's sibling owner-private `.rustcode-updates-<32 lowercase hex>` cache, run its own retained helper:
 
 ```powershell
 & '<affected cache path>\rustcode-archive-helper.exe' --internal-rustcode-archive-recover-v1
 ```
 
-Substitute the actual full cache path; use only that cache's own helper and no
-additional arguments. This mode is recovery-only: it must restore the verified
-old package where the original root is absent, not apply a new version or
-download anything. Confirm the exit status (0 on success, 1 on refusal) and
-reopen the restored original executable. Verify user data and personal plugins
-and test refusal of a modified journal or backup, an active RustCode instance,
-or an existing original root. Test with a known original helper binary, not
-one whose trust has been lost. Test the explicit recovery path on Windows, not only
-the platform-independent manifest checks.
+Substitute the actual full cache path; use only that cache's own helper and no additional arguments. This mode is recovery-only: it must restore the verified old package where the original root is absent, not apply a new version or download anything. Confirm the exit status (`0` on success, `1` on refusal) and reopen the restored original executable. Verify user data and personal plugins, and test refusal of a modified journal or backup, an active RustCode instance, or an existing original root. Test with a known original helper binary, not one whose trust has been lost. Test the explicit recovery path on Windows, not only the platform-independent manifest checks.
 
-Do not instruct users to delete the private recovery cache or bypass validation.
-If recovery is refused, preserve the entire cache (including `previous`,
-`replacement`, `retiring`, `swap.json`, the pending ticket and the original
-helper if present) and any surviving installation files for support.
-If the original root is still present, the explicit recovery mode is not
-appropriate; verified interrupted-update recovery may be attempted by normal
-startup instead. These are release verification requirements,
-not a claim of crash-proof or power-loss-safe recovery.
+Do not instruct users to delete the private recovery cache or bypass validation. If recovery is refused, preserve the entire cache (including `previous`, `replacement`, `retiring`, `swap.json`, the pending ticket, and the original helper if present) and any surviving installation files for support. If the original root is still present, the explicit recovery mode is not appropriate; verified interrupted-update recovery may be attempted by normal startup instead. These are release verification requirements, not a claim of crash-proof or power-loss-safe recovery.

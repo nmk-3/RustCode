@@ -27,25 +27,35 @@ Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a downloa
 | **macOS Apple Silicon (preview)** · `RustCode-v…-macos-arm64-preview.zip` | For Macs with an Apple M-series chip. Verify the ZIP, then extract the entire `RustCode.app` bundle. |
 | **macOS Intel (preview)** · `RustCode-v…-macos-x86_64-preview.zip` | For Macs with an Intel processor. Verify and extract the ZIP as above. |
 
-**On Mac:** Check **Apple menu → About This Mac** for the chip or processor. Download the ZIP's matching `.sha256` and verify with `shasum -a 256 -c RustCode-v0.3.1-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; use the version you downloaded). Both builds target macOS 14.0 and later; not every version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized; Gatekeeper may block launch. See the [macOS preview notes](packaging/macos/README.md).
+**Platform notes**
 
-The Windows installer and editor are unsigned. Windows SmartScreen may show a warning. Use `Get-FileHash .\filename.exe -Algorithm SHA256` in PowerShell to compare a download with its `.sha256` file. GitHub’s **Source code** archives require [building from source](#building-from-source).
+- **Windows:** The installer and editor are unsigned, so Windows SmartScreen may show a warning. Compare downloads against their `.sha256` file in PowerShell with `Get-FileHash .\filename.exe -Algorithm SHA256`. GitHub’s **Source code** archives require [building from source](#building-from-source).
+- **Linux:** On X11, install `libxkbcommon-x11-0`. File dialogs require a working `xdg-desktop-portal` file chooser backend or `zenity`. See the [Linux preview notes](packaging/linux/README.md).
+- **macOS:** Check **Apple menu → About This Mac** for the chip or processor, then verify the ZIP with `shasum -a 256 -c RustCode-v0.3.1-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; adjust the version to match your download). Both builds target macOS 14.0 and later; not every version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may block launch. See the [macOS preview notes](packaging/macos/README.md).
 
-**First project** · Use `⌘` instead of `Ctrl` for these three shortcuts on Mac. Press `Ctrl+Shift+O` to open a folder. Use `Ctrl+P` to find a file or `Ctrl+Shift+P` to browse commands. Only trust folders whose contents you know.
+**First project** · Press `Ctrl+Shift+O` (`⌘⇧O` on Mac) to open a folder, `Ctrl+P` (`⌘P`) to find a file, or `Ctrl+Shift+P` (`⌘⇧P`) to browse commands. Only trust folders whose contents you know.
 
-**Updates and removal** · Installer builds check GitHub for stable updates automatically (verified with SHA-256) and apply them when you close the last RustCode window. After a successful version upgrade, the release notes appear once on the next launch; a fresh install does not show upgrade notes. Turn automatic updates off in **Settings → Updates** or check manually via **Help → Check for Updates**. You can also close RustCode and run a new installer over the existing installation. Uninstall from **Settings → Apps**. Settings in `data` and your own plugin folders in `plugins` stay in the installation folder, normally `%LOCALAPPDATA%\Programs\RustCode`.
+### Updates and removal
 
-**Archive updates** · Supported Windows ZIP, Linux and Mac builds ask before **each** update. Declining leaves your current copy unchanged. The updater verifies the new archive before applying it to the same installation path. It keeps at most one managed previous package for recovery instead of accumulating old installations. If an existing recovery backup cannot be verified, the update is refused without replacing your current package. Save your work and close RustCode to apply an approved update. Open RustCode again from its usual location; the first launch after a successful update shows that version’s release notes once. In-app updates require a recognized package in a user-writable location; they do not request administrator access. For older archives (including v0.3.0), custom builds or locations that cannot be updated safely, download and verify the matching package manually. Windows ZIP updates preserve `data` and separately added personal plugin folders; modified bundled files or unknown extra files may prevent an automatic update. Linux normally uses separate XDG directories, and Mac normally uses Application Support. For a manual update, back up the settings and personal plugins first. On Mac, Gatekeeper still applies.
+- **Windows installer:** Checks GitHub for stable updates automatically (SHA-256 verified) and applies them when you close the last RustCode window. After a successful version upgrade, the release notes appear once on the next launch (a fresh install does not show upgrade notes). Turn automatic updates off in **Settings → Updates** or check manually via **Help → Check for Updates**, or close RustCode and run a newer installer over the existing installation. Uninstall from **Settings → Apps**; settings in `data` and personal plugin folders in `plugins` stay in the installation folder (normally `%LOCALAPPDATA%\Programs\RustCode`).
+- **Archive builds (Windows ZIP, Linux, macOS):** Ask before **each** update; declining leaves your current copy unchanged. The updater verifies the new archive, updates in place at the same installation path, and retains at most one managed previous package for recovery. If an existing recovery backup cannot be verified, the update is refused without replacing your current package. Save your work and close RustCode to apply an approved update, then reopen it from its usual location to see that version’s release notes once.
+  - Requires a recognized package in a user-writable location (never requests administrator access). Older archives (including v0.3.0), custom builds, or locations that cannot be updated safely require a manual download and SHA-256 verification.
+  - Windows ZIP updates preserve `data` and separately added personal plugin folders; modified bundled files or unknown extra files may prevent an automatic update. Linux stores user data under XDG directories and macOS uses Application Support. Before updating manually, back up settings and personal plugins first. On Mac, Gatekeeper still applies.
 
-**Windows ZIP recovery** · If RustCode’s original folder is missing after an interrupted update, keep its adjacent private `.rustcode-updates-…` recovery folder intact. Identify the cache belonging to that exact installation, using the path reported by RustCode; do not guess if there are multiple caches. If the original installation is still present, open it normally instead of invoking the helper. If it is missing, close RustCode and all its helper processes, then use PowerShell (without administrator privileges):
+<details>
+<summary><strong>Windows ZIP interrupted-update recovery</strong></summary>
+
+If RustCode’s original folder is missing after an interrupted update, keep its adjacent private `.rustcode-updates-…` recovery folder intact. Identify the cache belonging to that exact installation using the path reported by RustCode (do not guess if there are multiple caches). If the original installation is still present, open it normally instead of invoking the helper.
+
+If the original folder is missing, close RustCode and all its helper processes, then run in PowerShell (without administrator privileges):
 
 ```powershell
 & '<affected cache path>\rustcode-archive-helper.exe' --internal-rustcode-archive-recover-v1
 ```
 
-Replace the placeholder with the full path of the affected cache. Do not move the helper or add arguments. Wait for it to finish and check whether the original folder has been restored; if so, open the original RustCode normally. If recovery is refused or the original folder is still missing, preserve the entire cache and any remaining files and seek help before making changes. This recovery procedure does not guarantee recovery from hardware failure or power loss.
+Replace the placeholder with the full path of the affected cache. Do not move the helper or add arguments. Wait for it to finish and check whether the original folder has been restored; if so, open the original RustCode normally. If recovery is refused or the original folder is still missing, preserve the entire cache and any remaining files and seek help before making changes. This procedure does not guarantee recovery from hardware failure or power loss.
 
-On Linux/X11 install libxkbcommon-x11-0; the file chooser requires a desktop portal backend or zenity.
+</details>
 
 ## Features
 
@@ -91,9 +101,11 @@ The table lists Windows/Linux defaults. On macOS, use `⌘` instead of `Ctrl` fo
 
 ## Display language
 
-Language packs are data-only plugins: 日本語, 简体中文, 繁體中文, 한국어, Français, Deutsch, Español, Português (Brasil) and Русский are available. The Windows installer extracts only its chosen language (English is built in), while the Windows ZIP, Linux and macOS archives still carry all nine. The new installer updater extracts only the currently effective supported RustCode language. The first update from an older version such as v0.3.0 uses the previous Setup language, because the older updater supplies no language argument. Updates refresh the three files of the selected bundled pack; previously installed nonselected packs and personal plugin folders are not removed. The single Setup download still contains all language options. Official language packs can also receive independent, compatibility-matched translation updates from the official RustCode-Plugins release repository: RustCode downloads only the active recognized pack, verifies its SHA-256, and stores the new translation as data without replacing the bundled plugin. Application auto-update settings also control these checks. Future official source-code plugins installed from a published package can also receive compatible verified updates. RustCode checks their official release receipt and exact installed contents, asks before replacing code, and requires fresh permissions where applicable. Modified or third-party plugins remain manual; updates are unavailable when the required storage protections cannot be verified.
+Language packs are data-only plugins available for **日本語**, **简体中文**, **繁體中文**, **한국어**, **Français**, **Deutsch**, **Español**, **Português (Brasil)**, and **Русский** (English is built in).
 
-The default setting, **Automatic**, uses the pack that matches your OS language. If only one pack is installed it is used; if several are installed and none matches, the UI stays in English. To choose yourself, run **Configure Display Language** from the Command Palette. Some security and destructive-action prompts are always shown in English.
+- **Default selection:** **Automatic** uses the pack matching your OS language (if only one pack is installed, it is used; if several are installed and none matches, the UI stays in English). Choose a language manually via **Configure Display Language** in the Command Palette. Some security and destructive-action prompts are always shown in English.
+- **Installer vs. archives:** The single Windows Setup download embeds all language options but extracts only the chosen pack on a fresh install, and updates refresh only the currently effective supported language (the first update from v0.3.0 or earlier uses the previous Setup language). Existing nonselected packs and personal plugin folders are not removed. Windows ZIP, Linux, and macOS archives still bundle all nine packs.
+- **Official plugin updates:** Recognized official language packs can receive independent, SHA-256 verified translation updates from [RustCode-Plugins](https://github.com/nmk-3/RustCode-Plugins) stored as isolated data without touching bundled files. Future official source-code plugins installed from a published package can also receive verified updates after receipt/tree verification, explicit confirmation, and fresh permission review. Modified or third-party plugins (and locations whose storage protections cannot be verified) remain manual. Application auto-update settings control these checks; see [official plugin distribution](docs/official-plugins.md).
 
 ## Plugins
 
@@ -110,7 +122,7 @@ Plugins that need files, the network, the clipboard or external programs must de
 > [!WARNING]
 > A plugin with the `process` permission can do anything you can do on your PC. Only approve authors you trust.
 
-Guides: [PLUGINS.md](PLUGINS.md) · [Process plugins](docs/plugins-process.md) · [Plugin UI](docs/plugins-ui.md) (in Japanese, except the language pack chapter)
+Guides: [PLUGINS.md](PLUGINS.md) · [Process plugins](docs/plugins-process.md) · [Plugin UI](docs/plugins-ui.md) · [Official plugin updates](docs/official-plugins.md) (plugin guides are in Japanese, except the language pack chapter and official plugin specification)
 
 ## Building from source
 
@@ -138,11 +150,12 @@ From the repository root, `.\package.ps1` builds Setup, the portable ZIP and SHA
 
 | Path | Contents |
 |---|---|
-| `editor/` | The application (egui / eframe) |
+| `editor/` | The application (`egui` / `eframe`) |
 | `plugins/` | Bundled language packs |
 | `sdk/` | SDKs and examples for process plugins |
-| `docs/` | Plugin documentation, translation keys, images |
+| `docs/` | Plugin documentation, release/update guides, translation keys, images |
 | `installer/` | Windows setup definition and installation tests |
+| `packaging/` | Linux and macOS packaging scripts and preview guides |
 
 ## Feedback
 
