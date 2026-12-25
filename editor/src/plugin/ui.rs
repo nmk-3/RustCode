@@ -36,11 +36,13 @@ impl PluginHost {
         ui.add_space(6.0);
         let needle = filter.trim().to_lowercase();
 
-        // ふだんのスクロールバーは中身の上に浮くので、カードの右端(切り替えスイッチ)に重なる。
-        // ここでは、バーの太さと少しの余白を中身の外に確保する。
+        // バーの表示・非表示に関係なく右側に同じ余白を確保する。
+        // 詳細を開いてスクロールが必要になってもカードの幅を変えない。
         let scroll = &mut ui.spacing_mut().scroll;
-        scroll.floating_allocated_width = scroll.bar_width + 10.0;
+        let gutter = scroll.bar_width + scroll.bar_outer_margin.max(0.0) + 10.0;
+        scroll.floating_allocated_width = 0.0;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.set_width((ui.available_width() - gutter).max(1.0));
             let enabled = self.plugins.iter().filter(|p| p.enabled).count();
             // 折りたためる見出し。件数と、有効なものの数を出す。
             let open_id = egui::Id::unique("extensions-installed-open");
@@ -434,6 +436,62 @@ mod tests {
                 assert!(has(&expanded, &settings));
             }
             assert!(!expanded.iter().any(|(text, _)| text.starts_with("Permissions")));
+        }
+    }
+
+    #[test]
+    fn expanding_plugin_keeps_card_width_when_scrollbar_appears() {
+        let mut host = PluginHost::default();
+        let mut plugin = Plugin::new("demo".into(), std::path::PathBuf::from("demo"), "Demo plugin".into());
+        plugin.id = "demo".into();
+        plugin.author = "RustCode".into();
+        plugin.description = "Detailed plugin description with multiple words. ".repeat(55);
+        host.plugins.push(plugin);
+
+        for width in [240.0, 320.0, 440.0] {
+            let ctx = egui::Context::default();
+            let theme = Theme::dark_modern();
+            theme.apply(&ctx);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 340.0));
+            let card_fill = theme.raised(theme.side_bar, 0.04);
+            let mut time = 0.0;
+            let mut draw = |events: Vec<egui::Event>| {
+                time += 0.05;
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), focused: true, events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    host.extensions_ui(ui, &theme);
+                });
+                output.textures_delta.clear();
+                let card = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.fill == card_fill && rect.stroke.width == 1.0 => Some(rect.rect),
+                    _ => None,
+                }).expect("plugin card");
+                let title = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Demo plugin" => Some(text.visual_bounding_rect()),
+                    _ => None,
+                }).expect("plugin title");
+                (card, title)
+            };
+            let mut collapsed = draw(Vec::new());
+            for _ in 0..3 { collapsed = draw(Vec::new()); }
+            assert!(collapsed.0.height() < 100.0);
+            let pos = collapsed.1.center();
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+            let mut expanded = draw(vec![button(pos, false)]);
+            for _ in 0..5 { expanded = draw(Vec::new()); }
+            assert!(expanded.0.height() > screen.height(), "expanded content must overflow");
+            assert!((collapsed.0.width() - expanded.0.width()).abs() < 0.5,
+                "width {width}: collapsed {}, expanded {}", collapsed.0.width(), expanded.0.width());
+            assert!((collapsed.0.left() - expanded.0.left()).abs() < 0.5);
+            let pos = expanded.1.center();
+            draw(vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+            let mut closed = draw(vec![button(pos, false)]);
+            for _ in 0..5 { closed = draw(Vec::new()); }
+            assert!(closed.0.height() < 100.0);
+            assert!((closed.0.width() - collapsed.0.width()).abs() < 0.5);
         }
     }
 

@@ -29,11 +29,22 @@ impl App {
         let height = (ctx.content_rect().height() - reserve).clamp(16.0, 560.0);
         ui.scope(|ui| {
             let scroll = &mut ui.spacing_mut().scroll;
-            scroll.floating = false;
+            // Keep the thin bar in a permanent gutter, without resizing wrapped text
+            // as the scrollbar appears. Keep the handle and track as visible as before.
+            scroll.floating = true;
+            scroll.floating_allocated_width = 0.0;
             scroll.bar_width = 5.0;
+            scroll.floating_width = 5.0;
             scroll.bar_inner_margin = 5.0;
             scroll.bar_outer_margin = 3.0;
+            scroll.dormant_handle_opacity = 1.0;
+            scroll.active_handle_opacity = 1.0;
+            scroll.interact_handle_opacity = 1.0;
+            scroll.dormant_background_opacity = 1.0;
+            scroll.active_background_opacity = 1.0;
+            scroll.interact_background_opacity = 1.0;
             scroll.foreground_color = false;
+            let gutter = scroll.bar_width + scroll.bar_inner_margin + scroll.bar_outer_margin;
 
             let visuals = ui.visuals_mut();
             visuals.extreme_bg_color = theme.popup_bg;
@@ -47,6 +58,7 @@ impl App {
                 .max_height(height).auto_shrink([false, true])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
+                    ui.set_width((ui.available_width() - gutter).max(1.0));
                     compact_warning_heading(
                         ui,
                         theme,
@@ -110,6 +122,52 @@ mod tests {
         shapes.iter().find_map(|item| find(&item.shape, label, screen.intersect(item.clip_rect)))
     }
 
+    #[test]
+    fn permission_review_keeps_body_width_when_scrollbar_appears() {
+        for width in [320.0, 640.0] {
+            let measure = |long: bool| {
+                let mut app = App::with_settings(crate::settings::Settings::default());
+                let theme = app.theme.clone();
+                let ctx = egui::Context::default();
+                theme.apply(&ctx);
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 400.0));
+                let permissions = if long {
+                    vec![Permission::WorkspaceRead, Permission::WorkspaceWrite, Permission::Fs,
+                        Permission::Process, Permission::Network, Permission::Clipboard]
+                } else {
+                    vec![Permission::WorkspaceRead]
+                };
+                let request = ReviewRequest {
+                    instance: 1, id: "demo".into(), name: "Demo".into(), author: "Author".into(),
+                    permissions, command: Vec::new(), changed: false, folder: "/workspace".into(),
+                };
+                app.dialog = Some(Dialog::Permission { request, since: 0.0 });
+                let mut result = None;
+                for frame in 0..8 {
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(f64::from(frame) * 0.1),
+                        focused: true, ..Default::default()
+                    }, |ui| app.dialogs(ui.ctx()));
+                    output.textures_delta.clear();
+                    let dividers: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.rect.height() <= 1.1 && rect.fill == theme.border_soft() =>
+                            Some(rect.rect),
+                        _ => None,
+                    }).collect();
+                    // The first divider belongs to the scrolling body; the last belongs to its fixed footer.
+                    if let (Some(first), Some(last)) = (dividers.first(), dividers.last()) {
+                        result = Some((first.width(), last.width()));
+                    }
+                }
+                result.expect("body and footer dividers")
+            };
+            let short = measure(false);
+            let long = measure(true);
+            assert!((short.0 - long.0).abs() < 0.5, "width={width}: {short:?} vs {long:?}");
+            assert!((short.1 - long.1).abs() < 0.5, "footer changed at {width}");
+            assert!(short.1 - short.0 >= 12.0, "permanent gutter: {short:?}");
+        }
+    }
     #[test]
     fn long_permission_review_keeps_both_actions_inside_small_window() {
         for size in [vec2(640.0, 400.0), vec2(320.0, 260.0)] {

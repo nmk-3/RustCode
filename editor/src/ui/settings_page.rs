@@ -351,16 +351,23 @@ impl SettingsPage {
                     ui.add_space(12.0);
                 }
                 ui.vertical(|ui| {
-                    if self.category == Some(Category::Shortcuts) {
-                        // The floating scrollbar expands on hover. Keep it clear of Reset All and per-row actions.
+                    let shortcut_gutter = if self.category == Some(Category::Shortcuts) {
+                        // Reserve the same gutter even when filtering removes the scrollbar.
                         let style = &mut ui.spacing_mut().scroll;
-                        style.floating_allocated_width = style.floating_allocated_width.max(style.bar_width + 6.0);
-                    }
+                        let gutter = style.floating_allocated_width.max(style.bar_width + style.bar_outer_margin.max(0.0) + 6.0);
+                        style.floating_allocated_width = 0.0;
+                        Some(gutter)
+                    } else {
+                        None
+                    };
                     let mut scroll = egui::ScrollArea::vertical().id_salt("settings-content").auto_shrink(false);
                     if std::mem::take(&mut self.reset_scroll) {
                         scroll = scroll.vertical_scroll_offset(0.0);
                     }
                     scroll.show(ui, |ui| {
+                        if let Some(gutter) = shortcut_gutter {
+                            ui.set_width((ui.available_width() - gutter).max(1.0));
+                        }
                         changed |= self.rows(ui, theme, settings, themes, plugins, shortcut_ctx, actions, !nav);
                     });
                 });
@@ -851,6 +858,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn filtering_shortcuts_keeps_header_positions_when_scrollbar_disappears() {
+        for width in [380.0, 790.0, 1280.0] {
+            let ctx = egui::Context::default();
+            let theme = Theme::dark_modern();
+            theme.apply(&ctx);
+            let plugins = crate::plugin::PluginHost::default();
+            let context = super::super::shortcut_settings::Context { plugins: &plugins, writable: true };
+            let mut settings = Settings::default();
+            let mut page = SettingsPage::default();
+            page.show_shortcuts();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 650.0));
+            let mut frame = 0;
+            let mut render = |page: &mut SettingsPage| {
+                let mut positions = None;
+                for _ in 0..8 {
+                    frame += 1;
+                    let input = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(frame) * 0.1), ..Default::default() };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        page.ui(ui, &theme, &mut settings, &[], &[], context, &mut Vec::new());
+                    });
+                    output.textures_delta.clear();
+                    let label = |name: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == name => Some(text.visual_bounding_rect().left()),
+                        _ => None,
+                    });
+                    positions = Some((label("Reset all").expect("reset action"), label("Keybinding")));
+                }
+                positions.unwrap()
+            };
+            let full = render(&mut page);
+            page.query = "no-such-shortcut-123456789".into();
+            let empty = render(&mut page);
+            page.query.clear();
+            let restored = render(&mut page);
+            for positions in [empty, restored] {
+                assert!((positions.0 - full.0).abs() < 0.5, "width={width}: {full:?} vs {positions:?}");
+                assert_eq!(positions.1.is_some(), full.1.is_some(), "column layout changed at {width}");
+                if let (Some(a), Some(b)) = (positions.1, full.1) {
+                    assert!((a - b).abs() < 0.5, "column moved at {width}: {a} vs {b}");
+                }
+            }
+        }
+    }
     #[test]
     fn rows_can_be_searched_and_reset() {
         assert!(ROWS.iter().any(|r| r.matches("minimap")));
