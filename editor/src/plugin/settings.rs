@@ -35,6 +35,50 @@ fn open_lock(path: &Path) -> io::Result<File> {
     File::options().read(true).write(true).create(true).truncate(false).open(path)
 }
 
+// Recovery uses the exact same per-ID lease as active plugin owners. The
+// caller must already hold the owner-scan lock and have validated the journal.
+pub(super) fn checked_update_owner(data: &Path, id: &str) -> io::Result<File> {
+    super::manifest::validate_id(id).map_err(io::Error::other)?;
+    let path = std::path::absolute(super::api::storage_path(data, id).with_extension("owner-lock"))?;
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    super::official_bundle::private_root(parent).map_err(io::Error::other)?;
+    super::official_bundle::checked(&path, false).map_err(io::Error::other)?;
+    let mut options = File::options();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return Err(io::ErrorKind::InvalidData.into()); }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 { return Err(io::ErrorKind::InvalidData.into()); }
+    }
+    Ok(file)
+}
+
+pub(super) fn recovery_owner(data: &Path, id: &str) -> io::Result<File> {
+    let file = checked_update_owner(data, id)?;
+    file.try_lock().map_err(io::Error::other)?;
+    Ok(file)
+}
+
 impl PluginSettings {
     pub fn load(file: PathBuf) -> Self {
         Self { values: read_values(&file).unwrap_or_default(), file: Some(file) }

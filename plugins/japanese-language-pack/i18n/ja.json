@@ -473,6 +473,7 @@
   "Notification history": "通知の履歴",
   "Notifications": "通知",
   "Off": "オフ",
+  "Official language pack updated to {version}.": "公式言語パックを {version} に更新しました。",
   "On": "オン",
   "Only 2 file.new calls and plugin commands can run in one call": "1 回の呼び出しで実行できる file.new とプラグインのコマンドは 2 つまでです",
   "Only 2 new tabs can be opened in one call, including file.new": "1 回の呼び出しで開ける新しいタブは、file.new を含めて 2 つまでです",
@@ -1026,5 +1027,7 @@
   "Git operations are unavailable because the repository contains a name that is not valid UTF-8.": "リポジトリに有効な UTF-8 ではない名前が含まれているため、Git 操作は使用できません。",
   "{path}\nGit write operations require a trusted folder. Continue only if you trust its author.": "{path}\nGit の書き込み操作にはフォルダーへの信頼が必要です。作成者を信頼できる場合のみ続行してください。",
   "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "エンコード後の文書が 8 MiB を超えています。「名前を付けて保存」で新しいファイルにコピーをエクスポートしてください。",
-  "Exported {path}. The document remains open with unsaved changes.": "{path} にエクスポートしました。文書は未保存の変更がある状態で開いたままです。"
+  "Exported {path}. The document remains open with unsaved changes.": "{path} にエクスポートしました。文書は未保存の変更がある状態で開いたままです。",
+  "Official plugin {id} updated to {version}.": "公式プラグイン {id} を {version} に更新しました。",
+  "Could not update official plugin: {error}": "公式プラグインを更新できませんでした: {error}"
 }

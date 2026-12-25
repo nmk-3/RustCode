@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.3.1
+
+**RustCode 0.3.1 introduces confirmed automatic updates for supported portable builds, improves workspace and plugin safety, and stabilizes interface layouts.**
+
+### What's changed
+
+- **Automatic updates**: Windows ZIP, Linux x86-64 and macOS preview packages can check for stable updates and install a verified archive after confirmation and normal exit. Updates keep the same installation location and retain at most one managed previous package for recovery. Modified or unrecognized managed files can prevent automatic updates.
+- **Release notes**: All supported distributions now show the new version's release notes once after a successful update. Windows Setup continues to use its existing verified installer mechanism.
+- **Language packs on Windows**: A fresh Setup installation extracts only the chosen language pack; English is built in. The new updater refreshes the currently effective supported language. Existing nonselected packs, settings and separately installed personal plugins are preserved. Recognized official language packs can receive compatible, verified translation-only updates independently of the application from the official plugin release repository.
+- **Official plugin distribution**: Future official source-code plugins can be checked for compatible updates using their published receipt and exact installed tree. Code replacement requires confirmation and fresh permission review; the confirmation shows the plugin description, installed and available versions, and a link to the official release notes. Third-party or modified plugins remain manual.
+- **Workspace and plugin safety**: Strengthened permission persistence and revocation, plugin storage recovery, save/reload validation, workspace trust, and Git and language server checks.
+- **Resource use**: Bounded snippet expansion and diagnostic rendering; reduced unnecessary allocations in search, Markdown and diff processing.
+- **Interface**: Plugin cards, keyboard shortcut settings and permission review panels keep their content widths stable when scrollbars appear or disappear. Extension links stay at the bottom of the sidebar when space allows. Improved the Windows package verification to check the correct files for each distribution.
+
+### Install or update on Windows 10 or 11 (x64)
+
+If you installed v0.3.0 with automatic updates enabled, close all RustCode windows after the update downloads, or use **Help → Check for Updates**. For a manual update, close RustCode and run **`RustCode-v0.3.1-windows-x64-setup.exe`** over the existing installation. For the portable version, verify and extract **`RustCode-v0.3.1-windows-x64.zip`** to a writable folder. Older portable builds need a manual update to this version before using the new automatic updater; back up personal data and plugins first. Both downloads have matching .sha256 files; unsigned builds may trigger a Windows SmartScreen warning.
+
+### Install on Linux (x86-64 preview)
+
+On Ubuntu Desktop 24.04, Debian 13 or another x86-64 desktop with glibc 2.39+, verify and extract **`RustCode-v0.3.1-linux-x86_64.tar.xz`**, then run `./rustcode`. X11 needs `libxkbcommon-x11-0` on Ubuntu/Debian. File dialogs need a desktop portal with a file chooser backend or `zenity`. Wayland clipboard support depends on the compositor. Upgrade manually from v0.3.0 before using confirmed automatic updates.
+
+### Install on macOS (Apple Silicon or Intel preview)
+
+In **Apple menu → About This Mac**, check **Chip** or **Processor**. Choose **`RustCode-v0.3.1-macos-arm64-preview.zip`** for Apple Silicon or **`RustCode-v0.3.1-macos-x86_64-preview.zip`** for Intel. Download the matching .sha256, verify with `shasum -a 256 -c RustCode-v0.3.1-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`), and extract the entire RustCode.app bundle. Both builds target macOS 14.0 or later. The app is ad-hoc signed, not Developer ID signed or notarized; Gatekeeper may block launch. Upgrade manually from v0.3.0 before using confirmed automatic updates.
+
+### 日本語での更新方法
+
+v0.3.1 では Windows ZIP・Linux x86_64・Mac プレビュー版に、利用者の確認と SHA-256 検証を伴う自動更新を追加しました。更新先は現在の場所のまま、復旧用として管理する直前の版は最大一つです。更新が成功した後の起動時に変更履歴を一度表示します。Windows インストーラー版にも更新履歴表示を追加し、新規インストール時は選択した言語パックだけを入れるようにしました（英語は標準搭載）。新版からの自動更新では使用中の対応言語パックだけを更新し、既存の未選択言語パックや自作プラグイン、設定は削除しません。認識済みの公式言語パックは公式プラグイン配布リポジトリから、本体との互換性と SHA-256 を確認して翻訳データだけを個別更新できます。将来の公式実行型プラグインは公式配布記録と全ファイルを照合し、利用者の確認と権限の再承認を経て個別更新できます。更新確認画面ではプラグインの説明、現在版と更新後の版、公式リリースの変更履歴へのリンクを表示します。第三者製や変更済みのプラグインは手動更新のままです。プラグイン権限・保存・ワークスペースの信頼と Git/LSP 処理の安全性を強化し、検索・スニペット・診断などのメモリ使用を抑える対策を追加しました。プラグイン一覧、ショートカット設定、権限確認のスクロールバーによる横幅の変動を修正し、画面に余裕がある場合はプラグイン一覧の操作リンクを下部に固定しました。
+
+- **Windows**：v0.3.0 のインストーラー版は自動更新が有効ならダウンロード後に全ウィンドウを閉じて更新できます。手動なら新しい Setup を既存のインストール先で実行してください。旧ポータブル版は新版を手動で展開してから自動更新を利用できます。設定と自作プラグインは事前に控えてください。
+- **Linux**：x86-64・glibc 2.39 以上が対象です。SHA-256 を照合して `tar.xz` を展開し、`./rustcode` を実行します。v0.3.0 からは初回のみ手動更新が必要です。
+- **Mac**：Apple Silicon は `arm64`、Intel は `x86_64` の ZIP を選び、同名の .sha256 と照合して展開します。macOS 14.0 以上が対象で、アドホック署名のみのため Gatekeeper が起動を止める場合があります。v0.3.0 からは初回のみ手動更新が必要です。
+
+[Full changelog](https://github.com/nmk-3/RustCode/compare/v0.3.0...v0.3.1) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v0.3.1/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
+
+
 ## v0.3.0
 
 **RustCode now has a macOS preview for Apple Silicon and Intel. Windows and Linux builds are still available.**

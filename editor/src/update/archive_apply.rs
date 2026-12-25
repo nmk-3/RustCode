@@ -763,9 +763,59 @@ fn acl_check(path: &Path, private: bool, ancestor: bool) -> Result<()> {
     }
 }
 
+// Inert official-plugin receipts are trusted only within a non-shared path.
+// Reuse the same ACL interpretation as archive updates rather than inventing
+// a more permissive provenance policy. These are checks, never chmod/chown.
+pub(super) fn trusted_data_ancestor(path: &Path) -> Result<()> {
+    let m = checked(path, true)?;
+    #[cfg(windows)]
+    {
+        let _ = m;
+        acl_check(path, false, true)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Root-owned system directories are normal. A sticky system temp
+        // directory also protects already-created child names from other UIDs.
+        let uid = unsafe { libc::getuid() };
+        if unsafe { libc::geteuid() } != uid
+            || (m.uid() != 0 && m.uid() != uid)
+            || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0)
+        {
+            return Err(Failure::Invalid);
+        }
+        #[cfg(target_os = "macos")]
+        safe_mac_acl(path, false)?;
+        Ok(())
+    }
+}
+
+/// Runtime plugin replacement, unlike inert language data, is not allowed
+/// to use an elevated process. Do not affect ordinary plugin discovery.
+pub(super) fn runtime_mutation_allowed() -> bool {
+    #[cfg(windows)]
+    {
+        require_non_elevated().is_ok()
+    }
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::getuid() };
+        uid != 0 && unsafe { libc::geteuid() } == uid
+    }
+}
+pub(super) fn private_data_member(path: &Path) -> Result<()> {
+    let m = fs::symlink_metadata(path).map_err(|_| Failure::Disk)?;
+    if !m.is_file() && !m.is_dir() {
+        return Err(Failure::Invalid);
+    }
+    checked(path, m.is_dir())?;
+    protected(path)
+}
+
 /// Do not use std::fs::rename here: on Unix it can replace an existing empty directory.
 #[cfg(unix)]
-fn publish(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn publish(from: &Path, to: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let from = CString::new(from.as_os_str().as_bytes()).map_err(|_| Failure::Invalid)?;
     let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| Failure::Invalid)?;
@@ -789,7 +839,7 @@ fn publish(from: &Path, to: &Path) -> Result<()> {
     }
 }
 #[cfg(windows)]
-fn publish(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn publish(from: &Path, to: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
     let from = from
@@ -1074,7 +1124,9 @@ fn safe_personal(name: &str) -> bool {
     if !cfg!(windows) {
         return false;
     }
-    if name == "data" {
+    // Official runtime recovery is an opaque user-owned directory. The
+    // archive updater moves it intact, never traverses, rotates, or erases it.
+    if name == "data" || name == "plugins/.rustcode-official-runtime" {
         return true;
     }
     let Some(p) = name.strip_prefix("plugins/") else {
@@ -1354,7 +1406,7 @@ fn finish_cleanup(cache: &Path, kind: ArchiveKind) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn exchange(a: &Path, b: &Path) -> Result<()> {
+pub(super) fn exchange(a: &Path, b: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let a = CString::new(a.as_os_str().as_bytes()).map_err(|_| Failure::Invalid)?;
     let b = CString::new(b.as_os_str().as_bytes()).map_err(|_| Failure::Invalid)?;
@@ -1634,7 +1686,7 @@ fn preserve_restrictions(old: &Path, staged: &Path, original: &Tree) -> Result<(
 }
 
 #[cfg(unix)]
-fn stock_metadata(path: &Path, _: bool) -> Result<()> {
+pub(super) fn stock_metadata(path: &Path, _: bool) -> Result<()> {
     use std::{
         ffi::CString,
         os::unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -1689,7 +1741,7 @@ fn stock_metadata(path: &Path, _: bool) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn stock_metadata(path: &Path, directory: bool) -> Result<()> {
+pub(super) fn stock_metadata(path: &Path, directory: bool) -> Result<()> {
     use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::{
         Foundation::{ERROR_HANDLE_EOF, INVALID_HANDLE_VALUE},
@@ -1922,6 +1974,14 @@ mod tests {
             fs::write(app.join("data/personal.txt"), "keep").unwrap();
             fs::create_dir(app.join("plugins/個人用")).unwrap();
             fs::write(app.join("plugins/個人用/my.txt"), "mine").unwrap();
+            fs::create_dir_all(app.join("plugins/.rustcode-official-runtime/my-plugin/previous"))
+                .unwrap();
+            fs::write(
+                app.join("plugins/.rustcode-official-runtime/my-plugin/previous/sample"),
+                b"opaque runtime backup",
+            )
+            .unwrap();
+            assert!(!safe_personal("plugins/.other-hidden-folder"));
         }
         for (before, after) in [("1.0.0", "1.1.0"), ("1.1.0", "1.2.0")] {
             let incoming = base.join("Incoming.app");
@@ -1940,6 +2000,18 @@ mod tests {
                 assert_eq!(
                     fs::read(app.join("plugins/個人用/my.txt")).unwrap(),
                     b"mine"
+                );
+                assert_eq!(
+                    fs::read(
+                        app.join("plugins/.rustcode-official-runtime/my-plugin/previous/sample")
+                    )
+                    .unwrap(),
+                    b"opaque runtime backup"
+                );
+                assert!(
+                    !slot(&cache, "previous")
+                        .join("plugins/.rustcode-official-runtime")
+                        .exists()
                 );
             }
         }

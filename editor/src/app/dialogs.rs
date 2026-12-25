@@ -19,6 +19,7 @@ pub(crate) enum Dialog {
     ResetShortcuts,
     UpdateConfirm { version: String, destination: String },
     UpdateChangelog,
+    RuntimePluginUpdate { id: String, version: String, generation: u64, details: crate::plugin::RuntimeUpdateDetails },
     /// プラグインの権限の確認。`since` は出した時刻。
     Permission { request: ReviewRequest, since: f64 },
     About,
@@ -26,19 +27,24 @@ pub(crate) enum Dialog {
     Trust(crate::trust::FolderReview),
 }
 
+/// Shared geometry for every compact warning dialog.
+fn warning_triangle(ui: &mut egui::Ui, theme: &Theme) {
+    let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+    let c = rect.center();
+    let fill = theme::ensure_contrast(theme.warning, theme.popup_bg, 3.0);
+    ui.painter().add(egui::Shape::convex_polygon(vec![
+        c + vec2(0.0, -8.0), c + vec2(-9.0, 7.0), c + vec2(9.0, 7.0),
+    ], fill, egui::Stroke::NONE));
+    let ink = theme::ensure_contrast(egui::Color32::BLACK, fill, 4.5);
+    ui.painter().line_segment([c + vec2(0.0, -2.5), c + vec2(0.0, 1.5)], egui::Stroke::new(1.8, ink));
+    ui.painter().circle_filled(c + vec2(0.0, 4.5), 1.0, ink);
+}
+
 /// LSP の確認と同じコンパクトな警告表示。文章の右端を返す。
 pub(super) fn compact_warning_heading(ui: &mut egui::Ui, theme: &Theme, title: &str, detail: &str) -> f32 {
     let title_right = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-        let c = rect.center();
-        let fill = theme::ensure_contrast(theme.warning, theme.popup_bg, 3.0);
-        ui.painter().add(egui::Shape::convex_polygon(vec![
-            c + vec2(0.0, -8.0), c + vec2(-9.0, 7.0), c + vec2(9.0, 7.0),
-        ], fill, egui::Stroke::NONE));
-        let ink = theme::ensure_contrast(egui::Color32::BLACK, fill, 4.5);
-        ui.painter().line_segment([c + vec2(0.0, -2.5), c + vec2(0.0, 1.5)], egui::Stroke::new(1.8, ink));
-        ui.painter().circle_filled(c + vec2(0.0, 4.5), 1.0, ink);
+        warning_triangle(ui, theme);
         ui.add(egui::Label::new(RichText::new(title)
             .size(theme::tokens::text_size::TITLE).strong().color(theme.text)).wrap()).rect.right()
     }).inner;
@@ -106,6 +112,185 @@ fn aligned_confirmation_buttons(ui: &mut egui::Ui, theme: &Theme, text_right: f3
         ui.set_width(footer_width);
         compact_confirmation_buttons(ui, theme, labels)
     }).inner
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuntimeUpdateAction {
+    Update,
+    Later,
+    ViewChanges,
+}
+
+/// Keep untrusted display text inside a bounded, wrapped galley. Elision is
+/// purely visual; the tooltip exposes the same sanitized text, never a URL.
+fn runtime_bounded_label(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: egui::Color32, rows: usize) {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, ui.available_width().max(1.0));
+    job.wrap.max_rows = rows;
+    let galley = ui.painter().layout_job(job);
+    let truncated = galley.elided;
+    let response = ui.add(egui::Label::new(galley));
+    if truncated { let _ = response.on_hover_text(text); }
+}
+
+fn runtime_update_identity(ui: &mut egui::Ui, theme: &Theme, id: &str, details: &crate::plugin::RuntimeUpdateDetails, compact: bool) {
+    let id_font = theme::semibold(ui.ctx(), 16.0);
+    runtime_bounded_label(ui, id, id_font, theme.text, if compact { 1 } else { 2 });
+    if !details.description.is_empty() {
+        runtime_bounded_label(ui, &details.description, egui::FontId::proportional(13.5),
+            theme::ensure_contrast(theme.text_dim, theme.popup_bg, 5.0), if compact { 1 } else { 2 });
+    }
+}
+
+fn runtime_version_value(ui: &mut egui::Ui, theme: &Theme, version: &str, emphasized: bool, width: f32) {
+    let size = if emphasized { 15.5 } else { 15.0 };
+    let font = |size| if emphasized { theme::semibold(ui.ctx(), size) } else { egui::FontId::proportional(size) };
+    let measured = ui.painter().layout_no_wrap(version.to_owned(), font(size), theme.text).size().x;
+    let fit = (size * (width / measured.max(1.0)).min(1.0)).max(11.0);
+    let fitted = font(fit);
+    ui.add(egui::Label::new(RichText::new(version).font(fitted).color(theme.text)).wrap());
+}
+
+fn runtime_update_versions(ui: &mut egui::Ui, theme: &Theme, previous: &str, next: &str, compact: bool) {
+    egui::Frame::new().fill(theme.raised(theme.popup_bg, 0.025))
+        .stroke(egui::Stroke::new(1.0, theme.border_strong()))
+        .corner_radius(6.0).inner_margin(egui::Margin::symmetric(9, if compact { 5 } else { 7 }))
+        .show(ui, |ui| {
+            let available = ui.available_width();
+            let secondary = theme::ensure_contrast(theme.text_dim, theme.popup_bg, 4.5);
+            // These two security-sensitive metadata labels deliberately remain
+            // literal English; a translation cannot invert before/after.
+            if available >= 140.0 {
+                let col = ((available - 24.0 - 16.0) / 2.0).max(1.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.allocate_ui_with_layout(vec2(col, 0.0), Layout::top_down(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("Current").size(11.5).color(secondary));
+                        runtime_version_value(ui, theme, previous, false, col);
+                    });
+                    ui.allocate_ui_with_layout(vec2(24.0, 0.0), Layout::top_down(Align::Center), |ui| {
+                        ui.add_space(14.0);
+                        ui.label(RichText::new("→").size(16.0).color(secondary));
+                    });
+                    ui.allocate_ui_with_layout(vec2(col, 0.0), Layout::top_down(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("New").size(11.5).color(secondary));
+                        runtime_version_value(ui, theme, next, true, col);
+                    });
+                });
+            } else {
+                // At exceptionally narrow widths show both exact versions
+                // vertically rather than letting them overlap or be truncated.
+                for (label, value, emphasis) in [("Current", previous, false), ("New", next, true)] {
+                    ui.label(RichText::new(label).size(11.5).color(secondary));
+                    let width = ui.available_width();
+                    runtime_version_value(ui, theme, value, emphasis, width);
+                }
+            }
+        });
+}
+
+fn runtime_changes_link(ui: &mut egui::Ui, theme: &Theme, label: &str, rect: egui::Rect) -> bool {
+    let link_color = ui.visuals().hyperlink_color;
+    let resting = theme::ensure_contrast(theme::mix(link_color, theme.text_dim, 0.30), theme.popup_bg, 4.5);
+    let hovering = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
+    let chosen = if hovering { link_color } else { resting };
+    // Link styling is scoped to its own child UI, never the global theme.
+    ui.style_mut().visuals.hyperlink_color = chosen;
+    ui.link(RichText::new(label).size(13.0).color(chosen)).clicked()
+}
+
+fn runtime_update_footer(ui: &mut egui::Ui, theme: &Theme, compact: bool) -> Option<RuntimeUpdateAction> {
+    let link_label = t("View changes");
+    let update = t("Update Plugin");
+    let later = t("Not Now");
+    let link_size = ui.painter().layout_no_wrap(link_label.to_string(), egui::FontId::proportional(13.0),
+        ui.visuals().hyperlink_color).size();
+    let button_width = |label: &str| {
+        (ui.painter().layout_no_wrap(label.to_owned(), theme::Scale::Body.font(ui.ctx()), theme.text).size().x + 16.0).max(60.0)
+    };
+    let inline = ui.available_width() >= link_size.x + 8.0 + button_width(&update) + 6.0 + button_width(&later);
+    let mut action = None;
+    let mut link_clicked = false;
+    let mut link_rendered = false;
+    ui.add_space(if compact { 7.0 } else { 10.0 });
+    if !inline {
+        // Keep the link and both actions reachable on unusually narrow windows.
+        ui.scope(|ui| {
+            let rect = egui::Rect::from_min_size(ui.next_widget_position(), link_size);
+            link_clicked = runtime_changes_link(ui, theme, &link_label, rect);
+            link_rendered = true;
+        });
+        ui.add_space(2.0);
+    }
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let footer_left = ui.max_rect().left();
+        let later_response = widgets::compact_button_variant(ui, theme, &later, widgets::Variant::Secondary);
+        let update_response = widgets::compact_button_variant(ui, theme, &update, widgets::Variant::Primary);
+        if later_response.clicked() { action = Some(RuntimeUpdateAction::Later); }
+        else if update_response.clicked() { action = Some(RuntimeUpdateAction::Update); }
+        if inline {
+            let buttons = later_response.rect.union(update_response.rect);
+            if footer_left + link_size.x + 8.0 <= buttons.left() {
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(footer_left, buttons.center().y - link_size.y / 2.0), link_size);
+                let mut link_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+                link_clicked = runtime_changes_link(&mut link_ui, theme, &link_label, rect);
+                link_rendered = true;
+            }
+        }
+    });
+    if !link_rendered {
+        // Font metrics/rounding may differ from the preflight estimate. Never
+        // lose the release link just because the measured row did not fit.
+        ui.add_space(2.0);
+        ui.scope(|ui| {
+            let rect = egui::Rect::from_min_size(ui.next_widget_position(), link_size);
+            link_clicked = runtime_changes_link(ui, theme, &link_label, rect);
+        });
+    }
+    // Even if input contains two clicks in a pass, a link activation cannot
+    // simultaneously authorize executable code.
+    if link_clicked { Some(RuntimeUpdateAction::ViewChanges) } else { action }
+}
+
+fn runtime_update_content(ui: &mut egui::Ui, theme: &Theme, id: &str, version: &str,
+    details: &crate::plugin::RuntimeUpdateDetails) -> Option<RuntimeUpdateAction>
+{
+    let screen_height = ui.ctx().content_rect().height();
+    let compact = screen_height < 330.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        warning_triangle(ui, theme);
+        ui.add(egui::Label::new(RichText::new(t("Update official plugin?"))
+            .font(theme::semibold(ui.ctx(), 16.5)).color(theme.text)).wrap());
+    });
+    ui.add_space(if compact { 4.0 } else { 10.0 });
+    if compact {
+        // The ID/description can scroll at very short heights. Keep the
+        // version comparison, executable-code warning and footer outside
+        // the scroll area so the user's decision remains visible.
+        egui::ScrollArea::vertical().id_salt("official_update_identity")
+            .max_height((screen_height - 232.0).clamp(18.0, 74.0))
+            .auto_shrink([false, true]).show(ui, |ui| runtime_update_identity(ui, theme, id, details, true));
+    } else {
+        runtime_update_identity(ui, theme, id, details, false);
+    }
+    ui.add_space(if compact { 3.0 } else { 7.0 });
+    runtime_update_versions(ui, theme, &details.installed_version, version, compact);
+    ui.add_space(if compact { 3.0 } else { 6.0 });
+    let (divider, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(divider.x_range(), divider.center().y, egui::Stroke::new(1.0, theme.border_strong()));
+    ui.add_space(if compact { 3.0 } else { 6.0 });
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let body = theme::ensure_contrast(theme.text, theme.popup_bg, 7.0);
+        for line in [t("This plugin can run code on your computer."), t("Permissions will be reviewed again before it runs.")] {
+            ui.add(egui::Label::new(RichText::new(line).size(if compact { 13.0 } else { 14.0 }).color(body)).wrap());
+        }
+    });
+    runtime_update_footer(ui, theme, compact)
 }
 
 /// Show the destination literally, making control characters and invisible text visible.
@@ -227,7 +412,8 @@ impl App {
     pub(super) fn queue_update_dialog(&mut self, ctx: &egui::Context) {
         let notes = self.updates.changelog().is_some();
         let offer = self.updates.offer();
-        if (notes || offer.is_some() && self.settings.auto_update && !self.settings_broken)
+        let runtime = self.plugins.runtime_update_offer();
+        if (notes || (offer.is_some() || runtime.is_some()) && self.settings.auto_update && !self.settings_broken)
             && self.can_present_update(ctx)
         {
             self.dialog = if notes {
@@ -235,7 +421,10 @@ impl App {
             } else {
                 offer.zip(self.updates.offer_destination()).map(|(v, destination)| Dialog::UpdateConfirm {
                     version: v.to_owned(), destination,
-                })
+                }).or_else(|| runtime.and_then(|(id, version, generation)| {
+                    let details = self.plugins.runtime_update_details()?;
+                    Some(Dialog::RuntimePluginUpdate { id: id.to_owned(), version: version.to_owned(), generation, details })
+                }))
             };
         }
     }
@@ -248,12 +437,12 @@ impl App {
         let mut cancelled = false;
         let mut accept_update = false;
         let theme = self.theme.clone();
-        let frame = theme.popup_frame().inner_margin(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) | Dialog::Permission { .. } => 14.0, Dialog::UpdateConfirm { .. } | Dialog::UpdateChangelog | Dialog::Quit => 16.0, Dialog::Shortcut(_) | Dialog::ResetShortcuts => 16.0, _ => 20.0 });
+        let frame = theme.popup_frame().inner_margin(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) | Dialog::Permission { .. } => 14.0, Dialog::UpdateConfirm { .. } | Dialog::UpdateChangelog | Dialog::RuntimePluginUpdate { .. } | Dialog::Quit => 16.0, Dialog::Shortcut(_) | Dialog::ResetShortcuts => 16.0, _ => 20.0 });
         let modal = egui::Modal::new(egui::Id::unique("dialog"))
             .frame(frame)
             .backdrop_color(theme.modal_backdrop())
             .show(ctx, |ui| {
-                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => (ctx.content_rect().width() - 40.0).clamp(1.0, 430.0), Dialog::UpdateConfirm { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 360.0), Dialog::UpdateChangelog => (ctx.content_rect().width() - 48.0).clamp(1.0, 500.0), Dialog::Quit => 356.0, Dialog::Shortcut(_) => 368.0, Dialog::ResetShortcuts => 330.0, _ => 420.0 });
+                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => (ctx.content_rect().width() - 40.0).clamp(1.0, 430.0), Dialog::RuntimePluginUpdate { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 380.0), Dialog::UpdateConfirm { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 360.0), Dialog::UpdateChangelog => (ctx.content_rect().width() - 48.0).clamp(1.0, 500.0), Dialog::Quit => 356.0, Dialog::Shortcut(_) => 368.0, Dialog::ResetShortcuts => 330.0, _ => 420.0 });
                 match &mut dialog {
                     Dialog::CloseDirty(id) => {
                         let id = *id;
@@ -445,6 +634,23 @@ impl App {
                             keep = false;
                         }
                     }
+                    Dialog::RuntimePluginUpdate { id, version, generation, details } => {
+                        if !self.settings.auto_update || self.settings_broken
+                            || self.plugins.runtime_update_offer() != Some((id.as_str(), version.as_str(), *generation))
+                        {
+                            keep = false;
+                            return;
+                        }
+                        match runtime_update_content(ui, &theme, id, version, details) {
+                            Some(RuntimeUpdateAction::Update) => { accept_update = true; keep = false; }
+                            Some(RuntimeUpdateAction::Later) => { keep = false; }
+                            Some(RuntimeUpdateAction::ViewChanges) => {
+                                // This action does not consume or approve the offer.
+                                ctx.open_url(egui::OpenUrl::new_tab(details.release_url.clone()));
+                            }
+                            None => {}
+                        }
+                    }
                     Dialog::UpdateChangelog => {
                         let Some(notes) = self.updates.changelog() else { keep = false; return };
                         ui.heading(tf("What's new in RustCode {version}", &[("version", &env!("CARGO_PKG_VERSION"))]));
@@ -504,6 +710,33 @@ impl App {
                     let enabled = self.settings.auto_update && !self.settings_broken;
                     if let Some(message) = self.updates.confirm(ctx, enabled, accept_update && !dismissed) {
                         self.notify(message);
+                    }
+                }
+                Dialog::RuntimePluginUpdate { id, version, generation, .. }
+                    if self.plugins.runtime_update_offer() == Some((id.as_str(), version.as_str(), *generation)) => {
+                    // The offer may be withdrawn, the setting disabled or the window
+                    // closed in the same frame as input. None authorizes executable code.
+                    let accepted = accept_update && !dismissed && self.settings.auto_update && !self.settings_broken
+                        && !self.quit_confirmed && !self.is_composing()
+                        && !self.plugins.has_dialog() && !self.git.dialog_open()
+                        && !self.explorer.delete_dialog_open()
+                        && ctx.input(|i| i.focused && !i.viewport().close_requested());
+                    #[cfg(target_os = "macos")]
+                    let accepted = accepted && !self.mac_close.parked && !self.mac_close.park_approved
+                        && self.mac_close.requested.is_none() && self.mac_close.prompt.is_none();
+                    if accepted {
+                        match self.plugins.confirm_runtime_update() {
+                            Ok(message) => {
+                                self.apply_theme(ctx);
+                                let context = self.editor_context();
+                                let effects = self.plugins.updated_plugin_startup(id, &context);
+                                self.apply_effects(effects, false);
+                                self.notify(message);
+                            }
+                            Err(error) => self.notify(tf("Could not update official plugin: {error}", &[("error", &error)])),
+                        }
+                    } else {
+                        self.plugins.dismiss_runtime_update();
                     }
                 }
                 Dialog::UpdateChangelog => { self.updates.acknowledge_changelog(); }
@@ -580,9 +813,135 @@ mod quit_design_tests {
             "Update RustCode to {version}?",
             "Install the verified update when you quit RustCode. The previous version is retained for recovery.",
             "Download update",
+            "Update official plugin?",
+            "This plugin can run code on your computer.",
+            "Permissions will be reviewed again before it runs.",
+            "View changes",
+            "Update Plugin",
         ] {
             assert!(crate::i18n::is_locked(label), "{label}");
         }
+    }
+
+    fn fixture_runtime_update_details() -> crate::plugin::RuntimeUpdateDetails {
+        crate::plugin::RuntimeUpdateDetails {
+            installed_version: "1.0.0".into(),
+            description: "Adds formatting and code actions.".into(),
+            release_url: "https://github.com/nmk-3/RustCode-Plugins/releases/tag/v1.2.0".into(),
+        }
+    }
+
+    fn runtime_update_text(shapes: &[egui::epaint::ClippedShape], label: &str, screen: egui::Rect) -> Option<egui::Rect> {
+        fn find(shape: &egui::Shape, label: &str, clip: egui::Rect) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let rect = text.visual_bounding_rect();
+                    (clip.contains(rect.min) && clip.contains(rect.max)).then_some(rect)
+                }
+                egui::Shape::Vec(items) => items.iter().find_map(|item| find(item, label, clip)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|item| find(&item.shape, label, screen.intersect(item.clip_rect)))
+    }
+
+    #[test]
+    fn runtime_update_link_is_not_an_approval_or_dismissal() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark_modern();
+        theme.apply(&ctx);
+        let details = fixture_runtime_update_details();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0));
+        let render = |time, events| {
+            let mut action = None;
+            let mut dismissed = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), focused: true, events, ..Default::default()
+            }, |ui| {
+                let modal = egui::Modal::new(egui::Id::unique("official-test-link"))
+                    .frame(theme.popup_frame().inner_margin(16.0))
+                    .backdrop_color(theme.modal_backdrop())
+                    .show(ui.ctx(), |ui| {
+                        ui.set_width((ctx.content_rect().width() - 48.0).clamp(1.0, 380.0));
+                        runtime_update_content(ui, &theme, "sample-tool", "1.2.0", &details)
+                    });
+                action = modal.inner;
+                dismissed = modal.should_close();
+            });
+            out.textures_delta.clear();
+            (out, action, dismissed)
+        };
+        let mut link = None;
+        for frame in 0..6 {
+            let (out, action, dismissed) = render(f64::from(frame) * 0.1, Vec::new());
+            assert!(action.is_none() && !dismissed);
+            link = runtime_update_text(&out.shapes, "View changes", screen);
+        }
+        let link = link.expect("the visible official release link").center();
+        let (_, action, dismissed) = render(0.7, vec![egui::Event::PointerMoved(link)]);
+        assert!(action.is_none() && !dismissed);
+        let click = |pressed| egui::Event::PointerButton { pos: link, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let (_, action, dismissed) = render(0.8, vec![click(true)]);
+        assert!(action.is_none() && !dismissed);
+        let (_, action, dismissed) = render(0.9, vec![click(false)]);
+        assert_eq!(action, Some(RuntimeUpdateAction::ViewChanges));
+        assert!(!dismissed, "opening release notes must leave the update confirmation open");
+    }
+
+    #[test]
+    fn runtime_update_long_metadata_leaves_versions_warning_and_footer_visible() {
+        for size in [vec2(640.0, 400.0), vec2(320.0, 260.0), vec2(305.0, 320.0), vec2(290.0, 320.0)] {
+            let ctx = egui::Context::default();
+            let theme = Theme::dark_modern();
+            theme.apply(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut details = fixture_runtime_update_details();
+            details.installed_version = "65535.65535.65534".into();
+            details.description = "A long description that must not cover the warning. ".repeat(5);
+            let id = "p".repeat(64);
+            let mut last = None;
+            for frame in 0..8 {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(f64::from(frame) * 0.1), focused: true, ..Default::default()
+                }, |ui| {
+                    let _ = egui::Modal::new(egui::Id::unique("official-test-narrow"))
+                        .frame(theme.popup_frame().inner_margin(16.0))
+                        .backdrop_color(theme.modal_backdrop())
+                        .show(ui.ctx(), |ui| {
+                            ui.set_width((ctx.content_rect().width() - 48.0).clamp(1.0, 380.0));
+                            runtime_update_content(ui, &theme, &id, "65535.65535.65535", &details)
+                        });
+                });
+                out.textures_delta.clear();
+                last = Some(out);
+            }
+            let output = last.unwrap();
+            let rect = |text| runtime_update_text(&output.shapes, text, screen)
+                .unwrap_or_else(|| panic!("clipped/missing {text:?} at {size:?}"));
+            let old = rect("65535.65535.65534");
+            let new = rect("65535.65535.65535");
+            assert!(old.right() < new.left(), "version values overlap: {old:?} {new:?}");
+            let warning = rect("This plugin can run code on your computer.");
+            let warning2 = rect("Permissions will be reviewed again before it runs.");
+            let update = rect("Update Plugin");
+            let later = rect("Not Now");
+            let link = rect("View changes");
+            assert!(warning.top() >= old.bottom() && warning2.bottom() < update.top(), "warning hidden at {size:?}");
+            assert!(!update.intersects(later) && !link.intersects(update) && !link.intersects(later), "footer overlaps at {size:?}");
+        }
+    }
+
+    #[test]
+    fn withdrawn_official_plugin_update_is_not_confirmed_or_reopened() {
+        let mut h = Harness::new();
+        h.idle();
+        assert!(h.app.plugins.runtime_update_offer().is_none());
+        h.app.dialog = Some(Dialog::RuntimePluginUpdate { id: "official-test".into(), version: "1.2.3".into(), generation: 42,
+            details: fixture_runtime_update_details() });
+        h.idle();
+        assert!(h.app.dialog.is_none());
+        assert!(h.app.plugins.runtime_update_offer().is_none());
+        assert!(h.text_position("Update Plugin").is_none());
     }
 
     #[test]

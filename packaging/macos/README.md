@@ -4,8 +4,8 @@ Starting with v0.3.0, [GitHub Releases](https://github.com/nmk-3/RustCode/releas
 
 | About This Mac | Download |
 | --- | --- |
-| Apple Silicon (M-series chip) | `RustCode-v0.3.0-macos-arm64-preview.zip` |
-| Intel processor | `RustCode-v0.3.0-macos-x86_64-preview.zip` |
+| Apple Silicon (M-series chip) | `RustCode-v0.3.1-macos-arm64-preview.zip` |
+| Intel processor | `RustCode-v0.3.1-macos-x86_64-preview.zip` |
 
 Download the `.sha256` file with the same name as your ZIP. These are separate architecture-specific packages, not a Universal binary.
 
@@ -18,7 +18,7 @@ bash packaging/macos/package.sh
 ```
 
 The result is an architecture-specific preview ZIP and SHA-256 sidecar in `dist/`.
-From the download directory, check the digest with `shasum -a 256 -c RustCode-v0.3.0-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; adjust the version for later releases), extract the full bundle and test
+From the download directory, check the digest with `shasum -a 256 -c RustCode-v0.3.1-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; adjust the version for later releases), extract the full bundle and test
 `RustCode.app` on a Mac with macOS 14 or newer. The minimum deployment target is
 a build choice, not a verified claim of support on all 14+ systems.
 The bundle is ad-hoc signed, not Developer ID signed or notarized. Gatekeeper

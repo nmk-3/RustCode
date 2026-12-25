@@ -474,6 +474,7 @@
   "Notification history": "通知历史记录",
   "Notifications": "通知",
   "Off": "关",
+  "Official language pack updated to {version}.": "官方语言包已更新至 {version}。",
   "On": "开",
   "Only 2 file.new calls and plugin commands can run in one call": "一次调用中最多只能运行 2 个 file.new 调用和插件命令",
   "Only 2 new tabs can be opened in one call, including file.new": "一次调用中最多只能打开 2 个新标签页（含 file.new）",
@@ -1026,5 +1027,7 @@
   "Git operations are unavailable because the repository contains a name that is not valid UTF-8.": "存储库包含无效 UTF-8 的名称，无法进行 Git 操作。",
   "{path}\nGit write operations require a trusted folder. Continue only if you trust its author.": "{path}\nGit 写入操作需要受信任的文件夹。仅在信任其作者时继续。",
   "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "编码后的文档超过 8 MiB。请使用“另存为”将副本导出到新文件。",
-  "Exported {path}. The document remains open with unsaved changes.": "已导出 {path}。文档仍处于打开状态，且含有未保存的更改。"
+  "Exported {path}. The document remains open with unsaved changes.": "已导出 {path}。文档仍处于打开状态，且含有未保存的更改。",
+  "Official plugin {id} updated to {version}.": "官方插件 {id} 已更新至 {version}。",
+  "Could not update official plugin: {error}": "无法更新官方插件：{error}"
 }

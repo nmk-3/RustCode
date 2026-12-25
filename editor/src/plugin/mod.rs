@@ -19,6 +19,14 @@ mod install;
 mod log;
 mod manifest;
 mod memory;
+mod official_packs;
+
+mod official_release;
+mod official_poll;
+mod official_bundle;
+mod official_bundle_release;
+mod official_bundle_apply;
+mod official_runtime_poll;
 pub(crate) mod permission;
 mod queries;
 mod runtime;
@@ -251,6 +259,28 @@ fn prepare(plugin: &mut Plugin, manifest: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
+/// Verified, inert display metadata for one pending official runtime update.
+/// Constructed only when the confirmation is queued, not on every GUI frame.
+pub(crate) struct RuntimeUpdateDetails {
+    pub(crate) installed_version: String,
+    pub(crate) description: String,
+    pub(crate) release_url: String,
+}
+
+fn official_runtime_release_url(tag: &str) -> Option<String> {
+    official_release::numbers(tag.strip_prefix('v')?)?;
+    Some(format!("https://github.com/nmk-3/RustCode-Plugins/releases/tag/{tag}"))
+}
+
+fn official_update_description(text: &str) -> String {
+    // Do not let downloaded content create separate lines, directional spoofing
+    // or a second warning. The GUI renders only bounded, inert plain text.
+    let clean: String = text.chars().map(|c| {
+        if c.is_control() || crate::i18n::is_hidden(c) { ' ' } else { c }
+    }).collect();
+    manifest::display_text(&clean, 240)
+}
+
 pub struct PluginHost {
     commands: Vec<PluginCommand>,
     /// (キー割り当て, コマンドの完全な ID)。
@@ -261,6 +291,10 @@ pub struct PluginHost {
     services: SharedServices,
     permissions: PermissionStore,
     permission_check_due: Option<std::time::Instant>,
+    official_targets: Vec<official_packs::Target>,
+    official_updates: official_poll::Updater,
+    runtime_updates: official_runtime_poll::Updater,
+    scan_error: Option<String>,
     views: Vec<ViewInfo>,
     menus: Menus,
     contributions: RefCell<Option<(u64, Rc<EditorContributions>)>>,
@@ -297,6 +331,10 @@ impl Default for PluginHost {
             services: Rc::new(RefCell::new(services)),
             permissions: PermissionStore::default(),
             permission_check_due: None,
+            official_targets: Vec::new(),
+            official_updates: Default::default(),
+            runtime_updates: Default::default(),
+            scan_error: None,
             views: Vec::new(),
             menus: Menus::default(),
             contributions: RefCell::new(None),
@@ -350,6 +388,34 @@ impl PluginHost {
     }
 
     pub fn load_with_bundled(&mut self, plugins_dir: &Path, bundled_dir: &Path, disabled: &BTreeSet<String>) {
+        // Acquire the scan lease and finish any interrupted replacement before
+        // stopping working plugins or pruning an apparently absent owner.
+        let owner_scan = self.services.borrow_mut().settings.begin_scan();
+        let recovery = match &owner_scan {
+            Ok(_) => official_bundle_apply::recover_pending(plugins_dir, |id| {
+                let services = self.services.borrow();
+                let data = services.env.storage_dir.as_deref().ok_or("Missing plugin storage directory")?;
+                settings::recovery_owner(data, id).map_err(|e| e.to_string())
+            }),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = recovery {
+            self.scan_error = Some(error.clone());
+            self.log_line(&error);
+            self.runtime_updates.replace_candidates(Vec::new());
+            // A failed scan must not keep a plugin running after the user
+            // explicitly disabled it, even though other loaded plugins remain.
+            for index in 0..self.plugins.len() {
+                if disabled.contains(&self.plugins[index].id) {
+                    self.plugins[index].enabled = false;
+                    self.stop(index);
+                }
+            }
+            self.register_contributions();
+            self.register_translations();
+            return;
+        }
+        self.scan_error = None;
         // store_value の内容は再読み込みしても残す。ID だけでなくフォルダーも同じものだけに引き継ぐ
         // (消したプラグインと同じ ID を名乗る別のフォルダーに、前の値を見せない)。
         let mut stores: BTreeMap<(String, String), _> = BTreeMap::new();
@@ -361,15 +427,11 @@ impl PluginHost {
         self.plugins.clear();
         self.permission_check_due = None;
         self.permissions.refresh();
+        // Persistent values may have changed in a different running editor.
+        if self.services.borrow().env.storage_dir.is_some() {
+            self.services.borrow_mut().storage.clear();
+        }
 
-        let owner_scan = {
-            let mut services = self.services.borrow_mut();
-            // Persistent values may have changed in a different running editor.
-            if services.env.storage_dir.is_some() {
-                services.storage.clear();
-            }
-            services.settings.begin_scan()
-        };
         let list = |root: &Path| {
             let mut listed = false;
             let folders: Vec<PathBuf> = match std::fs::read_dir(root) {
@@ -512,6 +574,7 @@ impl PluginHost {
         self.register_translations();
         let plugins = &self.plugins;
         self.reviews.retain(|id| plugins.iter().any(|p| p.id == *id && p.awaiting_approval()));
+        self.refresh_runtime_candidates();
         self.drain_log();
     }
 
@@ -562,8 +625,13 @@ impl PluginHost {
         }
         let started: Result<Option<Box<dyn Runtime>>, String> = match manifest.runtime {
             RuntimeKind::Process => {
-                let waker = services.borrow().tasks.waker.clone();
-                ProcessRuntime::start(plugin.info.clone(), &manifest.command, waker).map(Some)
+                let services = services.borrow();
+                // Only packages enrolled for official code updates need the
+                // extra child-owned replacement lease. Ordinary user/third-party
+                // plugins retain their existing folder ownership/reload behavior.
+                let owner_data = (!plugin.bundled && plugin.dir.join(official_bundle::MARKER).is_file())
+                    .then_some(services.env.storage_dir.as_deref()).flatten();
+                ProcessRuntime::start(plugin.info.clone(), &manifest.command, services.tasks.waker.clone(), owner_data).map(Some)
             }
             RuntimeKind::Rhai => load_script(plugin, &manifest, services),
         };
@@ -613,6 +681,8 @@ impl PluginHost {
     fn register_translations(&mut self) {
         let mut packs = Vec::new();
         let mut messages = Vec::new();
+        let mut official_targets = Vec::new();
+        let data = self.services.borrow().env.storage_dir.clone();
         for plugin in &self.plugins {
             let Some(manifest) = plugin.manifest.as_ref() else { continue };
             if !plugin.enabled || plugin.error.is_some() || !plugin.approval.allows_running() {
@@ -624,8 +694,21 @@ impl PluginHost {
                     .and_then(|path| read_text(&path, crate::i18n::MAX_PACK_BYTES))
                     .and_then(|text| {
                         let mut warnings = Vec::new();
-                        let table = crate::i18n::parse_pack(&text, &label, &mut warnings);
+                        let mut table = crate::i18n::parse_pack(&text, &label, &mut warnings);
                         messages.extend(warnings);
+                        if table.is_ok()
+                            && let Some(data) = &data
+                            && let Some(target) = official_packs::identify(plugin, spec, &text)
+                        {
+                            if let Some(updated) = official_packs::read_overlay(data, &target) {
+                                let mut warnings = Vec::new();
+                                if let Ok(updated_table) = crate::i18n::parse_pack(&updated, &label, &mut warnings) {
+                                    table = Ok(updated_table);
+                                    messages.extend(warnings);
+                                }
+                            }
+                            official_targets.push(target);
+                        }
                         table
                     });
                 match loaded {
@@ -638,8 +721,237 @@ impl PluginHost {
                 }
             }
         }
+        self.official_targets = official_targets;
+        self.official_updates.refresh_selection();
         crate::i18n::set_packs(packs);
         messages.iter().for_each(|m| self.log_line(m));
+    }
+
+    pub(crate) fn start_official_updates(&mut self) {
+        self.official_updates.activate();
+        self.runtime_updates.activate();
+    }
+
+    pub(crate) fn check_official_updates_now(&mut self) {
+        self.official_updates.check_now();
+        self.runtime_updates.check_now();
+    }
+
+    fn refresh_runtime_candidates(&mut self) {
+        self.runtime_updates.replace_candidates(self.plugins.iter().filter(|p| {
+            !p.bundled && p.manifest.is_some() && p._storage_owner.is_some()
+                && official_release::locale(&p.id).is_none()
+                && p.dir.join(official_bundle::MARKER).is_file()
+        }).map(|p| official_runtime_poll::Candidate {
+            dir: p.dir.clone(), id: p.id.clone(), version: p.version.clone(),
+        }).collect());
+    }
+
+    pub(crate) fn take_scan_error(&mut self) -> Option<String> { self.scan_error.take() }
+
+    pub(crate) fn poll_runtime_updates(&mut self, ctx: &eframe::egui::Context, enabled: bool) {
+        self.runtime_updates.poll(ctx, enabled);
+    }
+
+    pub(crate) fn runtime_update_offer(&self) -> Option<(&str, &str, u64)> {
+        let ready = self.runtime_updates.pending.as_ref()?;
+        Some((&ready.bundle.receipt.id, &ready.bundle.receipt.version, self.runtime_updates.generation))
+    }
+
+    pub(crate) fn runtime_update_details(&self) -> Option<RuntimeUpdateDetails> {
+        let ready = self.runtime_updates.pending.as_ref()?;
+        let receipt = &ready.bundle.receipt;
+        // Use the already authenticated bundle, not files read separately from
+        // the installation and not any manifest-provided URL.
+        let text = std::str::from_utf8(ready.bundle.files.get(manifest::MANIFEST_FILE)?).ok()?;
+        let manifest = manifest::Manifest::parse(text).ok()?;
+        if manifest.id != receipt.id || manifest.version != receipt.version
+            || ready.installed.id != receipt.id
+            || !official_release::newer(&receipt.version, &ready.installed.version)
+        {
+            return None;
+        }
+        Some(RuntimeUpdateDetails {
+            installed_version: ready.installed.version.clone(),
+            description: official_update_description(&manifest.description),
+            release_url: official_runtime_release_url(&receipt.release_tag)?,
+        })
+    }
+
+    pub(crate) fn dismiss_runtime_update(&mut self) {
+        self.runtime_updates.pending = None;
+    }
+
+    pub(crate) fn confirm_runtime_update(&mut self) -> Result<String, String> {
+        let ready = self.runtime_updates.pending.take().ok_or("No pending official plugin update")?;
+        let id = ready.installed.id.as_str();
+        let index = self.plugins.iter().position(|p| !p.bundled && p.id == id
+            && p.version == ready.installed.version && p.dir == ready.dir
+            && p.manifest.is_some() && p._storage_owner.is_some())
+            .ok_or("The installed plugin has changed")?;
+        if !self.permissions.persistent() {
+            return Err("Persistent permission storage is unavailable".into());
+        }
+        let (root, data, _scan) = {
+            let mut services = self.services.borrow_mut();
+            // Hold the scan lease for the whole swap, including revocation
+            // and reacquisition of the shared owner lease.
+            let scan = services.settings.begin_scan().map_err(|e| e.to_string())?;
+            (services.env.plugins_dir.clone(), services.env.storage_dir.clone().ok_or("Missing plugin storage directory")?, scan)
+        };
+        official_bundle_apply::preflight(&root, &ready)?;
+        let exclusive = settings::checked_update_owner(&data, id).map_err(|e| e.to_string())?;
+        runtime::ensure_update_quiescent()?;
+        if self.services.borrow().tasks.has_background_work() { return Err("Plugin background operations are still running. Try again when they finish.".into()); }
+        let stopped = self.plugins[index].runtime.as_mut().map_or(Ok(()), |runtime| runtime.shutdown_for_update());
+        self.stop(index);
+        let stopped = stopped.and_then(|_| runtime::ensure_update_quiescent()).and_then(|_| {
+            if self.services.borrow().tasks.has_background_work() { Err("Plugin background operations are still running.".into()) } else { Ok(()) }
+        });
+        if let Err(error) = stopped {
+            self.plugins[index].error = Some(error.clone());
+            self.register_contributions();
+            self.register_translations();
+            return Err(error);
+        }
+        let lease = self.plugins[index]._storage_owner.take().ok_or("Missing plugin owner lease")?;
+        if let Err(error) = lease.unlock().and_then(|_| exclusive.try_lock().map_err(std::io::Error::other)) {
+            if lease.try_lock_shared().is_ok() {
+                self.plugins[index]._storage_owner = Some(lease);
+                drop(_scan);
+                self.permissions.refresh();
+                if let Some(grant) = self.plugins[index].grant() {
+                    self.plugins[index].approval = self.permissions.approval(id, &grant);
+                }
+                if official_bundle::verify_tree(&ready.dir, &ready.installed, &ready.installed_receipt_bytes).is_ok() {
+                    self.start(index);
+                } else {
+                    self.plugins[index].error = Some("The installed plugin has changed".into());
+                }
+                self.register_contributions();
+                self.register_translations();
+            } else {
+                self.plugins[index].error = Some(error.to_string());
+                self.register_contributions();
+                self.register_translations();
+            }
+            return Err(error.to_string());
+        }
+        drop(lease);
+        let lease = exclusive;
+        // The newly installed bytes must never inherit an old authorization.
+        // Durable failure leaves the plugin stopped, not implicitly approved.
+        let revoked = self.permissions.revoke(id);
+        let result = match revoked {
+            Ok(()) => official_bundle_apply::apply(&root, &ready),
+            Err(error) => Err(error),
+        };
+        let lock = lease.unlock().and_then(|_| lease.try_lock_shared().map_err(std::io::Error::other));
+        if lock.is_ok() {
+            self.plugins[index]._storage_owner = Some(lease);
+        } else {
+            self.plugins[index].error = Some("Cannot reacquire plugin owner lease".into());
+        }
+        if let Err(error) = result {
+            drop(_scan);
+            let plugin = &mut self.plugins[index];
+            if let Some(grant) = plugin.grant() {
+                plugin.approval = self.permissions.approval(id, &grant);
+            }
+            if lock.is_ok()
+                && official_bundle::verify_tree(&ready.dir, &ready.installed, &ready.installed_receipt_bytes).is_ok()
+            {
+                self.start(index);
+            } else {
+                self.plugins[index].error = Some(error.clone());
+            }
+            self.register_contributions();
+            self.register_translations();
+            return Err(error);
+        }
+        // Rebuild only this plugin. A verified replacement must not cause
+        // unrelated installed runtimes to receive another startup event.
+        let verified = official_bundle::verify_tree(&ready.dir, &ready.bundle.receipt, &ready.bundle.receipt_bytes)
+            .and_then(|_| Manifest::load(&ready.dir))
+            .and_then(|manifest| {
+                if manifest.id == id && manifest.version == ready.bundle.receipt.version {
+                    Ok(manifest)
+                } else {
+                    Err("Updated plugin identity changed".into())
+                }
+            });
+        let manifest = match (lock, verified) {
+            (Ok(()), Ok(manifest)) => Rc::new(manifest),
+            (lock, verified) => {
+                let error = lock.err().map(|e| e.to_string()).or_else(|| verified.err())
+                    .unwrap_or_else(|| "Cannot activate the installed plugin".into());
+                self.plugins[index].error = Some(error.clone());
+                self.plugins[index].manifest = None;
+                self.register_contributions();
+                self.register_translations();
+                self.refresh_runtime_candidates();
+                return Err(format!("The files were updated, but plugin activation was blocked: {error}"));
+            }
+        };
+        let old = &mut self.plugins[index];
+        let mut plugin = Plugin::new(old.folder.clone(), old.dir.clone(), manifest.name.clone());
+        plugin.id = manifest.id.clone();
+        plugin.version = manifest.version.clone();
+        plugin.description = manifest.description.clone();
+        plugin.author = manifest.author.clone();
+        plugin.enabled = old.enabled;
+        plugin.manifest = Some(manifest.clone());
+        plugin._storage_owner = old._storage_owner.take();
+        plugin.state.borrow_mut().memory = std::mem::take(&mut old.state.borrow_mut().memory);
+        if let Some(grant) = plugin.grant() {
+            plugin.approval = self.permissions.approval(id, &grant);
+        }
+        if plugin.enabled && let Err(error) = prepare(&mut plugin, &manifest) {
+            plugin.error = Some(error);
+        }
+        self.plugins[index] = plugin;
+        self.reviews.retain(|review| review != id);
+        self.declined.remove(id);
+        drop(_scan);
+        self.start(index);
+        self.register_contributions();
+        self.register_translations();
+        self.refresh_runtime_candidates();
+        self.request_review(id);
+        Ok(crate::tr!("Official plugin {id} updated to {version}.", id = id,
+            version = ready.bundle.receipt.version))
+    }
+
+    pub(crate) fn updated_plugin_startup(&mut self, id: &str, ctx: &EditorContext) -> Vec<PluginEffect> {
+        self.emit_to(id, PluginEvent::Startup, &serde_json::Value::Null, ctx)
+    }
+
+    pub(crate) fn poll_official_updates(&mut self, ctx: &eframe::egui::Context, enabled: bool) -> Option<String> {
+        let ready = {
+            let services = self.services.borrow();
+            self.official_updates.poll(ctx, enabled, &self.official_targets, services.env.storage_dir.as_deref()?)
+        }?;
+        let data = self.services.borrow().env.storage_dir.clone()?;
+        // Recheck the selected pack and loaded identity before the worker's
+        // result is allowed to make a durable change.
+        if !enabled || !self.official_targets.contains(&ready.target)
+            || !ready.target.locale.eq_ignore_ascii_case(&crate::i18n::effective_language())
+        {
+            return None;
+        }
+        match official_packs::apply_overlay(&data, &ready.target, &ready.offer.version, ready.offer.sha256, &ready.text) {
+            Ok(true) => {
+                // Refresh only the inert translation data; do not restart
+                // plugins, re-run scripts or change their permission grants.
+                self.register_translations();
+                Some(crate::i18n::tf("Official language pack updated to {version}.", &[("version", &ready.offer.version)]))
+            }
+            Ok(false) => None,
+            Err(error) => {
+                self.log_line(&format!("Official language pack update was not applied: {error}"));
+                Some(crate::i18n::tf("Could not update official plugin: {error}", &[("error", &error)]))
+            }
+        }
     }
 
     /// コマンド、画面、メニュー、キー割り当てをまとめる。重複するキーやテーマ名は取り除く。
@@ -827,4 +1139,29 @@ pub(crate) fn bundled_present(ids: &[&str]) -> bool {
         eprintln!("skipping: bundled plugins {missing:?} are missing (the plugins folder is empty)");
     }
     missing.is_empty()
+}
+
+
+#[cfg(test)]
+mod runtime_update_details_tests {
+    use super::*;
+
+    #[test]
+    fn official_changes_url_uses_only_the_pinned_repository_and_canonical_tag() {
+        assert_eq!(official_runtime_release_url("v1.2.0").as_deref(),
+            Some("https://github.com/nmk-3/RustCode-Plugins/releases/tag/v1.2.0"));
+        assert!(official_runtime_release_url("v65535.0.1").is_some());
+        for bad in ["1.2.0", "v01.2.0", "v1.2.0/", "v1.2.0?next=https://example.org",
+            "v1.2.0#x", "v1.2.0%2f", "v65536.0.1", "v1.2.0-beta", "v1.2.0\n"] {
+            assert!(official_runtime_release_url(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn official_description_cannot_add_lines_or_invisible_controls() {
+        let text = official_update_description("  Format\u{202e}ter\n\n\t\u{200d}features\u{0}   ");
+        assert_eq!(text, "Format ter features");
+        let long = official_update_description(&"文".repeat(500));
+        assert!(long.chars().count() <= 241 && long.ends_with('…'));
+    }
 }

@@ -414,11 +414,32 @@ impl Notes {
             None => Self::default(),
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(super) fn body(&self) -> Option<&str> {
         self.body.as_deref()
     }
+
+    // The successful Setup run, not a launch of the previous app, proves an upgrade.
+    // That also covers upgrades from releases without a last-seen-version marker.
+    #[cfg(any(windows, test))]
+    pub(super) fn open_setup(cache: &Path, path: &Path, evidence: Option<(&str, &str)>) -> Self {
+        let Some((previous, target)) = evidence else {
+            return Self::default();
+        };
+        let (Some(previous), Some(current)) = (numbers(previous), numbers(CURRENT)) else {
+            return Self::default();
+        };
+        if target != CURRENT || previous >= current {
+            return Self::default();
+        }
+        Self::open_from(cache, path, Some(previous))
+    }
+
     fn open_in(cache: &Path, path: &Path) -> Self {
+        Self::open_from(cache, path, None)
+    }
+
+    fn open_from(cache: &Path, path: &Path, setup_previous: Option<[u16; 3]>) -> Self {
         let state = cache.join("last-seen-version");
         let lock = cache.join("release-notes.lock");
         if lock.symlink_metadata().is_ok_and(|m| !regular(&m)) {
@@ -441,12 +462,20 @@ impl Notes {
             body: None,
             _lease: Some(lease),
         };
-        if !state.exists() {
-            let _ = notes.mark();
-            notes._lease = None;
-            return notes;
-        }
-        let previous = read_bounded(&state, 32).and_then(|v| numbers(v.trim()));
+        let previous = match state.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(previous) = setup_previous {
+                    // No preexisting app state, but the installer proved a real upgrade.
+                    Some(previous)
+                } else {
+                    let _ = notes.mark();
+                    notes._lease = None;
+                    return notes;
+                }
+            }
+            Ok(_) => read_bounded(&state, 32).and_then(|v| numbers(v.trim())),
+            Err(_) => None,
+        };
         if let (Some(previous), Some(current)) = (previous, numbers(CURRENT))
             && previous < current
         {
@@ -557,6 +586,46 @@ mod tests {
         assert_eq!(fs::read_to_string(&state).unwrap(), CURRENT);
         assert!(Notes::open_in(dir.path(), &path).body.is_none());
     }
+    #[test]
+    fn setup_upgrade_from_legacy_version_is_shown_once_and_after_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("RELEASE_NOTES.md");
+        fs::write(&path, "new release").unwrap();
+        let state = dir.path().join("last-seen-version");
+        let evidence = Some(("0.0.0", CURRENT));
+
+        let pending = Notes::open_setup(dir.path(), &path, evidence);
+        assert_eq!(pending.body.as_deref(), Some("new release"));
+        assert!(!state.exists());
+        assert!(Notes::open_setup(dir.path(), &path, evidence).body.is_none());
+        // Closing the app before acknowledgment must not consume the release notes.
+        drop(pending);
+        let mut pending = Notes::open_setup(dir.path(), &path, evidence);
+        assert_eq!(pending.body.as_deref(), Some("new release"));
+        assert!(pending.acknowledge());
+        assert_eq!(fs::read_to_string(&state).unwrap(), CURRENT);
+        assert!(Notes::open_setup(dir.path(), &path, evidence).body.is_none());
+    }
+
+    #[test]
+    fn setup_requires_verified_older_version_for_current_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("RELEASE_NOTES.md");
+        fs::write(&path, "new release").unwrap();
+        let state = dir.path().join("last-seen-version");
+        for evidence in [None, Some((CURRENT, CURRENT)), Some(("0.0.0", "65535.65535.65535")),
+            Some(("0.0.00", CURRENT)), Some(("65535.65535.65535", CURRENT))]
+        {
+            assert!(Notes::open_setup(dir.path(), &path, evidence).body.is_none(), "{evidence:?}");
+            assert!(!state.exists(), "fresh installations should not write an acknowledgment");
+        }
+        // Preserved data from an old uninstalled copy is not evidence of a new upgrade.
+        fs::write(&state, "0.0.0").unwrap();
+        assert!(Notes::open_setup(dir.path(), &path, None).body.is_none());
+        let configured_upgrade = Notes::open_setup(dir.path(), &path, Some(("0.0.0", CURRENT)));
+        assert_eq!(configured_upgrade.body.as_deref(), Some("new release"));
+    }
+
     #[test]
     fn notes_read_is_size_bounded() {
         let dir = tempfile::tempdir().unwrap();

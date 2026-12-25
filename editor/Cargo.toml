@@ -1,6 +1,6 @@
 [package]
 name = "rustcode"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "A lightweight VS Code-like code editor with plugins, written in Rust"
 publish = false
@@ -8,6 +8,7 @@ license = "MIT"
 authors = ["nmk-3"]
 
 [dependencies]
+base64 = "0.23"
 eframe = "0.38"
 # Already used by eframe; read the native window's appearance before the first frame.
 winit = { version = "0.30", default-features = false }

@@ -7,8 +7,32 @@ mod archive_release;
 mod archive_unpack;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::installer_language;
 
 use eframe::egui;
+
+// Shared checks for owner-controlled plugin update storage.
+pub(crate) fn trusted_data_ancestor(path: &std::path::Path) -> bool {
+    archive_apply::trusted_data_ancestor(path).is_ok()
+}
+
+pub(crate) fn private_data_member(path: &std::path::Path) -> bool {
+    archive_apply::private_data_member(path).is_ok()
+}
+pub(crate) fn move_directory_no_replace(from: &std::path::Path, to: &std::path::Path) -> bool {
+    archive_apply::publish(from,to).is_ok()
+}
+#[cfg(unix)]
+pub(crate) fn exchange_directories(a: &std::path::Path, b: &std::path::Path) -> bool {
+    archive_apply::exchange(a,b).is_ok()
+}
+pub(crate) fn runtime_mutation_allowed() -> bool {
+    archive_apply::runtime_mutation_allowed()
+}
+pub(crate) fn stock_data_member(path: &std::path::Path, directory: bool) -> bool {
+    archive_apply::stock_metadata(path,directory).is_ok()
+}
 
 // Hold the shared installation lease before settings or plug-ins are loaded.
 static PREPARED: std::sync::Mutex<Option<archive_apply::Installation>> =
@@ -54,14 +78,15 @@ pub(crate) struct Updater {
 
 impl Updater {
     pub fn new() -> Self {
+        let archive = PREPARED
+            .lock()
+            .ok()
+            .and_then(|mut prepared| prepared.take())
+            .map(archive::ArchiveUpdater::new);
         Self {
             #[cfg(windows)]
-            installed: windows::Updater::new(),
-            archive: PREPARED
-                .lock()
-                .ok()
-                .and_then(|mut prepared| prepared.take())
-                .map(archive::ArchiveUpdater::new),
+            installed: if archive.is_none() { windows::Updater::new() } else { windows::Updater::default() },
+            archive,
             #[cfg(target_os = "macos")]
             mac_notes: archive::Notes::open_mac(),
         }
@@ -110,18 +135,26 @@ impl Updater {
         if let Some(body) = self.mac_notes.body() {
             return Some(body);
         }
-        self.archive
-            .as_ref()
-            .and_then(archive::ArchiveUpdater::changelog)
+        if let Some(updater) = &self.archive {
+            return updater.changelog();
+        }
+        #[cfg(windows)]
+        { self.installed.changelog() }
+        #[cfg(not(windows))]
+        { None }
     }
     pub fn acknowledge_changelog(&mut self) -> bool {
         #[cfg(target_os = "macos")]
         if self.mac_notes.body().is_some() {
             return self.mac_notes.acknowledge();
         }
-        self.archive
-            .as_mut()
-            .is_none_or(archive::ArchiveUpdater::acknowledge_changelog)
+        if let Some(updater) = &mut self.archive {
+            return updater.acknowledge_changelog();
+        }
+        #[cfg(windows)]
+        { self.installed.acknowledge_changelog() }
+        #[cfg(not(windows))]
+        { true }
     }
     pub fn on_exit(&mut self, enabled: bool) {
         if let Some(updater) = self.archive.take() {

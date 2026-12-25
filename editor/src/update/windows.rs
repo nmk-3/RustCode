@@ -1,6 +1,7 @@
 //! インストーラー版だけで、GitHub の安定版を取得する。通信は描画スレッドで行わない。
 #[path = "install.rs"]
 mod install;
+pub(crate) use install::selected_language as installer_language;
 #[path = "release.rs"]
 mod release;
 #[cfg(test)]
@@ -49,6 +50,7 @@ impl Drop for Job {
 #[derive(Default)]
 pub(crate) struct Updater {
     installation: Option<Installation>,
+    notes: super::archive::Notes,
     job: Option<Job>,
     ready: Option<Ready>,
     next: Option<Instant>,
@@ -63,11 +65,22 @@ fn ready_notice(version: &str) -> String {
 
 impl Updater {
     pub fn new() -> Self {
+        let installation = Installation::detect();
+        let notes = installation.as_ref().map_or_else(super::archive::Notes::default, Installation::release_notes);
         Self {
-            installation: Installation::detect(),
+            installation,
+            notes,
             next: Some(Instant::now() + Duration::from_secs(5)),
             ..Self::default()
         }
+    }
+
+    pub fn changelog(&self) -> Option<&str> {
+        self.notes.body()
+    }
+
+    pub fn acknowledge_changelog(&mut self) -> bool {
+        self.notes.acknowledge()
     }
 
     fn cancel(&mut self) {

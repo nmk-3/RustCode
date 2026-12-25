@@ -23,6 +23,7 @@ MinVersion=10.0
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\RustCode
 DisableProgramGroupPage=yes
+UsePreviousLanguage=yes
 UninstallDisplayName=RustCode
 UninstallDisplayIcon={app}\rustcode.exe
 WizardStyle=modern dynamic
@@ -46,9 +47,24 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[Dirs]
+; The app uses this root even when English needs no external language pack.
+Name: "{app}\plugins"
+
 [Files]
 ; data や利用者のプラグインを取り込まない。アンインストールも記録したファイルだけに限る。
-Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+Source: "{#Payload}\*"; DestDir: "{app}"; Excludes: "\plugins\*"; Flags: ignoreversion recursesubdirs
+; Only extract the pack for the selected Setup language. English is built in.
+; Never delete other language directories from an existing installation.
+Source: "{#Payload}\plugins\japanese-language-pack\*"; DestDir: "{app}\plugins\japanese-language-pack"; Languages: ja; Flags: ignoreversion recursesubdirs
+Source: "{#Payload}\plugins\chinese-simplified-language-pack\*"; DestDir: "{app}\plugins\chinese-simplified-language-pack"; Languages: zhCN; Flags: ignoreversion recursesubdirs
+Source: "{#Payload}\plugins\chinese-traditional-language-pack\*"; DestDir: "{app}\plugins\chinese-traditional-language-pack"; Languages: zhTW; Flags: ignoreversion recursesubdirs
+Source: "{#Payload}\plugins\korean-language-pack\*"; DestDir: "{app}\plugins\korean-language-pack"; Languages: ko; Flags: ignoreversion recursesubdirs
+Source: "{#Payload}\plugins\french-language-pack\*"; DestDir: "{app}\plugins\french-language-pack"; Languages: fr; Flags: ignoreversion recursesubdirs
+Source: "{#Payload}\plugins\german-language-pack\*"; DestDir: "{app}\plugins\german-language-pack"; Languages: de; Flags: ignoreversion recursesubdirs
+Source: "{#Payload}\plugins\spanish-language-pack\*"; DestDir: "{app}\plugins\spanish-language-pack"; Languages: es; Flags: ignoreversion recursesubdirs
+Source: "{#Payload}\plugins\portuguese-brazil-language-pack\*"; DestDir: "{app}\plugins\portuguese-brazil-language-pack"; Languages: ptBR; Flags: ignoreversion recursesubdirs
+Source: "{#Payload}\plugins\russian-language-pack\*"; DestDir: "{app}\plugins\russian-language-pack"; Languages: ru; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{userprograms}\RustCode"; Filename: "{app}\rustcode.exe"; WorkingDir: "{app}"
@@ -60,6 +76,71 @@ Filename: "{app}\rustcode.exe"; Description: "{cm:LaunchProgram,RustCode}"; Work
 [Code]
 const
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{FF7ABEB1-9F9B-46F7-8469-BEF3A53259AA}_is1';
+
+var
+  PriorVersion: String;
+
+// Require path, registered version and actual executable version to agree.
+function RegisteredVersionAtTarget(var Installed: String): Boolean;
+var
+  Location: String;
+  Packed: Int64;
+begin
+  Result := False;
+  if not RegQueryStringValue(HKCU64, UninstallKey, 'DisplayVersion', Installed) then Exit;
+  if not RegQueryStringValue(HKCU64, UninstallKey, 'InstallLocation', Location) then Exit;
+  if CompareText(RemoveBackslashUnlessRoot(Location), RemoveBackslashUnlessRoot(WizardDirValue)) <> 0 then Exit;
+  if not GetPackedVersion(AddBackslash(WizardDirValue) + 'rustcode.exe', Packed) then Exit;
+  Result := VersionToStr(Packed) = Installed + '.0';
+end;
+
+function SelectedLanguageCode: String;
+begin
+  Result := Lowercase(ActiveLanguage);
+  if Result = 'zhcn' then Result := 'zh-CN'
+  else if Result = 'zhtw' then Result := 'zh-TW'
+  else if Result = 'ptbr' then Result := 'pt-BR';
+end;
+
+// ssInstall precedes extraction. ssPostInstall follows successful file and
+// registry installation and precedes the optional launch on the finish page.
+// Never write user settings; the app uses RustCodeLanguage only as a default.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Installed: String;
+  OldPacked, NewPacked: Int64;
+begin
+  if CurStep = ssInstall then
+  begin
+    PriorVersion := '';
+    if not RegisteredVersionAtTarget(PriorVersion) then PriorVersion := '';
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    if not RegisteredVersionAtTarget(Installed) or (Installed <> '{#AppVersion}') then Exit;
+    if not RegWriteStringValue(HKCU64, UninstallKey, 'RustCodeLanguage', SelectedLanguageCode) then
+      Log('Could not record RustCode installer language.');
+    // Same-version reinstall must not create or erase a pending upgrade note.
+    if PriorVersion = Installed then Exit;
+    // Invalidate the target first. The app accepts only a coherent version pair.
+    if RegValueExists(HKCU64, UninstallKey, 'RustCodeUpdateVersion') then
+      if not RegDeleteValue(HKCU64, UninstallKey, 'RustCodeUpdateVersion') then
+      begin
+        Log('Could not invalidate old RustCode update record.');
+        Exit;
+      end;
+    if RegValueExists(HKCU64, UninstallKey, 'RustCodeUpdatedFrom') then
+      if not RegDeleteValue(HKCU64, UninstallKey, 'RustCodeUpdatedFrom') then Exit;
+    if (PriorVersion <> '') and StrToVersion(PriorVersion + '.0', OldPacked) and
+       StrToVersion(Installed + '.0', NewPacked) and
+       (ComparePackedVersion(NewPacked, OldPacked) > 0) then
+    begin
+      if not RegWriteStringValue(HKCU64, UninstallKey, 'RustCodeUpdatedFrom', PriorVersion) then Exit;
+      if not RegWriteStringValue(HKCU64, UninstallKey, 'RustCodeUpdateVersion', Installed) then
+        Log('Could not record completed RustCode upgrade.');
+    end;
+  end;
+end;
 
 // 自動更新を開始してから別のインストーラーで版やインストール先が変わったときは中止する。
 function PrepareToInstall(var NeedsRestart: Boolean): String;

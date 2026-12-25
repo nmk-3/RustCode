@@ -174,12 +174,35 @@ impl Settings {
 
     /// 設定を読む。壊れていて読めなかった場合は、既定値と、控えた先を返す。
     pub fn load(window_theme: Option<winit::window::Theme>) -> (Self, Option<PathBuf>) {
-        Self::load_from(&Self::path(), system_theme::initial(window_theme))
+        let path = Self::path();
+        #[cfg(windows)]
+        if path.symlink_metadata().is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+            && let Some(language) = crate::update::installer_language()
+        {
+            return Self::load_from_with_language(&path, system_theme::initial(window_theme), Some(&language));
+        }
+        Self::load_from(&path, system_theme::initial(window_theme))
     }
 
     fn load_from(path: &Path, default_theme: &'static str) -> (Self, Option<PathBuf>) {
+        Self::load_from_with_language(path, default_theme, None)
+    }
+
+    fn load_from_with_language(path: &Path, default_theme: &'static str, initial_language: Option<&str>) -> (Self, Option<PathBuf>) {
         let defaults = || Settings { theme: default_theme.into(), default_theme, ..Self::default() };
-        let Ok(bytes) = std::fs::read(path) else { return (defaults(), None) };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let mut settings = defaults();
+                if error.kind() == io::ErrorKind::NotFound
+                    && let Some(language) = initial_language
+                    && crate::i18n::valid_language_id(language)
+                {
+                    language.clone_into(&mut settings.language);
+                }
+                return (settings, None);
+            }
+        };
         if let Some(settings) = std::str::from_utf8(&bytes).ok().and_then(|s| Self::parse_with_default(s, default_theme)) {
             return (settings, None);
         }
@@ -224,6 +247,22 @@ pub fn auto_language_label() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installer_language_is_only_the_initial_default() {
+        let dir = crate::paths::TempDir::new("installer-initial-language");
+        let path = dir.0.join("settings.json");
+        let (initial, _) = Settings::load_from_with_language(&path, FALLBACK_THEME, Some("ja"));
+        assert_eq!(initial.language, "ja");
+        assert!(!path.exists());
+        for existing in ["en", "auto", "fr"] {
+            let mut settings = Settings::default();
+            existing.clone_into(&mut settings.language);
+            settings.save_to(&path).unwrap();
+            let (loaded, _) = Settings::load_from_with_language(&path, FALLBACK_THEME, Some("ja"));
+            assert_eq!(loaded.language, existing);
+        }
+    }
 
     #[test]
     fn shortcut_settings_round_trip_only_overrides() {

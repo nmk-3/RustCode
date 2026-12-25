@@ -307,6 +307,7 @@
   "Nothing to format (the file cannot be formatted while it has syntax errors)": "Нечего форматировать (файл с синтаксическими ошибками отформатировать нельзя)",
   "Nothing to preview": "Нечего просматривать",
   "Off": "Выкл.",
+  "Official language pack updated to {version}.": "Официальный языковой пакет обновлён до версии {version}.",
   "On": "Вкл.",
   "Only 2 file.new calls and plugin commands can run in one call": "За один вызов можно выполнить не более 2 вызовов file.new и команд плагина",
   "Only defines colors. No code is written.": "Только задаёт цвета. Код писать не нужно.",
@@ -1026,5 +1027,7 @@
   "Git operations are unavailable because the repository contains a name that is not valid UTF-8.": "Операции Git недоступны, поскольку репозиторий содержит имя, не являющееся корректным UTF-8.",
   "{path}\nGit write operations require a trusted folder. Continue only if you trust its author.": "{path}\nДля операций записи Git требуется доверенная папка. Продолжайте, только если доверяете её автору.",
   "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "Размер закодированного документа превышает 8 МиБ. Выберите «Сохранить как», чтобы экспортировать копию в новый файл.",
-  "Exported {path}. The document remains open with unsaved changes.": "Файл {path} экспортирован. Документ остаётся открытым с несохранёнными изменениями."
+  "Exported {path}. The document remains open with unsaved changes.": "Файл {path} экспортирован. Документ остаётся открытым с несохранёнными изменениями.",
+  "Official plugin {id} updated to {version}.": "Официальный плагин {id} обновлён до версии {version}.",
+  "Could not update official plugin: {error}": "Не удалось обновить официальный плагин: {error}"
 }

@@ -41,7 +41,27 @@ impl PluginHost {
         let scroll = &mut ui.spacing_mut().scroll;
         let gutter = scroll.bar_width + scroll.bar_outer_margin.max(0.0) + 10.0;
         scroll.floating_allocated_width = 0.0;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        // Measure translated links at the same width as the cards. Keep the
+        // footer outside the scroll area when there is room for both it and
+        // the list; on unusually short panes scroll everything together.
+        let footer_width = (ui.available_width() - gutter).max(1.0);
+        let links = [
+            crate::tr!("Reload").into_owned(),
+            crate::tr!("How to Write Plugins").into_owned(),
+            crate::tr!("Open Plugins Folder").into_owned(),
+        ].map(|label| egui::WidgetText::from(label).into_galley(
+            ui, Some(egui::TextWrapMode::Wrap), footer_width, egui::FontSelection::Default,
+        ));
+        let spacing = ui.spacing().item_spacing.y;
+        let footer_height = links.iter().map(|link| link.size().y).sum::<f32>() + spacing * 2.0;
+        let gap = 4.0;
+        let list_height = ui.available_height() - footer_height - spacing - gap;
+        let pin_footer = list_height.is_finite() && list_height >= 48.0;
+        let mut list = egui::ScrollArea::vertical().auto_shrink(false);
+        if pin_footer {
+            list = list.max_height(list_height);
+        }
+        list.show(ui, |ui| {
             ui.set_width((ui.available_width() - gutter).max(1.0));
             let enabled = self.plugins.iter().filter(|p| p.enabled).count();
             // 折りたためる見出し。件数と、有効なものの数を出す。
@@ -75,18 +95,27 @@ impl PluginHost {
                     }
                 }
             }
-            // 狭いサイドバーでも、リンクの文字が途中で折れないように 1 行に 1 つ。
-            if ui.link(crate::tr!("Reload").into_owned()).clicked() {
-                actions.push(AppAction::RunCommand("plugins.reload".into()));
-            }
-            if ui.link(crate::tr!("How to Write Plugins").into_owned()).clicked() {
-                actions.push(AppAction::RunCommand("help.plugins".into()));
-            }
-            if ui.link(crate::tr!("Open Plugins Folder").into_owned()).clicked() {
-                actions.push(AppAction::OpenPluginsFolder);
+            if !pin_footer {
+                extension_footer(ui, &links, &mut actions);
             }
         });
+        if pin_footer {
+            ui.add_space(gap);
+            extension_footer(ui, &links, &mut actions);
+        }
         actions
+    }
+}
+
+fn extension_footer(ui: &mut egui::Ui, links: &[std::sync::Arc<egui::Galley>; 3], actions: &mut Vec<AppAction>) {
+    if ui.link(links[0].clone()).clicked() {
+        actions.push(AppAction::RunCommand("plugins.reload".into()));
+    }
+    if ui.link(links[1].clone()).clicked() {
+        actions.push(AppAction::RunCommand("help.plugins".into()));
+    }
+    if ui.link(links[2].clone()).clicked() {
+        actions.push(AppAction::OpenPluginsFolder);
     }
 }
 
@@ -439,6 +468,109 @@ mod tests {
         }
     }
 
+    #[test]
+    fn extension_footer_stays_at_the_bottom_for_empty_single_and_long_lists() {
+        for width in [180.0, 320.0] {
+            for height in [260.0, 600.0] {
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
+                let mut expected: Option<f32> = None;
+                for count in [0, 1, 12] {
+                    let ctx = egui::Context::default();
+                    let theme = Theme::dark_modern();
+                    theme.apply(&ctx);
+                    let mut host = PluginHost::default();
+                    for index in 0..count {
+                        let id = format!("demo-{index}");
+                        let mut plugin = Plugin::new(id.clone(), std::path::PathBuf::from(&id), id.clone());
+                        plugin.id = id;
+                        host.plugins.push(plugin);
+                    }
+                    let mut footer = None;
+                    for frame in 0..6 {
+                        let mut output = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), time: Some(f64::from(frame) * 0.1), ..Default::default()
+                        }, |ui| { host.extensions_ui(ui, &theme); });
+                        output.textures_delta.clear();
+                        let link_rect = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => {
+                                let rect = text.visual_bounding_rect();
+                                (shape.clip_rect.intersect(screen).contains(rect.min)
+                                    && shape.clip_rect.intersect(screen).contains(rect.max)).then_some(rect)
+                            }
+                            _ => None,
+                        }).expect("visible footer link");
+                        let reload = link_rect("Reload");
+                        let guide = link_rect("How to Write Plugins");
+                        let folder = link_rect("Open Plugins Folder");
+                        assert!(reload.bottom() <= guide.top() && guide.bottom() <= folder.top());
+                        assert!(screen.bottom() - folder.bottom() < 30.0,
+                            "footer was not at the bottom: {width}x{height}, {count}, {folder:?}");
+                        let card_fill = theme.raised(theme.side_bar, 0.04);
+                        for card in output.shapes.iter().filter_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(rect) if rect.fill == card_fill && rect.stroke.width == 1.0 =>
+                                Some(rect.rect.intersect(shape.clip_rect)),
+                            _ => None,
+                        }).filter(|rect| rect.is_positive()) {
+                            assert!(card.bottom() <= reload.top() + 0.5, "card overlaps footer");
+                        }
+                        footer = Some(folder.bottom());
+                    }
+                    let bottom = footer.unwrap();
+                    if let Some(reference) = expected {
+                        assert!((bottom - reference).abs() < 0.5_f32, "footer moved for {count} plugins");
+                    } else {
+                        expected = Some(bottom);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn extension_footer_can_be_scrolled_and_clicked_in_a_very_short_pane() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(270.0, 112.0));
+        let ctx = egui::Context::default();
+        let theme = Theme::dark_modern();
+        theme.apply(&ctx);
+        let mut host = PluginHost::default();
+        let mut plugin = Plugin::new("demo".into(), std::path::PathBuf::from("demo"), "Demo".into());
+        plugin.id = "demo".into();
+        host.plugins.push(plugin);
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 0.05;
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), focused: true, events, ..Default::default()
+            }, |ui| actions.extend(host.extensions_ui(ui, &theme)));
+            output.textures_delta.clear();
+            let link = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Open Plugins Folder" => {
+                    let rect = text.visual_bounding_rect();
+                    (shape.clip_rect.intersect(screen).contains(rect.min)
+                        && shape.clip_rect.intersect(screen).contains(rect.max)).then_some(rect.center())
+                }
+                _ => None,
+            });
+            (link, actions)
+        };
+        for _ in 0..4 { draw(Vec::new()); }
+        let at = pos2(80.0, 80.0);
+        draw(vec![egui::Event::PointerMoved(at)]);
+        draw(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -2000.0),
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let mut position = None;
+        for _ in 0..20 { position = draw(Vec::new()).0; }
+        let pos = position.expect("footer link must remain reachable by scrolling");
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+        let (_, actions) = draw(vec![button(false)]);
+        assert!(matches!(actions.as_slice(), [AppAction::OpenPluginsFolder]));
+    }
     #[test]
     fn expanding_plugin_keeps_card_width_when_scrollbar_appears() {
         let mut host = PluginHost::default();

@@ -56,6 +56,13 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $destination
     }
 
+    # Both Setup and the ZIP carry the same current release notes.
+    $archiveNotes = $notes + [Environment]::NewLine
+    if ([Text.Encoding]::UTF8.GetByteCount($archiveNotes) -gt 64KB) {
+        throw "Release notes exceed the updater's 64 KiB limit."
+    }
+    [IO.File]::WriteAllText("$stage\RELEASE_NOTES.md", $archiveNotes)
+
     $products = @("$name.zip")
     if (!$PortableOnly) {
         if (!$CompilerPath) { $CompilerPath = & "$PSScriptRoot\installer\Get-Compiler.ps1" -Directory $tmp }
@@ -79,11 +86,6 @@ try {
         "$hash  $relative"
     }
     [IO.File]::WriteAllText("$stage\rustcode-plugins.sha256", ($manifest -join "`n") + "`n")
-    $archiveNotes = $notes + [Environment]::NewLine
-    if ([Text.Encoding]::UTF8.GetByteCount($archiveNotes) -gt 64KB) {
-        throw "Archive release notes exceed the updater's 64 KiB limit."
-    }
-    [IO.File]::WriteAllText("$stage\RELEASE_NOTES.md", $archiveNotes)
 
     # Hash every managed payload file for safe verification of a previous
     # package. The marker is checked separately, and the hash list excludes itself.

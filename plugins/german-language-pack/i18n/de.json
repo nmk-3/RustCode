@@ -474,6 +474,7 @@
   "Notification history": "Benachrichtigungsverlauf",
   "Notifications": "Benachrichtigungen",
   "Off": "Aus",
+  "Official language pack updated to {version}.": "Offizielles Sprachpaket auf Version {version} aktualisiert.",
   "On": "Ein",
   "Only 2 file.new calls and plugin commands can run in one call": "In einem Aufruf sind nur 2 file.new-Aufrufe und Plugin-Befehle möglich",
   "Only 2 new tabs can be opened in one call, including file.new": "In einem Aufruf können nur 2 neue Tabs geöffnet werden, einschließlich file.new",
@@ -1026,5 +1027,7 @@
   "Git operations are unavailable because the repository contains a name that is not valid UTF-8.": "Git-Vorgänge sind nicht verfügbar, da das Repository einen Namen enthält, der kein gültiges UTF-8 ist.",
   "{path}\nGit write operations require a trusted folder. Continue only if you trust its author.": "{path}\nSchreibvorgänge mit Git erfordern einen vertrauenswürdigen Ordner. Fahren Sie nur fort, wenn Sie dessen Autor vertrauen.",
   "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "Das kodierte Dokument überschreitet 8 MiB. Verwenden Sie „Speichern unter“, um eine Kopie in eine neue Datei zu exportieren.",
-  "Exported {path}. The document remains open with unsaved changes.": "{path} wurde exportiert. Das Dokument bleibt mit ungespeicherten Änderungen geöffnet."
+  "Exported {path}. The document remains open with unsaved changes.": "{path} wurde exportiert. Das Dokument bleibt mit ungespeicherten Änderungen geöffnet.",
+  "Official plugin {id} updated to {version}.": "Offizielles Plugin {id} auf {version} aktualisiert.",
+  "Could not update official plugin: {error}": "Offizielles Plugin konnte nicht aktualisiert werden: {error}"
 }

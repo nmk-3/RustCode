@@ -226,6 +226,9 @@ impl App {
             }
             "help.checkUpdates" => {
                 let notice = self.updates.check_now(ctx, self.settings.auto_update && !self.settings_broken);
+                if self.settings.auto_update && !self.settings_broken {
+                    self.plugins.check_official_updates_now();
+                }
                 self.notify(notice);
             }
             "help.about" => self.dialog = Some(Dialog::About),

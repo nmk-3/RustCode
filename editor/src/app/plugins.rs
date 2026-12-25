@@ -54,6 +54,11 @@ impl App {
         let waker = ctx.clone();
         self.plugins.set_waker(Arc::new(move || waker.request_repaint()));
         self.load_plugins();
+        // The production startup path may check the official repository;
+        // UI and harness tests must never start external network work.
+        if !cfg!(test) {
+            self.plugins.start_official_updates();
+        }
         // 起動時は確認の画面を出さず、知らせるだけにする。
         for (_, name) in self.plugins.awaiting() {
             self.notify(tf("\"{name}\" is waiting for permission approval. Check the Extensions view.", &[("name", &name)]));
@@ -76,6 +81,9 @@ impl App {
             &paths::bundled_plugins_dir(),
             &self.settings.disabled_plugins,
         );
+        if let Some(error) = self.plugins.take_scan_error() {
+            self.notify(tf("Cannot read the plugins folder: {error}", &[("error", &error)]));
+        }
     }
 
     pub(crate) fn reload_plugins(&mut self, ctx: &egui::Context) {

@@ -915,6 +915,10 @@ impl App {
         if let Some(message) = self.updates.poll(&ctx, self.settings.auto_update && !self.settings_broken) {
             self.notify(message);
         }
+        if let Some(message) = self.plugins.poll_official_updates(&ctx, self.settings.auto_update && !self.settings_broken) {
+            self.notify(message);
+        }
+        self.plugins.poll_runtime_updates(&ctx, self.settings.auto_update && !self.settings_broken);
         self.flush_plugin_settings(&ctx);
         self.git_frame(&ctx);
         self.lsp_frame(&ctx, intel);

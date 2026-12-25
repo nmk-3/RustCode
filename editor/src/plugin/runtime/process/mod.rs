@@ -10,10 +10,12 @@ mod io;
 pub(in crate::plugin) mod resolve;
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::{File, Metadata, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,51 @@ const PROTOCOL: u32 = 1;
 const MAX_SELECTION_BYTES: usize = 1024 * 1024;
 /// 終了を頼んでから、強制的に止めるまでの時間。
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+const UNVERIFIED_EXIT: &str = "The plugin process exit could not be confirmed";
+const LIVE: u8 = 0;
+const RETIRING: u8 = 1;
+const VERIFIED_EXIT: u8 = 2;
+
+// An ordinary asynchronous stop can outlive the Runtime handle. Conservatively
+// fence updates while any stopped direct child in this app is unverified.
+static RETIRING_PROCESSES: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Default)]
+struct ExitFence(AtomicU8);
+
+impl ExitFence {
+    fn retire(&self) { self.retire_with(&RETIRING_PROCESSES); }
+    fn confirm_exit(&self) { self.confirm_with(&RETIRING_PROCESSES); }
+
+    fn retire_with(&self, count: &AtomicUsize) {
+        // Increment first: a concurrent successful waiter must never decrement
+        // before this retirement has been counted.
+        count.fetch_add(1, Ordering::SeqCst);
+        if self.0.compare_exchange(LIVE, RETIRING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            count.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn confirm_with(&self, count: &AtomicUsize) {
+        if self.0.swap(VERIFIED_EXIT, Ordering::SeqCst) == RETIRING {
+            count.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(super) fn ensure_update_quiescent() -> Result<(), String> {
+    if RETIRING_PROCESSES.load(Ordering::SeqCst) == 0 {
+        Ok(())
+    } else {
+        Err(UNVERIFIED_EXIT.into())
+    }
+}
+
+fn wait_for_verified_exit(exited: &Receiver<()>, timeout: Duration) -> Result<(), String> {
+    // Only a successful wait by the child-owning thread sends this message.
+    // In particular, a disconnected channel is not evidence of process exit.
+    exited.recv_timeout(timeout).map_err(|_| UNVERIFIED_EXIT.into())
+}
 /// initialize の返事がないときに、知らせるまでの時間。
 const INITIALIZE_WARNING: Duration = Duration::from_secs(10);
 
@@ -49,6 +96,7 @@ struct Process {
     link: Arc<Link>,
     incoming: Receiver<Incoming>,
     exited: Receiver<()>,
+    exit_fence: Arc<ExitFence>,
     job: Arc<Job>,
 }
 
@@ -91,13 +139,63 @@ fn context(call: &CallState) -> Value {
     })
 }
 
+// Reopen (not duplicate) the host's existing stable per-ID owner-lock.
+// The wait worker holds this independent shared lease until real child exit,
+// so clearing/reloading PluginHost cannot release it while the child is alive.
+fn ordinary_owner_lock(meta: &Metadata) -> bool {
+    if !meta.is_file() || meta.is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn process_owner_lease(data: Option<&Path>, id: &str) -> Result<Option<File>, String> {
+    let Some(data) = data else { return Ok(None) };
+    crate::plugin::manifest::validate_id(id)?;
+    let path = crate::plugin::api::storage_path(data, id).with_extension("owner-lock");
+    let failure = || "Cannot acquire the plugin process owner lease".to_owned();
+    if !path.symlink_metadata().is_ok_and(|meta| ordinary_owner_lock(&meta)) {
+        return Err(failure());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).map_err(|_| failure())?;
+    if !file.metadata().is_ok_and(|meta| ordinary_owner_lock(&meta)) {
+        return Err(failure());
+    }
+    file.try_lock_shared().map_err(|_| failure())?;
+    Ok(Some(file))
+}
+
 impl ProcessRuntime {
     /// 承認済みのプラグインだけが、ここに来る。
-    pub(crate) fn start(info: Rc<PluginInfo>, command: &[String], waker: Waker) -> Result<Box<dyn Runtime>, String> {
-        Self::launch(&info, command, waker).map(|runtime| Box::new(runtime) as Box<dyn Runtime>)
+    pub(crate) fn start(info: Rc<PluginInfo>, command: &[String], waker: Waker, owner_data: Option<&Path>) -> Result<Box<dyn Runtime>, String> {
+        Self::launch_owned(&info, command, waker, owner_data).map(|runtime| Box::new(runtime) as Box<dyn Runtime>)
     }
 
+    #[cfg(test)]
     fn launch(info: &PluginInfo, command: &[String], waker: Waker) -> Result<Self, String> {
+        Self::launch_owned(info, command, waker, None)
+    }
+
+    fn launch_owned(info: &PluginInfo, command: &[String], waker: Waker, owner_data: Option<&Path>) -> Result<Self, String> {
         let (name, args) = command.split_first().ok_or_else(|| crate::tr!("command is empty").into_owned())?;
         let dir = std::path::absolute(&info.dir).map_err(|e| crate::tr!("Cannot resolve the plugin folder: {error}", error = e))?;
         let program = find_program(name, &dir)?;
@@ -117,9 +215,10 @@ impl ProcessRuntime {
         // プラグイン自身が git などを起動しても、開いているフォルダーに左右されないようにする。
         harden_environment(&mut child, false);
         let failed = |e: std::io::Error| crate::tr!("Cannot start {program}: {error}", program = program.display(), error = e);
+        let owner_lease = process_owner_lease(owner_data, &info.id)?;
         let (child, job) = Job::spawn(&mut child).map_err(failed)?;
         let job = Arc::new(job);
-        let pipes = match io::connect(child, &job, waker) {
+        let pipes = match io::connect(child, &job, waker, owner_lease) {
             Ok(pipes) => pipes,
             Err(e) => {
                 job.terminate();
@@ -140,7 +239,7 @@ impl ProcessRuntime {
         }));
         Ok(Self {
             name: info.name.clone(),
-            process: Some(Process { link: pipes.link, incoming: pipes.incoming, exited: pipes.exited, job }),
+            process: Some(Process { link: pipes.link, incoming: pipes.incoming, exited: pipes.exited, exit_fence: pipes.exit_fence, job }),
             local: VecDeque::new(),
             requests: HashMap::new(),
             waiting: HashMap::new(),
@@ -297,7 +396,8 @@ impl Runtime for ProcessRuntime {
         self.local.clear();
         self.requests.clear();
         self.waiting.clear();
-        let Some(Process { link, incoming, exited, job }) = self.process.take() else { return };
+        let Some(Process { link, incoming, exited, exit_fence, job }) = self.process.take() else { return };
+        exit_fence.retire();
         link.send(&json!({ "jsonrpc": "2.0", "method": "shutdown", "params": {} }));
         link.close();
         // 受け取り口を閉じると、読むスレッドは待たされずに終わる。
@@ -318,10 +418,94 @@ impl Runtime for ProcessRuntime {
             Err(_) => job.terminate(),
         }
     }
+
+    fn shutdown_for_update(&mut self) -> Result<(), String> {
+        self.local.clear();
+        self.requests.clear();
+        self.waiting.clear();
+        if let Some(Process { link, incoming, exited, exit_fence, job }) = self.process.take() {
+            exit_fence.retire();
+            link.close();
+            drop(incoming);
+            // Unlike graceful ordinary stop, replace nothing until the direct
+            // child has actually been reaped. The existing waiter continues
+            // owning/reaping the child even if this bounded wait times out.
+            job.terminate();
+            wait_for_verified_exit(&exited, SHUTDOWN_GRACE)?;
+        }
+        ensure_update_quiescent()
+    }
 }
 
 impl Drop for ProcessRuntime {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod update_exit_tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_or_timeout_does_not_prove_child_exit() {
+        let (sender, receiver) = channel();
+        assert!(wait_for_verified_exit(&receiver, Duration::ZERO).is_err());
+        drop(sender);
+        assert!(wait_for_verified_exit(&receiver, Duration::ZERO).is_err());
+        let (sender, receiver) = channel();
+        sender.send(()).unwrap();
+        assert!(wait_for_verified_exit(&receiver, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn process_owner_lease_is_independent_and_never_creates_a_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::plugin::api::storage_path(temp.path(), "official").with_extension("owner-lock");
+        assert!(process_owner_lease(Some(temp.path()), "official").is_err());
+        assert!(!path.exists());
+        assert!(process_owner_lease(None, "official").unwrap().is_none());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let host = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        host.try_lock_shared().unwrap();
+        let child = process_owner_lease(Some(temp.path()), "official").unwrap().unwrap();
+        drop(host);
+        let updater = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        assert!(updater.try_lock().is_err(), "the child still owns a shared lease");
+        drop(child);
+        updater.try_lock().unwrap();
+    }
+
+    #[test]
+    fn retirement_fence_requires_positive_exit_and_is_idempotent() {
+        let count = AtomicUsize::new(0);
+        let retired = ExitFence::default();
+        let already_exited = ExitFence::default();
+        let second = ExitFence::default();
+        retired.retire_with(&count);
+        retired.retire_with(&count);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        already_exited.confirm_with(&count);
+        already_exited.retire_with(&count);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        second.retire_with(&count);
+        retired.confirm_with(&count);
+        retired.confirm_with(&count);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        second.confirm_with(&count);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn concurrent_retire_and_wait_completion_never_leak_the_fence() {
+        for _ in 0..32 {
+            let count = AtomicUsize::new(0);
+            let exit = ExitFence::default();
+            std::thread::scope(|scope| {
+                scope.spawn(|| exit.retire_with(&count));
+                exit.confirm_with(&count);
+            });
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+        }
     }
 }

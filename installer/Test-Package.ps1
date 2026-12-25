@@ -1,5 +1,5 @@
 ﻿# 自分でビルドした配布物を検査する。-Launch は画面のある PC でだけ指定する。
-param([switch] $Launch, [string] $UpgradeFrom)
+param([switch] $Launch, [string] $UpgradeFrom, [switch] $AllLanguages)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $dist = (Resolve-Path -LiteralPath "$root\dist").Path
@@ -22,8 +22,42 @@ foreach ($file in $setup, $zip) {
     }
 }
 
-# These root files are created only after Setup is compiled in package.ps1.
-$archiveOnlyFiles = @('rustcode-archive.json', 'rustcode-plugins.sha256', 'RELEASE_NOTES.md', 'rustcode-payload.sha256')
+# Only markers and manifests are ZIP-only. Both variants carry release notes.
+$archiveOnlyFiles = @('rustcode-archive.json', 'rustcode-plugins.sha256', 'rustcode-payload.sha256')
+$languagePacks = [ordered]@{
+    en = @('en', '')
+    ja = @('ja', 'japanese-language-pack')
+    zhCN = @('zh-CN', 'chinese-simplified-language-pack')
+    zhTW = @('zh-TW', 'chinese-traditional-language-pack')
+    ko = @('ko', 'korean-language-pack')
+    fr = @('fr', 'french-language-pack')
+    de = @('de', 'german-language-pack')
+    es = @('es', 'spanish-language-pack')
+    ptBR = @('pt-BR', 'portuguese-brazil-language-pack')
+    ru = @('ru', 'russian-language-pack')
+}
+
+
+# Validate all language identifiers and pack mappings even when the native smoke
+# test runs only a representative subset of languages.
+function Test-LanguageDefinitions {
+    $script = Get-Content -LiteralPath "$PSScriptRoot\RustCode.iss" -Raw -Encoding UTF8
+    $entries = [regex]::Matches($script, '(?m)^Source: "\{#Payload\}\\plugins\\([^"\\]+)\\\*"; DestDir: "\{app\}\\plugins\\([^"\\]+)"; Languages: ([A-Za-z]+); Flags: ignoreversion recursesubdirs\r?$')
+    if ($entries.Count -ne 9) { throw 'Incorrect number of language-conditioned installer entries.' }
+    foreach ($lang in $languagePacks.Keys) {
+        if (!($script -cmatch ('(?m)^Name: "' + [regex]::Escape($lang) + '"; MessagesFile:'))) { throw "Missing Setup language: $lang" }
+        if ($lang -ceq 'en') { continue }
+        $pair = @($entries | Where-Object { $_.Groups[3].Value -ceq $lang })
+        $pack = $languagePacks[$lang][1]
+        if ($pair.Count -ne 1 -or $pair[0].Groups[1].Value -cne $pack -or $pair[0].Groups[2].Value -cne $pack) {
+            throw "Incorrect Setup language mapping: $lang"
+        }
+    }
+    if (!$script.Contains('Excludes: "\plugins\*"') -or !$script.Contains('Name: "{app}\plugins"')) {
+        throw 'Missing generic plugin exclusion or local plugin directory.'
+    }
+}
+Test-LanguageDefinitions
 
 function Test-ArchiveOnlyFiles([string] $Folder, [switch] $Absent) {
     foreach ($relative in $archiveOnlyFiles) {
@@ -36,14 +70,82 @@ function Test-ArchiveOnlyFiles([string] $Folder, [switch] $Absent) {
     }
 }
 
-function Test-InstallerPayload([string] $Portable, [string] $Install, [System.IO.FileInfo[]] $Files) {
+# For upgrades and reinstalls, nonselected old language packs must stay byte-for-byte
+# intact. They are user-owned now; standing Setup must not remove or refresh them.
+function Get-UnselectedPackHashes([string] $Folder, [string] $Language) {
+    $hashes = @{}
+    $selected = $languagePacks[$Language][1]
+    foreach ($pair in $languagePacks.Values) {
+        $pack = $pair[1]
+        if (!$pack -or $pack -ceq $selected) { continue }
+        $path = Join-Path $Folder "plugins\$pack"
+        if (!(Test-Path -LiteralPath $path -PathType Container)) { continue }
+        foreach ($file in (Get-ChildItem -LiteralPath $path -File -Recurse -Force)) {
+            $hashes[$file.FullName.Substring($Folder.Length + 1)] = (Get-FileHash -LiteralPath $file.FullName).Hash
+        }
+    }
+    return $hashes
+}
+
+function Test-InstallerPayload([string] $Portable, [string] $Install, [System.IO.FileInfo[]] $Files,
+                              [string] $Language, [hashtable] $Preserved = @{}, [switch] $Fresh) {
     Test-ArchiveOnlyFiles $Install -Absent
+    if (!(Test-Path -LiteralPath "$Install\plugins" -PathType Container)) {
+        throw 'Missing local plugin root (required even for English).'
+    }
+    $selected = $languagePacks[$Language][1]
     foreach ($file in $Files) {
         $relative = $file.FullName.Substring($Portable.Length + 1)
         if ($archiveOnlyFiles -ccontains $relative) { continue }
+        if ($relative.StartsWith('plugins\', [StringComparison]::Ordinal) -and
+            (!$selected -or !$relative.StartsWith("plugins\$selected\", [StringComparison]::Ordinal))) {
+            continue
+        }
         if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath (Join-Path $Install $relative)).Hash) {
             throw "Installer payload differs from ZIP: $relative"
         }
+    }
+    $actual = Get-UnselectedPackHashes $Install $Language
+    if ($actual.Count -ne $Preserved.Count) { throw "Unexpected nonselected pack files for /LANG=$Language" }
+    foreach ($relative in $actual.Keys) {
+        if (!$Preserved.ContainsKey($relative) -or $actual[$relative] -ne $Preserved[$relative]) {
+            throw "Nonselected pack was installed or changed: $relative"
+        }
+    }
+    foreach ($pair in $languagePacks.Values) {
+        $pack = $pair[1]
+        if ($pack -and $pack -cne $selected -and (Test-Path -LiteralPath "$Install\plugins\$pack")) {
+            if (!($Preserved.Keys | Where-Object { $_.StartsWith("plugins\$pack\", [StringComparison]::Ordinal) })) {
+                throw "Unexpected nonselected language directory: $pack"
+            }
+        }
+    }
+    if ($Fresh) {
+        $entries = @(Get-ChildItem -LiteralPath "$Install\plugins" -Force)
+        if (!$selected) {
+            if ($entries.Count -ne 0) { throw 'English fresh install must have an empty plugin root.' }
+        } else {
+            if ($entries.Count -ne 1 -or !$entries[0].PSIsContainer -or $entries[0].Name -cne $selected) {
+                throw "Unexpected plugin root entries for /LANG=$Language"
+            }
+            $prefix = "plugins\$selected\"
+            $expected = @($Files | Where-Object { $_.FullName.Substring($Portable.Length + 1).StartsWith($prefix, [StringComparison]::Ordinal) })
+            $installed = @(Get-ChildItem -LiteralPath "$Install\$prefix" -File -Recurse -Force)
+            if ($installed.Count -ne $expected.Count) { throw 'Unexpected selected language files.' }
+        }
+    }
+    $reg = Get-ItemProperty -LiteralPath $key
+    if ($reg.RustCodeLanguage -cne $languagePacks[$Language][0]) { throw "Incorrect registered language for /LANG=$Language" }
+}
+
+function Test-UpgradeRecord([string] $Previous = '') {
+    $reg = Get-ItemProperty -LiteralPath $key
+    if ($Previous) {
+        if ($reg.RustCodeUpdatedFrom -cne $Previous -or $reg.RustCodeUpdateVersion -cne $version) {
+            throw 'Missing or incorrect completed upgrade record.'
+        }
+    } elseif ($reg.RustCodeUpdatedFrom -or $reg.RustCodeUpdateVersion) {
+        throw 'A fresh install must not have an upgrade record.'
     }
 }
 
@@ -116,6 +218,12 @@ try {
     $files = Get-ChildItem -LiteralPath $portable -File -Recurse -Force
     $packs = Get-ChildItem -LiteralPath "$portable\plugins" -Directory
     if ($packs.Count -ne 9 -or (Test-Path -LiteralPath "$portable\data")) { throw 'Unexpected ZIP layout.' }
+    $expectedPacks = @($languagePacks.Values | ForEach-Object { $_[1] } | Where-Object { $_ })
+    if ((Compare-Object $expectedPacks @($packs.Name) -CaseSensitive)) { throw 'Incorrect bundled ZIP language packs.' }
+    if (!(Test-Path -LiteralPath "$portable\RELEASE_NOTES.md" -PathType Leaf) -or
+        (Get-FileHash -LiteralPath "$portable\RELEASE_NOTES.md").Hash -ne (Get-FileHash -LiteralPath "$dist\RELEASE_NOTES.md").Hash) {
+        throw 'Incorrect ZIP release notes.'
+    }
     foreach ($pack in $packs) {
         if ($pack.Name -notlike '*-language-pack' -or !(Test-Path -LiteralPath "$($pack.FullName)\plugin.toml")) {
             throw "Unexpected plugin: $pack"
@@ -133,6 +241,9 @@ try {
     }
     Test-ArchiveOnlyFiles $portable
     Write-Host "ZIP and checksums OK ($($files.Count) files, $($packs.Count) language packs)"
+    $prior = ''
+    $selected = 'ja'
+    $preserved = @{}
     if ($UpgradeFrom) {
         # 信頼できる旧版を指定した場合は、更新時に /DIR なしで同じ場所が選ばれることも試す。
         $previous = Get-Item -LiteralPath $UpgradeFrom
@@ -146,7 +257,13 @@ try {
             throw 'Unexpected previous installation.'
         }
         Write-TestData
-        Invoke-SilentSetup $setup @('/LANG=en', '/MERGETASKS="!desktopicon"')
+        $prior = $oldVersion
+        # A legacy updater passes neither /LANG nor /DIR. Setup must inherit
+        # the previous Japanese selection; the explicit English reinstallation
+        # below then exercises the new updater's override.
+        $selected = 'ja'
+        $preserved = Get-UnselectedPackHashes $install $selected
+        Invoke-SilentSetup $setup @('/MERGETASKS="!desktopicon"')
         Test-UserData
         Write-Host "Upgrade from $oldVersion to $version preserved user data"
     } else {
@@ -157,8 +274,9 @@ try {
         throw 'Incorrect Installed apps registration.'
     }
     Test-Shortcuts
-    Test-InstallerPayload $portable $install $files
-    Write-Host 'Setup, registration, Start menu and file comparison OK'
+    Test-InstallerPayload $portable $install $files $selected $preserved -Fresh:(!$UpgradeFrom)
+    Test-UpgradeRecord $prior
+    Write-Host 'Setup, registration, selected language, upgrade record and file comparison OK'
     if ($Launch) { Test-AppLaunch $install; Test-AppLaunch $portable }
 
     # 更新時に同梱ファイルは復元し、設定と後から追加したプラグインは残す。
@@ -175,7 +293,20 @@ try {
         }
     }
     Write-Host 'Auto-update version guard OK'
+    # Mark an existing now-nonselected built-in pack as modified and ensure the
+    # explicit English reinstall leaves every nonselected file untouched.
+    $customized = "$install\plugins\japanese-language-pack\README.md"
+    if (Test-Path -LiteralPath $customized -PathType Leaf) {
+        Set-Content -LiteralPath $customized -Value 'personal notes' -Encoding Ascii
+    }
+    $preserved = Get-UnselectedPackHashes $install 'en'
     Invoke-SilentSetup $setup ($options + '/LANG=en')
+    Test-InstallerPayload $portable $install $files 'en' $preserved
+    Test-UpgradeRecord $prior
+    # No /LANG: the previous language is the default for silent reinstallation.
+    Invoke-SilentSetup $setup $options
+    Test-InstallerPayload $portable $install $files 'en' $preserved
+    Test-UpgradeRecord $prior
     if ((Get-FileHash -LiteralPath "$install\README.md").Hash -ne (Get-FileHash -LiteralPath "$portable\README.md").Hash) {
         throw 'Reinstall did not restore the bundled files.'
     }
@@ -193,6 +324,32 @@ try {
     }
     Test-UserData
     Write-Host 'Uninstall and user data OK'
+
+    # Clean installs exercise English (no external language pack), Japanese
+    # and the two nontrivial regional identifiers. -AllLanguages exercises all ten.
+    # All ten mappings have also been checked above without an installation.
+    # An unrelated parent plugin directory must never be the installed app's root.
+    New-Item -ItemType Directory -Path "$temp\plugins\unrelated-parent-plugin" -Force | Out-Null
+    Set-Content -LiteralPath "$temp\plugins\unrelated-parent-plugin\keep.txt" -Value 'unrelated' -Encoding Ascii
+    $smokeLanguages = if ($AllLanguages) { $languagePacks.Keys } else { @('en', 'ja', 'zhTW', 'ptBR') }
+    foreach ($lang in $smokeLanguages) {
+        if (!$UpgradeFrom -and $lang -ceq 'ja') { continue } # already tested on a clean path
+        $install = "$temp\language-$lang"
+        $uninstaller = "$install\unins000.exe"
+        $langOptions = @(('/DIR="' + $install + '"'), '/MERGETASKS="!desktopicon"', "/LANG=$lang")
+        Invoke-SilentSetup $setup $langOptions
+        Test-InstallerPayload $portable $install $files $lang -Fresh
+        if ((Get-Content -LiteralPath "$temp\plugins\unrelated-parent-plugin\keep.txt") -cne 'unrelated') {
+            throw 'Parent plugin directory was changed.'
+        }
+        Test-UpgradeRecord
+        Test-Shortcuts
+        Invoke-SilentSetup $uninstaller @()
+        foreach ($path in $key, $shortcut, $desktop, $uninstaller) {
+            if (Test-Path -LiteralPath $path) { throw "Uninstall left $path after /LANG=$lang" }
+        }
+        Write-Host "/LANG=$lang fresh install OK"
+    }
 } finally {
     if (Test-Path -LiteralPath $uninstaller -PathType Leaf) { Invoke-SilentSetup $uninstaller @() }
     $path = (Resolve-Path -LiteralPath $temp).Path

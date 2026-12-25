@@ -95,6 +95,11 @@ const MAX_LANGUAGES: usize = 32;
 /// ここの項目は、パックにあっても読み込まない。
 pub const LOCKED_KEYS: &[&str] = &[
     // An update replaces executable code: a language pack must not disguise approval as Cancel.
+    "Update official plugin?",
+    "This plugin can run code on your computer.",
+    "Permissions will be reviewed again before it runs.",
+    "View changes",
+    "Update Plugin",
     "Update RustCode to {version}?",
     "Install the verified update when you quit RustCode. The previous version is retained for recovery.",
     "Download update",

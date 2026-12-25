@@ -72,4 +72,21 @@ pub(crate) trait Runtime {
 
     /// 止める。子プロセスを残さない。
     fn shutdown(&mut self) {}
+
+    /// Stop before replacing official plugin files. Remote runtimes must positively
+    /// verify their child exit; a disconnected transport alone cannot authorize replacement.
+    fn shutdown_for_update(&mut self) -> Result<(), String> {
+        self.shutdown();
+        if self.is_remote() {
+            Err("The plugin process exit could not be confirmed".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Earlier asynchronous stops can outlive their Runtime handles (for example,
+/// during a reload). Refuse file replacement while any such exit is unverified.
+pub(super) fn ensure_update_quiescent() -> Result<(), String> {
+    process::ensure_update_quiescent()
 }

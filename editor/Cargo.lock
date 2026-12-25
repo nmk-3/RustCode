@@ -3338,9 +3338,10 @@ dependencies = [
 
 [[package]]
 name = "rustcode"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arboard",
+ "base64",
  "eframe",
  "encoding_rs",
  "ignore",

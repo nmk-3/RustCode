@@ -2,6 +2,7 @@
 //!
 //! 1 行に 1 つの JSON を送り合う(JSON-RPC 2.0、UTF-8、改行区切り)。
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -326,8 +327,9 @@ fn thread(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<J
 pub(super) struct Pipes {
     pub link: Arc<Link>,
     pub incoming: Receiver<Incoming>,
-    /// 子プロセスが終わると 1 回届く。
+    /// OS の wait に成功した場合だけ 1 回届く。
     pub exited: Receiver<()>,
+    pub(super) exit_fence: Arc<super::ExitFence>,
 }
 
 // 入出力の接続や待機スレッドの作成に失敗しても、起動済みのプロセスを回収する。
@@ -335,6 +337,8 @@ struct StartingProcess {
     child: Child,
     job: Arc<Job>,
     waited: bool,
+    exit_fence: Arc<super::ExitFence>,
+    owner_lease: Option<File>,
 }
 
 impl StartingProcess {
@@ -349,14 +353,28 @@ impl Drop for StartingProcess {
     fn drop(&mut self) {
         if !self.waited {
             self.job.terminate();
-            let _ = self.job.wait(&mut self.child);
+            if self.job.wait(&mut self.child).is_ok() {
+                drop(self.owner_lease.take());
+                self.exit_fence.confirm_exit();
+            } else {
+                // A failed connection/wait with no remaining Runtime handle
+                // must also prevent replacing files under an unverified child.
+                self.exit_fence.retire();
+                // We cannot establish exit even after the cleanup attempt. Keep
+                // the independent OS owner lease until this app exits instead of
+                // letting another RustCode instance replace files prematurely.
+                if let Some(lease) = self.owner_lease.take() {
+                    std::mem::forget(lease);
+                }
+            }
         }
     }
 }
 
 /// 読み書きと、終了を待つスレッドを起こす。
-pub(super) fn connect(child: Child, job: &Arc<Job>, waker: Waker) -> std::io::Result<Pipes> {
-    let mut process = StartingProcess { child, job: job.clone(), waited: false };
+pub(super) fn connect(child: Child, job: &Arc<Job>, waker: Waker, owner_lease: Option<File>) -> std::io::Result<Pipes> {
+    let exit_fence = Arc::new(super::ExitFence::default());
+    let mut process = StartingProcess { child, job: job.clone(), waited: false, exit_fence: exit_fence.clone(), owner_lease };
     let missing = || std::io::Error::other(crate::tr!("Cannot connect standard input and output").into_owned());
     let stdin = process.child.stdin.take().ok_or_else(missing)?;
     let stdout = process.child.stdout.take().ok_or_else(missing)?;
@@ -382,9 +400,13 @@ pub(super) fn connect(child: Child, job: &Arc<Job>, waker: Waker) -> std::io::Re
     let job = job.clone();
     thread("plugin-wait", move || {
         let status = process.wait();
-        let _ = finished.send(());
         // 孫プロセスが残っていると出力が閉じないので、まとめて止める。
         job.terminate();
+        if status.is_ok() {
+            drop(process.owner_lease.take());
+            process.exit_fence.confirm_exit();
+            let _ = finished.send(());
+        }
         // A detached descendant can retain a pipe after the plugin itself exits.
         // Let normal output arrive first, but never postpone Exited indefinitely.
         let deadline = std::time::Instant::now() + Duration::from_millis(300);
@@ -404,7 +426,7 @@ pub(super) fn connect(child: Child, job: &Arc<Job>, waker: Waker) -> std::io::Re
         drop(last);
         inbox.send(Incoming::Exited(reason));
     })?;
-    Ok(Pipes { link, incoming, exited })
+    Ok(Pipes { link, incoming, exited, exit_fence })
 }
 
 /// JSON-RPC の返事。

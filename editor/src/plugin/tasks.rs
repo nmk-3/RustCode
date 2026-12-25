@@ -170,6 +170,12 @@ impl Default for Tasks {
 }
 
 impl Tasks {
+    /// Includes cancelled workers that have not yet returned. Official code
+    /// replacement is deferred rather than racing unfinished plugin tasks.
+    pub(super) fn has_background_work(&self) -> bool {
+        self.permits.values().any(|permit| Arc::strong_count(permit) > 1)
+    }
+
     fn register(&mut self, instance: u64) -> Result<(TaskId, Arc<Control>), HostError> {
         if self.running.values().filter(|t| t.0 == instance).count() >= MAX_PER_PLUGIN {
             return Err(HostError::limit(crate::tr!("Too many operations are running at once")));

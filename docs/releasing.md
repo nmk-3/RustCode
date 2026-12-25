@@ -15,18 +15,18 @@ cd ..
 .\installer\Test-Package.ps1 -Launch
 ```
 
-The packaging script reads the version from `editor/Cargo.toml` and the matching section in `CHANGELOG.md`. Keep `editor/Cargo.lock` in sync. Use a stable three-part version, for example `0.3.0` and `## v0.3.0`.
+The packaging script reads the version from `editor/Cargo.toml` and the matching section in `CHANGELOG.md`. Keep `editor/Cargo.lock` in sync. Use a stable three-part version, for example `0.3.1` and `## v0.3.1`.
 
 - The default build downloads the pinned [Inno Setup 7 compiler](https://github.com/jrsoftware/issrc/releases/tag/is-7_1_1), checks its SHA-256 before running it and extracts it in portable mode. The compiler is removed with the staging folder.
 - Packaging uses `target-dist-release` unless `CARGO_TARGET_DIR` is already set. The output files are in `dist`. Close any running copy of `dist\rustcode.exe` before rebuilding.
 - To use an existing compiler, run `.\package.ps1 -CompilerPath 'C:\Program Files\Inno Setup 7\ISCC.exe'`. To build just the portable package, use `.\package.ps1 -PortableOnly`.
-- Run the installation test in a clean Windows account with no existing RustCode installation or shortcuts. It temporarily registers the app in a disposable directory, checks the Start menu shortcut, compares the installed files against the ZIP, reinstalls over a modified file and uninstalls. It verifies that settings and a custom plugin survive both operations. `-Launch` also opens and closes both builds. Omit this switch on a headless runner.
-- For an upgrade test, pass `-UpgradeFrom` followed by the path to a trusted, older RustCode Setup EXE. The test installs the old build first, then checks that Setup picks the same directory and preserves the settings and custom plugin.
+- Run the installation test in a clean Windows account with no existing RustCode installation or shortcuts. It temporarily registers the app in a disposable directory, checks the Start menu shortcut, compares common and selected-language files against the ZIP by hash, tests fresh English with an empty local plugin folder, representative language choices (pass `-AllLanguages` for all ten native choices), preserves nonselected legacy packs, reinstalls over a modified file and uninstalls. It verifies that settings and a custom plugin survive both operations. `-Launch` also opens and closes both builds. Omit this switch on a headless runner.
+- For an upgrade test, pass `-UpgradeFrom` followed by the path to a trusted, older RustCode Setup EXE. The test installs the old build first, then checks that Setup picks the same directory, preserves the settings and custom plugin, and records the old/target versions only for a verified upgrade. Use this with a trusted previous release before publishing. A fresh install must have no upgrade record, and a same-version reinstall must not create an upgrade record. Confirm that the updated app shows release notes once and an untouched fresh install shows none. The installer uses the previous Setup language if no `/LANG` is supplied (including legacy v0.3.0 upgrades); the new updater should pass the current effective supported language. Explicit `/LANG` overrides the previous choice. The single Setup asset embeds all language choices but extracts only the selected pack; existing nonselected packs are not removed.
 
 ## Publish from GitHub
 
 1. Commit the changes and push `main`. Wait for the **check**, **check-linux**, **package**, and **package-linux** jobs in [CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml). Also wait for both native jobs in [macOS Preview](../.github/workflows/macos-preview.yml). The Windows and Linux CI and the two macOS preview jobs build separate platform artifacts.
-2. In GitHub Desktop, open **History**, right-click the tested commit, choose **Create Tag** and enter the matching tag, for example `v0.3.0`. Push the tag to origin.
+2. In GitHub Desktop, open **History**, right-click the tested commit, choose **Create Tag** and enter the matching tag, for example `v0.3.1`. Push the tag to origin.
 3. [Release](https://github.com/nmk-3/RustCode/actions/workflows/release.yml) repeats Windows/Linux CI and runs the two native macOS preview jobs on the tag. Once they pass, it creates a **draft** using the tested artifacts. A mismatched version or a failed job stops the release.
 4. Open [Releases](https://github.com/nmk-3/RustCode/releases) and inspect the draft. Count **10 uploaded assets**: Windows Setup and portable ZIP, Linux tarball, and the Apple Silicon and Intel macOS preview ZIPs, each with its matching `.sha256`. GitHub-generated source archives are not counted. Verify the sidecars against the downloads. Test on a clean Windows account, an Ubuntu 24.04 desktop, and Macs matching the preview architectures; report what was actually tested. For a stable release, leave the GitHub prerelease checkbox clear (the Mac and Linux archives themselves are previews). Then choose **Publish release**.
 
@@ -34,7 +34,7 @@ The Windows binaries are unsigned. macOS bundles are ad-hoc signed, not Develope
 
 ## 公開前の確認
 
-`main` の Windows・Linux CI と macOS Preview（Apple Silicon / Intel）が成功したコミットに、`editor/Cargo.toml` と一致する `v0.3.0` のようなタグを付けて送信します。タグの Release ワークフローは再検証して下書きを作ります。Windows のインストーラー・ZIP、Linux の `tar.xz`、Mac 2 種のプレビュー ZIP と各 `.sha256`（配布物 5 種・計 10 点）をダウンロードして照合し、対象 OS で試してから公開します。
+`main` の Windows・Linux CI と macOS Preview（Apple Silicon / Intel）が成功したコミットに、`editor/Cargo.toml` と一致する `v0.3.1` のようなタグを付けて送信します。タグの Release ワークフローは再検証して下書きを作ります。Windows のインストーラー・ZIP、Linux の `tar.xz`、Mac 2 種のプレビュー ZIP と各 `.sha256`（配布物 5 種・計 10 点）をダウンロードして照合し、対象 OS で試してから公開します。
 
 ## Linux 開発ビルド
 
@@ -49,18 +49,18 @@ cargo run --manifest-path editor/Cargo.toml --locked
 
 - 設定には `$XDG_CONFIG_HOME/rustcode`（既定は `~/.config/rustcode`）を使います。実行時データとユーザープラグインは、それぞれ `$XDG_DATA_HOME/rustcode/data` と `$XDG_DATA_HOME/rustcode/plugins`（既定のデータルートは `~/.local/share`）に分かれます。`RUSTCODE_HOME` によるポータブル構成を優先します。
 - ヘッドレス CI ではビルド、回帰テスト、SDK を検証します。X11 と Wayland のタイトルバー・ターミナル・ファイルダイアログ・クリップボードは各デスクトップで別に確認します。ファイルマネージャーで表示する機能には `xdg-utils` の `xdg-open` が必要です。Wayland のプラグイン向けクリップボードはコンポジターが対応するプロトコルに依存します。
-- 配布アーカイブをビルドするには、Ubuntu 24.04 x86_64 で `bash packaging/linux/package.sh` を実行します。既定の出力は `dist/` です。タグでビルドする場合は `RUSTCODE_RELEASE_TAG=v0.3.0` のように指定します。
+- 配布アーカイブをビルドするには、Ubuntu 24.04 x86_64 で `bash packaging/linux/package.sh` を実行します。既定の出力は `dist/` です。タグでビルドする場合は `RUSTCODE_RELEASE_TAG=v0.3.1` のように指定します。
 - 公開前に `sha256sum -c RustCode-v*-linux-x86_64.tar.xz.sha256` で確認し、展開後に `./rustcode` を実行します。CI は X11 のウィンドウ表示を確認します。Ubuntu の実デスクトップまたは VirtualBox 上で起動、編集、保存、ターミナル、ファイルダイアログとクリップボードを確認してください。Wayland は別セッションで確認します。
 
 ## macOS preview packages
 
-The release workflow uses the same native Apple Silicon and Intel jobs as **macOS Preview**. Verify `RustCode-v0.3.0-macos-arm64-preview.zip` and `RustCode-v0.3.0-macos-x86_64-preview.zip` separately with their own sidecars. Keep both architectures alongside the Windows and Linux assets. See [the macOS build and Finder smoke-test instructions](../packaging/macos/README.md). Both builds target macOS 14.0; that is not evidence that every supported OS/hardware combination works.
+The release workflow uses the same native Apple Silicon and Intel jobs as **macOS Preview**. Verify `RustCode-v0.3.1-macos-arm64-preview.zip` and `RustCode-v0.3.1-macos-x86_64-preview.zip` separately with their own sidecars. Keep both architectures alongside the Windows and Linux assets. See [the macOS build and Finder smoke-test instructions](../packaging/macos/README.md). Both builds target macOS 14.0; that is not evidence that every supported OS/hardware combination works.
 
 For the Windows ZIP and Linux tar.xz, check the top-level package directory for
 `rustcode-archive.json` and `RELEASE_NOTES.md`; for both Mac ZIPs, check
 `RustCode.app/Contents/Resources/`. The marker must contain the packaged Cargo
 version and the matching kind (`windows-x64-zip`, `linux-x86_64`, `macos-arm64`
-or `macos-x86_64`). The notes must contain only that release's CHANGELOG section (at most 64 KiB of UTF-8).
+or `macos-x86_64`). The notes must contain only that release's CHANGELOG section (at most 64 KiB of UTF-8). Windows Setup installs the same `RELEASE_NOTES.md` but no archive markers or manifests.
 The Windows ZIP also includes `rustcode-plugins.sha256`, a sorted SHA-256 list
 for the bundled plugin files. Both the Windows ZIP and Linux tar.xz include
 `rustcode-payload.sha256`, a sorted SHA-256 list of every managed payload file
