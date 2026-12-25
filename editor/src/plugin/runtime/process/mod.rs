@@ -143,17 +143,13 @@ fn context(call: &CallState) -> Value {
 // The wait worker holds this independent shared lease until real child exit,
 // so clearing/reloading PluginHost cannot release it while the child is alive.
 fn ordinary_owner_lock(meta: &Metadata) -> bool {
-    if !meta.is_file() || meta.is_symlink() {
-        return false;
-    }
+    let ordinary = meta.is_file() && !meta.is_symlink();
     #[cfg(windows)]
-    {
+    let ordinary = ordinary && {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    true
+        meta.file_attributes() & 0x400 == 0
+    };
+    ordinary
 }
 
 fn process_owner_lease(data: Option<&Path>, id: &str) -> Result<Option<File>, String> {

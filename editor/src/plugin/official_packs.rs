@@ -120,19 +120,14 @@ fn checked(m: &fs::Metadata, directory: bool) -> bool {
 }
 
 fn local_absolute(path: &Path) -> bool {
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return false;
-    }
+    let local = path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir));
     #[cfg(windows)]
-    {
+    let local = local && {
         use std::path::Prefix;
         matches!(path.components().next(),Some(Component::Prefix(p))
             if matches!(p.kind(),Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-    }
-    #[cfg(not(windows))]
-    {
-        true
-    }
+    };
+    local
 }
 
 fn plain_chain(path: &Path, create: bool) -> Result<(), String> {
