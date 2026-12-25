@@ -18,7 +18,7 @@ pub(crate) enum Dialog {
     Shortcut(super::shortcut_dialog::ShortcutForm),
     ResetShortcuts,
     UpdateConfirm { version: String, destination: String },
-    UpdateChangelog,
+    UpdateChangelog(Box<super::changelog::Content>),
     RuntimePluginUpdate { id: String, version: String, generation: u64, details: crate::plugin::RuntimeUpdateDetails },
     /// プラグインの権限の確認。`since` は出した時刻。
     Permission { request: ReviewRequest, since: f64 },
@@ -410,14 +410,14 @@ impl App {
 
     /// Never steal an existing confirmation or inherit the click that opened another control.
     pub(super) fn queue_update_dialog(&mut self, ctx: &egui::Context) {
-        let notes = self.updates.changelog().is_some();
+        let notes = self.updates.changelog();
         let offer = self.updates.offer();
         let runtime = self.plugins.runtime_update_offer();
-        if (notes || (offer.is_some() || runtime.is_some()) && self.settings.auto_update && !self.settings_broken)
+        if (notes.is_some() || (offer.is_some() || runtime.is_some()) && self.settings.auto_update && !self.settings_broken)
             && self.can_present_update(ctx)
         {
-            self.dialog = if notes {
-                Some(Dialog::UpdateChangelog)
+            self.dialog = if let Some(notes) = notes {
+                Some(Dialog::UpdateChangelog(Box::new(super::changelog::Content::parse(notes, &crate::i18n::effective_language()))))
             } else {
                 offer.zip(self.updates.offer_destination()).map(|(v, destination)| Dialog::UpdateConfirm {
                     version: v.to_owned(), destination,
@@ -437,12 +437,12 @@ impl App {
         let mut cancelled = false;
         let mut accept_update = false;
         let theme = self.theme.clone();
-        let frame = theme.popup_frame().inner_margin(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) | Dialog::Permission { .. } => 14.0, Dialog::UpdateConfirm { .. } | Dialog::UpdateChangelog | Dialog::RuntimePluginUpdate { .. } | Dialog::Quit => 16.0, Dialog::Shortcut(_) | Dialog::ResetShortcuts => 16.0, _ => 20.0 });
+        let frame = theme.popup_frame().inner_margin(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) | Dialog::Permission { .. } => 14.0, Dialog::UpdateChangelog(_) => super::changelog::margin(ctx), Dialog::UpdateConfirm { .. } | Dialog::RuntimePluginUpdate { .. } | Dialog::Quit => 16.0, Dialog::Shortcut(_) | Dialog::ResetShortcuts => 16.0, _ => 20.0 });
         let modal = egui::Modal::new(egui::Id::unique("dialog"))
             .frame(frame)
             .backdrop_color(theme.modal_backdrop())
             .show(ctx, |ui| {
-                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => (ctx.content_rect().width() - 40.0).clamp(1.0, 430.0), Dialog::RuntimePluginUpdate { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 380.0), Dialog::UpdateConfirm { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 360.0), Dialog::UpdateChangelog => (ctx.content_rect().width() - 48.0).clamp(1.0, 500.0), Dialog::Quit => 356.0, Dialog::Shortcut(_) => 368.0, Dialog::ResetShortcuts => 330.0, _ => 420.0 });
+                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => (ctx.content_rect().width() - 40.0).clamp(1.0, 430.0), Dialog::RuntimePluginUpdate { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 380.0), Dialog::UpdateConfirm { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 360.0), Dialog::UpdateChangelog(_) => super::changelog::width(ctx), Dialog::Quit => 356.0, Dialog::Shortcut(_) => 368.0, Dialog::ResetShortcuts => 330.0, _ => 420.0 });
                 match &mut dialog {
                     Dialog::CloseDirty(id) => {
                         let id = *id;
@@ -651,16 +651,17 @@ impl App {
                             None => {}
                         }
                     }
-                    Dialog::UpdateChangelog => {
-                        let Some(notes) = self.updates.changelog() else { keep = false; return };
-                        ui.heading(tf("What's new in RustCode {version}", &[("version", &env!("CARGO_PKG_VERSION"))]));
-                        ui.add_space(8.0);
-                        egui::ScrollArea::vertical().id_salt("release_notes")
-                            .max_height((ctx.content_rect().height() - 130.0).clamp(1.0, 360.0)).show(ui, |ui| {
-                                // Bundled release notes are display-only, never commands or active links.
-                                ui.add(egui::Label::new(notes).wrap());
-                            });
-                        keep = compact_confirmation_buttons(ui, &theme, &[&t("Close")]).is_none();
+                    Dialog::UpdateChangelog(content) => {
+                        if self.updates.changelog().is_none() { keep = false; return; }
+                        match super::changelog::show(ui, &theme, content) {
+                            Some(super::changelog::Action::Close) => keep = false,
+                            Some(super::changelog::Action::ViewFull) => {
+                                if let Some(url) = super::changelog::release_url() {
+                                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                                }
+                            }
+                            None => {}
+                        }
                     }
                     Dialog::NewPlugin(form) => keep = self.new_plugin_dialog(ui, &theme, ctx, form),
                     Dialog::Shortcut(form) => keep = self.shortcut_dialog(ui, &theme, ctx, form),
@@ -739,7 +740,7 @@ impl App {
                         self.plugins.dismiss_runtime_update();
                     }
                 }
-                Dialog::UpdateChangelog => { self.updates.acknowledge_changelog(); }
+                Dialog::UpdateChangelog(_) => { self.updates.acknowledge_changelog(); }
                 _ => {}
             }
         }

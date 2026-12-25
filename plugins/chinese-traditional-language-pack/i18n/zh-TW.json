@@ -1029,5 +1029,7 @@
   "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "編碼後的文件超過 8 MiB。請使用「另存新檔」將副本匯出至新檔案。",
   "Exported {path}. The document remains open with unsaved changes.": "已匯出 {path}。文件仍開啟且含有未儲存的變更。",
   "Official plugin {id} updated to {version}.": "官方外掛 {id} 已更新至 {version}。",
-  "Could not update official plugin: {error}": "無法更新官方外掛：{error}"
+  "Could not update official plugin: {error}": "無法更新官方外掛：{error}",
+  "The update is complete.": "更新已完成。",
+  "View full changelog": "查看完整更新記錄"
 }

@@ -1029,5 +1029,7 @@
   "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "인코딩된 문서가 8 MiB를 초과합니다. 다른 이름으로 저장을 사용하여 새 파일에 복사본을 내보내세요.",
   "Exported {path}. The document remains open with unsaved changes.": "{path}을(를) 내보냈습니다. 문서는 저장되지 않은 변경 사항이 있는 채로 열려 있습니다.",
   "Official plugin {id} updated to {version}.": "공식 플러그인 {id}을(를) {version}(으)로 업데이트했습니다.",
-  "Could not update official plugin: {error}": "공식 플러그인을 업데이트할 수 없습니다: {error}"
+  "Could not update official plugin: {error}": "공식 플러그인을 업데이트할 수 없습니다: {error}",
+  "The update is complete.": "업데이트가 완료되었습니다.",
+  "View full changelog": "전체 변경 내역 보기"
 }

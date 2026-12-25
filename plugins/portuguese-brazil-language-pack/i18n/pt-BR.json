@@ -1029,5 +1029,7 @@
   "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "O documento codificado excede 8 MiB. Use Salvar como para exportar uma cópia para um novo arquivo.",
   "Exported {path}. The document remains open with unsaved changes.": "{path} foi exportado. O documento permanece aberto com alterações não salvas.",
   "Official plugin {id} updated to {version}.": "Plugin oficial {id} atualizado para {version}.",
-  "Could not update official plugin: {error}": "Não foi possível atualizar o plugin oficial: {error}"
+  "Could not update official plugin: {error}": "Não foi possível atualizar o plugin oficial: {error}",
+  "The update is complete.": "A atualização foi concluída.",
+  "View full changelog": "Ver histórico completo de alterações"
 }

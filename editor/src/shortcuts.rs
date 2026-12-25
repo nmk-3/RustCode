@@ -33,7 +33,7 @@ pub(crate) fn label<'a>(overrides: &'a Overrides, id: &str) -> &'a str {
 
 /// A pre-existing custom chord wins over defaults introduced during the Mac preview.
 fn mac_changed_default(id: &str) -> bool {
-    cfg!(target_os = "macos") && matches!(id, "edit.gotoLine" | "edit.replace" | "view.nextTab" | "view.previousTab")
+    cfg!(target_os = "macos") && matches!(id, "edit.gotoLine" | "edit.replace" | "view.nextTab" | "view.previousTab" | "editor.triggerSuggest")
 }
 
 pub(crate) fn tab_cycle(id: &str) -> bool {
@@ -59,7 +59,7 @@ pub(crate) fn shown<'a>(overrides: &'a Overrides, id: &str) -> std::borrow::Cow<
 /// Keep translated existing hints, replacing the literal shortcut when changed.
 pub(crate) fn tip<'a>(overrides: &Overrides, id: &str, text: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
     // Translation packs use this original portable chord even when the Mac default differs.
-    let default = if id == "edit.gotoLine" { "Ctrl+G" } else { shortcut_label(id) };
+    let default = match id { "edit.gotoLine" => "Ctrl+G", "editor.triggerSuggest" => "Ctrl+Space", _ => shortcut_label(id) };
     if cfg!(target_os = "macos") || overrides.contains_key(id) {
         let value = shown(overrides, id);
         if !default.is_empty() && value != default {
@@ -132,7 +132,7 @@ pub(crate) fn protected_keys() -> HashSet<KeyboardShortcut> {
     .filter_map(parse_shortcut)
     .collect();
     #[cfg(target_os = "macos")]
-    keys.extend(["Cmd+Q", "Cmd+H", "Cmd+Alt+H", "Cmd+G"].into_iter().filter_map(parse_shortcut));
+    keys.extend(["Cmd+Q", "Cmd+H", "Cmd+Alt+H", "Cmd+G", "Cmd+Space"].into_iter().filter_map(parse_shortcut));
     for key in [
         Key::ArrowLeft,
         Key::ArrowRight,
@@ -276,6 +276,13 @@ pub(crate) fn validate(
     validate_binding(id, value, overrides, plugins, false)
 }
 
+/// Keep the old built-in chord reserved for new bindings and plugins, but preserve
+/// an explicit saved choice for users who intentionally changed Spotlight.
+fn native_spotlight_key(key: KeyboardShortcut) -> bool {
+    cfg!(target_os = "macos") && key.logical_key == Key::Space
+        && key.modifiers.command && !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.shift
+}
+
 fn validate_binding(id: &str, value: &str, overrides: &Overrides, plugins: &[(KeyboardShortcut, String)], loading: bool)
     -> Result<KeyboardShortcut, Conflict>
 {
@@ -292,11 +299,11 @@ fn validate_binding(id: &str, value: &str, overrides: &Overrides, plugins: &[(Ke
     }
     static PROTECTED: std::sync::LazyLock<HashSet<KeyboardShortcut>> = std::sync::LazyLock::new(protected_keys);
     if parse_shortcut(shortcut_label(id)) != Some(key)
-        && !(loading && native_hide(key))
+        && !(loading && (native_hide(key) || native_spotlight_key(key)))
         && PROTECTED.iter().any(|protected| {
             protected.logical_key == key.logical_key
-                && if cfg!(target_os = "macos") && matches!(protected.logical_key, Key::G | Key::H) {
-                    key.modifiers.ctrl == protected.modifiers.ctrl && key.modifiers.matches_exact(protected.modifiers)
+                && if cfg!(target_os = "macos") && matches!(protected.logical_key, Key::G | Key::H | Key::Space) {
+                    key.modifiers.ctrl == protected.modifiers.ctrl && key.modifiers.command == protected.modifiers.command && key.modifiers.matches_exact(protected.modifiers)
                 } else {
                     key.modifiers.matches_logically(protected.modifiers)
                 }
@@ -458,6 +465,51 @@ mod tests {
         }
         assign(&mut values, "view.nextTab", "Control+Tab", &[]).unwrap();
         assert!(values.is_empty());
+    }
+
+    #[test]
+    fn trigger_suggest_uses_its_platform_default_and_resets() {
+        let id = "editor.triggerSuggest";
+        let default = if cfg!(target_os = "macos") { "Ctrl+Shift+Space" } else { "Ctrl+Space" };
+        let expected_label = if cfg!(target_os = "macos") { "Cmd+Shift+Space" } else { "Ctrl+Space" };
+        let mut values = Overrides::new();
+        assert_eq!(shortcut_label(id), default);
+        assert_eq!(shown(&values, id), expected_label);
+        assert!(BUILTIN_SHORTCUTS.iter().any(|(key, command)| *command == id && Some(*key) == parse_shortcut(default)));
+        assign(&mut values, id, "Ctrl+Alt+K", &[]).unwrap();
+        assert_eq!(label(&values, id), "Ctrl+Alt+K");
+        sanitize(&mut values);
+        assert_eq!(label(&values, id), "Ctrl+Alt+K");
+        assign(&mut values, id, default, &[]).unwrap();
+        assert!(values.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_suggest_migration_keeps_explicit_bindings_and_reserves_spotlight() {
+        let id = "editor.triggerSuggest";
+        let mut values = Overrides::from([
+            ("file.new".into(), "Ctrl+Shift+Space".into()),
+            (id.into(), "Ctrl+Space".into()),
+        ]);
+        let original = values.clone();
+        sanitize(&mut values);
+        assert_eq!(values, original);
+        assert_eq!(shown(&values, id), "Cmd+Space");
+        assert!(custom_bindings(&values).any(|(key, command)| command == id && key == parse_shortcut("Ctrl+Space").unwrap()));
+        values.remove(id);
+        assert_eq!(shown(&values, id), "");
+        assert_eq!(tip(&values, id, "Suggest (Ctrl+Space)".into()), "Suggest");
+        values.clear();
+        assert_eq!(shown(&values, id), "Cmd+Shift+Space");
+        assert_eq!(tip(&values, id, "Suggest (Ctrl+Space)".into()), "Suggest (Cmd+Shift+Space)");
+        assert!(protected_keys().contains(&parse_shortcut("Cmd+Space").unwrap()));
+        assert_eq!(validate(id, "Cmd+Space", &values, &[]), Err(Conflict::Protected));
+        assert_eq!(validate(id, "Ctrl+Shift+Space", &values, &[]), Ok(parse_shortcut("Ctrl+Shift+Space").unwrap()));
+        // A physical Control shortcut was a separate, explicit opt-in before this change.
+        values.insert(id.into(), "Control+Space".into());
+        sanitize(&mut values);
+        assert_eq!(shown(&values, id), "Control+Space");
     }
 
     #[test]

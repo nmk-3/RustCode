@@ -23,6 +23,70 @@ The packaging script reads the version from `editor/Cargo.toml` and the matching
 - Run the installation test in a clean Windows account with no existing RustCode installation or shortcuts. It temporarily registers the app in a disposable directory, checks the Start menu shortcut, compares common and selected-language files against the ZIP by hash, tests fresh English with an empty local plugin folder, representative language choices (pass `-AllLanguages` for all ten native choices), preserves nonselected legacy packs, reinstalls over a modified file and uninstalls. It verifies that settings and a custom plugin survive both operations. `-Launch` also opens and closes both builds. Omit this switch on a headless runner.
 - For an upgrade test, pass `-UpgradeFrom` followed by the path to a trusted, older RustCode Setup EXE. The test installs the old build first, then checks that Setup picks the same directory, preserves the settings and custom plugin, and records the old/target versions only for a verified upgrade. Use this with a trusted previous release before publishing. A fresh install must have no upgrade record, and a same-version reinstall must not create an upgrade record. Confirm that the updated app shows release notes once and an untouched fresh install shows none. The installer uses the previous Setup language if no `/LANG` is supplied (including legacy v0.3.0 upgrades); the new updater should pass the current effective supported language. Explicit `/LANG` overrides the previous choice. The single Setup asset embeds all language choices but extracts only the selected pack; existing nonselected packs are not removed.
 
+## Compact update summary
+
+For every new version section in `CHANGELOG.md`, include two compact summaries
+before the full details: the exact headings `### Update summary (en)` and
+`### Update summary (ja)`. Use exactly four one-line rows per heading in this
+format, with localized labels and descriptions:
+
+```markdown
+### Update summary (en)
+
+- **Updates**: One concise sentence describing the update.
+- **Safety**: One concise sentence describing safety changes.
+- **Performance**: One concise sentence describing performance changes.
+- **Interface**: One concise sentence describing interface changes.
+
+### Update summary (ja)
+
+- **更新**: 更新内容を簡潔に説明します。
+- **安全性**: 安全性に関する変更を説明します。
+- **パフォーマンス**: 性能に関する変更を説明します。
+- **インターフェース**: 操作画面の変更を説明します。
+```
+
+- The headings are fixed ASCII markers and each block ends at the next
+  `###` heading or the end of the version section. The four labels may vary
+  with the release, but the two languages must describe the same changes.
+- Keep each label to 1–80 UTF-8 bytes and each description to 1–320 UTF-8
+  bytes, with no embedded line breaks, links, HTML or Markdown formatting in
+  the text. Only the label's `**` delimiters are markup. Prefer short sentences
+  that fit a compact window; don't copy long installation instructions into
+  the summary rows.
+- Keep the existing full release details, limitations, installation/update
+  steps and links below the summaries. All platforms continue to package the
+  entire matching version section as `RELEASE_NOTES.md` (64 KiB maximum);
+  the compact dialog reads these rows without changing the underlying format.
+  Preview both English and Japanese summaries and check that **View full
+  changelog** still opens the full details. Existing notes without the new
+  format remain readable; don't rewrite published releases or historical
+  sections just to add summaries.
+
+今後のリリースでは、各バージョンの変更履歴に上記の英語・日本語の
+要約を4項目ずつ追加してください。見出しは固定、項目名は80バイト以内、
+説明は320バイト以内の短い一行とし、詳細な変更内容やインストール方法・
+注意点は従来どおり残します。
+
+### Official language-pack compatibility
+
+When the translation catalog or bundled pack bytes change, regenerate the
+LF-normalized SHA-256 fingerprints of the shipped manifests and translation
+files in `editor/src/plugin/official_fingerprints.rs`, then run strict i18n
+and official-pack recognition tests. Before publishing the next core version,
+prepare the matching catalog and assets in the separate
+[RustCode-Plugins](https://github.com/nmk-3/RustCode-Plugins) distribution
+repository for that **exact** core version. Preserve published releases and
+historical receipt assets; do not reuse old release assets or tags as if they
+were compatible with the new core.
+
+Setup intentionally retains nonselected existing language packs. Older pack
+bytes may no longer match a newer core's official fingerprints, so official
+updating can refuse them safely until the chosen pack is refreshed by the
+matching installer or manually from the appropriate trusted package. Do not
+delete or overwrite unrelated user plugins to make recognition succeed.
+See [Official plugins](official-plugins.md) for the distribution trust model.
+
 ## Publish from GitHub
 
 1. Commit the changes and push `main`. Wait for the **check**, **check-linux**, **package**, and **package-linux** jobs in [CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml). Also wait for both native jobs in [macOS Preview](../.github/workflows/macos-preview.yml). The Windows and Linux CI and the two macOS preview jobs build separate platform artifacts.

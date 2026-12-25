@@ -166,6 +166,42 @@ fn ok_cancel(ui: &mut egui::Ui, theme: &Theme, action_focus: &mut [Option<Id>; 3
     pressed
 }
 
+fn consume_pick_toggle(input: &mut egui::InputState, composing: bool) -> bool {
+    if cfg!(target_os = "macos") {
+        // Cmd+Space belongs to Spotlight; physical Control+Space can switch IMEs.
+        // A loose modifier match would also consume other system Space chords.
+        if composing || input.events.iter().any(|event| matches!(event, egui::Event::Ime(_))) {
+            return false;
+        }
+        let mut pressed = false;
+        input.events.retain(|event| {
+            let toggle = matches!(event, egui::Event::Key { key: Key::Space, modifiers, pressed: true, .. }
+                if modifiers.command && modifiers.shift && !modifiers.ctrl && !modifiers.alt);
+            pressed |= toggle;
+            !toggle
+        });
+        pressed
+    } else {
+        input.consume_key(Modifiers::COMMAND, Key::Space)
+    }
+}
+
+fn pick_toggle_hint(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    let text = crate::shortcuts::native_hint(text);
+    if cfg!(target_os = "macos") {
+        // Keep the localized key names in existing language packs; change only
+        // this hint, not the general portable Ctrl-to-Cmd conversion.
+        for (from, to) in [
+            ("Cmd+Space", "Cmd+Shift+Space"), ("Cmd+Espace", "Cmd+Shift+Espace"),
+            ("Cmd+Leertaste", "Cmd+Shift+Leertaste"), ("Cmd+Espaco", "Cmd+Shift+Espaco"),
+            ("Cmd+Espaço", "Cmd+Shift+Espaço"), ("Cmd+Espacio", "Cmd+Shift+Espacio"),
+        ] {
+            if text.contains(from) { return text.replace(from, to).into(); }
+        }
+    }
+    text
+}
+
 /// 選んだ値を返したら Some。
 fn quick_pick(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Value> {
     let ctx = ui.ctx().clone();
@@ -193,7 +229,7 @@ fn quick_pick(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Val
         step(Key::PageDown, 10);
         step(Key::PageUp, -10);
     });
-    let toggle = multiple && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Space));
+    let toggle = multiple && ctx.input_mut(|input| consume_pick_toggle(input, shown.composing));
 
     let hint = if placeholder.is_empty() { t("Type to filter") } else { placeholder.as_str().into() };
     let response = ui.add(
@@ -294,7 +330,7 @@ fn quick_pick(ui: &mut egui::Ui, theme: &Theme, shown: &mut Shown) -> Option<Val
         }
         ui.add_space(4.0);
         let selected = shown.checked.iter().filter(|c| **c).count();
-        let hint = crate::shortcuts::native_hint(tf("{count} selected. Click or press Ctrl+Space to select, Enter to confirm", &[("count", &selected)]).into());
+        let hint = pick_toggle_hint(tf("{count} selected. Click or press Ctrl+Space to select, Enter to confirm", &[("count", &selected)]).into());
         ui.label(RichText::new(hint).small().color(theme.text_dim));
         let button = ok_cancel(ui, theme, &mut shown.action_focus);
         if button == Some(false) {
@@ -506,6 +542,36 @@ mod tests {
             description: description.into(),
             detail: detail.into(),
             value: Value::from(label),
+        }
+    }
+
+    #[test]
+    fn pick_toggle_hint_and_binding_agree_on_this_platform() {
+        let cmd = Modifiers::COMMAND | if cfg!(target_os = "macos") { Modifiers::MAC_CMD } else { Modifiers::CTRL };
+        let expected = if cfg!(target_os = "macos") { "Cmd+Shift+Space" } else { "Ctrl+Space" };
+        assert_eq!(pick_toggle_hint("Ctrl+Space".into()), expected);
+        let event = |modifiers| egui::Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers };
+        let mut input = egui::InputState::default();
+        let toggle = if cfg!(target_os = "macos") { cmd | Modifiers::SHIFT } else { cmd };
+        input.events.push(event(toggle));
+        assert!(consume_pick_toggle(&mut input, false));
+        assert!(input.events.is_empty());
+
+        if cfg!(target_os = "macos") {
+            assert_eq!(pick_toggle_hint("Ctrl+Espace".into()), "Cmd+Shift+Espace");
+            assert_eq!(pick_toggle_hint("Ctrl+Leertaste".into()), "Cmd+Shift+Leertaste");
+            assert_eq!(pick_toggle_hint("Ctrl+Espacio".into()), "Cmd+Shift+Espacio");
+            for mods in [cmd, Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT, toggle | Modifiers::ALT, toggle | Modifiers::CTRL] {
+                input.events = vec![event(mods)];
+                assert!(!consume_pick_toggle(&mut input, false));
+                assert_eq!(input.events.len(), 1);
+            }
+            input.events = vec![event(toggle)];
+            assert!(!consume_pick_toggle(&mut input, true));
+            assert_eq!(input.events.len(), 1);
+            input.events = vec![event(toggle), egui::Event::Ime(egui::ImeEvent::Commit("a".into()))];
+            assert!(!consume_pick_toggle(&mut input, false));
+            assert_eq!(input.events.len(), 2);
         }
     }
 

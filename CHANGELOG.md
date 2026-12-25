@@ -4,6 +4,20 @@
 
 **RustCode 0.3.1 introduces confirmed automatic updates for supported portable builds, improves workspace and plugin safety, and stabilizes interface layouts.**
 
+### Update summary (en)
+
+- **Auto-updates**: Confirmed auto-updates for Windows ZIP, Linux and macOS.
+- **Official language packs**: Update the active compatible official language pack independently.
+- **Safety & memory**: Safer saves and plugins; fewer allocations in search and diagnostics.
+- **Usability & UI**: More stable panel widths and improved settings and sidebar links.
+
+### Update summary (ja)
+
+- **自動更新**: Windows ZIP・Linux・macOSの確認付き自動更新に対応。
+- **公式言語パック**: 使用中の対応言語パックを個別に更新できます。
+- **安全性・省メモリ**: 保存・プラグイン安全性、検索・診断のメモリ使用を改善。
+- **操作性・UI**: スクロールバーによる横幅変動や設定UIを改善。
+
 ### What's changed
 
 - **Automatic updates**: Windows ZIP, Linux x86-64 and macOS preview packages can check for stable updates and install a verified archive after confirmation and normal exit. Updates keep the same installation location and retain at most one managed previous package for recovery. Modified or unrecognized managed files can prevent automatic updates.

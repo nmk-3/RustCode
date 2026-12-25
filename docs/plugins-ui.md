@@ -188,7 +188,7 @@ quick_pick(#{ title: "削除する", items: ["a", "b", "c"], multiple: true, pla
 
 - 項目は文字列、または `{label, description, detail, value}`。`value` を省くと `label` が返ります。
 - 入力で絞り込み(スペース区切りで AND、大文字小文字は無視、`label` `description` `detail` が対象)、↑↓・PageUp/PageDown で選び、Enter で決定します。
-- `multiple` は項目をクリックするか **Ctrl+Space** でチェックし、Enter か OK で決定します。
+- `multiple` は項目をクリックするか **Ctrl+Space**（macOS では **Cmd+Shift+Space**） でチェックし、Enter か OK で決定します。
 - 一覧にない値は受け付けず、取り消しになります。
 
 ### input_box

@@ -1029,5 +1029,7 @@
   "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "エンコード後の文書が 8 MiB を超えています。「名前を付けて保存」で新しいファイルにコピーをエクスポートしてください。",
   "Exported {path}. The document remains open with unsaved changes.": "{path} にエクスポートしました。文書は未保存の変更がある状態で開いたままです。",
   "Official plugin {id} updated to {version}.": "公式プラグイン {id} を {version} に更新しました。",
-  "Could not update official plugin: {error}": "公式プラグインを更新できませんでした: {error}"
+  "Could not update official plugin: {error}": "公式プラグインを更新できませんでした: {error}",
+  "The update is complete.": "更新が完了しました。",
+  "View full changelog": "変更履歴の全文を見る"
 }

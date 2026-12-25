@@ -518,15 +518,15 @@ impl App {
         let in_terminal = self.terminal.has_focus();
         let plugins = self.plugins.keybindings().iter().map(|(key, id)| (*key, id.as_str()));
         let overrides = &self.settings.shortcut_overrides;
-        // A tab switch cannot move an active IME composition to another editor.
+        // Do not switch tabs or open suggestions during native composition or panel input.
         #[cfg(target_os = "macos")]
-        let tab_switch_blocked = self.is_composing()
+        let native_input_blocked = self.is_composing()
             || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
             || self.native_menus.as_ref().is_some_and(|menus| !menus.root_is_interactive());
         #[cfg(not(target_os = "macos"))]
-        let tab_switch_blocked = false;
+        let native_input_blocked = false;
         let allowed = |key: &KeyboardShortcut, id: &str| {
-            !(tab_switch_blocked && (crate::shortcuts::tab_cycle(id)
+            !(native_input_blocked && (id == "editor.triggerSuggest" || crate::shortcuts::tab_cycle(id)
                 || (key.logical_key == Key::Tab && key.modifiers.ctrl)))
                 && shortcut_allowed(key, id, in_other_field, in_terminal)
         };
@@ -554,7 +554,11 @@ impl App {
                 BUILTIN_SHORTCUTS.iter().any(|(binding, id)| {
                     binding.logical_key == key
                         && mac_command_control_match(modifiers, binding.modifiers)
-                        && modifiers.matches_logically(binding.modifiers)
+                        && (if cfg!(target_os = "macos") && key == Key::Space {
+                            modifiers.matches_exact(binding.modifiers)
+                        } else {
+                            modifiers.matches_logically(binding.modifiers)
+                        })
                         && !crate::shortcuts::default_available(overrides, id)
                 })
             };
@@ -615,9 +619,9 @@ fn shortcut_allowed(key: &KeyboardShortcut, id: &str, in_other_field: bool, in_t
         return false;
     }
 
-    // Keep both directions of physical Control+Tab available to the terminal itself.
+    // Keep physical Control+Tab and the shifted suggestion chord away from terminal input.
     #[cfg(target_os = "macos")]
-    if in_terminal && key.logical_key == Key::Tab && key.modifiers.ctrl {
+    if in_terminal && (id == "editor.triggerSuggest" || (key.logical_key == Key::Tab && key.modifiers.ctrl)) {
         return false;
     }
 
@@ -661,7 +665,7 @@ fn take_shortcut<'a>(
                     return None;
                 }
                 defaults.clone()
-                    .filter(|(k, _)| same_key(k) && if cfg!(target_os = "macos") && *key == Key::Tab {
+                    .filter(|(k, _)| same_key(k) && if cfg!(target_os = "macos") && matches!(*key, Key::Tab | Key::Space) {
                         modifiers.matches_exact(k.modifiers)
                     } else {
                         modifiers.matches_logically(k.modifiers)
@@ -763,6 +767,33 @@ mod tests {
             assert_eq!(take_shortcut(&mut input, wrap.into_iter(), wrap.into_iter(), |_| false), None);
             assert_eq!(input.events.len(), 2);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_suggest_default_leaves_system_space_chords_and_terminal_alone() {
+        let id = "editor.triggerSuggest";
+        let key = crate::commands::BUILTIN_SHORTCUTS.iter().find(|(_, command)| *command == id).unwrap().0;
+        assert!(shortcut_allowed(&key, id, false, false));
+        assert!(!shortcut_allowed(&key, id, false, true));
+        assert!(!shortcut_allowed(&key, id, true, false));
+        let defaults = [(key, id)];
+        let cmd = Modifiers::COMMAND | Modifiers::MAC_CMD;
+        for modifiers in [cmd, Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT,
+            cmd | Modifiers::SHIFT | Modifiers::ALT, cmd | Modifiers::CTRL | Modifiers::SHIFT] {
+            let mut input = egui::InputState::default();
+            input.events.push(key_event(Key::Space, modifiers));
+            assert_eq!(take_shortcut(&mut input, std::iter::empty(), defaults.into_iter(), |_| false), None);
+            assert_eq!(input.events.len(), 1);
+        }
+        let mut input = egui::InputState::default();
+        input.events.push(key_event(Key::Space, cmd | Modifiers::SHIFT));
+        assert_eq!(take_shortcut(&mut input, std::iter::empty(), defaults.into_iter(), |_| false), Some((id.into(), false)));
+        assert!(input.events.is_empty());
+        // If the user deliberately saved the old chord, it still works when macOS delivers it.
+        input.events.push(key_event(Key::Space, cmd));
+        let custom = [(parse_shortcut("Ctrl+Space").unwrap(), id)];
+        assert_eq!(take_shortcut(&mut input, custom.into_iter(), std::iter::empty(), |_| false), Some((id.into(), false)));
     }
 
     #[cfg(target_os = "macos")]

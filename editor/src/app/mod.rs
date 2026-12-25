@@ -2,6 +2,7 @@
 //!
 //! 分担: 画面の部品は `crate::ui`、コマンドの振り分けは `dispatch`、タブと左右の分割は `groups`、
 //! ファイルは `files`、編集コマンドは `editing`、git と言語サーバーへの橋渡しは `git_glue` / `lsp_glue`。
+mod changelog;
 mod dialogs;
 mod dispatch;
 mod editing;

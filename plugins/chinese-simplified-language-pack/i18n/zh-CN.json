@@ -1029,5 +1029,7 @@
   "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "编码后的文档超过 8 MiB。请使用“另存为”将副本导出到新文件。",
   "Exported {path}. The document remains open with unsaved changes.": "已导出 {path}。文档仍处于打开状态，且含有未保存的更改。",
   "Official plugin {id} updated to {version}.": "官方插件 {id} 已更新至 {version}。",
-  "Could not update official plugin: {error}": "无法更新官方插件：{error}"
+  "Could not update official plugin: {error}": "无法更新官方插件：{error}",
+  "The update is complete.": "更新已完成。",
+  "View full changelog": "查看完整更新日志"
 }

@@ -157,7 +157,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("git.nextChange", mark("Git: Go to Next Change"), "Alt+F5"),
     ("git.previousChange", mark("Git: Go to Previous Change"), "Shift+Alt+F5"),
     // ---- 言語サーバー ----------------------------------------------------
-    ("editor.triggerSuggest", mark("Edit: Trigger Suggest"), "Ctrl+Space"),
+    ("editor.triggerSuggest", mark("Edit: Trigger Suggest"), if cfg!(target_os = "macos") { "Ctrl+Shift+Space" } else { "Ctrl+Space" }),
     ("editor.formatDocument", mark("Edit: Format Document"), "Shift+Alt+F"),
     ("editor.showHover", mark("View: Show Hover"), "Shift+F1"),
     ("editor.goToDefinition", mark("Go: Go to Definition"), "F12"),

@@ -1029,5 +1029,7 @@
   "The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.": "Размер закодированного документа превышает 8 МиБ. Выберите «Сохранить как», чтобы экспортировать копию в новый файл.",
   "Exported {path}. The document remains open with unsaved changes.": "Файл {path} экспортирован. Документ остаётся открытым с несохранёнными изменениями.",
   "Official plugin {id} updated to {version}.": "Официальный плагин {id} обновлён до версии {version}.",
-  "Could not update official plugin: {error}": "Не удалось обновить официальный плагин: {error}"
+  "Could not update official plugin: {error}": "Не удалось обновить официальный плагин: {error}",
+  "The update is complete.": "Обновление завершено.",
+  "View full changelog": "Посмотреть полный список изменений"
 }
