@@ -17,7 +17,7 @@ cd ..
 .\installer\Test-Package.ps1 -Launch
 ```
 
-パッケージングスクリプトは `editor/Cargo.toml` のバージョンと、`CHANGELOG.md` の対応するセクションを読み取ります。`editor/Cargo.lock` も同期させてください。例として `0.3.2` と `## v0.3.2` のように、安定版の3要素のバージョン番号を使用します。
+パッケージングスクリプトは `editor/Cargo.toml` のバージョンと、`CHANGELOG.md` の対応するセクションを読み取ります。`editor/Cargo.lock` も同期させてください。例として `0.3.3` と `## v0.3.3` のように、安定版の3要素のバージョン番号を使用します。
 
 - 既定のビルドでは、バージョンを固定した [Inno Setup 7 コンパイラー](https://github.com/jrsoftware/issrc/releases/tag/is-7_1_1) をダウンロードし、実行前に SHA-256 を照合してポータブルモードで展開します。ステージングフォルダーとともにコンパイラーを削除します。
 - `CARGO_TARGET_DIR` が設定されていない場合、パッケージングでは `target-dist-release` を使用します。出力先は `dist` です。再ビルド前に、起動中の `dist\rustcode.exe` を終了してください。
@@ -60,7 +60,7 @@ Setup は既存の未選択言語パックを意図的に保持します。旧�
 ## GitHub からの公開
 
 1. 変更をコミットし、`main` を Push します。[CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml) の **check**、**check-linux**、**package**、**package-linux** ジョブ、および [macOS Preview](../.github/workflows/macos-preview.yml) のネイティブジョブ2件の成功を待ちます。Windows、Linux の CI と macOS の2ジョブはプラットフォームごとに別の配布物を作成します。
-2. GitHub Desktop の **History** を開き、検証済みコミットを右クリックして **Create Tag** を選択し、`v0.3.2` など一致するタグを入力します。タグを origin に Push します。
+2. GitHub Desktop の **History** を開き、検証済みコミットを右クリックして **Create Tag** を選択し、`v0.3.3` など一致するタグを入力します。タグを origin に Push します。
 3. [Release](https://github.com/nmk-3/RustCode/actions/workflows/release.yml) はタグに対して Windows/Linux の CI を再実行し、macOS のネイティブジョブ2件も実行します。すべて成功すると検証済みの成果物から**下書き**を作成します。バージョン不一致またはジョブ失敗時はリリースを停止します。
 4. [Releases](https://github.com/nmk-3/RustCode/releases) を開き、下書きを確認します。Windows Setup とポータブル ZIP、Linux tarball、Apple Silicon と Intel の macOS ZIP、およびそれぞれの `.sha256` の**計10点**がアップロードされていることを確認してください。GitHub が生成するソースアーカイブは数に含めません。ダウンロードしたファイルを対応するハッシュファイルと照合します。クリーンな Windows アカウント、Ubuntu 24.04 デスクトップ、Apple Silicon Mac またはネイティブ ARM64 VM でテストし、実際に確認できた範囲を報告してください。Intel はプレビュー配布中は CI のみの確認でも構いません。正式リリースでは GitHub の prerelease チェックボックスをオフにします（v0.3.2 から Apple Silicon は正式版、Intel Mac と Linux はプレビュー版です）。確認後、**Publish release** を選択します。
 
@@ -68,7 +68,7 @@ Windows バイナリは未署名です。macOS バンドルはアドホック署
 
 ## 公開前の確認
 
-`main` の Windows・Linux CI と macOS Preview（Apple Silicon / Intel）が成功したコミットに、`editor/Cargo.toml` と一致する `v0.3.2` のようなタグを付けて送信します。タグの Release ワークフローは再検証して下書きを作ります。Windows のインストーラー・ZIP、Linux の `tar.xz`、Mac 2種の ZIP と各 `.sha256`（配布物5種・計10点）をダウンロードして照合し、対象 OS で試してから公開します。v0.3.2 から Apple Silicon は正式版、Intel Mac と Linux はプレビュー版です。Intel は CI を維持し、実機検証は省略可能とします。
+`main` の Windows・Linux CI と macOS Preview（Apple Silicon / Intel）が成功したコミットに、`editor/Cargo.toml` と一致する `v0.3.3` のようなタグを付けて送信します。タグの Release ワークフローは再検証して下書きを作ります。Windows のインストーラー・ZIP、Linux の `tar.xz`、Mac 2種の ZIP と各 `.sha256`（配布物5種・計10点）をダウンロードして照合し、対象 OS で試してから公開します。v0.3.2 から Apple Silicon は正式版、Intel Mac と Linux はプレビュー版です。Intel は CI を維持し、実機検証は省略可能とします。
 
 ## Linux 開発ビルド
 
@@ -83,12 +83,12 @@ cargo run --manifest-path editor/Cargo.toml --locked
 
 - 設定には `$XDG_CONFIG_HOME/rustcode`（既定は `~/.config/rustcode`）を使います。実行時データとユーザープラグインは、それぞれ `$XDG_DATA_HOME/rustcode/data` と `$XDG_DATA_HOME/rustcode/plugins`（既定のデータルートは `~/.local/share`）に分かれます。`RUSTCODE_HOME` によるポータブル構成を優先します。
 - ヘッドレス CI ではビルド、回帰テスト、SDK を検証します。X11 と Wayland のタイトルバー・ターミナル・ファイルダイアログ・クリップボードは各デスクトップで別に確認します。ファイルマネージャーで表示する機能には `xdg-utils` の `xdg-open` が必要です。Wayland のプラグイン向けクリップボードはコンポジターが対応するプロトコルに依存します。
-- 配布アーカイブをビルドするには、Ubuntu 24.04 x86_64 で `bash packaging/linux/package.sh` を実行します。既定の出力は `dist/` です。タグでビルドする場合は `RUSTCODE_RELEASE_TAG=v0.3.2` のように指定します。
+- 配布アーカイブをビルドするには、Ubuntu 24.04 x86_64 で `bash packaging/linux/package.sh` を実行します。既定の出力は `dist/` です。タグでビルドする場合は `RUSTCODE_RELEASE_TAG=v0.3.3` のように指定します。
 - 公開前に `sha256sum -c RustCode-v*-linux-x86_64.tar.xz.sha256` で確認し、展開後に `./rustcode` を実行します。CI は X11 のウィンドウ表示を確認します。Ubuntu の実デスクトップまたは VirtualBox 上で起動、編集、保存、ターミナル、ファイルダイアログとクリップボードを確認してください。Wayland は別セッションで確認します。
 
 ## macOS パッケージ
 
-Release ワークフローは **macOS Preview** と同じ Apple Silicon、Intel のネイティブジョブを実行します。`RustCode-v0.3.2-macos-arm64-preview.zip` と `RustCode-v0.3.2-macos-x86_64-preview.zip` を、それぞれ対応するハッシュファイルで別々に確認してください。両アーキテクチャの配布物を Windows、Linux の配布物とともに保持してください。従来の自動アップデーターとの互換性のため、歴史的な `-preview.zip` というファイル名を維持します。ファイル名によって Apple Silicon の正式版としての位置づけが変わることはありません。[macOS のビルドと Finder のスモークテスト手順](../packaging/macos/README.md) を参照してください。両ビルドとも macOS 14.0 を対象としますが、対応する全 OS・ハードウェアの組み合わせで動作確認済みであることを示すものではありません。
+Release ワークフローは **macOS Preview** と同じ Apple Silicon、Intel のネイティブジョブを実行します。`RustCode-v0.3.3-macos-arm64-preview.zip` と `RustCode-v0.3.3-macos-x86_64-preview.zip` を、それぞれ対応するハッシュファイルで別々に確認してください。両アーキテクチャの配布物を Windows、Linux の配布物とともに保持してください。従来の自動アップデーターとの互換性のため、歴史的な `-preview.zip` というファイル名を維持します。ファイル名によって Apple Silicon の正式版としての位置づけが変わることはありません。[macOS のビルドと Finder のスモークテスト手順](../packaging/macos/README.md) を参照してください。両ビルドとも macOS 14.0 を対象としますが、対応する全 OS・ハードウェアの組み合わせで動作確認済みであることを示すものではありません。
 
 ## アーカイブ更新のメタデータと検証
 

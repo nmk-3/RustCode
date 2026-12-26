@@ -17,7 +17,7 @@ cd ..
 .\installer\Test-Package.ps1 -Launch
 ```
 
-The packaging script reads the version from `editor/Cargo.toml` and the matching section in `CHANGELOG.md`. Keep `editor/Cargo.lock` in sync. Use a stable three-part version, for example `0.3.2` and `## v0.3.2`.
+The packaging script reads the version from `editor/Cargo.toml` and the matching section in `CHANGELOG.md`. Keep `editor/Cargo.lock` in sync. Use a stable three-part version, for example `0.3.3` and `## v0.3.3`.
 
 - The default build downloads the pinned [Inno Setup 7 compiler](https://github.com/jrsoftware/issrc/releases/tag/is-7_1_1), checks its SHA-256 before running it and extracts it in portable mode. The compiler is removed with the staging folder.
 - Packaging uses `target-dist-release` unless `CARGO_TARGET_DIR` is already set. The output files are in `dist`. Close any running copy of `dist\rustcode.exe` before rebuilding.
@@ -92,7 +92,7 @@ See [Official plugins](official-plugins.md) for the distribution trust model.
 ## Publish from GitHub
 
 1. Commit the changes and push `main`. Wait for the **check**, **check-linux**, **package**, and **package-linux** jobs in [CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml). Also wait for both native jobs in [macOS Preview](../.github/workflows/macos-preview.yml). The Windows and Linux CI and the two macOS jobs build separate platform artifacts.
-2. In GitHub Desktop, open **History**, right-click the tested commit, choose **Create Tag** and enter the matching tag, for example `v0.3.2`. Push the tag to origin.
+2. In GitHub Desktop, open **History**, right-click the tested commit, choose **Create Tag** and enter the matching tag, for example `v0.3.3`. Push the tag to origin.
 3. [Release](https://github.com/nmk-3/RustCode/actions/workflows/release.yml) repeats Windows/Linux CI and runs the two native macOS jobs on the tag. Once they pass, it creates a **draft** using the tested artifacts. A mismatched version or a failed job stops the release.
 4. Open [Releases](https://github.com/nmk-3/RustCode/releases) and inspect the draft. Count **10 uploaded assets**: Windows Setup and portable ZIP, Linux tarball, and the Apple Silicon and Intel macOS ZIPs, each with its matching `.sha256`. GitHub-generated source archives are not counted. Verify the sidecars against the downloads. Test on a clean Windows account, an Ubuntu 24.04 desktop, and an Apple Silicon Mac or native ARM64 VM; report what was actually tested. Intel may remain CI-only while its distribution is a preview. For a stable release, leave the GitHub prerelease checkbox clear (Apple Silicon is a stable distribution from v0.3.2; Intel Mac and Linux remain previews). Then choose **Publish release**.
 
@@ -100,7 +100,7 @@ The Windows binaries are unsigned. macOS bundles are ad-hoc signed, not Develope
 
 ## Pre-publication checklist
 
-Tag a commit on `main` that has passed Windows and Linux CI and both macOS Preview jobs (Apple Silicon and Intel), using a tag such as `v0.3.2` that matches `editor/Cargo.toml`. Push the tag to trigger the Release workflow, which verifies the build again and creates a draft. Download and verify Windows Setup and ZIP, the Linux `tar.xz`, the two Mac ZIPs and their respective `.sha256` files (five distribution packages, ten assets in total). Test the packages on their target operating systems before publishing. From v0.3.2, Apple Silicon is a stable distribution; Intel Mac and Linux remain previews. Keep Intel CI in place; physical Intel Mac testing is optional.
+Tag a commit on `main` that has passed Windows and Linux CI and both macOS Preview jobs (Apple Silicon and Intel), using a tag such as `v0.3.3` that matches `editor/Cargo.toml`. Push the tag to trigger the Release workflow, which verifies the build again and creates a draft. Download and verify Windows Setup and ZIP, the Linux `tar.xz`, the two Mac ZIPs and their respective `.sha256` files (five distribution packages, ten assets in total). Test the packages on their target operating systems before publishing. From v0.3.2, Apple Silicon is a stable distribution; Intel Mac and Linux remain previews. Keep Intel CI in place; physical Intel Mac testing is optional.
 
 ## Linux development build
 
@@ -115,12 +115,12 @@ cargo run --manifest-path editor/Cargo.toml --locked
 
 - Settings are stored in `$XDG_CONFIG_HOME/rustcode` (default: `~/.config/rustcode`). Runtime data and user plugins are stored separately in `$XDG_DATA_HOME/rustcode/data` and `$XDG_DATA_HOME/rustcode/plugins` (default data root: `~/.local/share`). A portable configuration specified by `RUSTCODE_HOME` takes precedence.
 - Headless CI verifies builds, regression tests and the SDK. Test the title bar, terminal, file dialogs and clipboard on X11 and Wayland desktops separately. Revealing files in the file manager requires `xdg-open` from `xdg-utils`. The plugin clipboard on Wayland depends on the protocols supported by the compositor.
-- To build the distribution archive, run `bash packaging/linux/package.sh` on Ubuntu 24.04 x86_64. The default output directory is `dist/`. For a tagged build, specify a tag such as `RUSTCODE_RELEASE_TAG=v0.3.2`.
+- To build the distribution archive, run `bash packaging/linux/package.sh` on Ubuntu 24.04 x86_64. The default output directory is `dist/`. For a tagged build, specify a tag such as `RUSTCODE_RELEASE_TAG=v0.3.3`.
 - Before publishing, verify the checksum with `sha256sum -c RustCode-v*-linux-x86_64.tar.xz.sha256` and run `./rustcode` after extracting the package. CI checks X11 window rendering. On an actual Ubuntu desktop or in VirtualBox, verify startup, editing, saving, the terminal, file dialogs and clipboard. Test Wayland in a separate session.
 
 ## macOS packages
 
-The release workflow uses the same native Apple Silicon and Intel jobs as **macOS Preview**. Verify `RustCode-v0.3.2-macos-arm64-preview.zip` and `RustCode-v0.3.2-macos-x86_64-preview.zip` separately with their own sidecars. Keep both architectures alongside the Windows and Linux assets. Retain the historical -preview.zip filenames for compatibility with existing automatic updaters; the filename does not change Apple Silicon release status. See [the macOS build and Finder smoke-test instructions](../packaging/macos/README.md). Both builds target macOS 14.0; that is not evidence that every supported OS/hardware combination works.
+The release workflow uses the same native Apple Silicon and Intel jobs as **macOS Preview**. Verify `RustCode-v0.3.3-macos-arm64-preview.zip` and `RustCode-v0.3.3-macos-x86_64-preview.zip` separately with their own sidecars. Keep both architectures alongside the Windows and Linux assets. Retain the historical -preview.zip filenames for compatibility with existing automatic updaters; the filename does not change Apple Silicon release status. See [the macOS build and Finder smoke-test instructions](../packaging/macos/README.md). Both builds target macOS 14.0; that is not evidence that every supported OS/hardware combination works.
 
 ## Archive update metadata and verification
 

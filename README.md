@@ -9,7 +9,7 @@ Edit side by side, run commands in the integrated terminal and review Git change
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms: Windows, macOS, Linux preview](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20preview-lightgrey)
 
-**[Download latest release](https://github.com/nmk-3/RustCode/releases)** · [Install](#install) · [Keyboard shortcuts](#keyboard-shortcuts) · [Plugins](#plugins) · [日本語](README.ja.md)
+**[Download latest release](https://github.com/nmk-3/RustCode/releases)** · [Official website](https://rustcode.net/) · [Install](#install) · [Keyboard shortcuts](#keyboard-shortcuts) · [Plugins](#plugins) · [日本語](README.ja.md)
 
 <img src="docs/images/screenshot-en.png" alt="RustCode welcome screen" width="900">
 
@@ -31,7 +31,7 @@ Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a downloa
 
 - **Windows:** The installer and editor are unsigned, so Windows SmartScreen may show a warning. Compare downloads against their `.sha256` file in PowerShell with `Get-FileHash .\filename.exe -Algorithm SHA256`. GitHub’s **Source code** archives require [building from source](#building-from-source).
 - **Linux:** On X11, install `libxkbcommon-x11-0`. File dialogs require a working `xdg-desktop-portal` file chooser backend or `zenity`. See the [Linux preview notes](packaging/linux/README.md).
-- **macOS:** Check **Apple menu → About This Mac** for the chip or processor, then verify the ZIP with `shasum -a 256 -c RustCode-v0.3.2-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; adjust the version to match your download). Both builds target macOS 14.0 and later; not every version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may block launch. The historical -preview.zip filename is retained for compatibility with existing automatic updates; Apple Silicon is a stable distribution from v0.3.2, while Intel remains a preview. See the [macOS notes](packaging/macos/README.md).
+- **macOS:** Check **Apple menu → About This Mac** for the chip or processor, then verify the ZIP with `shasum -a 256 -c RustCode-v0.3.3-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; adjust the version to match your download). Both builds target macOS 14.0 and later; not every version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may block launch. The historical -preview.zip filename is retained for compatibility with existing automatic updates; Apple Silicon is a stable distribution from v0.3.2, while Intel remains a preview. See the [macOS notes](packaging/macos/README.md).
 
 **First project** · Press `Ctrl+Shift+O` (`⌘⇧O` on Mac) to open a folder, `Ctrl+P` (`⌘P`) to find a file, or `Ctrl+Shift+P` (`⌘⇧P`) to browse commands. Only trust folders whose contents you know.
 

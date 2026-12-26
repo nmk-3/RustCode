@@ -1,5 +1,55 @@
 # Changelog
 
+## v0.3.3
+
+**RustCode 0.3.3 improves source control readability, accurately displays independent language-pack updates, and separates English and Japanese documentation.**
+
+### Update summary (en)
+
+- **Source control**: Read longer commit subjects, timestamps and rounded branch/tag badges more easily.
+- **Scrollbars**: A slimmer scrollbar and reserved space keep source control entries clear.
+- **Language packs**: Plugin details show the verified installed language-pack update version.
+- **Documentation**: English guides are the default, with separate Japanese versions and links.
+
+### Update summary (ja)
+
+- **ソース管理**: コミット履歴を読みやすくし、日時やブランチ・タグの表示を整理。
+- **スクロールバー**: 細いバーと専用の余白で変更一覧や履歴との重なりを修正。
+- **言語パック**: プラグイン詳細に検証済みの更新後バージョンを表示。
+- **ドキュメント**: 英語を標準に、日本語版を別のガイドとして整理。
+
+### What's changed
+
+- **Source control**: Commit subjects can wrap to two lines, with separate timestamps and rounded reference badges. Narrow panels trim or omit badges without hiding their full values from existing tooltips. The scrollbar has a fixed right gutter and clips content away from the bar; existing expand, diff and context menu actions are preserved.
+- **Official language packs**: Display the version from a compatible, validated installed language-pack overlay in plugin details, including a verified disabled pack. Invalid or unavailable overlay data falls back to the stock version. Bundled manifests and update verification rules are unchanged.
+- **Documentation**: The plugin development guide, plugin UI and process references, official plugin distribution guide, release guide and Linux guide now have English defaults and separate Japanese editions. The code examples and API/permission contracts match across both languages. Japanese guides are available online; the packaged document filenames and archive layout remain compatible with earlier automatic updaters.
+- **Website**: Visit the official site at [rustcode.net](https://rustcode.net/) for downloads, product details and documentation links.
+
+### Install or update on Windows 10 or 11 (x64)
+
+Use **Help → Check for Updates** or automatic updates. For a manual update, close RustCode and run **`RustCode-v0.3.3-windows-x64-setup.exe`** over the existing installation. For portable builds, verify and extract **`RustCode-v0.3.3-windows-x64.zip`** to a writable folder. Back up settings and personal plugins first. Both downloads have matching .sha256 files; unsigned Windows builds may trigger a SmartScreen warning.
+
+### Install on Linux (x86-64 preview)
+
+On Ubuntu Desktop 24.04, Debian 13 or another x86-64 desktop with glibc 2.39+, verify and extract **`RustCode-v0.3.3-linux-x86_64.tar.xz`**, then run `./rustcode`. X11 requires `libxkbcommon-x11-0` on Ubuntu/Debian. File dialogs need a working desktop portal with a file chooser backend or `zenity`. Wayland clipboard support depends on the compositor.
+
+### Install on macOS (Apple Silicon; Intel preview)
+
+In **Apple menu → About This Mac**, check **Chip** or **Processor**. Choose **`RustCode-v0.3.3-macos-arm64-preview.zip`** for Apple Silicon or **`RustCode-v0.3.3-macos-x86_64-preview.zip`** for Intel. Verify the matching .sha256 with `shasum -a 256 -c RustCode-v0.3.3-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`). Extract the entire RustCode.app bundle. Apple Silicon is stable from v0.3.2; Intel remains in preview. The historical -preview filenames are retained for automatic updater compatibility. Both builds target macOS 14.0 or later. The application is ad-hoc signed, not Developer ID signed or notarized; Gatekeeper may block launch.
+
+Eligible v0.3.1 and later archive installations support confirmed automatic updates. Use a verified manual update if your installation does not meet the updater's safety checks.
+
+### 日本語での更新方法
+
+ソース管理の履歴でコミット件名を最大2行表示し、日時や角丸のブランチ・タグを整理しました。スクロールバーは細くし、専用の右余白を確保して変更一覧や履歴に重ならないようにしました。公式言語パックは検証済みの実際の更新バージョンをプラグイン詳細に表示します。また、プラグイン開発やLinux導入など6種類のガイドを英語標準・日本語別文書に整理しました。公式サイト [rustcode.net](https://rustcode.net/) も公開しました。
+
+- **Windows**：自動更新または「ヘルプ → 更新の確認」を利用できます。手動の場合は新しいSetupを既存のインストール先で実行し、ZIP版はSHA-256を照合して展開してください。
+- **Linux**：x86-64・glibc 2.39以上が対象です。SHA-256を照合して展開し、`./rustcode` を実行します。
+- **macOS**：Apple Siliconはv0.3.2から正式版、Intelはプレビュー版です。旧版自動更新との互換性のためファイル名は従来どおりです。Apple Siliconは `arm64`、Intelは `x86_64` のZIPを選び、同名の .sha256 と照合して展開します。macOS 14.0以上が対象で、アドホック署名のみのためGatekeeperが起動を止める場合があります。
+- **アーカイブ版**：v0.3.1以降は条件を満たす場合に確認付き自動更新できます。検証できないインストール先は手動更新が必要です。設定と自作プラグインは更新前に控えてください。
+
+[Full changelog](https://github.com/nmk-3/RustCode/compare/v0.3.2...v0.3.3) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v0.3.3/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
+
 ## v0.3.2
 
 **RustCode 0.3.2 expands on-demand language server support, improves editing and update reliability, and reduces unnecessary memory allocations.**
