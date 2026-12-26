@@ -7,7 +7,7 @@ Edit side by side, run commands in the integrated terminal and review Git change
 
 [![CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml/badge.svg)](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platforms: Windows, macOS Apple Silicon, macOS Intel preview, Linux preview](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20Apple%20Silicon%20%7C%20macOS%20Intel%20preview%20%7C%20Linux%20preview-lightgrey)
+![Platforms: Windows, macOS, Linux preview](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20preview-lightgrey)
 
 **[Download latest release](https://github.com/nmk-3/RustCode/releases)** · [Install](#install) · [Keyboard shortcuts](#keyboard-shortcuts) · [Plugins](#plugins) · [日本語](README.ja.md)
 
