@@ -1,51 +1,53 @@
-# 外部プロセス型プラグイン(どの言語でも書けます)
+# External Process Plugins (Write Plugins in Any Language)
 
-RustCode のプラグインは、Rhai スクリプトのほかに、**別のプログラムとして動かす**ことができます。Python、JavaScript(Node.js)、Go、Rust、C#、PowerShell など、標準入出力を読み書きできる言語ならなんでも使えます。RustCode とは、標準入出力で JSON を 1 行ずつやり取りします(JSON-RPC 2.0)。
+[日本語](https://github.com/nmk-3/RustCode/blob/main/docs/plugins-process.ja.md)
 
-Rhai 版と同じ機能(エディターの操作、フォルダーの読み書き、外部プログラムの実行、通信、クリップボード、画面の部品など)を、同じ権限の仕組みで使えます。
+In addition to Rhai scripts, RustCode plugins can **run as separate programs**. You can use Python, JavaScript (Node.js), Go, Rust, C#, PowerShell, or any other language that can read and write standard input and output. RustCode exchanges one line of JSON at a time with the plugin over standard input and output (JSON-RPC 2.0).
 
-> **安全についての大事な注意**
-> 外部プロセス型は、RustCode の外で動く普通のプログラムです。`"process"` の権限を許可すると、そのプラグインは **あなたのアカウントでできることを何でもできます**(ファイルの読み書き、ネットワーク、ほかのプログラムの起動など)。`workspace.read` などほかの権限の宣言は、プラグインが自分で守る約束にすぎず、RustCode は外部プログラムの動きを制限できません。**信頼できる作者のプラグインだけを許可してください。**
-> 許可はプラグインごとに確認画面で行い、拡張機能の画面から取り消せます。自動では許可されません(ひな形、サンプルも同じです)。
+These plugins can use the same features as Rhai plugins (editor operations, reading and writing folders, running external programs, network communications, clipboard access, UI widgets, and more), with the same permission system.
 
-## 目次
+> **Important safety warning**
+> An external process plugin is an ordinary program running outside RustCode. Granting the `"process"` permission allows the plugin to **do anything your user account can do** (read and write files, access the network, launch other programs, and so on). Declarations of other permissions, such as `workspace.read`, are only promises that the plugin itself must honor. RustCode cannot restrict the external program's actions. **Only approve plugins from authors you trust.**
+> You approve each plugin separately in a confirmation dialog and can revoke approval from the Extensions view. Approval is never automatic, including for templates and examples.
 
-1. [はじめ方](#1-はじめ方)
+## Table of Contents
+
+1. [Getting Started](#1-getting-started)
 2. [plugin.toml](#2-plugintoml)
-3. [権限と承認](#3-権限と承認)
-4. [SDK(Python / JavaScript)](#4-sdkpython--javascript)
-5. [通信の決まり](#5-通信の決まり)
-6. [ホストの機能の一覧](#6-ホストの機能の一覧)
-7. [非同期の処理と結果の受け取り](#7-非同期の処理と結果の受け取り)
-8. [画面の部品](#8-画面の部品)
-9. [ほかの言語で書く](#9-ほかの言語で書く)
-10. [制限・終了・デバッグ](#10-制限終了デバッグ)
+3. [Permissions and Approval](#3-permissions-and-approval)
+4. [SDK (Python / JavaScript)](#4-sdk-python--javascript)
+5. [Communication Protocol](#5-communication-protocol)
+6. [Host API Reference](#6-host-api-reference)
+7. [Asynchronous Operations and Results](#7-asynchronous-operations-and-results)
+8. [UI Widgets](#8-ui-widgets)
+9. [Writing Plugins in Other Languages](#9-writing-plugins-in-other-languages)
+10. [Limits, Shutdown, and Debugging](#10-limits-shutdown-and-debugging)
 
-## 1. はじめ方
+## 1. Getting Started
 
-拡張機能の画面の「新規作成」を開き、ひな形の種類で **Python** か **JavaScript(Node.js)** を選びます。名前を入力して「作成」を押すと、`plugins\名前\` に次のファイルができます。
+Open **Create New** in the Extensions view and select **Python** or **JavaScript (Node.js)** as the template type. Enter a name and click **Create** to generate the following files in `plugins\<name>\` (where the name is the plugin name).
 
-| ファイル | 内容 |
+| File | Purpose |
 |---|---|
-| `plugin.toml` | プラグインの定義(起動するコマンドと権限もここ) |
-| `main.py` / `main.js` | プラグインの本体 |
-| `rustcode.py` / `rustcode.js` | 通信を肩代わりする小さなライブラリ(編集不要) |
+| `plugin.toml` | Plugin definition, including its startup command and permissions |
+| `main.py` / `main.js` | Main plugin code |
+| `rustcode.py` / `rustcode.js` | A small library that handles communication for you (no editing required) |
 
-作成すると、実行を許可するかの確認が出ます。内容を確かめてから「許可する」を押してください(誤操作を防ぐため、押せるようになるまで少し待ちます)。許可すると起動し、コマンドパレットに「名前: あいさつを挿入」が出ます。
+After creation, RustCode asks whether to allow the plugin to run. Review the details before clicking **Allow** (there is a brief delay before the button becomes available, to prevent accidental approval). Once you approve it, the plugin starts, and a command like "Name: Insert Greeting" appears in the Command Palette.
 
-コードを編集したら、コマンドパレットの「プラグイン: 再読み込み」で反映されます。ほかの人が作ったフォルダーは、拡張機能の画面の「フォルダーからインストール」で取り込みます(取り込んだだけでは動かず、同じ確認が出ます)。
+After editing the code, choose "Plugins: Reload" in the Command Palette to apply the changes. To add a plugin folder created by someone else, use "Install from Folder" in the Extensions view. Installing it alone does not run it; the same approval dialog appears.
 
-`sdk\examples\` に、そのまま動く例があります。
+The `sdk\examples\` folder contains ready-to-run examples.
 
-| 例 | 内容 |
+| Example | Purpose |
 |---|---|
-| `python-todo` | フォルダー全体の TODO / FIXME を探して木で表示し、押した行を開く(サイドバーの画面、ステータス、問題パネル、エクスプローラーの右クリック) |
-| `js-json-tools` | JSON の整形・圧縮・キーの並べ替え結果を新しいタブに表示。壊れた JSON を「問題」パネルに出す(設定、右クリック、クイックピック) |
-| `python-web-tools` | URL の内容を新しいタブで表示、パスやテキストのクリップボードへのコピー、外部プログラム(git)の実行(`network` / `clipboard` / `process`) |
+| `python-todo` | Find TODO / FIXME comments throughout the folder, display them in a tree, and open the selected line (sidebar view, status bar, Problems panel, Explorer context menu) |
+| `js-json-tools` | Show the results of formatting, minifying, or sorting the keys of JSON in a new tab. Report invalid JSON in the Problems panel (settings, context menu, quick pick) |
+| `python-web-tools` | Display the contents of a URL in a new tab, copy paths or text to the clipboard, and run an external program (git) (`network` / `clipboard` / `process`) |
 
 ## 2. plugin.toml
 
-Rhai 版の書き方([PLUGINS.md](../PLUGINS.md))に、次の項目が加わります。
+The following fields extend the Rhai manifest format ([PLUGINS.md](../PLUGINS.md)).
 
 ```toml
 id = "my-plugin"
@@ -81,39 +83,39 @@ extensions = ["json"]                # この拡張子のときだけ
 resource = "file"                    # any | file | folder(explorer/context)
 ```
 
-- `runtime = "process"` には `command` と、`permissions` に `"process"` が必要です。足りないと読み込みの時点でエラーになります。
-- `command[0]` が `/` か `\` を含めば、プラグインのフォルダーからの相対パスです(`["tools/server.exe"]`)。名前だけ(`"python"`、`"node"`)なら PATH から探します。**プラグインのフォルダーや今のフォルダーに同名のファイルがあっても拾いません**(確認の画面に出る名前と、実際に動くものが食い違わないようにするため)。拡張子は省略できます(`.exe` `.com` `.cmd` `.bat` の順)。
-- 起動するときの作業フォルダーはプラグインのフォルダーです。環境変数 `RUSTCODE_PLUGIN_ID` と `RUSTCODE_PLUGIN_DIR` が入ります。`PYTHONUTF8=1` も付くので、日本語版の Windows でも Python は UTF-8 で読み書きします。 さらに、開いているフォルダーに左右されないように、`NoDefaultCurrentDirectoryInExePath=1` と、git の設定を環境変数で固めるための `GIT_CONFIG_COUNT` `GIT_CONFIG_KEY_n` `GIT_CONFIG_VALUE_n`(`core.fsmonitor=false` `core.hooksPath=/dev/null` `safe.bareRepository=explicit`)が付きます。プラグインが自分で git を起動しても、リポジトリの設定のプログラムは動きません(代わりに git のフックは動きません)。
-- `[[commands]]` の `function` を省略すると、`id` の `-` を `_` にした名前になります。外部プロセス型では `function` は通知されるだけで、コマンドは `id` で見分けます。
-- テーマ、言語の定義(`[[contributes.languages]]`)、スニペット(`[[contributes.snippets]]`)は、コードを書かずに `plugin.toml` だけで追加できます。権限の許可がなくても読み込まれます。
+- `runtime = "process"` requires `command` and `"process"` in `permissions`. If either is missing, loading the plugin fails.
+- If `command[0]` contains `/` or `\`, it is a path relative to the plugin folder (`["tools/server.exe"]`). If it is just a name (`"python"` or `"node"`), RustCode looks for it on PATH. **A file with the same name in the plugin folder or the current folder is not picked up** (to ensure that the program name in the confirmation dialog matches the program that actually runs). The extension can be omitted (searched in the order `.exe` `.com` `.cmd` `.bat`).
+- The working directory at startup is the plugin folder. The `RUSTCODE_PLUGIN_ID` and `RUSTCODE_PLUGIN_DIR` environment variables are set. `PYTHONUTF8=1` is also set, so Python reads and writes UTF-8 even on Japanese Windows. In addition, to avoid depending on the open folder, RustCode sets `NoDefaultCurrentDirectoryInExePath=1` and the `GIT_CONFIG_COUNT` `GIT_CONFIG_KEY_n` `GIT_CONFIG_VALUE_n` environment variables to enforce Git settings (`core.fsmonitor=false` `core.hooksPath=/dev/null` `safe.bareRepository=explicit`). Even if the plugin launches Git itself, programs specified by the repository's settings do not run (Git hooks are disabled).
+- If `function` in `[[commands]]` is omitted, it defaults to the `id` with `-` replaced by `_`. In an external process plugin, `function` is only provided for reference; commands are identified by their `id`.
+- Themes, language definitions (`[[contributes.languages]]`) and snippets (`[[contributes.snippets]]`) can be added through `plugin.toml` alone, without writing code. They are loaded even if permission has not been granted.
 
-## 3. 権限と承認
+## 3. Permissions and Approval
 
-`permissions` に宣言できるのは次の 6 つです。
+There are six permissions you can declare in `permissions`.
 
-| 権限 | できること |
+| Permission | What it allows |
 |---|---|
-| `workspace.read` | 開いているフォルダー内のファイルの一覧・検索・読み込み |
-| `workspace.write` | 開いているフォルダー内のファイルの作成・変更・名前の変更・削除 |
-| `fs` | PC 内のどこでもファイルを操作する(`C:\…` や `/…` などの絶対パス) |
-| `process` | 外部プログラムの実行。**外部プロセス型の起動にも必要**です |
-| `network` | HTTP / HTTPS の通信 |
-| `clipboard` | クリップボードの読み書き |
+| `workspace.read` | List, search, and read files in the open folder |
+| `workspace.write` | Create, modify, rename, and delete files in the open folder |
+| `fs` | Operate on files anywhere on the computer (absolute paths such as `C:\…` or `/…`) |
+| `process` | Run external programs. **Also required to start an external process plugin** |
+| `network` | HTTP / HTTPS communications |
+| `clipboard` | Read and write the clipboard |
 
-- 宣言したのに許可されていない権限の機能は、`-32001`(DENIED)のエラーで断られます。
-- 許可は `data\plugin-permissions.json` に、プラグインの ID、フォルダー、起動する `command`、権限の組み合わせとともに保存されます。**権限の組み合わせや `command` が変わると、もう一度確認します**(スクリプトの中身が変わっても聞き直しません)。
-- 起動時は、許可待ちのプラグインがあることを通知するだけです。確認の画面は、作成・インストール・有効化・コマンドの実行・カードのリンクから開きます。取り消しは拡張機能の画面で行います。
-- 外部プロセス型が RustCode の API 経由でできないこと: RustCode の設定フォルダー(`data\`)やほかのプラグインのフォルダー、`.git` の変更(ホストの関数を通した場合)。ただし、プロセス自身が直接ファイルを開く場合は、この制限は効きません(上の注意を参照)。
-- 別のプラグインのコマンドを `commands.run` で呼べるのは、自分に許可されている権限の範囲のコマンドだけです。
+- If a plugin uses a feature whose required permission was declared but has not been granted, its request is rejected with error `-32001` (DENIED).
+- Approval is stored in `data\plugin-permissions.json` along with the plugin ID, folder, startup `command`, and set of permissions. **If the set of permissions or `command` changes, RustCode asks again for approval** (editing the contents of a script does not trigger another prompt).
+- At startup, RustCode only notifies you that plugins are awaiting approval. The confirmation dialog opens when you create, install, or enable a plugin, run its command, or click the link on its card. Revoke approval in the Extensions view.
+- External process plugins cannot modify RustCode's settings folder (`data\`), other plugin folders, or `.git` through the RustCode API (that is, when they use the host's functions). However, this restriction does not apply when the process itself opens files directly (see the safety warning above).
+- A plugin can invoke commands of other plugins through `commands.run` only if those commands fall within the permissions granted to the calling plugin.
 
-## 4. SDK(Python / JavaScript)
+## 4. SDK (Python / JavaScript)
 
-`sdk\python\rustcode.py` と `sdk\javascript\rustcode.js` は、通信の部分を引き受ける 1 ファイルのライブラリです。標準ライブラリだけで動き、プラグインのフォルダーにコピーして使います(ひな形には入っています)。
+`sdk\python\rustcode.py` and `sdk\javascript\rustcode.js` are single-file libraries that handle communication. They use only the standard library; copy them into the plugin folder (the templates already include them).
 
-> **注意**
-> - 外部呼び出しは非同期です。送信時の選択位置と `editor.replaceSelection` が実際に変更する選択位置は一致するとは限りません。`path` の指定は同一ファイル内の選択変更を検出しません。
-> - 以下の外部ひな形では結果だけを新しいタブに開きます。以前作成したひな形や第三者プラグインは自動更新されません。
-> - Linux のファイル名のうち UTF-8 で可逆に表現できないものは、ファイル一覧・検索に含めません。
+> **Caution**
+> - External calls are asynchronous. The selection at the time a request is sent may differ from the selection that `editor.replaceSelection` actually modifies. Specifying `path` does not detect a changed selection within the same file.
+> - The external process templates below only open their results in a new tab. Previously created templates and third-party plugins are not automatically updated.
+> - Linux filenames that cannot be represented losslessly in UTF-8 are omitted from file listings and searches.
 
 ### Python
 
@@ -139,13 +141,13 @@ def on_ui(event, context):
 rustcode.run()                                # 最後に呼ぶ
 ```
 
-- 依頼は、結果が出るまで待ってから値を返します(例外は `rustcode.RustCodeError`。`.code` にエラー番号)。待っている間に届いた呼び出しは、今の関数が終わってから順に処理されます。
-- 名前は Python 風です(`editor.replace_selection`、`workspace.read_file`、`window.quick_pick` …)。引数も同じ名前の小文字とアンダースコアです。
-- 結果が何度も届く依頼は、コールバックを渡します: `rustcode.process.spawn(["git", "log"], callback)`、`rustcode.timers.start(callback, 1000, repeat=True)`。コールバックには `{"task", "ok", "value", "error", "done", "context"}` が渡されます。
-- 例外が出ても、プラグインは止まりません。トレースバックは「出力」パネルに、コマンドの失敗は通知にも出ます。
-- 上の一覧にない機能も `rustcode.call("メソッド名", 引数名=値)` で呼べます。
+- A request waits for its result and then returns the value (errors raise `rustcode.RustCodeError`; the error code is in `.code`). Calls received while waiting are processed in order after the current function finishes.
+- Names follow Python conventions (`editor.replace_selection`, `workspace.read_file`, `window.quick_pick` …). Argument names also use lowercase letters and underscores.
+- For requests that deliver multiple results, pass a callback: `rustcode.process.spawn(["git", "log"], callback)`, `rustcode.timers.start(callback, 1000, repeat=True)`. The callback receives `{"task", "ok", "value", "error", "done", "context"}`.
+- Exceptions do not stop the plugin. Tracebacks appear in the Output panel, and command failures also generate notifications.
+- You can call features not listed above using `rustcode.call("method name", argument=value)`.
 
-### JavaScript(Node.js)
+### JavaScript (Node.js)
 
 ```js
 const rustcode = require("./rustcode");
@@ -168,21 +170,21 @@ rustcode.onUi(async (event, context) => {});
 rustcode.run();
 ```
 
-- 依頼は Promise を返します(失敗は `RustCodeError`、`.code` にエラー番号)。ハンドラーは並行して動くので、順序が大事な処理は `await` でつなげてください。
-- 名前は JavaScript 風です(`editor.replaceSelection`、`workspace.readFile`、`window.quickPick` …)。Node の `process` と重ならないよう、外部プログラムの実行は **`rustcode.processes`** です。
-- 結果が何度も届く依頼: `await rustcode.processes.spawn(["git", "log"], callback)`、`await rustcode.timers.start(callback, 1000, true)`。
-- `rustcode.call("メソッド名", {引数})` で、一覧にない機能も呼べます。
+- Requests return Promises (failures produce `RustCodeError` with the error number in `.code`). Handlers run concurrently, so use `await` to sequence operations that must run in order.
+- Names follow JavaScript conventions (`editor.replaceSelection`, `workspace.readFile`, `window.quickPick` …). To avoid colliding with Node's `process`, the external-program API is **`rustcode.processes`**.
+- Requests that deliver multiple results: `await rustcode.processes.spawn(["git", "log"], callback)`, `await rustcode.timers.start(callback, 1000, true)`.
+- You can also call features not listed using `rustcode.call("method name", {arguments})`.
 
-## 5. 通信の決まり
+## 5. Communication Protocol
 
-- 標準入力と標準出力で、**1 行に 1 つの JSON** を送り合います(UTF-8、改行は `\n`)。
-- プラグインが標準出力に書いた JSON でない行は、「出力」パネルに `出力: …` と記録されます。標準エラー出力の行は、そのまま「出力」パネルに出ます(UTF-8 でなければ Shift_JIS とみなします)。**`print` で通信を壊さないよう、SDK は標準出力を標準エラーに切り替えています。**
-- プラグインから届く 1 行の上限は 32 MB です。超えるとプラグインを止めます。
-- 形式は JSON-RPC 2.0 です(`"jsonrpc": "2.0"` は省略してもかまいません)。`id` のある依頼には返事を返し、`id` のない通知には返事をしません(通知が失敗したときは「出力」パネルに理由が出ます)。`id` は文字列か数値です。
+- Exchange **one JSON value per line** over standard input and output (UTF-8, using `\n` for line endings).
+- Non-JSON lines the plugin writes to standard output are logged in the Output panel as `Output: …`. Lines from standard error appear as they are in the Output panel (non-UTF-8 text is interpreted as Shift_JIS). **To prevent `print` from corrupting the protocol, the SDK redirects standard output to standard error.**
+- A line received from the plugin is limited to 32 MB. Exceeding this limit stops the plugin.
+- The format is JSON-RPC 2.0 (`"jsonrpc": "2.0"` may be omitted). Respond to requests with an `id`; do not return a response to notifications without an `id` (if a notification fails, the reason appears in the Output panel). The `id` can be a string or a number.
 
-### 起動の流れ
+### Startup Sequence
 
-1. RustCode がプログラムを起動し、すぐに `initialize` を送ります。
+1. RustCode starts the program and immediately sends `initialize`.
 
 ```json
 {"jsonrpc":"2.0","id":"initialize","method":"initialize","params":{
@@ -192,54 +194,54 @@ rustcode.run();
   "commands":["scan"]}}
 ```
 
-2. プラグインは **受け取りたいイベントの一覧を返します**。
+2. The plugin **returns the list of events it wants to receive**.
 
 ```json
 {"jsonrpc":"2.0","id":"initialize","result":{"events":["save","open"]}}
 ```
 
-イベント名: `startup` `open` `save` `change` `close` `activeEditor` `config` `workspace`。返事より前に起きたイベントは(`change` を除き、最大 100 個まで)溜めておき、返事のあとに、受け取ると答えたものだけ届けます。`change` は入力のたびに起きるので、本当に必要なときだけ宣言してください。10 秒たっても返事がなければ「出力」パネルに知らせます。
+Event names: `startup` `open` `save` `change` `close` `activeEditor` `config` `workspace`. Events occurring before the response are queued (up to 100, excluding `change`), then only the events the plugin requested are delivered after the response. Since `change` fires for each input change, subscribe to it only when truly needed. If there is no response after 10 seconds, RustCode reports this in the Output panel.
 
-### RustCode からプラグインへ
+### From RustCode to the Plugin
 
-どれも `id` を持つ依頼です(`"command:1"` のような文字列)。**処理が終わったら、その `id` で返事をしてください**(`result` は何でもかまいません。失敗は `error`)。返事は遅れてかまいません。順番どおりである必要もありません。コマンドと画面の操作が `error` で終わると、利用者にも通知します。
+All of the following are requests with an `id` (a string like `"command:1"`). **When processing finishes, respond using that same `id`** (`result` can be any value; use `error` for failures). Responses can be delayed and need not arrive in order. If a command or UI operation ends with an `error`, RustCode also notifies the user.
 
-| method | params | いつ |
+| method | params | When it is sent |
 |---|---|---|
-| `command` | `{id, function, arg, context}` | コマンドを実行した。`id` は短いコマンド ID、`arg` はメニューなどから渡された値(なければ null) |
-| `event` | `{name, data, context}` | 受け取ると答えたイベント。`data` はイベントごとの値 |
-| `ui` | `{event, context}` | `command` を持たない部品の操作。`event` は後述 |
+| `command` | `{id, function, arg, context}` | A command was run. `id` is the short command ID, and `arg` is the value passed from a menu or elsewhere (null if absent) |
+| `event` | `{name, data, context}` | An event the plugin subscribed to. `data` contains the event-specific value |
+| `ui` | `{event, context}` | Interaction with a widget without a `command`. `event` is described below |
 
-通知(返事は要りません)は次の 2 つです。
+There are two notifications (no response required).
 
-| method | params | いつ |
+| method | params | When it is sent |
 |---|---|---|
-| `task` | `{task, ok, value / error, done, context}` | 結果が何度も届く依頼の続き(後述) |
-| `shutdown` | `{}` | 終了してください。0.5 秒たっても終わらなければ、子プロセスごと強制的に止めます |
+| `task` | `{task, ok, value / error, done, context}` | A subsequent result from a request that delivers multiple results (described later) |
+| `shutdown` | `{}` | The plugin must shut down. If it has not stopped after 0.5 seconds, RustCode forcibly stops it together with its child processes |
 
-**`context`**(呼び出した時点のエディターの状態):
+**`context`** (editor state when the call was made):
 
 ```json
 {"path":"C:\\work\\a.txt","name":"a.txt","language":"Plain Text","line":3,"col":5,
  "selection":"選択中の文字","selectionTruncated":false,"workspace":"C:\\work"}
 ```
 
-- ファイルがなければ `path` は `""`。`line` `col` は 1 から。本文は大きいので含まれません。必要なら `editor.getText` で読みます。`selection` は 1 MB まで(超えたら `selectionTruncated`)で、全部は `editor.getSelection` で読めます。
-- **非同期に届いた結果で編集するときは、`path` を指定してください。** 待っている間に別のファイルに切り替わっていたら、`editor.setText` などは失敗し、違うファイルを書き換えません。
+- If there is no file, `path` is `""`. `line` and `col` are 1-based. The document body is not included because it can be large; read it with `editor.getText` if needed. `selection` is limited to 1 MB (if exceeded, `selectionTruncated` is set), and the full selection can be read with `editor.getSelection`.
+- **When editing in response to an asynchronous result, specify `path`.** If the user has switched to a different file while waiting, `editor.setText` and similar methods fail instead of modifying the wrong file.
 
-**`ui` の `event`**:
+**The `event` in `ui`**:
 
 ```json
 {"plugin":"my-plugin","view":"board","widget":"items","kind":"select","value":"3","command":null,"arg":null}
 ```
 
-`kind` は `click`(ボタン)`change`(入力・チェック・ドロップダウンの値が変わった)`submit`(入力欄で Enter)`select`(一覧・木・表の項目)`open`(画面が最初に表示された)。`view` が `""` のものは、拡張機能のカードのパネルです。部品に `command` を付けておくと、`ui` ではなく、そのコマンドが `command` として届きます(ボタンの `arg` は `arg` に、そのほかは `{view, widget, kind, value, arg}` が `arg` に入ります)。
+`kind` is `click` (button), `change` (an input, checkbox, or dropdown value changed), `submit` (Enter in an input field), `select` (an item in a list, tree, or table), or `open` (the view was first displayed). A `view` of `""` identifies a panel on a card in the Extensions view. If a widget has a `command`, the command arrives as a `command` request instead of `ui` (a button's `arg` is passed as `arg`; for other widgets, `{view, widget, kind, value, arg}` is passed as `arg`).
 
-**`event` の `data`**: `open` `save` `close` `activeEditor` は `{path}`、`config` は `{key, value}`(設定が変わった)、そのほかは null です。今のファイルや選択は `context` で分かります。
+**The `data` in `event`**: `open` `save` `close` `activeEditor` carry `{path}`; `config` carries `{key, value}` (a setting changed); all others carry null. The current file and selection are available in `context`.
 
-### プラグインから RustCode へ
+### From the Plugin to RustCode
 
-`id` を付ければ返事が返り、付けなければ通知(返事なし)になります。
+Include an `id` to receive a response. Requests without an `id` are notifications (no response).
 
 ```json
 {"jsonrpc":"2.0","id":7,"method":"workspace.readFile","params":{"path":"src/main.rs"}}
@@ -247,109 +249,109 @@ rustcode.run();
 {"jsonrpc":"2.0","id":8,"error":{"code":-32001,"message":"workspace.read の権限が許可されていません"}}
 ```
 
-| code | 意味 |
+| code | Meaning |
 |---|---|
-| -32602 | 引数が不正 |
-| -32601 | 知らない method |
-| -32001 | 権限がない(DENIED) |
-| -32002 | 失敗した(FAILED。ファイルがない、フォルダーが開かれていない、など) |
-| -32003 | 読み書きの失敗(IO) |
-| -32004 | 大きさや数の上限を超えた(LIMIT) |
-| -32005 | 今は使えない(UNAVAILABLE) |
+| -32602 | Invalid parameters |
+| -32601 | Unknown method |
+| -32001 | Permission denied (DENIED) |
+| -32002 | Operation failed (FAILED; file not found, folder not open, etc.) |
+| -32003 | Read or write failure (IO) |
+| -32004 | Size or count limit exceeded (LIMIT) |
+| -32005 | Currently unavailable (UNAVAILABLE) |
 
-返事は、依頼を出した順に返るとは限りません(時間のかかる依頼は、あとから返ります)。プラグインを書くときは、`id` で見分けてください。
+Responses do not necessarily arrive in request order (slower requests return later). When writing a plugin, distinguish them using `id`.
 
-## 6. ホストの機能の一覧
+## 6. Host API Reference
 
-`params` の名前は camelCase です。権限が必要なものは、右の列に書きます。結果の列の「→」が、`result` の値です。
+Parameter names in `params` use camelCase. Where permission is required, it is listed in the table. The arrow (→) in the result column denotes the value of `result`.
 
-### エディター・ウィンドウ(権限なし)
+### Editor and Window (No Permissions Required)
 
-| method | params | 結果 |
+| method | params | Result |
 |---|---|---|
 | `editor.get` | | → `{path, name, language, line, col, selection, text, workspace}` |
-| `editor.getText` / `editor.getSelection` | | → 文字列 |
-| `editor.setText` | `text`, `path?` | 表示中のファイルの全文を置き換える |
-| `editor.replaceSelection` | `text`, `path?` | 選択範囲を置き換える(選択がなければ挿入) |
-| `editor.goto` | `line`, `col` | 1 から数える |
-| `editor.open` | `path` | ファイルを開く(フォルダーの外は `fs` が必要。開いたタブの本文は `workspace.read` か `fs` がないと `editor.getText` などで読めない) |
-| `editor.newDocument` | `text`, `language?` | 内容を持つ、名前のない新しいタブを開く(結果の表示用)。`language` は `"json"` `"diff"` `"rust"` などの名前か拡張子。8 MB まで。1 回の呼び出しで `file.new` と合わせて 2 回まで |
-| `editor.setDecorations` | `decorations`, `path?` | 行や範囲の装飾。`{line, col?, endLine?, endCol?, kind: highlight\|underline\|line\|gutter\|after, color?, hover?, text?}`(`color` は `#RRGGBB` か `error` `warning` `info` `success` `accent`、`text` は `after` で行末に出す文字)。空の配列で消す |
-| `editor.setDiagnostics` | `diagnostics`, `path?` | 「問題」パネルと波線。`{line, col?, endLine?, endCol?, severity: error\|warning\|info\|hint, message}` |
-| `languages.setCompletions` | `language`, `items` | 入力候補。`language` は拡張子か `"*"`。`{label, insert?, detail?}` |
-| `commands.run` | `command`, `arg?` | 別のコマンドを実行する(完全な ID: `plugin.<id>.<コマンド>` または組み込み)。`file.save` はディスクを書き換えるので `workspace.write`(フォルダーの外のファイルなら `fs`)が要る |
-| `window.notify` | `message` | 通知 |
-| `log` | `message` | 「出力」パネルに記録 |
-| `window.setStatus` | `id?`, `text`, `tooltip?`, `command?` | ステータスバーの項目(`id` ごとに 1 つ。`text` が `""` なら消す) |
-| `window.setPanel` | `widgets` | 拡張機能のカードのパネル |
-| `window.setView` | `view`, `widgets` | `[[contributes.views]]` の画面の内容 |
-| `window.viewValues` | `view?` | → 入力部品の現在の値 `{部品の id: 値}` |
-| `window.showView` | `view` | 画面を開く |
-| `window.quickPick` | `items`, `title?`, `placeholder?`, `multiple?` | **非同期** → 選んだ値(`multiple` なら配列)か null。項目は文字列か `{label, description?, detail?, value?}` |
-| `window.inputBox` | `title?`, `prompt?`, `value?`, `placeholder?`, `password?` | **非同期** → 文字列か null |
-| `window.confirm` | `message`, `title?`, `buttons?` | **非同期** → 押したボタンの文字列か null |
+| `editor.getText` / `editor.getSelection` | | → string |
+| `editor.setText` | `text`, `path?` | Replace the entire text of the displayed file |
+| `editor.replaceSelection` | `text`, `path?` | Replace the selected range (insert if there is no selection) |
+| `editor.goto` | `line`, `col` | 1-based positions |
+| `editor.open` | `path` | Open a file (`fs` is required outside the folder. Reading the opened tab's text with `editor.getText` or similar methods requires `workspace.read` or `fs`) |
+| `editor.newDocument` | `text`, `language?` | Open a new untitled tab with the supplied content (to display results). `language` is a name or extension such as `"json"` `"diff"` `"rust"`. Up to 8 MB. Up to two calls per invocation, combined with `file.new` |
+| `editor.setDecorations` | `decorations`, `path?` | Decorate lines or ranges. `{line, col?, endLine?, endCol?, kind: highlight\|underline\|line\|gutter\|after, color?, hover?, text?}` (`color` is `#RRGGBB` or `error` `warning` `info` `success` `accent`; `text` is the text shown at the end of a line by `after`). Pass an empty array to clear decorations |
+| `editor.setDiagnostics` | `diagnostics`, `path?` | Problems panel entries and squiggles. `{line, col?, endLine?, endCol?, severity: error\|warning\|info\|hint, message}` |
+| `languages.setCompletions` | `language`, `items` | Completion suggestions. `language` is an extension or `"*"`. `{label, insert?, detail?}` |
+| `commands.run` | `command`, `arg?` | Run another command (full ID: `plugin.<id>.<command>`, or a built-in command). `file.save` writes to disk, so it requires `workspace.write` (`fs` for a file outside the folder) |
+| `window.notify` | `message` | Show a notification |
+| `log` | `message` | Log to the Output panel |
+| `window.setStatus` | `id?`, `text`, `tooltip?`, `command?` | Status bar item (one per `id`; clear it with `text` set to `""`) |
+| `window.setPanel` | `widgets` | Panel on the plugin's card in the Extensions view |
+| `window.setView` | `view`, `widgets` | Content of a view declared with `[[contributes.views]]` |
+| `window.viewValues` | `view?` | → current input widget values `{widget id: value}` |
+| `window.showView` | `view` | Open the view |
+| `window.quickPick` | `items`, `title?`, `placeholder?`, `multiple?` | **Asynchronous** → selected value (an array for `multiple`) or null. Items are strings or `{label, description?, detail?, value?}` |
+| `window.inputBox` | `title?`, `prompt?`, `value?`, `placeholder?`, `password?` | **Asynchronous** → string or null |
+| `window.confirm` | `message`, `title?`, `buttons?` | **Asynchronous** → text of the pressed button or null |
 
-### 設定・保存・タイマー(権限なし)
+### Settings, Storage, and Timers (No Permissions Required)
 
-| method | params | 結果 |
+| method | params | Result |
 |---|---|---|
-| `config.get` | `key` | `[[settings]]` の現在の値 |
-| `storage.get` / `storage.set` / `storage.keys` | `key` / `key`, `value`(null で削除) / | プラグインごとの保存領域(アプリを終了しても残る) |
-| `timers.start` | `delayMs`, `repeat?` | **ストリーム** → `{task}`。`repeat` でなければ、`delayMs` 後に 1 回だけ `task` の通知(`done: true`)が届く |
-| `tasks.cancel` | `task` | 非同期の処理やタイマーを止める |
+| `config.get` | `key` | Current value from `[[settings]]` |
+| `storage.get` / `storage.set` / `storage.keys` | `key` / `key`, `value` (null deletes) / | Per-plugin storage (persists after the app exits) |
+| `timers.start` | `delayMs`, `repeat?` | **Stream** → `{task}`. Unless `repeat` is enabled, one `task` notification (`done: true`) arrives after `delayMs` |
+| `tasks.cancel` | `task` | Stop an asynchronous operation or timer |
 
-### フォルダー内のファイル(`workspace.*`)
+### Files in the Open Folder (`workspace.*`)
 
-パスは、開いているフォルダーからの相対パス(`/` 区切り)です。フォルダーの外や、リンク・ジャンクションの先、`data\` やほかのプラグインのフォルダーは扱えません。
+Paths are relative to the open folder (separated by `/`). The API cannot access paths outside the folder, targets of links or junctions, `data\`, or other plugin folders.
 
-| method | params | 権限 | 結果 |
+| method | params | Permission | Result |
 |---|---|---|---|
-| `workspace.root` | | なし | → フォルダーのパスか `""` |
-| `workspace.list` | `path?`, `recursive?` | `workspace.read` | **非同期** → `[{name, path, isDir, size}]`。`.gitignore` の対象と `.git` は含まない |
-| `workspace.findFiles` | `pattern`, `limit?` | `workspace.read` | **非同期** → パスの配列(glob) |
-| `workspace.search` | `query`, `regex?`, `caseSensitive?`, `include?`, `limit?` | `workspace.read` | **非同期** → `[{path, line, col, endCol, text}]` |
-| `workspace.readFile` | `path` | `workspace.read` | → 文字列(UTF-8 / Shift_JIS を判定、改行は `\n`)。16 MB まで |
+| `workspace.root` | | None | → path of the folder or `""` |
+| `workspace.list` | `path?`, `recursive?` | `workspace.read` | **Asynchronous** → `[{name, path, isDir, size}]`. Excludes entries ignored by `.gitignore` and `.git` |
+| `workspace.findFiles` | `pattern`, `limit?` | `workspace.read` | **Asynchronous** → array of paths (glob) |
+| `workspace.search` | `query`, `regex?`, `caseSensitive?`, `include?`, `limit?` | `workspace.read` | **Asynchronous** → `[{path, line, col, endCol, text}]` |
+| `workspace.readFile` | `path` | `workspace.read` | → string (detects UTF-8 / Shift_JIS; line endings are `\n`). Up to 16 MB |
 | `workspace.stat` | `path` | `workspace.read` | → `{exists, isFile, isDir, size, modifiedMs}` |
-| `workspace.writeFile` | `path`, `text` | `workspace.write` | 既存のファイルの文字コードと改行は保たれる |
+| `workspace.writeFile` | `path`, `text` | `workspace.write` | Preserves the encoding and line endings of an existing file |
 | `workspace.createDir` | `path` | `workspace.write` | |
 | `workspace.rename` | `from`, `to` | `workspace.write` | |
-| `workspace.delete` | `path`, `permanent?` | `workspace.write` | **非同期**。既定はごみ箱 |
+| `workspace.delete` | `path`, `permanent?` | `workspace.write` | **Asynchronous**. Moves to the Recycle Bin by default |
 
-### PC 内のファイル(`fs.*`、`fs` 権限)
+### Files on the Computer (`fs.*`, `fs` Permission)
 
-`C:\...` のようなドライブつきの絶対パスだけを受け付けます(ネットワークの場所は `network` を使います)。`fs.readFile` `fs.writeFile` `fs.list` `fs.stat` `fs.createDir` `fs.rename`(`from` `to`)`fs.delete`(`permanent?`)。結果は `workspace.*` と同じ形です。**どの権限でも、`data\` とほかのプラグインのフォルダーは変更できません。**`data\` の中は読むこともできません(ほかのプラグインの保存領域や設定の値があるため)。
+Only drive-qualified absolute paths such as `C:\...` are accepted (use `network` for network locations). `fs.readFile` `fs.writeFile` `fs.list` `fs.stat` `fs.createDir` `fs.rename` (`from` `to`) `fs.delete` (`permanent?`). Results have the same shapes as `workspace.*`. **No permission allows modifying `data\` or other plugin folders.** The contents of `data\` cannot be read either, because it holds storage and setting values belonging to other plugins.
 
-### 外部プログラム(`process` 権限)
+### External Programs (`process` Permission)
 
-| method | params | 結果 |
+| method | params | Result |
 |---|---|---|
-| `process.exec` | `command`(配列), `cwd?`, `stdin?`, `timeoutMs?` | **非同期** → `{code, stdout, stderr, truncated}`。`cwd` とプログラムの場所にネットワークの場所は指定できません |
-| `process.spawn` | `command`(配列), `cwd?` | **ストリーム** → `{task}` |
-| `process.write` | `task`, `data?`, `close?` | `spawn` した相手の標準入力に送る。`close` で入力を閉じる |
+| `process.exec` | `command` (array), `cwd?`, `stdin?`, `timeoutMs?` | **Asynchronous** → `{code, stdout, stderr, truncated}`. Network locations cannot be used for `cwd` or the program's path |
+| `process.spawn` | `command` (array), `cwd?` | **Stream** → `{task}` |
+| `process.write` | `task`, `data?`, `close?` | Send to standard input of the process started with `spawn`. `close` closes the input |
 
-- `command` は文字列の配列です(`["git", "status"]`)。シェルは通さないので、引用符の心配は要りません。
-- `process.spawn` の `task` には `{type: "stdout"\|"stderr", data}` が届き、最後に `{type: "exit", code}` が `done: true` で届きます。`tasks.cancel` でキャンセルに成功した場合、子プロセスも止まり、SDK はコールバックを解除します。キャンセル後の終了通知には依存しないでください。Python では `rustcode.process.write(task, close=True)` でデータを送らずに標準入力だけを閉じられます。
-- 起動した子は、プラグインを止めたとき(無効化・再読み込み・アプリの終了)に残りません。
+- `command` is an array of strings (`["git", "status"]`). No shell is involved, so shell quoting is unnecessary.
+- A `process.spawn` `task` receives `{type: "stdout"\|"stderr", data}`, then finally `{type: "exit", code}` with `done: true`. If cancellation with `tasks.cancel` succeeds, the child process is stopped and the SDK unregisters the callback. Do not depend on an exit notification after cancellation. In Python, `rustcode.process.write(task, close=True)` closes standard input without sending data.
+- Child processes started through this API do not remain running when the plugin stops (disabling, reloading, or exiting the app).
 
-### ネットワーク(`network` 権限)
+### Network (`network` Permission)
 
-| method | params | 結果 |
+| method | params | Result |
 |---|---|---|
-| `http.request` | `url`, `method?`, `headers?`, `body?`, `timeoutMs?` | **非同期** → `{status, headers, body, truncated}` |
+| `http.request` | `url`, `method?`, `headers?`, `body?`, `timeoutMs?` | **Asynchronous** → `{status, headers, body, truncated}` |
 
-`http://` と `https://` だけです。応答は 16 MB まで、時間の上限は既定で 30 秒(最大 5 分)です。
+Only `http://` and `https://` are supported. Responses are limited to 16 MB. The default timeout is 30 seconds (maximum 5 minutes).
 
-### クリップボード(`clipboard` 権限)
+### Clipboard (`clipboard` Permission)
 
-`clipboard.readText` → 文字列、`clipboard.writeText`(`text`)。
+`clipboard.readText` → string, `clipboard.writeText` (`text`).
 
-## 7. 非同期の処理と結果の受け取り
+## 7. Asynchronous Operations and Results
 
-時間のかかる依頼(フォルダーの走査、プログラムの実行、通信、ダイアログ)を、RustCode は **画面を止めずに別のスレッドで**行います。プラグインから見ると、次の 3 通りです。
+RustCode performs time-consuming requests (folder scanning, running programs, network communications, dialogs) **on separate threads without blocking the UI**. From the plugin's point of view, there are three types of operations.
 
-1. **すぐ返る**: `result` がその場で返ります(`editor.getText` など)。
-2. **あとで返る(非同期)**: 結果が出たときに、依頼の `id` への返事が返ります。それまでほかの依頼も出せます。Python の SDK は返事を待って戻り、JavaScript の SDK は Promise が解決します。
-3. **何度も届く(ストリーム)**: すぐに `{"task": 7}` が返り、あとで **`task` の通知** が届きます。
+1. **Immediate**: `result` is returned immediately (`editor.getText` and similar methods).
+2. **Delayed (asynchronous)**: A response to the request's `id` is returned when the result is ready. You may issue other requests in the meantime. The Python SDK waits for the response before returning; the JavaScript SDK resolves its Promise.
+3. **Multiple results (stream)**: `{"task": 7}` is returned immediately, followed by **`task` notifications** later.
 
 ```json
 {"method":"task","params":{"task":7,"ok":true,"value":{"type":"stdout","data":"abc\n"},"done":false,"context":{...}}}
@@ -357,17 +359,17 @@ rustcode.run();
 {"method":"task","params":{"task":7,"ok":false,"error":{"code":-32002,"message":"..."},"done":true,"context":{...}}}
 ```
 
-- `done: true` で、その `task` は終わりです。
-- プラグインごとの同時の処理は 64 個までです。超えると依頼は -32004(LIMIT)で断られます。
-- 無効化・再読み込み・アプリの終了では、走っている処理がすべて中止されます。
+- `done: true` marks the end of that `task`.
+- Each plugin may have up to 64 concurrent operations. Additional requests are rejected with -32004 (LIMIT).
+- Disabling, reloading, or exiting the app cancels all running operations.
 
-## 8. 画面の部品
+## 8. UI Widgets
 
-`window.setPanel` / `window.setView` に渡す `widgets` は、次の部品の配列です。`type` で種類を決めます。
+The `widgets` passed to `window.setPanel` / `window.setView` are arrays of the following widgets. `type` selects the widget type.
 
-| type | 主な項目 |
+| type | Main fields |
 |---|---|
-| `label` | `text`, `tone`(`normal` `dim` `info` `success` `warning` `error`) |
+| `label` | `text`, `tone` (`normal` `dim` `info` `success` `warning` `error`) |
 | `heading` | `text` |
 | `separator` | |
 | `button` | `id`, `text`, `command`, `arg`, `primary` |
@@ -377,28 +379,28 @@ rustcode.run();
 | `list` | `id`, `items`: `[{id, label, detail, icon}]` |
 | `tree` | `id`, `nodes`: `[{id, label, detail, icon, expanded, children}]` |
 | `table` | `id`, `columns`, `rows` |
-| `progress` | `value`(0〜1), `label` |
+| `progress` | `value` (0–1), `label` |
 | `markdown` | `text` |
 | `slider` | `id`, `label`, `min`, `max`, `step`, `value` |
-| `row` | `children`(横に並べる) |
-| `section` | `id`, `title`, `expanded`, `children`(折りたためるまとまり) |
-| `canvas` | `id`, `width`, `height`, `shapes`(図形を描く。押した位置が `select` で届く) |
+| `row` | `children` (arranged horizontally) |
+| `section` | `id`, `title`, `expanded`, `children` (collapsible group) |
+| `canvas` | `id`, `width`, `height`, `shapes` (draw shapes; the clicked position arrives in a `select` event) |
 
-入力・チェック・ドロップダウン・一覧・木・表には、`command` と `arg` も付けられます。付けると、操作したときにそのコマンドが実行されます。付けなければ `ui` の呼び出しになります(`kind` は `change` `submit` `select`)。くわしい形と上限は [plugins-ui.md](plugins-ui.md) を見てください。
+Inputs, checkboxes, dropdowns, lists, trees, and tables can also include `command` and `arg`. If provided, that command is run when the widget is operated. Otherwise, a `ui` call occurs (with `kind` of `change` `submit` `select`). See [plugins-ui.md](plugins-ui.md) for detailed formats and limits.
 
-画面の内容は、`window.setView` を呼ぶたびに、まるごと置き換わります。入力した文字は `window.viewValues` で読めます。
+Every call to `window.setView` replaces the entire view content. Read entered text using `window.viewValues`.
 
-## 9. ほかの言語で書く
+## 9. Writing Plugins in Other Languages
 
-SDK は、決まりを包んだだけです。どの言語でも、次の流れで書けます。
+The SDK is simply a wrapper around the protocol. You can write a plugin in any language using these steps.
 
-1. 標準入力から 1 行ずつ読み、JSON として解釈する。
-2. `initialize` に、受け取りたいイベントを答える。
-3. `command` `event` `ui` が届いたら処理して、同じ `id` で返事をする。
-4. 依頼は、標準出力に 1 行の JSON で書いて、すぐに `flush` する。デバッグの表示は標準エラー出力へ。
-5. `shutdown` が届いたら(標準入力が閉じたときも)終了する。
+1. Read standard input one line at a time and parse each line as JSON.
+2. Respond to `initialize` with the events you want to receive.
+3. When `command` `event` `ui` arrives, handle it and respond with the same `id`.
+4. Write requests to standard output as one line of JSON and immediately `flush` the output. Send debugging output to standard error.
+5. Exit when `shutdown` arrives (also exit if standard input closes).
 
-PowerShell の最小の例(`command = ["powershell", "-NoProfile", "-File", "main.ps1"]`、`permissions = ["process"]`):
+A minimal PowerShell example (`command = ["powershell", "-NoProfile", "-File", "main.ps1"]`, `permissions = ["process"]`):
 
 ```powershell
 [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -417,16 +419,16 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 }
 ```
 
-依頼の返事を待つ必要があるとき(たとえば `editor.getText` の結果を使うとき)は、自分の依頼に付けた `id` の返事が届くまで、標準入力を読み続けます。その間に届いた別の呼び出しは、あとで処理できるように取っておいてください(SDK のやり方が参考になります)。
+If you need to wait for a request's result (for example, to use the result from `editor.getText`), continue reading standard input until you receive a response with the `id` associated with your request. Keep any other calls received while waiting so you can process them later (the SDK's implementation is a useful reference).
 
-## 10. 制限・終了・デバッグ
+## 10. Limits, Shutdown, and Debugging
 
-- **プロセスの終了処理:** 無効化・再読み込み・アプリの通常終了では、`shutdown` を送って 0.5 秒待ち、それでも動いていれば所有する子プロセス群をまとめて強制終了します。
-  - **Windows:** Job Object で管理しているため、アプリが強制終了された場合も子・孫プロセスは残りません。
-  - **Linux:** 通常終了時はプロセスグループ単位で停止し、直下の子プロセスには `PR_SET_PDEATHSIG` による親終了通知を設定します（グループを離れた子孫や独立起動したプロセスは保証対象外）。
-  - **macOS:** 通常終了時は所有するプロセスグループを停止します（強制終了時の自動停止保証はなく、切り離された子孫の停止も保証しません）。
-- プラグインが終了したり落ちたりすると、終了コードと最後のエラー出力が、拡張機能の画面と「出力」パネルに出ます。自動では再起動しません(「プラグイン: 再読み込み」で起動し直します)。標準出力を閉じたまま動き続けるプラグインは、2 秒後に止めます。
-- RustCode が送ったものをプラグインが読まずに 64 MB 溜まると、プラグインを止めます。逆に、プラグインの出力を RustCode が処理しきれないときは、読むのを待たせるので、プラグインの出力が詰まります(止まるわけではありません)。
-- **デバッグ**: `print`(Python)や `console.log`(Node)の出力、標準エラー出力、例外のトレースバックは、「出力」パネルに `[プラグイン ID]` つきで出ます。通信そのものを確かめたいときは、ターミナルで `python main.py` と実行して、`{"jsonrpc":"2.0","id":"initialize","method":"initialize","params":{"protocol":1,"plugin":{"id":"x","name":"x","dir":"."},"permissions":[],"commands":[]}}` を貼り付けると、返事が見られます。
-- 起動できないとき(`python` が PATH にない、など)は、理由が拡張機能の画面に出ます。ひな形を作るときにも、そのプログラムが見つからなければ知らせます。
-- 通信の版は `initialize` の `protocol`(今は 1)です。互換性のない変更をするときは、この番号が上がります。
+- **Process shutdown:** When a plugin is disabled or reloaded, or the app shuts down normally, RustCode sends `shutdown` and waits 0.5 seconds. If the plugin is still running, RustCode forcibly terminates its owned child processes as a group.
+  - **Windows:** Processes are managed by a Job Object, so even if the app is forcibly terminated, child and grandchild processes do not remain running.
+  - **Linux:** During normal shutdown, processes are stopped as a process group. Direct child processes receive a parent-death notification configured with `PR_SET_PDEATHSIG` (descendants that have left the group and independently launched processes are not covered by this guarantee).
+  - **macOS:** During normal shutdown, RustCode stops the process group it owns (automatic termination upon a forced app exit is not guaranteed, and detached descendants are not guaranteed to stop).
+- If a plugin exits or crashes, its exit code and last error output appear in the Extensions view and Output panel. RustCode does not restart it automatically (use "Plugins: Reload" to start it again). A plugin that closes standard output but continues running is stopped after 2 seconds.
+- If a plugin does not read what RustCode sends and 64 MB accumulates, RustCode stops the plugin. Conversely, if RustCode cannot keep up with the plugin's output, RustCode delays reading it, which blocks the plugin's output (the plugin is not terminated).
+- **Debugging**: Output from `print` (Python) and `console.log` (Node), standard error, and exception tracebacks appear in the Output panel prefixed with `[plugin ID]`. To inspect the communication itself, run `python main.py` in a terminal and paste in `{"jsonrpc":"2.0","id":"initialize","method":"initialize","params":{"protocol":1,"plugin":{"id":"x","name":"x","dir":"."},"permissions":[],"commands":[]}}` to see the response.
+- If the plugin cannot start (for example, `python` is not on PATH), the reason appears in the Extensions view. RustCode also warns when the required program cannot be found while creating a template.
+- The protocol version is the `protocol` in `initialize` (currently 1). This number increases when incompatible changes are made.

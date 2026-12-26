@@ -1,5 +1,7 @@
 # RustCode for Linux (preview)
 
+[日本語](https://github.com/nmk-3/RustCode/blob/main/packaging/linux/README.ja.md)
+
 Portable x86-64 preview build for Ubuntu Desktop 24.04, Debian 13, or other Linux desktops with glibc 2.39 or later. Rust and administrator privileges are not required.
 
 ## Install and launch
@@ -30,11 +32,3 @@ Extract the entire archive into a directory you own and run `./rustcode` from th
   ```
 - **Integrations:** Opening the file manager requires `xdg-utils` (`xdg-open`). Git integration requires `git`. External plugins require their own interpreter.
 - **Run (F5):** Uses the declared interpreter for executable `.sh` scripts and `/bin/sh` for non-executable `.sh` files. Each Run starts a fresh shell rather than typing into a live terminal session.
-
-## 日本語
-
-Ubuntu Desktop 24.04・Debian 13 などの x86_64 向けプレビュー版（glibc 2.39 以上）です。Rust の導入や管理者権限は不要です。
-
-- **導入と起動:** 配布アーカイブは未署名のため、展開前に `sha256sum -c RustCode-v*-linux-x86_64.tar.xz.sha256` で照合してください。自分が所有するフォルダーへ丸ごと展開し、`./rustcode` を実行します（同梱の `plugins` フォルダーは実行ファイルと同じ場所に残してください）。
-- **自動更新:** 対応アーカイブ版では更新ごとに確認し、検証後に現在と同じ場所へ新版を適用します（復旧用の管理バックアップは最大 1 世代。既存バックアップを検証できない場合は置き換えを中止します）。作業を保存して終了し、普段と同じ場所から起動すると更新後の初回のみ変更履歴が表示されます。旧版（v0.3.0 など）や安全に更新できない配置では、新しい配布物を検証して手動展開してください（`sudo` で更新しないでください）。
-- **必要な環境:** X11 では `libxkbcommon-x11-0`、ファイル選択・別名保存には動作する `xdg-desktop-portal` のファイル選択バックエンドまたは `zenity` が必要です。日本語表示には `fonts-noto-cjk` などの日本語フォントを推奨します。VM で描画エラーが出る場合は `LIBGL_ALWAYS_SOFTWARE=1 WGPU_BACKEND=opengl ./rustcode` を試してください。

@@ -299,7 +299,7 @@ impl GitState {
         let changes: Vec<&Entry> =
             snapshot.entries.iter().filter(|e| e.work.is_some() && !conflicted(e)).collect();
 
-        egui::ScrollArea::vertical().id_salt("git-lists").auto_shrink(false).show(ui, |ui| {
+        git_lists_scroll(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if conflicts.is_empty() && staged.is_empty() && changes.is_empty() {
                 clean_note(ui, theme);
@@ -380,8 +380,7 @@ impl GitState {
         let last = snapshot.history.len() - 1;
         for (i, commit) in snapshot.history.iter().enumerate() {
             let unsent = snapshot.head.upstream.is_some() && i < snapshot.head.ahead as usize;
-            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-            history_row(ui, theme, rect, &response, commit, i == 0, i == last, unsent, now);
+            let response = history_row(ui, theme, commit, i == 0, i == last, unsent, now);
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             let response = response.on_hover_ui(|ui| commit_tooltip(ui, theme, commit, unsent, now));
             if response.clicked() {
@@ -411,6 +410,26 @@ impl GitState {
             }
         }
     }
+}
+
+// Reserve a permanent gutter for the floating scrollbar, so the content
+// never resizes or sits underneath the handle as it appears or expands.
+fn git_lists_scroll(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        let scroll = &mut ui.spacing_mut().scroll;
+        scroll.floating = true;
+        scroll.floating_allocated_width = 0.0;
+        scroll.bar_width = 5.0;
+        scroll.floating_width = 5.0;
+        let gutter = scroll.bar_width + scroll.bar_outer_margin.max(0.0) + 5.0;
+        egui::ScrollArea::vertical().id_salt("git-lists").auto_shrink(false).show(ui, |ui| {
+            ui.set_width((ui.available_width() - gutter).max(1.0));
+            let mut clip = ui.clip_rect();
+            clip.max.x = clip.max.x.min(ui.max_rect().right());
+            ui.set_clip_rect(clip);
+            add_contents(ui);
+        });
+    });
 }
 
 /// 開いたコミットの、変わったファイル。押すと差分を開く。
@@ -822,23 +841,100 @@ fn change_row(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
+const HISTORY_BADGE_HEIGHT: f32 = 16.0;
+const HISTORY_BADGE_PADDING: f32 = 4.0;
+const HISTORY_BADGE_GAP: f32 = 4.0;
+
+struct HistoryLayout {
+    subject: std::sync::Arc<egui::Galley>,
+    time: std::sync::Arc<egui::Galley>,
+    badges: Vec<std::sync::Arc<egui::Galley>>,
+    badge_bg: Color32,
+    badge_fg: Color32,
+}
+
+impl HistoryLayout {
+    fn metadata_height(&self) -> f32 {
+        self.time.size().y.max(HISTORY_BADGE_HEIGHT)
+    }
+
+    #[cfg(test)]
+    fn metadata_width(&self) -> f32 {
+        self.time.size().x + self.badges.iter().map(|badge| {
+            badge.size().x + HISTORY_BADGE_PADDING * 2.0 + HISTORY_BADGE_GAP
+        }).sum::<f32>()
+    }
+}
+
+/// Give the subject the full row width; keep time and references on a
+/// separate, bounded metadata line. The subject may use up to two lines.
+fn history_layout(ui: &egui::Ui, theme: &Theme, commit: &Commit, first: bool, now: i64, width: f32) -> HistoryLayout {
+    let width = width.max(1.0);
+    let mut title = format(13.0, theme.text);
+    if first {
+        title.font_id = crate::theme::semibold(ui.ctx(), 13.0);
+    }
+    let mut subject = LayoutJob::single_section(commit.subject.clone(), title);
+    subject.wrap = TextWrapping { max_width: width, max_rows: 2, ..Default::default() };
+    let subject = ui.painter().layout_job(subject);
+    let time = ui.painter().layout_job(elided(
+        LayoutJob::single_section(relative_time(now, commit.time), format(11.0, theme.text_dim)), width,
+    ));
+    let badge_bg = theme.accent_soft(theme.side_bar, 0.18);
+    let badge_fg = crate::theme::ensure_contrast(theme.accent_text(badge_bg), badge_bg, 4.5);
+    let mut remaining = width - time.size().x;
+    let mut badges = Vec::new();
+    for name in &commit.refs {
+        let name = name.strip_prefix("HEAD -> ").or_else(|| name.strip_prefix("tag: ")).unwrap_or(name);
+        if name == "HEAD" || name.ends_with("/HEAD") {
+            continue;
+        }
+        let room = remaining - HISTORY_BADGE_GAP - HISTORY_BADGE_PADDING * 2.0;
+        // On the narrowest sidebar, keep the date and existing complete badges
+        // readable. The tooltip still includes every full reference.
+        if room < 12.0 {
+            break;
+        }
+        let badge = ui.painter().layout_job(elided(
+            LayoutJob::single_section(name.to_owned(), format(10.5, badge_fg)), room,
+        ));
+        if badge.size().x > room {
+            break;
+        }
+        remaining -= badge.size().x + HISTORY_BADGE_PADDING * 2.0 + HISTORY_BADGE_GAP;
+        let elided = badge.elided;
+        badges.push(badge);
+        if elided {
+            break;
+        }
+    }
+    HistoryLayout { subject, time, badges, badge_bg, badge_fg }
+}
+
 fn history_row(
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     theme: &Theme,
-    rect: Rect,
-    response: &Response,
     commit: &Commit,
     first: bool,
     last: bool,
     unsent: bool,
     now: i64,
-) {
-    let painter = ui.painter();
-    if response.hovered() || response.context_menu_opened() {
-        painter.rect_filled(rect, 6.0, theme.hover);
+) -> Response {
+    let width = ui.available_width();
+    let layout = history_layout(ui, theme, commit, first, now, width - 28.0);
+    let height = (layout.subject.size().y + layout.metadata_height() + 12.0).max(38.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
     }
-    let dot = pos2(rect.left() + 8.0, rect.center().y);
+    let painter = ui.painter().with_clip_rect(rect);
+    let row = rect.shrink2(vec2(1.0, 0.5));
+    if response.hovered() || response.context_menu_opened() || response.has_focus() {
+        painter.rect_filled(row, 5.0, theme.hover);
+    } else if first {
+        painter.rect_filled(row, 5.0, theme.accent_soft(theme.side_bar, 0.08));
+    }
+    let dot = pos2(rect.left() + 8.0, rect.top() + 11.5);
     let line = Stroke::new(1.5, theme.text_dim.gamma_multiply(0.7));
     if !first {
         painter.line_segment([pos2(dot.x, rect.top()), dot], line);
@@ -850,25 +946,25 @@ fn history_row(
     let center = if first { color } else { theme.side_bar };
     painter.circle(dot, 4.0, center, Stroke::new(1.8, color));
 
-    let time = painter.layout_no_wrap(relative_time(now, commit.time), FontId::proportional(11.0), theme.text_dim);
-    let right = rect.right() - time.size().x - 6.0;
-    painter.galley(pos2(right, rect.center().y - time.size().y / 2.0), time, theme.text_dim);
-
-    let mut job = LayoutJob::default();
-    for name in &commit.refs {
-        let name = name.strip_prefix("HEAD -> ").or_else(|| name.strip_prefix("tag: ")).unwrap_or(name);
-        if name == "HEAD" || name.ends_with("/HEAD") {
-            continue;
-        }
-        let mut badge = format(10.5, theme.badge_fg);
-        badge.background = theme.badge_bg;
-        badge.expand_bg = 2.0;
-        job.append(name, 2.0, badge);
-        job.append("", 6.0, format(12.5, theme.text));
+    let x = rect.left() + 20.0;
+    let y = rect.top() + 4.0;
+    let meta_y = y + layout.subject.size().y + 2.0;
+    let meta_center = meta_y + layout.metadata_height() / 2.0;
+    painter.galley(pos2(x, y), layout.subject, theme.text);
+    let mut badge_x = x + layout.time.size().x + HISTORY_BADGE_GAP;
+    painter.galley(pos2(x, meta_center - layout.time.size().y / 2.0), layout.time, theme.text_dim);
+    for badge in layout.badges {
+        let size = vec2(badge.size().x + HISTORY_BADGE_PADDING * 2.0, HISTORY_BADGE_HEIGHT);
+        let badge_rect = Rect::from_min_size(pos2(badge_x, meta_center - size.y / 2.0), size);
+        painter.rect_filled(badge_rect, 4.0, layout.badge_bg);
+        painter.galley(badge_rect.center() - badge.size() / 2.0, badge, layout.badge_fg);
+        badge_x += size.x + HISTORY_BADGE_GAP;
     }
-    job.append(&commit.subject, 0.0, format(12.5, theme.text));
-    let galley = painter.layout_job(elided(job, right - rect.left() - 26.0));
-    painter.galley(pos2(rect.left() + 20.0, rect.center().y - galley.size().y / 2.0), galley, theme.text);
+    if !last {
+        let divider = Stroke::new(1.0, crate::theme::mix(theme.side_bar, theme.text_dim, 0.15));
+        painter.line_segment([pos2(x, rect.bottom() - 0.5), pos2(rect.right() - 6.0, rect.bottom() - 0.5)], divider);
+    }
+    response
 }
 
 fn commit_tooltip(ui: &mut egui::Ui, theme: &Theme, commit: &Commit, unsent: bool, now: i64) {
@@ -910,5 +1006,65 @@ mod button_tests {
             assert_ne!(fill, theme.button_bg);
             assert_eq!(button_colors(&theme, false, true), (theme.button_bg, theme.button_fg));
         }
+    }
+
+    #[test]
+    fn git_list_width_and_clip_stay_clear_of_the_scrollbar() {
+        for width in [180.0, 320.0, 600.0] {
+            let ctx = egui::Context::default();
+            Theme::dark_modern().apply(&ctx);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 300.0));
+            let mut short_width = 0.0;
+            for frame in 0..12 {
+                let mut actual_width = 0.0;
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(frame) * 0.1), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let outer_right = ui.available_rect_before_wrap().right();
+                    git_lists_scroll(ui, |ui| {
+                        actual_width = ui.available_width();
+                        assert!(outer_right - ui.max_rect().right() >= 10.0);
+                        assert!(ui.clip_rect().right() <= ui.max_rect().right());
+                        ui.allocate_exact_size(vec2(actual_width, if frame < 6 { 20.0 } else { 900.0 }), Sense::hover());
+                    });
+                });
+                output.textures_delta.clear();
+                if frame == 5 {
+                    short_width = actual_width;
+                }
+                if frame >= 6 {
+                    assert!((short_width - actual_width).abs() < 0.01, "width changed: {short_width} -> {actual_width}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn history_subject_wraps_to_two_lines_and_metadata_stays_separate() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark_modern();
+        theme.apply(&ctx);
+        let commit = Commit {
+            short: "1234567".into(), id: "1234567890".into(), author: "Test".into(), time: 0,
+            refs: vec!["HEAD -> main".into(), "tag: v0.3.2".into(), "origin/main".into(), "very-long-ref-name".repeat(20)],
+            subject: "Prepare v0.3.2 with improved LSP, editor stability and Apple Silicon support".into(),
+            message: String::new(),
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let narrow = history_layout(ui, &theme, &commit, true, 5 * 3600, 210.0);
+            assert_eq!(narrow.subject.rows.len(), 2);
+            assert_eq!(narrow.time.rows.len(), 1);
+            assert!(!narrow.badges.is_empty());
+            assert!(narrow.badges.iter().all(|badge| badge.rows.len() == 1));
+            assert!(narrow.subject.size().x <= 211.0 && narrow.metadata_width() <= 211.0);
+            assert!(narrow.time.text().starts_with(&relative_time(5 * 3600, 0)));
+            let wide = history_layout(ui, &theme, &commit, false, 5 * 3600, 1000.0);
+            assert_eq!(wide.subject.rows.len(), 1);
+            let mut short_commit = commit.clone();
+            short_commit.subject = "Update README".into();
+            let short = history_layout(ui, &theme, &short_commit, true, 5 * 3600, 210.0);
+            assert_eq!(short.subject.rows.len(), 1);
+            assert!(short.subject.size().y < narrow.subject.size().y);
+        });
+        output.textures_delta.clear();
     }
 }

@@ -143,7 +143,7 @@ Plugins that need files, the network, the clipboard or external programs must de
 > [!WARNING]
 > A plugin with the `process` permission can do anything you can do on your PC. Only approve authors you trust.
 
-Guides: [PLUGINS.md](PLUGINS.md) · [Process plugins](docs/plugins-process.md) · [Plugin UI](docs/plugins-ui.md) · [Official plugin updates](docs/official-plugins.md) (plugin guides are in Japanese, except the language pack chapter and official plugin specification)
+Guides: [PLUGINS.md](PLUGINS.md) · [Process plugins](docs/plugins-process.md) · [Plugin UI](docs/plugins-ui.md) · [Official plugin updates](docs/official-plugins.md) · [日本語のプラグイン開発ガイド](https://github.com/nmk-3/RustCode/blob/main/PLUGINS.ja.md)
 
 ## Building from source
 

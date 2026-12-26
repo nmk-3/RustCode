@@ -1280,27 +1280,26 @@ fn prose(markdown: &str) -> String {
 
 #[test]
 fn every_documented_function_is_registered_and_every_registered_function_is_documented() {
-    let guide = include_str!("../../../PLUGINS.md");
     let registered = registered_functions();
-    let text = prose(guide);
     let call = regex::Regex::new(r"`([a-z][a-z0-9_]*)\(").unwrap();
-    let documented: BTreeSet<String> = call.captures_iter(&text).map(|c| c[1].to_owned()).collect();
-    // イベントの関数や、Rhai の標準の関数は、登録したものではない。
-    let standard = ["s", "array", "e", "cb", "print", "debug", "sub_string", "pad", "truncate", "crop", "to_upper", "to_lower", "t", "tf", "mark", "t_dyn"];
-    for name in &documented {
-        let known = registered.contains(name) || name.starts_with("on_") || standard.contains(&name.as_str());
-        assert!(known, "PLUGINS.md の `{name}(` は、登録されていない関数です");
-    }
-    // 無効にしている sleep と、標準を上書きしている replace は、文書にない。
-    for name in registered.iter().filter(|n| !["sleep", "replace"].contains(&n.as_str())) {
-        assert!(documented.contains(name), "関数 {name} が PLUGINS.md に書かれていません");
+    for guide in [include_str!("../../../PLUGINS.md"), include_str!("../../../PLUGINS.ja.md")] {
+        let text = prose(guide);
+        let documented: BTreeSet<String> = call.captures_iter(&text).map(|c| c[1].to_owned()).collect();
+        // イベントの関数や、Rhai の標準の関数は、登録したものではない。
+        let standard = ["s", "array", "e", "cb", "print", "debug", "sub_string", "pad", "truncate", "crop", "to_upper", "to_lower", "t", "tf", "mark", "t_dyn"];
+        for name in &documented {
+            let known = registered.contains(name) || name.starts_with("on_") || standard.contains(&name.as_str());
+            assert!(known, "PLUGINS.md の `{name}(` は、登録されていない関数です");
+        }
+        // 無効にしている sleep と、標準を上書きしている replace は、文書にない。
+        for name in registered.iter().filter(|n| !["sleep", "replace"].contains(&n.as_str())) {
+            assert!(documented.contains(name), "関数 {name} が PLUGINS.md に書かれていません");
+        }
     }
 }
 
 #[test]
 fn the_api_table_matches_the_host_calls_the_permissions_and_both_sdks() {
-    let guide = include_str!("../../../PLUGINS.md");
-    let process_doc = include_str!("../../../docs/plugins-process.md");
     let call_source = include_str!("api/call.rs");
     let python = include_str!("../../../sdk/python/rustcode.py");
     let javascript = include_str!("../../../sdk/javascript/rustcode.js");
@@ -1317,7 +1316,7 @@ fn the_api_table_matches_the_host_calls_the_permissions_and_both_sdks() {
     let variant_name = regex::Regex::new(r"Self::(\w+)").unwrap();
     for caps in arm.captures_iter(permission_fn) {
         let permission = match caps.get(3).map(|m| m.as_str()) {
-            None => "なし",
+            None => "None",
             Some("WorkspaceRead") => "workspace.read",
             Some("WorkspaceWrite") => "workspace.write",
             Some("Fs") => "fs",
@@ -1332,29 +1331,48 @@ fn the_api_table_matches_the_host_calls_the_permissions_and_both_sdks() {
     }
     assert_eq!(needed.len(), method_of.len(), "権限の分類に漏れがあります");
 
-    // 文書側: 対応表。
-    let start = guide.find("<!-- api-table -->").unwrap();
-    let end = guide.find("<!-- /api-table -->").unwrap();
-    let mut seen = BTreeSet::new();
-    for row in guide[start..end].lines().filter(|l| l.starts_with("| `")) {
-        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
-        let method = cells[1].trim_matches('`');
-        assert!(seen.insert(method.to_owned()), "{method} が二重に書かれています");
-        let permission = *needed.get(method).unwrap_or_else(|| panic!("{method} は実装にありません"));
-        assert!(cells[3].trim_matches('`').starts_with(permission), "{method}: 権限の欄 {:?} が実装の {permission} と違います", cells[3]);
-        // Rhai の関数がすべて登録されている。
-        let names: Vec<&str> = cells[2].split('`').filter_map(|part| part.split_once('(').map(|(n, _)| n)).collect();
-        assert!(!names.is_empty(), "{method} に Rhai の関数がありません");
-        for name in names {
-            assert!(registered.contains(name), "{method}: Rhai に {name} がありません");
+    for (guide, process_doc, no_permission) in [
+        (include_str!("../../../PLUGINS.md"), include_str!("../../../docs/plugins-process.md"), "None"),
+        (include_str!("../../../PLUGINS.ja.md"), include_str!("../../../docs/plugins-process.ja.md"), "なし"),
+    ] {
+        // 文書側: 対応表。
+        let start = guide.find("<!-- api-table -->").unwrap();
+        let end = guide.find("<!-- /api-table -->").unwrap();
+        let mut seen = BTreeSet::new();
+        for row in guide[start..end].lines().filter(|l| l.starts_with("| `")) {
+            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+            let method = cells[1].trim_matches('`');
+            assert!(seen.insert(method.to_owned()), "{method} が二重に書かれています");
+            let permission = *needed.get(method).unwrap_or_else(|| panic!("{method} は実装にありません"));
+            let permission = if permission == "None" { no_permission } else { permission };
+            assert!(cells[3].trim_matches('`').starts_with(permission), "{method}: 権限の欄 {:?} が実装の {permission} と違います", cells[3]);
+            // Rhai の関数がすべて登録されている。
+            let names: Vec<&str> = cells[2].split('`').filter_map(|part| part.split_once('(').map(|(n, _)| n)).collect();
+            assert!(!names.is_empty(), "{method} に Rhai の関数がありません");
+            for name in names {
+                assert!(registered.contains(name), "{method}: Rhai に {name} がありません");
+            }
+            // どちらの SDK からも呼べて、外部プロセス型の文書にも載っている。
+            assert!(python.contains(&format!("\"{method}\"")), "{method} が Python の SDK にありません");
+            assert!(javascript.contains(&format!("\"{method}\"")), "{method} が JavaScript の SDK にありません");
+            assert!(process_doc.contains(&format!("`{method}`")), "{method} が docs/plugins-process.md にありません");
         }
-        // どちらの SDK からも呼べて、外部プロセス型の文書にも載っている。
-        assert!(python.contains(&format!("\"{method}\"")), "{method} が Python の SDK にありません");
-        assert!(javascript.contains(&format!("\"{method}\"")), "{method} が JavaScript の SDK にありません");
-        assert!(process_doc.contains(&format!("`{method}`")), "{method} が docs/plugins-process.md にありません");
+        let all: BTreeSet<String> = needed.keys().cloned().collect();
+        assert_eq!(seen, all, "対応表に載っていない(または余分な)メソッド");
     }
-    let all: BTreeSet<String> = needed.keys().cloned().collect();
-    assert_eq!(seen, all, "対応表に載っていない(または余分な)メソッド");
+}
+
+#[test]
+fn localized_plugin_guides_keep_the_same_executable_examples() {
+    for (english, japanese) in [
+        (include_str!("../../../PLUGINS.md"), include_str!("../../../PLUGINS.ja.md")),
+        (include_str!("../../../docs/plugins-process.md"), include_str!("../../../docs/plugins-process.ja.md")),
+        (include_str!("../../../docs/plugins-ui.md"), include_str!("../../../docs/plugins-ui.ja.md")),
+    ] {
+        for language in ["toml", "rhai", "python", "js", "javascript", "json", "powershell", "rust", "bash", "sh", "text"] {
+            assert_eq!(code_blocks(english, language), code_blocks(japanese, language), "{language}");
+        }
+    }
 }
 
 #[test]

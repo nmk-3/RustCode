@@ -1,5 +1,7 @@
 # Releasing RustCode
 
+[日本語](https://github.com/nmk-3/RustCode/blob/main/docs/releasing.ja.md)
+
 Run these commands from the repository root on Windows with stable Rust (x86_64 MSVC), the Visual Studio C++ build tools and the Windows SDK. Install Git, Python 3 and Node.js for the integration tests.
 
 ## Build and verify
@@ -63,10 +65,10 @@ format, with localized labels and descriptions:
   format remain readable; don't rewrite published releases or historical
   sections just to add summaries.
 
-今後のリリースでは、各バージョンの変更履歴に上記の英語・日本語の
-要約を4項目ずつ追加してください。見出しは固定、項目名は80バイト以内、
-説明は320バイト以内の短い一行とし、詳細な変更内容やインストール方法・
-注意点は従来どおり残します。
+For future releases, add four English and four Japanese summary rows to each
+version's changelog section as shown above. Keep the headings fixed, each
+label within 80 bytes, and each description within 320 bytes on one short
+line. Preserve the full changes, installation instructions and cautions.
 
 ### Official language-pack compatibility
 
@@ -96,13 +98,13 @@ See [Official plugins](official-plugins.md) for the distribution trust model.
 
 The Windows binaries are unsigned. macOS bundles are ad-hoc signed, not Developer ID signed or notarized. Gatekeeper may block downloaded apps. Compare checksums with the files from the **same build**. If signing is added later, sign before calculating hashes and testing the packages. Keep the Inno Setup `AppId` unchanged across upgrades.
 
-## 公開前の確認
+## Pre-publication checklist
 
-`main` の Windows・Linux CI と macOS Preview（Apple Silicon / Intel）が成功したコミットに、`editor/Cargo.toml` と一致する `v0.3.2` のようなタグを付けて送信します。タグの Release ワークフローは再検証して下書きを作ります。Windows のインストーラー・ZIP、Linux の `tar.xz`、Mac 2 種の ZIP と各 `.sha256`（配布物 5 種・計 10 点）をダウンロードして照合し、対象 OS で試してから公開します。v0.3.2 から Apple Silicon は正式版、Intel Mac と Linux はプレビュー版です。Intel は CI を維持し、実機検証は省略可能とします。
+Tag a commit on `main` that has passed Windows and Linux CI and both macOS Preview jobs (Apple Silicon and Intel), using a tag such as `v0.3.2` that matches `editor/Cargo.toml`. Push the tag to trigger the Release workflow, which verifies the build again and creates a draft. Download and verify Windows Setup and ZIP, the Linux `tar.xz`, the two Mac ZIPs and their respective `.sha256` files (five distribution packages, ten assets in total). Test the packages on their target operating systems before publishing. From v0.3.2, Apple Silicon is a stable distribution; Intel Mac and Linux remain previews. Keep Intel CI in place; physical Intel Mac testing is optional.
 
-## Linux 開発ビルド
+## Linux development build
 
-Linux x86_64 はプレビューです。インストーラーではなく、ポータブルな tar.xz を配布します。Ubuntu のネイティブ依存は [CI の Linux ジョブ](../.github/workflows/ci.yml) とそろえてください。Rust の安定版、Git、Node.js、Python 3 を使用します。
+Linux x86_64 is a preview. It is distributed as a portable tar.xz archive instead of an installer. Match Ubuntu's native dependencies to [the Linux CI job](../.github/workflows/ci.yml). Use stable Rust, Git, Node.js and Python 3.
 
 ```sh
 rustup component add clippy rust-analyzer rust-src
@@ -111,10 +113,10 @@ RUSTCODE_I18N_STRICT=1 cargo test --manifest-path editor/Cargo.toml --locked
 cargo run --manifest-path editor/Cargo.toml --locked
 ```
 
-- 設定には `$XDG_CONFIG_HOME/rustcode`（既定は `~/.config/rustcode`）を使います。実行時データとユーザープラグインは、それぞれ `$XDG_DATA_HOME/rustcode/data` と `$XDG_DATA_HOME/rustcode/plugins`（既定のデータルートは `~/.local/share`）に分かれます。`RUSTCODE_HOME` によるポータブル構成を優先します。
-- ヘッドレス CI ではビルド、回帰テスト、SDK を検証します。X11 と Wayland のタイトルバー・ターミナル・ファイルダイアログ・クリップボードは各デスクトップで別に確認します。ファイルマネージャーで表示する機能には `xdg-utils` の `xdg-open` が必要です。Wayland のプラグイン向けクリップボードはコンポジターが対応するプロトコルに依存します。
-- 配布アーカイブをビルドするには、Ubuntu 24.04 x86_64 で `bash packaging/linux/package.sh` を実行します。既定の出力は `dist/` です。タグでビルドする場合は `RUSTCODE_RELEASE_TAG=v0.3.2` のように指定します。
-- 公開前に `sha256sum -c RustCode-v*-linux-x86_64.tar.xz.sha256` で確認し、展開後に `./rustcode` を実行します。CI は X11 のウィンドウ表示を確認します。Ubuntu の実デスクトップまたは VirtualBox 上で起動、編集、保存、ターミナル、ファイルダイアログとクリップボードを確認してください。Wayland は別セッションで確認します。
+- Settings are stored in `$XDG_CONFIG_HOME/rustcode` (default: `~/.config/rustcode`). Runtime data and user plugins are stored separately in `$XDG_DATA_HOME/rustcode/data` and `$XDG_DATA_HOME/rustcode/plugins` (default data root: `~/.local/share`). A portable configuration specified by `RUSTCODE_HOME` takes precedence.
+- Headless CI verifies builds, regression tests and the SDK. Test the title bar, terminal, file dialogs and clipboard on X11 and Wayland desktops separately. Revealing files in the file manager requires `xdg-open` from `xdg-utils`. The plugin clipboard on Wayland depends on the protocols supported by the compositor.
+- To build the distribution archive, run `bash packaging/linux/package.sh` on Ubuntu 24.04 x86_64. The default output directory is `dist/`. For a tagged build, specify a tag such as `RUSTCODE_RELEASE_TAG=v0.3.2`.
+- Before publishing, verify the checksum with `sha256sum -c RustCode-v*-linux-x86_64.tar.xz.sha256` and run `./rustcode` after extracting the package. CI checks X11 window rendering. On an actual Ubuntu desktop or in VirtualBox, verify startup, editing, saving, the terminal, file dialogs and clipboard. Test Wayland in a separate session.
 
 ## macOS packages
 

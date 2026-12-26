@@ -171,7 +171,10 @@ struct Plugin {
     /// 定義が読めなかった場合は空。
     id: String,
     name: String,
+    /// Stock manifest version; keep unchanged for official identity checks.
     version: String,
+    /// Validated installed official translation overlay, refreshed with translations.
+    official_language_version: Option<String>,
     description: String,
     author: String,
     enabled: bool,
@@ -202,6 +205,7 @@ impl Plugin {
             id: String::new(),
             name,
             version: String::new(),
+            official_language_version: None,
             description: String::new(),
             author: String::new(),
             enabled: true,
@@ -218,6 +222,10 @@ impl Plugin {
             change_failures: 0,
             async_failures: 0,
         }
+    }
+
+    fn display_version(&self) -> &str {
+        self.official_language_version.as_deref().unwrap_or(&self.version)
     }
 
     fn folder_identity(&self) -> String {
@@ -683,11 +691,21 @@ impl PluginHost {
         let mut messages = Vec::new();
         let mut official_targets = Vec::new();
         let data = self.services.borrow().env.storage_dir.clone();
-        for plugin in &self.plugins {
+        for plugin in &mut self.plugins {
+            plugin.official_language_version = None;
             let Some(manifest) = plugin.manifest.as_ref() else { continue };
-            if !plugin.enabled || plugin.error.is_some() || !plugin.approval.allows_running() {
+            if plugin.error.is_some() || !plugin.approval.allows_running() {
                 continue;
             }
+            let enabled = plugin.enabled;
+            // Disabled official packs still have an installed overlay version.
+            // Ordinary disabled plugins are not read; no disabled pack is registered
+            // or made an update candidate.
+            if !enabled && (data.is_none() || official_release::locale(&plugin.id).is_none()
+                || manifest.contributes.translations.len() != 1) {
+                continue;
+            }
+            let mut installed_version = None;
             for (spec, path) in manifest.translation_files(&plugin.dir) {
                 let label = format!("[{}] {}", plugin.id, spec.file);
                 let loaded = path
@@ -695,31 +713,35 @@ impl PluginHost {
                     .and_then(|text| {
                         let mut warnings = Vec::new();
                         let mut table = crate::i18n::parse_pack(&text, &label, &mut warnings);
-                        messages.extend(warnings);
+                        if enabled { messages.extend(warnings); }
                         if table.is_ok()
                             && let Some(data) = &data
                             && let Some(target) = official_packs::identify(plugin, spec, &text)
                         {
-                            if let Some(updated) = official_packs::read_overlay(data, &target) {
+                            if let Some((version, updated)) = official_packs::read_installed(data, &target) {
                                 let mut warnings = Vec::new();
                                 if let Ok(updated_table) = crate::i18n::parse_pack(&updated, &label, &mut warnings) {
                                     table = Ok(updated_table);
-                                    messages.extend(warnings);
+                                    installed_version = Some(version);
+                                    if enabled { messages.extend(warnings); }
                                 }
                             }
-                            official_targets.push(target);
+                            if enabled { official_targets.push(target); }
                         }
                         table
                     });
-                match loaded {
-                    Ok(table) => packs.push(crate::i18n::Pack {
-                        language: spec.language.clone(),
-                        name: spec.name.clone(),
-                        table,
-                    }),
-                    Err(e) => messages.push(format!("{label}: {e}")),
+                if enabled {
+                    match loaded {
+                        Ok(table) => packs.push(crate::i18n::Pack {
+                            language: spec.language.clone(),
+                            name: spec.name.clone(),
+                            table,
+                        }),
+                        Err(e) => messages.push(format!("{label}: {e}")),
+                    }
                 }
             }
+            plugin.official_language_version = installed_version;
         }
         self.official_targets = official_targets;
         self.official_updates.refresh_selection();

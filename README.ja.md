@@ -126,7 +126,7 @@ Kotlin のコマンド依存型補完は、選択された最新候補の単純�
 
 - **既定の選択:** **自動** では OS の言語に合うパックを使います（パックが 1 つだけならそれを使用、複数あって一致しなければ英語）。自分で選ぶにはコマンドパレットから「表示言語の設定」（Configure Display Language）を実行します。安全に関わる確認画面の一部は常に英語で表示されます。
 - **インストーラーとアーカイブの違い:** Windows インストーラーは全言語を含む単一の配布物ですが、新規インストール時は選択したパックだけを展開し、アプリ内更新では現在有効な対応言語だけを更新します（v0.3.0 以前からの初回更新は前回のセットアップ言語を使用）。選択外の既存パックや自作プラグインは削除しません。Windows ZIP・Linux・macOS 版には引き続き全 9 言語を同梱します。
-- **公式プラグインの個別更新:** 認識済みの公式言語パックは [RustCode-Plugins](https://github.com/nmk-3/RustCode-Plugins) から互換性・SHA-256 を検証した翻訳データだけを個別更新でき、同梱ファイルには触れず管理データとして保存します。将来の公式実行型プラグインも配布記録と全ファイルを照合し、利用者の確認と権限再承認を経て更新できます。変更済み・第三者製や安全な保存先を確認できない場合は手動更新です。自動更新設定で無効にでき、詳細は [公式プラグインの配布と更新](docs/official-plugins.md)を参照してください。
+- **公式プラグインの個別更新:** 認識済みの公式言語パックは [RustCode-Plugins](https://github.com/nmk-3/RustCode-Plugins) から互換性・SHA-256 を検証した翻訳データだけを個別更新でき、同梱ファイルには触れず管理データとして保存します。将来の公式実行型プラグインも配布記録と全ファイルを照合し、利用者の確認と権限再承認を経て更新できます。変更済み・第三者製や安全な保存先を確認できない場合は手動更新です。自動更新設定で無効にでき、詳細は [公式プラグインの配布と更新](https://github.com/nmk-3/RustCode/blob/main/docs/official-plugins.ja.md)を参照してください。
 
 ## プラグイン
 
@@ -143,7 +143,7 @@ Kotlin のコマンド依存型補完は、選択された最新候補の単純�
 > [!WARNING]
 > `process` の権限を許可したプラグインは、あなたの PC でできることを何でもできます。信頼できる作者のものだけを許可してください。
 
-詳しくは [PLUGINS.md](PLUGINS.md)、[外部プロセス型](docs/plugins-process.md)、[画面の部品](docs/plugins-ui.md)、[公式プラグインの配布と更新](docs/official-plugins.md)（英語）。
+詳しくは [プラグインの作り方（日本語）](https://github.com/nmk-3/RustCode/blob/main/PLUGINS.ja.md)、[外部プロセス型](https://github.com/nmk-3/RustCode/blob/main/docs/plugins-process.ja.md)、[画面の部品](https://github.com/nmk-3/RustCode/blob/main/docs/plugins-ui.ja.md)、[公式プラグインの配布と更新](https://github.com/nmk-3/RustCode/blob/main/docs/official-plugins.ja.md)。
 
 ## ソースからビルドする
 

@@ -465,7 +465,8 @@ pub(super) fn current_version(data_dir: &Path, target: &Target) -> String {
         .map_or_else(|| target.base_version.into(), |(version, _)| version)
 }
 
-pub(super) fn read_overlay(data_dir: &Path, target: &Target) -> Option<String> {
+#[cfg(test)]
+fn read_overlay(data_dir: &Path, target: &Target) -> Option<String> {
     read_installed(data_dir, target).map(|(_, payload)| payload)
 }
 
@@ -696,6 +697,63 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().ino(), old);
         assert_eq!(read_overlay(&data, &target), Some(second));
         assert_eq!(fs::read(translation_path(&target.dir, target.locale)).unwrap(), original);
+    }
+
+    #[test]
+    fn displayed_language_pack_version_tracks_verified_installed_overlay() {
+        let (_tmp, data, target) = fixture();
+        let manifest_path = target.dir.join("plugin.toml");
+        let manifest_bytes = fs::read(&manifest_path).unwrap();
+        let manifest_text = std::str::from_utf8(&manifest_bytes).unwrap();
+        let translation_path = translation_path(&target.dir, target.locale);
+        let original = fs::read(&translation_path).unwrap();
+        let updated = payload(&target, "Overlay text");
+        let create_host = || {
+            let mut host = super::super::PluginHost::default();
+            host.set_data_dir(&data);
+            host.plugins.push(loaded(&target.dir, manifest_text));
+            host.register_translations();
+            host
+        };
+
+        crate::i18n::set_language("ja");
+        let mut host = create_host();
+        assert_eq!(host.plugins[0].display_version(), "1.0.0");
+        assert_eq!(host.official_targets, vec![target.clone()]);
+        assert!(apply_overlay(&data, &target, "1.0.1", hash(&updated), &updated).unwrap());
+        host.register_translations();
+        assert_eq!(host.plugins[0].display_version(), "1.0.1");
+        assert_eq!(host.plugins[0].version, "1.0.0");
+        assert_eq!(host.plugins[0].manifest.as_ref().unwrap().version, "1.0.0");
+        assert_eq!(crate::i18n::t("Plain Text"), "Overlay text");
+        assert_eq!(host.official_targets, vec![target.clone()]);
+
+        // A fresh host discovers the verified receipt without another download.
+        let mut restarted = create_host();
+        assert_eq!(restarted.plugins[0].display_version(), "1.0.1");
+        restarted.plugins[0].enabled = false;
+        restarted.register_translations();
+        assert_eq!(restarted.plugins[0].display_version(), "1.0.1");
+        assert_eq!(crate::i18n::effective_language(), "en");
+        assert!(restarted.official_targets.is_empty());
+        restarted.plugins[0].enabled = true;
+        restarted.register_translations();
+        assert_eq!(crate::i18n::t("Plain Text"), "Overlay text");
+
+        // An incompatible or corrupt receipt must never claim the updated version.
+        let cache = cache_dir(&data, false).unwrap();
+        let path = receipt(&cache, &target);
+        let mut record: Envelope = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record.sha256 = [0; 32];
+        let corrupt = serde_json::to_vec(&record).unwrap();
+        fs::write(&path, &corrupt).unwrap();
+        restarted.register_translations();
+        assert_eq!(restarted.plugins[0].display_version(), "1.0.0");
+        assert_ne!(crate::i18n::t("Plain Text"), "Overlay text");
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+        assert_eq!(fs::read(&manifest_path).unwrap(), manifest_bytes);
+        assert_eq!(fs::read(&translation_path).unwrap(), original);
+        crate::i18n::set_language("en");
     }
 
     #[test]

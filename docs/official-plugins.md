@@ -1,5 +1,7 @@
 # Official Plugin Distribution
 
+[日本語](https://github.com/nmk-3/RustCode/blob/main/docs/official-plugins.ja.md)
+
 The official distribution source is the separate [nmk-3/RustCode-Plugins](https://github.com/nmk-3/RustCode-Plugins) repository. The core RustCode repository still carries the nine standard language packs as the offline fallback and installer/archive payload. A fresh Windows Setup installs only the chosen pack, and all archive stock hashes remain valid after an independent language update.
 
 ## v0.3.1 Data-Only Update Protocol

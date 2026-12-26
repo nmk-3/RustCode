@@ -249,8 +249,9 @@ fn card(ui: &mut egui::Ui, theme: &Theme, plugin: &Plugin, registered: &[super::
                     ui.add(egui::Label::new(RichText::new(name).size(13.0).color(theme.text)).wrap())
                         .on_hover_ui(|ui| { ui.label(card_identity(plugin)); });
                     let mut meta = Vec::new();
-                    if !plugin.version.is_empty() {
-                        meta.push(format!("v{}", plugin.version));
+                    let version = plugin.display_version();
+                    if !version.is_empty() {
+                        meta.push(format!("v{version}"));
                     }
                     if !plugin.author.is_empty() {
                         meta.push(plugin.author.clone());
@@ -409,6 +410,9 @@ mod tests {
             let mut plugin = Plugin::new("demo".into(), std::path::PathBuf::from("demo"), name.into());
             plugin.id = "demo".into();
             plugin.version = "1.2.3".into();
+            if is_pack {
+                plugin.official_language_version = Some("1.2.4".into());
+            }
             plugin.author = "RustCode".into();
             plugin.description = if is_pack { "English reference / Texte local" } else { "Plugin description" }.into();
             let mut manifest = format!("id = \"demo\"\nname = \"{name}\"\n");
@@ -454,8 +458,9 @@ mod tests {
             let mut expanded = draw(vec![egui::Event::PointerMoved(pos2(299.0, 399.0))]);
             for _ in 0..3 { expanded = draw(Vec::new()); }
             assert!(has(&expanded, &source));
-            assert!(has(&expanded, "v1.2.3 \u{b7} RustCode"));
+            assert!(has(&expanded, if is_pack { "v1.2.4 \u{b7} RustCode" } else { "v1.2.3 \u{b7} RustCode" }));
             if is_pack {
+                assert!(!has(&expanded, "v1.2.3 \u{b7} RustCode"));
                 assert!(has(&expanded, "French Language Pack"));
                 assert!(has(&expanded, "Texte local"));
                 assert!(has(&expanded, "English reference"));
