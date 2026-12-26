@@ -1,5 +1,6 @@
 //! Apply an approved archive only inside its verified user-owned installation.
 //! Stage beside the install, retain the previous generation, and never auto-launch it.
+use crate::update::identity::parse_version as semver;
 use ring::digest::Context;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -66,22 +67,6 @@ fn label(kind: ArchiveKind) -> &'static str {
         ArchiveKind::MacArm64 => "macos-arm64",
         ArchiveKind::MacX64 => "macos-x86_64",
     }
-}
-
-fn semver(s: &str) -> Option<[u16; 3]> {
-    let mut it = s.split('.');
-    let mut value = [0; 3];
-    for v in &mut value {
-        let part = it.next()?;
-        if part.is_empty()
-            || !part.bytes().all(|c| c.is_ascii_digit())
-            || (part.len() > 1 && part.starts_with('0'))
-        {
-            return None;
-        }
-        *v = part.parse().ok()?;
-    }
-    it.next().is_none().then_some(value)
 }
 
 fn marker_dir(root: &Path) -> PathBuf {

@@ -110,11 +110,11 @@ impl Needle {
     }
 
     /// 行内の一致を (開始文字位置, 文字数) で返す。重なる一致は数えない。
-    fn find(&self, line: &str, limit: usize, scratch: &mut Vec<char>, cancel: &AtomicBool) -> Vec<(usize, usize)> {
+    fn find(&self, line: &str, limit: usize, scratch: &mut Vec<char>, found: &mut Vec<(usize, usize)>, cancel: &AtomicBool) {
+        found.clear();
         let len = self.folded.len();
-        let mut found = Vec::new();
         if len == 0 {
-            return found;
+            return;
         }
         if let Some(pattern) = &self.pattern {
             let (mut byte, mut chars) = (0, 0);
@@ -133,7 +133,7 @@ impl Needle {
             }
         } else if line.is_ascii() {
             if !self.text.is_ascii() {
-                return found;
+                return;
             }
             let (hay, needle) = (line.as_bytes(), self.text.as_bytes());
             let mut at = 0;
@@ -161,7 +161,6 @@ impl Needle {
                 }
             }
         }
-        found
     }
 }
 
@@ -205,6 +204,7 @@ fn preview(line: &str, start_byte: usize, start: usize, len: usize, (indent, ind
 pub fn search_text(text: &str, needle: &Needle, limit: usize, cancel: &AtomicBool) -> Vec<Match> {
     let mut matches = Vec::new();
     let mut scratch = Vec::new(); // Reused within this file only.
+    let mut hits = Vec::new();
     for (index, line) in text.split('\n').enumerate() {
         if matches.len() >= limit || (index % 512 == 0 && cancel.load(Ordering::Relaxed)) {
             break;
@@ -212,10 +212,10 @@ pub fn search_text(text: &str, needle: &Needle, limit: usize, cancel: &AtomicBoo
         let line = line.strip_suffix('\r').unwrap_or(line);
         // 一致は前から順に並ぶので、バイト位置は前の一致から進めていく。
         let (mut byte, mut chars) = (0, 0);
-        let hits = needle.find(line, limit - matches.len(), &mut scratch, cancel);
+        needle.find(line, limit - matches.len(), &mut scratch, &mut hits, cancel);
         let Some(&(last_start, _)) = hits.last() else { continue };
         let indent = leading_indent(line, last_start);
-        for (start, len) in hits {
+        for &(start, len) in &hits {
             byte += line[byte..].char_indices().nth(start - chars).map_or(line.len() - byte, |(i, _)| i);
             chars = start;
             let (preview, highlight) = preview(line, byte, start, len, indent);
@@ -281,6 +281,28 @@ mod tests {
             .into_iter()
             .map(|m| (m.line, m.col))
             .collect()
+    }
+
+    #[test]
+    fn line_hits_reuse_the_buffer_without_retaining_previous_matches() {
+        let cancel = AtomicBool::new(false);
+        let mut folded = Vec::new();
+        let mut hits = Vec::new();
+        for (needle, line, expected) in [
+            (Needle::new("foo", true), "foo foo foo", vec![(0, 3), (4, 3)]),
+            (Needle::new("foo", false), "FOO foo Foo", vec![(0, 3), (4, 3)]),
+            (Needle::new("foo", false), "日本FOO foo", vec![(2, 3), (6, 3)]),
+            (Needle::with_options("f.o", false, false, true).unwrap(), "日本FOO foo", vec![(2, 3), (6, 3)]),
+        ] {
+            needle.find(line, 2, &mut folded, &mut hits, &cancel);
+            assert_eq!(hits, expected);
+            let allocation = (hits.as_ptr(), hits.capacity());
+            needle.find("no match", 2, &mut folded, &mut hits, &cancel);
+            assert!(hits.is_empty());
+            needle.find(line, 1, &mut folded, &mut hits, &cancel);
+            assert_eq!(hits, expected[..1]);
+            assert_eq!((hits.as_ptr(), hits.capacity()), allocation);
+        }
     }
 
     #[test]

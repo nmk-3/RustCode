@@ -147,6 +147,26 @@ fn update_snapshot(snapshot: &mut Arc<String>, text: &String, other: &Arc<String
     }
 }
 
+/// 先頭・末尾で一致する行の数。末尾は先頭と重複させない。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UnchangedLineEdges {
+    pub old_len: usize,
+    pub new_len: usize,
+    pub head: usize,
+    pub tail: usize,
+}
+
+/// Shift_JIS の元バイトの引き継ぎと LSP 診断の行移動で同じ境界を使う。
+pub(crate) fn unchanged_line_edges(old: &str, new: &str) -> UnchangedLineEdges {
+    let old = old.split('\n');
+    let new = new.split('\n');
+    let (old_len, new_len) = (old.clone().count(), new.clone().count());
+    let head = old.clone().zip(new.clone()).take_while(|(a, b)| a == b).count();
+    let tail = old.rev().zip(new.rev()).take(old_len.min(new_len) - head)
+        .take_while(|(a, b)| a == b).count();
+    UnchangedLineEdges { old_len, new_len, head, tail }
+}
+
 impl Document {
     pub fn untitled(id: u64, number: usize) -> Self {
         Self {
@@ -325,11 +345,9 @@ impl Document {
     fn preserved_lines(&self) -> HashMap<usize, &[u8]> {
         let old = self.saved_text.split('\n');
         let new = self.text.split('\n');
-        let (old_len, new_len) = (old.clone().count(), new.clone().count());
         // まず両端を確定する。同じ文字の行の一方だけを編集しても、他方のコードがずれない。
-        let prefix = old.clone().zip(new.clone()).take_while(|(a, b)| a == b).count();
-        let suffix = old.clone().rev().zip(new.clone().rev()).take(old_len.min(new_len) - prefix)
-            .take_while(|(a, b)| a == b).count();
+        let UnchangedLineEdges { old_len, new_len, head: prefix, tail: suffix } =
+            unchanged_line_edges(&self.saved_text, &self.text);
         let mut kept = HashMap::new();
         let mut middle = HashMap::<&str, (Vec<usize>, Vec<usize>)>::new();
         for (i, line) in old.clone().enumerate() {
@@ -855,6 +873,26 @@ pub fn decode_lf(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::paths::TempDir;
+
+    #[test]
+    fn unchanged_line_edges_match_allocating_reference() {
+        let texts = [
+            "", "\n", "\r", "a", "a\n", "\na", "a\r\nb", "a\nb", "a\nb\n",
+            "x\nx\ny", "x\nx\nx\ny", "日本\n😀\n", "日本\n変更\n😀\n",
+        ];
+        for old in texts {
+            for new in texts {
+                let a: Vec<_> = old.split('\n').collect();
+                let b: Vec<_> = new.split('\n').collect();
+                let head = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+                let tail = a.iter().rev().zip(b.iter().rev()).take(a.len().min(b.len()) - head)
+                    .take_while(|(a, b)| a == b).count();
+                assert_eq!(unchanged_line_edges(old, new), UnchangedLineEdges {
+                    old_len: a.len(), new_len: b.len(), head, tail,
+                }, "{old:?} -> {new:?}");
+            }
+        }
+    }
 
     #[test]
     fn actual_read_limit_and_cancel_are_enforced() {

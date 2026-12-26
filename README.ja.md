@@ -70,15 +70,32 @@ Windows 10 / 11（x64）、Linux x86_64（プレビュー）、macOS（プレビ
 
 ## あると使える機能
 
-| 使いたいもの | 入れるもの |
+| 使いたいもの | 入れるもの・起動コマンド |
 |---|---|
 | ソース管理 | PATH 上の `git` |
 | Rust | `rustup component add rust-analyzer rust-src` |
 | Python | `pylsp` または `pyright` |
 | JavaScript / TypeScript | `typescript-language-server` |
 | C / C++ | `clangd` |
+| Go（`.go`、`go.mod`、`go.work`） | [gopls](https://go.dev/gopls/)（`gopls serve`） |
+| HTML / CSS（SCSS、Less） / JSON（JSONC） | [VS Code 言語サーバー](https://github.com/hrsh7th/vscode-langservers-extracted)（`npm install -g vscode-langservers-extracted`）。`vscode-html-language-server`、`vscode-css-language-server`、`vscode-json-language-server` を `--stdio` で起動します。 |
+| Java | [Eclipse JDT LS](https://github.com/eclipse-jdtls/eclipse.jdt.ls#running-from-command-line-with-wrapper-script)（`jdtls`。Windows はネイティブの `jdtls.exe` ランチャーが必要）。対応する JDK とランチャーを使用してください。RustCode が各 JDT LS セッション専用の一時設定・ワークスペースデータ用ディレクトリを指定します。安全に作成できない一時領域では起動しません。 |
+| C# | [csharp-ls](https://github.com/razzmatazz/csharp-language-server)（`csharp-ls server --stdio` 対応の 0.30.0 以降。0.30.0 は .NET 11 SDK が必要） |
+| PHP | [Phpactor](https://phpactor.readthedocs.io/en/master/usage/standalone.html)（`phpactor language-server`。対応する PHP 実行環境が必要） |
+| Ruby | [Ruby LSP](https://shopify.github.io/ruby-lsp/editors.html)（`ruby-lsp`。対応する Ruby とプロジェクトの gem が必要。Ruby ファイル、`Gemfile`、`Rakefile` が対象） |
+| Swift | [SourceKit-LSP](https://github.com/swiftlang/sourcekit-lsp)（`sourcekit-lsp`。対応する Swift ツールチェーンまたは Xcode が必要） |
+| Kotlin | [公式 Kotlin LSP](https://github.com/Kotlin/kotlin-lsp#install-kotlin-lsp-cli)（`intellij-server --stdio`。見つからない場合は導入済みの `kotlin-lsp --stdio` エイリアス）。提供元の利用条件に従い、対応するスタンドアロンサーバーと実行環境を導入してください。 |
+| Bash | [Bash Language Server](https://github.com/bash-lsp/bash-language-server)（`bash-language-server start`。Node.js が必要、ShellCheck は任意） |
+| Lua | [LuaLS](https://luals.github.io/wiki/usage/)（`lua-language-server`。サポートファイルを含む配布一式が必要） |
 
-動作を確認している言語サーバーは、いまのところ `rust-analyzer` だけです。
+追加の言語サーバーは任意の外部ツールです。RustCode は同梱・取得・インストールを行いません。上記リンクの手順に従い、必要なランチャーと実行環境を別途導入し、導入先ディレクトリを絶対パスで PATH に追加して、RustCode を再起動してください。信頼済みワークスペース内で対応ファイルを開いたとき、必要なサーバーだけを起動し、同じ種類のサーバーを使う最後のファイルを閉じると停止します。外部サーバーはユーザーの権限で動作し、プロジェクトのビルド・索引作成・依存関係の復元・ネットワーク通信を行うことがあります。Ruby LSP は自身の bundle を更新する場合もあります。内容が分かっているプロジェクトとスクリプトだけを信頼してください。JSON スキーマの参照先はローカルファイルに限定して初期設定し、HTTP からの自動取得は指定しません。
+
+利用できる言語機能はサーバー・ツールチェーン・プロジェクト設定によって異なります。既存の `rust-analyzer` の検証に加え、新規12種類のうち11種類を実サーバーとの連携試験で確認しました（GUI や全機能を網羅する試験ではありません）。
+
+- **macOS Apple Silicon:** Go・Swift（ホバー）、Java・Lua（補完と診断）、Ruby・Kotlin（補完と未保存の構文エラー診断。Kotlin の型エラー診断は未確認）。
+- **Windows:** HTML・CSS・JSON・C#（補完と診断）、Bash（補完のみ。ShellCheck 未導入）。
+
+確認した新規11種類すべてで必要時の起動、停止、再起動を検証済みです。Phpactor と Linux のネイティブ連携は未検証です。
 
 ## 主なキー操作
 

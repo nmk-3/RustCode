@@ -1,5 +1,6 @@
 //! Only official stable RustCode archive assets are eligible. Metadata checks are independent
 //! of download/apply, so showing an offer never fetches or stages executable content.
+use crate::update::identity::{github_digest as sha256_digest, parse_version as numbers};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -69,34 +70,6 @@ struct Asset {
     browser_download_url: String,
     size: u64,
     digest: Option<String>,
-}
-
-fn numbers(version: &str) -> Option<[u16; 3]> {
-    let mut fields = version.split('.');
-    let mut result = [0; 3];
-    for n in &mut result {
-        let part = fields.next()?;
-        if part.is_empty()
-            || !part.bytes().all(|b| b.is_ascii_digit())
-            || (part.len() > 1 && part.starts_with('0'))
-        {
-            return None;
-        }
-        *n = part.parse().ok()?;
-    }
-    fields.next().is_none().then_some(result)
-}
-
-fn sha256_digest(value: &str) -> Option<[u8; 32]> {
-    let hex = value.strip_prefix("sha256:")?;
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut out = [0; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
 }
 
 fn parse(

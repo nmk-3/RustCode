@@ -889,9 +889,15 @@ impl Theme {
 /// 見出し用の太めの書体の名前。
 const SEMIBOLD: &str = "semibold";
 
+// Reuse the immutable family name instead of allocating an Arc for every heading.
+fn semibold_family() -> FontFamily {
+    static FAMILY: std::sync::LazyLock<FontFamily> = std::sync::LazyLock::new(|| FontFamily::Name(SEMIBOLD.into()));
+    FAMILY.clone()
+}
+
 /// 見出し用の書体。フォントを読み込んでいないとき(テストなど)は通常の書体。
 pub fn semibold(ctx: &egui::Context, size: f32) -> FontId {
-    let family = FontFamily::Name(SEMIBOLD.into());
+    let family = semibold_family();
     if ctx.fonts(|f| f.definitions().families.contains_key(&family)) {
         FontId::new(size, family)
     } else {
@@ -945,7 +951,7 @@ fn font_key(language: &str, extras: &[Cjk]) -> String {
     format!("{language}|{}", names.join(","))
 }
 
-/// 読み込んだフォントの置き場。言語を切り替えて作り直しても、同じファイルを二度読まない。
+/// 読み込んだフォントの置き場。同時に使用する書体はファイルの内容を共有する。
 struct FontCache {
     dir: std::path::PathBuf,
     loaded: std::collections::HashMap<String, Option<Arc<FontData>>>,
@@ -980,6 +986,16 @@ impl FontCache {
                 })
             })
             .clone()
+    }
+
+    // Only retain the current definitions. Older egui font definitions own their
+    // own Arcs, so evicting an unused face never invalidates an in-flight frame.
+    // Keep negative lookups to avoid repeatedly probing absent OS fonts.
+    fn retain_current(&mut self, fonts: &FontDefinitions) {
+        self.loaded.retain(|name, data| data.is_none() || fonts.font_data.contains_key(name));
+        self.files.retain(|_, blob| {
+            self.loaded.values().flatten().any(|data| Arc::ptr_eq(&data.font, blob))
+        });
     }
 
     /// 読めたら `fonts` に `name` で登録して true。
@@ -1051,7 +1067,8 @@ fn build_fonts(cache: &mut FontCache, language: &str, extras: &[Cjk]) -> FontDef
     if semibold {
         heading.insert(0, "ui-semibold".into());
     }
-    fonts.families.insert(FontFamily::Name(SEMIBOLD.into()), heading);
+    fonts.families.insert(semibold_family(), heading);
+    cache.retain_current(&fonts);
     fonts
 }
 
@@ -1256,6 +1273,44 @@ mod tests {
         assert_ne!(a.index, b.index);
         assert_ne!(a.tweak.y_offset_factor, b.tweak.y_offset_factor);
         assert!(cache.load("missing-face", &[("sample.ttc", 2)], &plain).is_none());
+    }
+
+    #[test]
+    fn font_cache_releases_inactive_files_but_preserves_shared_faces_and_old_definitions() {
+        let dir = crate::paths::TempDir::new("font-retain-current");
+        let mut header = b"ttcf\0\x01\0\0".to_vec();
+        header.extend_from_slice(&2u32.to_be_bytes());
+        std::fs::write(dir.0.join("shared.ttc"), &header).unwrap();
+        std::fs::write(dir.0.join("inactive.ttc"), &header).unwrap();
+        let mut cache = FontCache::new(dir.0.clone());
+        let tweak = FontTweak::default();
+        let mut previous = FontDefinitions::default();
+        assert!(cache.add(&mut previous, "inactive", &[("inactive.ttc", 0)], &tweak));
+        let weak = Arc::downgrade(&previous.font_data["inactive"].font);
+        let mut current = FontDefinitions::default();
+        assert!(cache.add(&mut current, "current", &[("shared.ttc", 0)], &tweak));
+        assert!(cache.add(&mut current, "current-bold", &[("shared.ttc", 1)], &tweak));
+        assert!(!cache.add(&mut current, "absent", &[("absent.ttc", 0)], &tweak));
+        cache.retain_current(&current);
+        assert!(!cache.loaded.contains_key("inactive"));
+        assert!(!cache.files.contains_key("inactive.ttc"));
+        assert!(cache.loaded["absent"].is_none());
+        assert_eq!(cache.files.len(), 1);
+        assert!(Arc::ptr_eq(&current.font_data["current"].font, &current.font_data["current-bold"].font));
+        assert!(weak.upgrade().is_some(), "older definitions still own their bytes");
+        drop(previous);
+        assert!(weak.upgrade().is_none(), "inactive font bytes can now be released");
+        let again = cache.load("current", &[("shared.ttc", 0)], &tweak).unwrap();
+        assert!(Arc::ptr_eq(&again, &current.font_data["current"]));
+    }
+
+    #[test]
+    fn semibold_family_reuses_the_same_name_allocation() {
+        let (FontFamily::Name(a), FontFamily::Name(b)) = (semibold_family(), semibold_family()) else {
+            panic!("expected a named family");
+        };
+        assert_eq!(a.as_ref(), SEMIBOLD);
+        assert!(Arc::ptr_eq(&a, &b));
     }
 
     #[test]

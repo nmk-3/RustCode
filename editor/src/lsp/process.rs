@@ -4,7 +4,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,8 @@ use eframe::egui;
 use serde_json::{Value, json};
 
 use crate::job::Job;
+use crate::trust::Trust;
+use super::discover::{self, ServerKind};
 
 /// これより大きい本文は壊れた通信とみなす。
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -26,6 +29,23 @@ pub struct Program {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, std::ffi::OsString)>,
+}
+
+pub(super) struct LaunchRequest {
+    pub kind: ServerKind,
+    pub program: Program,
+    pub cwd: PathBuf,
+    pub canonical_root: PathBuf,
+    pub trust: Trust,
+    pub initialize: Value,
+    pub settings: Value,
+}
+
+impl LaunchRequest {
+    fn authorized(&self) -> bool {
+        self.trust.trusted_now(&self.cwd)
+            && self.cwd.canonicalize().is_ok_and(|actual| actual == self.canonical_root)
+    }
 }
 
 /// サーバーから届いたもの。
@@ -51,6 +71,16 @@ struct Proc {
 }
 
 impl Proc {
+    /// 終了シグナルを送るだけ。終了確認を待たない。
+    fn signal_termination(&mut self) {
+        self.killed = true;
+        if let Some(job) = &self.job {
+            job.terminate();
+        } else if let Some(child) = &mut self.child {
+            let _ = child.kill();
+        }
+    }
+
     fn kill(&mut self) {
         self.killed = true;
         if let Some(child) = &mut self.child {
@@ -77,10 +107,37 @@ fn lock(proc: &Mutex<Proc>) -> MutexGuard<'_, Proc> {
     proc.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 終了待ちのサーバーにも、アプリ終了時に停止を指示できる。
+#[derive(Clone)]
+pub(super) struct StopHandle {
+    proc: Arc<Mutex<Proc>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl StopHandle {
+    pub fn force_stop(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        // ほかの停止処理が子の終了待ちをしていても、アプリの終了は待たせない。
+        match self.proc.try_lock() {
+            Ok(mut proc) => proc.signal_termination(),
+            Err(TryLockError::Poisoned(e)) => e.into_inner().signal_termination(),
+            Err(TryLockError::WouldBlock) => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cancellation_requested(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
 /// 起動したサーバーとの接続。
 pub struct Link {
     tx: Sender<Value>,
     proc: Arc<Mutex<Proc>>,
+    cancelled: Arc<AtomicBool>,
+    /// 起動スレッドが child を記録し終えるか、起動を断念するまで送信側が残る。
+    launch_done: Receiver<()>,
 }
 
 impl Link {
@@ -98,7 +155,28 @@ impl Link {
     }
 
     pub fn kill(&self) {
+        self.cancel_start();
         lock(&self.proc).kill();
+    }
+
+    pub fn stop_handle(&self) -> StopHandle {
+        StopHandle { proc: self.proc.clone(), cancelled: self.cancelled.clone() }
+    }
+
+    /// 起動途中なら、実行開始をなるべく早く止める。実際の終了待ちは別スレッドで行う。
+    pub fn cancel_start(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// 前の起動が完全に決着するまで、再起動を許可しないための待機。
+    pub fn retire(self, graceful: bool, deadline: Instant) {
+        if graceful {
+            self.wait_or_kill(deadline);
+        } else {
+            self.kill();
+        }
+        // まだ spawn に入っていた場合、その child の強制終了も確認してから戻る。
+        let _ = self.launch_done.recv();
     }
 
     /// 終了の手順を送る。このあと `wait_or_kill` を呼ぶ。
@@ -108,12 +186,13 @@ impl Link {
     }
 
     /// `deadline` まで終了を待ち、終わらなければ強制終了する。
-    pub fn wait_or_kill(self, deadline: Instant) {
+    pub fn wait_or_kill(&self, deadline: Instant) {
         loop {
             {
                 let mut proc = lock(&self.proc);
                 let running = proc.child.is_some() && matches!(proc.try_wait(), Ok(None));
-                if !running || Instant::now() >= deadline {
+                if !running || self.cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    self.cancelled.store(true, Ordering::Release);
                     proc.kill();
                     return;
                 }
@@ -124,23 +203,23 @@ impl Link {
 }
 
 /// サーバーを起動する。失敗も結果も `events` に `generation` を付けて届く。
-pub fn launch(
-    program: Program,
-    cwd: PathBuf,
-    initialize: Value,
-    settings: Value,
+pub(super) fn launch(
+    mut request: LaunchRequest,
     generation: u64,
     events: Events,
     ctx: egui::Context,
 ) -> Link {
     let (tx, rx) = channel::<Value>();
+    let (launching, launch_done) = channel();
     let proc = Arc::new(Mutex::new(Proc::default()));
-    let link = Link { tx: tx.clone(), proc: proc.clone() };
-    let folders = initialize["workspaceFolders"].clone();
-    let session = Session { proc, tx, settings, folders, generation, events: events.clone(), ctx: ctx.clone() };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let link = Link { tx: tx.clone(), proc: proc.clone(), cancelled: cancelled.clone(), launch_done };
+    let folders = request.initialize["workspaceFolders"].clone();
+    let settings = std::mem::take(&mut request.settings);
+    let session = Session { proc, cancelled, tx, settings, folders, generation, events: events.clone(), ctx: ctx.clone() };
     let spawned = thread::Builder::new()
         .name("lsp-read".into())
-        .spawn(move || session.run(program, &cwd, initialize, rx));
+        .spawn(move || session.run(request, rx, launching));
     if let Err(e) = spawned {
         let reason = crate::i18n::tf("Cannot create a thread: {error}", &[("error", &e)]);
         let _ = events.send((generation, Incoming::Exited { reason, started: false }));
@@ -152,6 +231,7 @@ pub fn launch(
 /// 読み取りスレッドが持つもの。
 struct Session {
     proc: Arc<Mutex<Proc>>,
+    cancelled: Arc<AtomicBool>,
     tx: Sender<Value>,
     /// workspace/configuration への返事。
     settings: Value,
@@ -168,23 +248,46 @@ impl Session {
         self.ctx.request_repaint();
     }
 
-    fn run(self, program: Program, cwd: &Path, initialize: Value, rx: Receiver<Value>) {
+    fn run(self, mut request: LaunchRequest, rx: Receiver<Value>, launching: Sender<()>) {
         let failed = |reason: String| Incoming::Exited { reason, started: false };
-        let mut command = Command::new(&program.program);
+        let cancelled = || failed(crate::i18n::t("Operation cancelled").into_owned());
+        if self.cancelled.load(Ordering::Acquire) || !request.authorized() {
+            return self.emit(cancelled());
+        }
+        // JDTLS の作業領域は起動ごとに独立させる。プロセスの読み取りと終了処理が済むまで保持する。
+        let _java_cache = if request.kind == ServerKind::Java {
+            match discover::prepare_java(&mut request.program) {
+                Ok(cache) => Some(cache),
+                Err(e) => return self.emit(failed(crate::i18n::tf("Cannot start {program}: {error}", &[
+                    ("program", &request.program.program.display()), ("error", &e),
+                ]))),
+            }
+        } else {
+            None
+        };
+        let mut command = Command::new(&request.program.program);
         command
-            .args(&program.args)
-            .envs(program.env.iter().map(|(k, v)| (k, v)))
-            .current_dir(cwd)
+            .args(&request.program.args)
+            .envs(request.program.env.iter().map(|(k, v)| (k, v)))
+            .current_dir(&request.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // npm の .cmd などが、作業フォルダーの node を起動しないようにする。
         #[cfg(windows)]
         command.env("NoDefaultCurrentDirectoryInExePath", "1");
+        if request.kind == ServerKind::Java {
+            // JDTLS は stdio を使う。親環境の接続先を引き継がない。
+            command.env_remove("CLIENT_PORT").env_remove("CLIENT_HOST").env_remove("CLIENT_PIPE");
+        }
+        // 起動前の待ち時間にワークスペースや信頼の状態が変わっていないか、ここでも確認する。
+        if self.cancelled.load(Ordering::Acquire) || !request.authorized() {
+            return self.emit(cancelled());
+        }
         let (mut child, job) = match Job::spawn(&mut command) {
             Ok(spawned) => spawned,
             Err(e) => {
-                return self.emit(failed(crate::i18n::tf("Cannot start {program}: {error}", &[("program", &program.program.display()), ("error", &e)])));
+                return self.emit(failed(crate::i18n::tf("Cannot start {program}: {error}", &[("program", &request.program.program.display()), ("error", &e)])));
             }
         };
         let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
@@ -192,13 +295,15 @@ impl Session {
             let mut proc = lock(&self.proc);
             proc.child = Some(child);
             proc.job = Some(job);
-            if proc.killed {
+            if proc.killed || self.cancelled.load(Ordering::Acquire) {
                 proc.kill();
                 drop(proc);
                 // 起動中に止められた(時間切れなど)。知らせないと、状態が「起動中」のまま残る。
                 return self.emit(failed(crate::i18n::t("Connection lost").into_owned()));
             }
         }
+        // ここから新たにプロセスを起動することはない。取り外した世代の停止待ちを解放できる。
+        drop(launching);
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
             lock(&self.proc).kill();
             return self.emit(failed(crate::i18n::t("Cannot open standard input/output").into_owned()));
@@ -232,7 +337,7 @@ impl Session {
         thread::spawn(move || write_loop(stdin, rx));
 
         let _ = self.tx.send(json!({
-            "jsonrpc": "2.0", "id": INITIALIZE_ID, "method": "initialize", "params": initialize,
+            "jsonrpc": "2.0", "id": INITIALIZE_ID, "method": "initialize", "params": request.initialize,
         }));
         let mut reader = BufReader::new(stdout);
         let mut ready = false;
@@ -243,8 +348,22 @@ impl Session {
                     lock(&self.proc).kill();
                     return self.emit(failed(reason));
                 }
+                let result = &message["result"];
+                if !super::protocol::utf16_positions(&result["capabilities"], result.get("offsetEncoding")) {
+                    lock(&self.proc).kill();
+                    let reason = crate::i18n::tf("Initialization failed: {error}", &[
+                        ("error", &"unsupported position encoding (UTF-16 required)"),
+                    ]);
+                    return self.emit(failed(reason));
+                }
                 ready = true;
                 let _ = self.tx.send(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
+                if request.kind != ServerKind::Rust && self.settings.as_object().is_some_and(|s| !s.is_empty()) {
+                    let _ = self.tx.send(json!({
+                        "jsonrpc": "2.0", "method": "workspace/didChangeConfiguration",
+                        "params": { "settings": &self.settings },
+                    }));
+                }
                 self.emit(Incoming::Ready(message["result"]["capabilities"].clone()));
             } else {
                 self.handle(message);
@@ -319,6 +438,19 @@ impl Session {
     }
 }
 
+/// サーバーが指定した名前から、クライアントが明示した設定だけを返す。
+fn configuration_section(settings: &Value, section: &Value) -> Value {
+    if section.is_null() {
+        return settings.clone();
+    }
+    let Some(name) = section.as_str() else { return Value::Null };
+    if let Some(value) = settings.get(name) {
+        return value.clone();
+    }
+    name.split('.').try_fold(settings, |value, field| value.get(field))
+        .cloned().unwrap_or(Value::Null)
+}
+
 fn server_request(method: &str, params: &Value, settings: &Value) -> Option<Value> {
     match method {
         "workspace/configuration" => {
@@ -326,10 +458,7 @@ fn server_request(method: &str, params: &Value, settings: &Value) -> Option<Valu
             Some(Value::Array(
                 items
                     .iter()
-                    .map(|item| match item["section"].as_str() {
-                        Some("rust-analyzer") => settings.clone(),
-                        _ => Value::Null,
-                    })
+                    .map(|item| configuration_section(settings, &item["section"]))
                     .collect(),
             ))
         }

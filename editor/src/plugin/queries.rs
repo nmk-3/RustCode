@@ -200,6 +200,25 @@ impl PluginHost {
         files.into_values().collect()
     }
 
+    /// エクスプローラー用。診断の本文・出どころを複製せず、ファイルごとの件数だけ返す。
+    /// all_file_diagnostics と同じキーと先頭のパスを使う。
+    pub(crate) fn file_diagnostic_counts(&self) -> Vec<(PathBuf, (usize, usize))> {
+        let mut files: std::collections::BTreeMap<String, (PathBuf, (usize, usize))> = Default::default();
+        for plugin in &self.plugins {
+            for (key, (path, list)) in plugin.state.borrow().diagnostics.files() {
+                let (_, counts) = files.entry(key.clone()).or_insert_with(|| (path.clone(), (0, 0)));
+                for diagnostic in list {
+                    match diagnostic.severity {
+                        Severity::Error => counts.0 += 1,
+                        Severity::Warning => counts.1 += 1,
+                        Severity::Info | Severity::Hint => {}
+                    }
+                }
+            }
+        }
+        files.into_values().collect()
+    }
+
     /// 指摘の (エラー数, 警告数)。
     pub fn diagnostic_counts(&self) -> (usize, usize) {
         let mut counts = (0, 0);

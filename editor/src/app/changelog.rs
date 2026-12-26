@@ -26,13 +26,7 @@ pub(super) fn release_url() -> Option<String> {
 }
 
 fn official_url(version: &str) -> Option<String> {
-    let mut parts = version.split('.');
-    for _ in 0..3 {
-        let part = parts.next()?;
-        let number: u16 = part.parse().ok()?;
-        if number.to_string() != part { return None; }
-    }
-    if parts.next().is_some() { return None; }
+    crate::update::identity::parse_version(version)?;
     Some(format!("https://github.com/nmk-3/RustCode/releases/tag/v{version}"))
 }
 

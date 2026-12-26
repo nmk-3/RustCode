@@ -190,6 +190,33 @@ fn menu_items_follow_selection_resource_and_extension() {
     assert_eq!(none[0].arg, json!({ "path": null, "isDir": false }));
 }
 
+#[test]
+fn limited_menu_items_preserve_filtered_order_and_arguments() {
+    let location = MenuLocation::EditorTitle;
+    let mut specs = vec![
+        spec(MenuLocation::ExplorerContext, "other"),
+        MenuSpec { resource: Resource::Folder, ..spec(location, "folder") },
+        spec(location, "first"),
+        MenuSpec { selection: true, ..spec(location, "selection") },
+        MenuSpec { extensions: vec![".MD".into()], ..spec(location, "extension") },
+    ];
+    specs.extend(["second", "third", "fourth", "fifth"].map(|id| spec(location, id)));
+    let menus = Menus(Rc::new(specs));
+    let path = Path::new("日本語/例.MD");
+    let context = MenuContext { path: Some(path), is_dir: false, has_selection: false };
+    let all = menus.items(location, &context);
+    assert_eq!(all.iter().map(|item| item.command.as_str()).collect::<Vec<_>>(),
+        ["first", "extension", "second", "third", "fourth", "fifth"]);
+    assert!(menus.items_limited(location, &context, 0).is_empty());
+    assert_eq!(menus.items_limited(location, &context, 4), all[..4]);
+    assert_eq!(menus.items_limited(location, &context, 10), all);
+    assert!(all.iter().all(|item| item.arg == json!({ "path": "日本語/例.MD", "isDir": false })));
+    let none = menus.items_limited(location, &MenuContext::default(), 1);
+    assert_eq!(none[0].arg, json!({ "path": null, "isDir": false }));
+    let selected = MenuContext { has_selection: true, ..context };
+    assert_eq!(menus.items_limited(location, &selected, 2)[1].command, "selection");
+}
+
 // ---- 飾りと指摘 --------------------------------------------------------------
 
 const MARKS: &str = r##"
@@ -268,16 +295,34 @@ fn diagnostic_counts_follow_replacements_removals_and_multiple_plugins() {
         set_diagnostics("a.rs", [#{ line: 1, message: "entry", severity: "error" }, #{ line: 1, message: "entry", severity: "info" }]);
     }"#);
     let mut host = temp.host();
+    // The Explorer-only counts must match the same grouped path and severity totals as Problems.
+    let check_files = |host: &PluginHost| {
+        let expected: Vec<_> = host.all_file_diagnostics().into_iter().map(|(path, list)| {
+            let errors = list.iter().filter(|d| d.severity == lsp::Severity::Error).count();
+            let warnings = list.iter().filter(|d| d.severity == lsp::Severity::Warning).count();
+            (path, (errors, warnings))
+        }).collect();
+        assert_eq!(host.file_diagnostic_counts(), expected);
+    };
     assert_eq!(host.diagnostic_counts(), (0, 0));
+    check_files(&host);
     host.run_command("plugin.p.act", &ctx());
     assert_eq!(host.diagnostic_counts(), (1, 0));
+    check_files(&host);
     host.run_command("plugin.p.replace", &ctx());
     assert_eq!(host.diagnostic_counts(), (1, 1));
+    check_files(&host);
     host.run_command("plugin.p.clear", &ctx());
     assert_eq!(host.diagnostic_counts(), (0, 1));
+    check_files(&host);
     host.run_command("plugin.q.act", &ctx());
     assert_eq!(host.diagnostic_counts(), (1, 1));
     assert_eq!(host.diagnostics().len(), 4);
+    check_files(&host);
+    assert_eq!(host.file_diagnostic_counts().len(), 1);
+    host.load(&temp.plugins(), &["p".to_owned(), "q".to_owned()].into());
+    check_files(&host);
+    assert!(host.file_diagnostic_counts().is_empty());
 }
 
 #[test]

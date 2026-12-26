@@ -2,19 +2,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub(crate) struct Roots {
-    pub assets: PathBuf,
-    pub config: PathBuf,
-    pub data: PathBuf,
-    pub user_plugins: PathBuf,
-}
+use super::{Roots, disabled_home, portable_root, sibling_or_source_assets};
 
 pub(crate) fn roots() -> &'static Roots {
     static ROOTS: OnceLock<Roots> = OnceLock::new();
     ROOTS.get_or_init(|| {
-        let portable = std::env::var_os("RUSTCODE_HOME")
-            .filter(|value| !value.is_empty())
-            .and_then(|path| std::path::absolute(path).ok());
+        let portable = portable_root();
         let home = std::env::home_dir();
         let exe = std::env::current_exe().ok();
         layout(portable, home.as_deref(), exe.as_deref())
@@ -23,13 +16,10 @@ pub(crate) fn roots() -> &'static Roots {
 
 fn layout(portable: Option<PathBuf>, home: Option<&Path>, exe: Option<&Path>) -> Roots {
     if let Some(root) = portable {
-        return Roots {
-            config: root.join("data"), data: root.join("data"),
-            user_plugins: root.join("plugins"), assets: root,
-        };
+        return Roots::portable(root);
     }
     // Never use the current directory or the application bundle for mutable state.
-    let home = home.filter(|p| p.is_absolute()).unwrap_or(Path::new("/dev/null"));
+    let home = disabled_home(home);
     let root = home.join("Library/Application Support/RustCode");
     Roots {
         assets: assets_dir(exe),
@@ -48,22 +38,7 @@ fn assets_dir(exe: Option<&Path>) -> PathBuf {
         return bundle.join("Contents/Resources");
     }
     let Some(dir) = exe.and_then(Path::parent) else { return PathBuf::from("/dev/null") };
-    if dir.join("plugins").is_dir() {
-        return dir.to_path_buf();
-    }
-    let profile = if dir.file_name().is_some_and(|name| name == "deps") {
-        dir.parent().unwrap_or(dir)
-    } else { dir };
-    if let Some(target) = profile.parent().filter(|p| p.file_name().is_some_and(|name| name == "target"))
-        && let Some(workspace) = target.parent()
-    {
-        for candidate in [Some(workspace), workspace.parent()].into_iter().flatten() {
-            if candidate.join("editor/Cargo.toml").is_file() && candidate.join("plugins").is_dir() {
-                return candidate.to_path_buf();
-            }
-        }
-    }
-    dir.to_path_buf()
+    sibling_or_source_assets(dir)
 }
 
 #[cfg(test)]

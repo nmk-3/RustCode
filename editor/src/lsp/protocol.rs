@@ -7,6 +7,118 @@ use super::text::LineIndex;
 use super::{CompletionItem, Diagnostic, Hover, Severity, SignatureHelp, Span, TextChange};
 
 pub const CONTENT_MODIFIED: i64 = -32801;
+pub const SERVER_CANCELLED: i64 = -32802;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChangeMode {
+    None,
+    Full,
+    Incremental,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveMode {
+    None,
+    Notify,
+    IncludeText,
+}
+
+/// サーバーが受け付ける本文同期。古いサーバーが同期の指定全体を省略したときは従来の動作を保つ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DocumentSync {
+    pub open_close: bool,
+    change: ChangeMode,
+    save: SaveMode,
+}
+
+impl Default for DocumentSync {
+    fn default() -> Self {
+        Self { open_close: true, change: ChangeMode::Full, save: SaveMode::Notify }
+    }
+}
+
+impl DocumentSync {
+    pub fn read(value: &Value) -> Self {
+        if value.is_null() {
+            return Self::default();
+        }
+        let mode = if value.is_object() { &value["change"] } else { value };
+        let change = match mode.as_u64() {
+            Some(1) => ChangeMode::Full,
+            Some(2) => ChangeMode::Incremental,
+            _ => ChangeMode::None,
+        };
+        if !value.is_object() {
+            return Self {
+                open_close: change != ChangeMode::None,
+                change,
+                save: if change == ChangeMode::None { SaveMode::None } else { SaveMode::Notify },
+            };
+        }
+        let save = match &value["save"] {
+            Value::Bool(true) => SaveMode::Notify,
+            Value::Object(_) if value["save"]["includeText"] == true => SaveMode::IncludeText,
+            Value::Object(_) => SaveMode::Notify,
+            _ => SaveMode::None,
+        };
+        Self { open_close: value["openClose"] == true, change, save }
+    }
+
+    /// Incremental を選んだサーバーには、従来の全文を置き換える範囲を明示する。
+    /// didOpen が無効なら、そのサーバーが持つ本文を特定できないので送らない。
+    pub fn change_event(self, old: &str, new: &str) -> Option<Value> {
+        if !self.open_close {
+            return None;
+        }
+        match self.change {
+            ChangeMode::None => None,
+            ChangeMode::Full => Some(json!({ "text": new })),
+            ChangeMode::Incremental => {
+                let (line, character) = document_end(old);
+                Some(json!({
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": line, "character": character },
+                    },
+                    "text": new,
+                }))
+            }
+        }
+    }
+
+    pub fn save_event(self, uri: String, text: &str) -> Option<Value> {
+        match self.save {
+            SaveMode::None => None,
+            SaveMode::Notify => Some(json!({ "textDocument": { "uri": uri } })),
+            SaveMode::IncludeText => Some(json!({ "textDocument": { "uri": uri }, "text": text })),
+        }
+    }
+}
+
+/// LSP の EOF 位置。改行は LF・CRLF・CR、列は UTF-16。本文の行配列は作らない。
+fn document_end(text: &str) -> (usize, usize) {
+    let (mut line, mut start) = (0, 0);
+    let mut bytes = text.bytes().enumerate().peekable();
+    while let Some((at, byte)) = bytes.next() {
+        if byte == b'\r' || byte == b'\n' {
+            line += 1;
+            start = at + 1;
+            if byte == b'\r' && bytes.peek().is_some_and(|&(_, next)| next == b'\n') {
+                bytes.next();
+                start += 1;
+            }
+        }
+    }
+    (line, text[start..].encode_utf16().count())
+}
+
+/// RustCode は UTF-16 の位置だけを広告する。明示的に別の方式が選ばれた接続は使わない。
+pub(super) fn utf16_positions(capabilities: &Value, legacy: Option<&Value>) -> bool {
+    let utf16 = |selected: Option<&Value>| selected.is_none_or(|v| v.is_null() || v.as_str() == Some("utf-16"));
+    utf16(capabilities.get("positionEncoding"))
+        && utf16(capabilities.get("offsetEncoding"))
+        && utf16(legacy)
+}
 
 /// rust-analyzer の設定。
 pub fn rust_settings(linked_project: Option<&std::path::Path>) -> Value {
@@ -21,10 +133,10 @@ pub fn rust_settings(linked_project: Option<&std::path::Path>) -> Value {
     settings
 }
 
-pub fn initialize_params(root: &std::path::Path, options: Value) -> Value {
+pub fn initialize_params(root: &std::path::Path, options: Value, pull_diagnostics: bool) -> Value {
     let uri = super::text::path_to_uri(root);
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    json!({
+    let mut params = json!({
         "processId": std::process::id(),
         "clientInfo": {"name": "RustCode"},
         "locale": "en",
@@ -67,7 +179,14 @@ pub fn initialize_params(root: &std::path::Path, options: Value) -> Value {
             },
             "experimental": {"serverStatusNotification": true},
         },
-    })
+    });
+    if pull_diagnostics {
+        params["capabilities"]["textDocument"]["diagnostic"] = json!({
+            "dynamicRegistration": false, "relatedDocumentSupport": false,
+            "tagSupport": {"valueSet": [1, 2]},
+        });
+    }
+    params
 }
 
 fn number(value: &Value) -> u32 {
@@ -139,6 +258,36 @@ pub fn diagnostics(list: &Value, lines: &LineIndex) -> Vec<Diagnostic> {
         .collect();
     found.sort_by_key(|d| (d.severity, d.span.start));
     found
+}
+
+/// Related-document reports and cached/partial results are not requested.
+/// A malformed or excessive full report must not clear a valid previous result.
+pub(super) fn pull_diagnostics(report: &Value, lines: &LineIndex) -> Option<Vec<Diagnostic>> {
+    if report["kind"] != "full" { return None; }
+    let items = report["items"].as_array()?;
+    if items.len() > 1024 { return None; }
+    let mut bytes = 0usize;
+    let mut position_work = 0usize;
+    for item in items {
+        let message = item["message"].as_str()?;
+        for value in [Some(message), item["source"].as_str(), item["code"].as_str()].into_iter().flatten() {
+            bytes = bytes.checked_add(value.len())?;
+            if bytes > 1024 * 1024 { return None; }
+        }
+        // Span conversion scans UTF-16 positions. Bound the *cumulative* work even
+        // when a server reports thousands of positions on one very long line.
+        let mut position = |value: &Value| {
+            let line = usize::try_from(value["line"].as_u64()?).ok()?;
+            let column = usize::try_from(value["character"].as_u64()?).ok()?;
+            if line >= lines.count() { return None; }
+            let content = lines.line(line);
+            position_work = position_work.checked_add(content.len())?;
+            if position_work > 16 * 1024 * 1024 || column > content.encode_utf16().count() { return None; }
+            Some((line, column))
+        };
+        if position(&item["range"]["start"])? > position(&item["range"]["end"])? { return None; }
+    }
+    Some(diagnostics(&report["items"], lines))
 }
 
 fn text_change(edit: &Value, lines: &LineIndex) -> Option<TextChange> {

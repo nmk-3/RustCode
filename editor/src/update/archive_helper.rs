@@ -1,6 +1,7 @@
 //! Windows portable update handoff. The only helper invocation accepts a private,
 //! inherited, bounded approval from the running RustCode executable. It does not
 //! accept filesystem paths, shell commands, PIDs to kill, or arbitrary operations.
+use crate::update::identity::parse_version as version;
 use std::ffi::{OsString, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -51,19 +52,6 @@ struct Ticket {
     version: String,
     size: u64,
     sha256: [u8; 32],
-}
-
-fn version(value: &str) -> Option<[u16; 3]> {
-    let mut parts = value.split('.');
-    let mut result = [0; 3];
-    for n in &mut result {
-        let part = parts.next()?;
-        *n = part.parse().ok()?;
-        if *part != n.to_string() {
-            return None;
-        }
-    }
-    parts.next().is_none().then_some(result)
 }
 
 fn valid_stage(name: &str) -> bool {

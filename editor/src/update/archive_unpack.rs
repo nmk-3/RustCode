@@ -32,14 +32,7 @@ struct Layout {
 
 impl Layout {
     fn for_release(version: &str, kind: ArchiveKind) -> Result<Self, Failure> {
-        let parts: Vec<_> = version.split('.').collect();
-        if parts.len() != 3
-            || parts
-                .iter()
-                .any(|p| p.parse::<u16>().ok().is_none_or(|n| n.to_string() != *p))
-        {
-            return Err(Failure::Invalid);
-        }
+        crate::update::identity::parse_version(version).ok_or(Failure::Invalid)?;
         let (root, id, binary, prefix) = match kind {
             ArchiveKind::WindowsZip => (
                 format!("RustCode-v{version}-windows-x64"),
@@ -615,18 +608,10 @@ fn parse_payload(layout: &Layout, bytes: &[u8]) -> Result<BTreeMap<String, [u8; 
         }
         let line = entries.next().ok_or(Failure::Invalid)?;
         let (hex, path) = line.split_once("  ").ok_or(Failure::Invalid)?;
-        if path != rel
-            || hex.len() != 64
-            || !hex
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        {
+        if path != rel {
             return Err(Failure::Invalid);
         }
-        let mut digest = [0; 32];
-        for (i, byte) in digest.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| Failure::Invalid)?;
-        }
+        let digest = crate::update::identity::lower_hex(hex).ok_or(Failure::Invalid)?;
         result.insert(rel.to_owned(), digest);
     }
     if entries.next().is_some() {
@@ -713,6 +698,9 @@ pub(super) fn unpack(
             deadline,
         )?;
         check_magic(file.path(), b"ustar", 257)?;
+        // All subsequent readers use the bounded decompressed tar snapshot.
+        // Release the verified compressed copy now, rather than at scope exit.
+        drop(archive);
         file
     } else {
         check_magic(archive.path(), b"PK\x03\x04", 0)?;

@@ -1,5 +1,6 @@
 //! One selected official language pack at a time. Only version-compatible raw translation
 //! JSON from the pinned GitHub repository is eligible; this is not a code/plugin installer.
+pub(super) use crate::update::identity::{github_digest as digest, parse_version as numbers};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -67,22 +68,6 @@ pub(super) struct Asset {
     pub(super) digest: Option<String>,
 }
 
-pub(super) fn numbers(version: &str) -> Option<[u16; 3]> {
-    let mut parts = version.split('.');
-    let mut result = [0; 3];
-    for n in &mut result {
-        let part = parts.next()?;
-        if part.is_empty()
-            || !part.bytes().all(|b| b.is_ascii_digit())
-            || (part.len() > 1 && part.starts_with('0'))
-        {
-            return None;
-        }
-        *n = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(result)
-}
-
 pub(super) fn newer(candidate: &str, current: &str) -> bool {
     match (numbers(candidate), numbers(current)) {
         (Some(a), Some(b)) => a > b,
@@ -96,18 +81,6 @@ fn filename(id: &str) -> String {
 
 fn url(id: &str, version: &str) -> String {
     format!("{DOWNLOAD}/v{version}/{}", filename(id))
-}
-
-pub(super) fn digest(value: &str) -> Option<[u8; 32]> {
-    let hex = value.strip_prefix("sha256:")?;
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut bytes = [0; 32];
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(bytes)
 }
 
 fn request_target(id: &str, current: &str) -> Result<&'static str, Failure> {

@@ -1,5 +1,6 @@
 //! Update checks and downloads run off the GUI thread; applying a package always
 //! requires an explicit decision bound to its exact version and digest.
+use crate::update::identity::parse_version as numbers;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -377,19 +378,6 @@ fn read_bounded(path: &Path, limit: u64) -> Option<String> {
     }
     String::from_utf8(data).ok()
 }
-fn numbers(version: &str) -> Option<[u16; 3]> {
-    let mut parts = version.split('.');
-    let mut result = [0; 3];
-    for n in &mut result {
-        let value = parts.next()?;
-        *n = value.parse().ok()?;
-        if value != n.to_string() {
-            return None;
-        }
-    }
-    parts.next().is_none().then_some(result)
-}
-
 /// The cache is per detected install location. A fresh install records its version
 /// without opening a modal, and changing to a newer build opens the bundled release
 /// notes only after that build has actually started. Its acknowledgement is durable.

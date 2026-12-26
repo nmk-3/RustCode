@@ -1,19 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub(crate) struct Roots {
-    pub assets: PathBuf,
-    pub config: PathBuf,
-    pub data: PathBuf,
-    pub user_plugins: PathBuf,
-}
+use super::{Roots, disabled_home, portable_root, sibling_or_source_assets};
 
 pub(crate) fn roots() -> &'static Roots {
     static ROOTS: OnceLock<Roots> = OnceLock::new();
     ROOTS.get_or_init(|| {
-        let portable = std::env::var_os("RUSTCODE_HOME")
-            .filter(|value| !value.is_empty())
-            .and_then(|path| std::path::absolute(path).ok());
+        let portable = portable_root();
         let home = std::env::home_dir();
         let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
         let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
@@ -30,15 +23,10 @@ fn layout(
     exe: Option<&Path>,
 ) -> Roots {
     if let Some(root) = portable {
-        return Roots {
-            config: root.join("data"),
-            data: root.join("data"),
-            user_plugins: root.join("plugins"),
-            assets: root,
-        };
+        return Roots::portable(root);
     }
     // ホームを特定できなければ設定を保存しない。現在の作業フォルダーには書き込まない。
-    let home = home.filter(|path| path.is_absolute()).unwrap_or(Path::new("/dev/null"));
+    let home = disabled_home(home);
     let config = config.filter(|path| path.is_absolute()).unwrap_or_else(|| home.join(".config"));
     let data_root = data.filter(|path| path.is_absolute()).unwrap_or_else(|| home.join(".local/share")).join("rustcode");
     Roots {
@@ -60,25 +48,7 @@ fn assets_dir(exe: Option<&Path>) -> PathBuf {
             return share;
         }
     }
-    if dir.join("plugins").is_dir() {
-        return dir.to_path_buf();
-    }
-    // Cargo から起動した場合だけ、実行ファイルの位置からソースツリーを探す。
-    let profile = if dir.file_name().is_some_and(|name| name == "deps") {
-        dir.parent().unwrap_or(dir)
-    } else {
-        dir
-    };
-    if let Some(target) = profile.parent().filter(|p| p.file_name().is_some_and(|name| name == "target"))
-        && let Some(workspace) = target.parent()
-    {
-        for candidate in [Some(workspace), workspace.parent()].into_iter().flatten() {
-            if candidate.join("editor/Cargo.toml").is_file() && candidate.join("plugins").is_dir() {
-                return candidate.to_path_buf();
-            }
-        }
-    }
-    dir.to_path_buf()
+    sibling_or_source_assets(dir)
 }
 
 #[cfg(test)]

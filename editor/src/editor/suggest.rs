@@ -212,7 +212,7 @@ fn snippets(key: &str) -> &'static [(&'static str, &'static str)] {
 }
 
 /// 本文の識別子。`skip` は入力中の単語の先頭(バイト位置)。
-fn words(text: &str, skip: usize) -> Vec<String> {
+fn words(text: &str, skip: usize) -> Vec<&str> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     if text.len() > MAX_SCAN_BYTES {
@@ -230,7 +230,7 @@ fn words(text: &str, skip: usize) -> Vec<String> {
             && (2..=60).contains(&word.chars().count())
             && !word.starts_with(|c: char| c.is_ascii_digit());
         if usable && seen.insert(word) {
-            out.push(word.to_owned());
+            out.push(word);
             if out.len() >= MAX_WORDS {
                 break;
             }
@@ -244,32 +244,33 @@ fn candidates(text: &str, key: &str, anchor_byte: usize, contributions: &EditorC
     // プラグインのものを先に並べる(同じ点数なら先のものが上に出る)。
     let mut items = plugin_lang::items(contributions, key);
     items.extend(snippets(key).iter().map(|&(l, body)| item(l, body, Kind::Snippet)));
-    let plugin_labels: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
-    let mut known: HashSet<&str> = plugin_labels.iter().map(String::as_str).collect();
-    for word in keywords(key).split_whitespace() {
-        known.insert(word);
-        items.push(item(word, word, Kind::Keyword));
+    items.extend(keywords(key).split_whitespace().map(|word| item(word, word, Kind::Keyword)));
+    let mut words = words(text, anchor_byte);
+    {
+        // 一覧の文字列は借りるだけ。本文の単語も候補に採用する分だけ複製する。
+        let known: HashSet<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        words.retain(|word| !known.contains(*word));
     }
-    for word in words(text, anchor_byte) {
-        if !known.contains(word.as_str()) {
-            items.push(item(&word, &word, Kind::Word));
-        }
-    }
+    items.extend(words.into_iter().map(|word| item(word, word, Kind::Word)));
     items
 }
 
-/// 小さいほど良い。一致しなければ None。返す位置は一致した文字の番号。
-fn score(pattern: &str, candidate: &str) -> Option<(u32, Vec<usize>)> {
+/// 小さいほど良い。一致しなければ None。matched には一致した文字の番号を渡す。
+fn score(pattern: &str, candidate: &str, mut matched: impl FnMut(usize)) -> Option<u32> {
     let prefix = pattern.chars().count();
     if candidate.starts_with(pattern) {
-        return Some((0, (0..prefix).collect()));
+        (0..prefix).for_each(matched);
+        return Some(0);
     }
-    let mut at = Vec::new();
+    let mut count = 0;
+    let mut consecutive = true;
     let mut wanted = pattern.chars().map(fold).peekable();
     for (i, c) in candidate.chars().map(fold).enumerate() {
         if wanted.next_if_eq(&c).is_some() {
-            at.push(i);
-            if at.len() == prefix {
+            consecutive &= i == count;
+            count += 1;
+            matched(i);
+            if count == prefix {
                 break;
             }
         } else if i == 0 {
@@ -280,19 +281,24 @@ fn score(pattern: &str, candidate: &str) -> Option<(u32, Vec<usize>)> {
     if wanted.peek().is_some() {
         return None;
     }
-    let consecutive = at.iter().enumerate().all(|(i, &p)| i == p);
-    Some((if consecutive { 1 } else { 2 }, at))
+    Some(if consecutive { 1 } else { 2 })
 }
 
 fn filter(items: &[Item], pattern: &str) -> Vec<(usize, Vec<usize>)> {
-    let mut found: Vec<(u32, usize, Vec<usize>)> = items
+    // 順位付けでは一致位置の配列は作らず、表示する候補だけで作る。
+    let mut found: Vec<(u32, usize)> = items
         .iter()
         .enumerate()
-        .filter_map(|(i, item)| score(pattern, &item.label).map(|(s, at)| (s, i, at)))
+        .filter_map(|(i, item)| score(pattern, &item.label, |_| {}).map(|s| (s, i)))
         .collect();
-    found.sort_unstable_by_key(|&(s, i, _)| (s, items[i].kind, items[i].label.len(), i));
+    found.sort_unstable_by_key(|&(s, i)| (s, items[i].kind, items[i].label.len(), i));
     found.truncate(100);
-    found.into_iter().map(|(_, i, at)| (i, at)).collect()
+    found.into_iter().map(|(rank, i)| {
+        let mut at = Vec::new();
+        let checked = score(pattern, &items[i].label, |position| at.push(position));
+        debug_assert_eq!(checked, Some(rank));
+        (i, at)
+    }).collect()
 }
 
 /// 候補を確定した結果。`anchor..caret` を置き換える。
@@ -641,8 +647,67 @@ mod tests {
         assert_eq!(labels[..3], ["for", "for", "format"]);
         assert!(labels.contains(&"format_name"));
         assert!(!labels.contains(&"fo"));
-        assert_eq!(score("fn", "format_name").map(|s| s.0), Some(2));
-        assert_eq!(score("n", "fn"), None);
+        assert_eq!(score("fn", "format_name", |_| {}), Some(2));
+        assert_eq!(score("n", "fn", |_| {}), None);
+    }
+
+    #[test]
+    fn extracted_words_borrow_the_original_unique_identifiers() {
+        let text = "let alpha alpha 日本語 beta 12x a skipme";
+        let found = words(text, text.find("skipme").unwrap());
+        assert_eq!(found, ["let", "alpha", "日本語", "beta"]);
+        for word in found {
+            // A returned identifier is always a slice of this input, never a copied String.
+            assert!(std::ptr::eq(word, &text[text.find(word).unwrap()..][..word.len()]));
+        }
+        let text = "long_word ".repeat(MAX_SCAN_BYTES / 10 + 1);
+        assert!(words(&text, text.len()).is_empty());
+    }
+
+    // The old allocating scorer is an oracle for ordering and highlighted character indices.
+    fn reference_score(pattern: &str, candidate: &str) -> Option<(u32, Vec<usize>)> {
+        let prefix = pattern.chars().count();
+        if candidate.starts_with(pattern) {
+            return Some((0, (0..prefix).collect()));
+        }
+        let mut at = Vec::new();
+        let mut wanted = pattern.chars().map(fold).peekable();
+        for (i, c) in candidate.chars().map(fold).enumerate() {
+            if wanted.next_if_eq(&c).is_some() {
+                at.push(i);
+                if at.len() == prefix {
+                    break;
+                }
+            } else if i == 0 {
+                return None;
+            }
+        }
+        if wanted.peek().is_some() {
+            return None;
+        }
+        let consecutive = at.iter().enumerate().all(|(i, &p)| i == p);
+        Some((if consecutive { 1 } else { 2 }, at))
+    }
+
+    #[test]
+    fn top_one_hundred_keep_the_old_order_and_highlight_positions() {
+        let item = |label: String, kind| Item { insert: label.clone(), label, kind, detail: String::new() };
+        let mut items: Vec<_> = (0..220).map(|i| {
+            let label = format!("{}n_{i:03}", if i % 2 == 0 { "format" } else { "FORMAT" });
+            item(label, [Kind::Snippet, Kind::Keyword, Kind::Word][i % 3])
+        }).collect();
+        for label in ["format_name", "Foo", "FOO", "fN", "format", "format",
+            "Kelvin", "kelvin", "日本語", "日語", "ÄÖ", "äö", ""] {
+            items.push(item(label.into(), Kind::Keyword));
+        }
+        for pattern in ["", "fo", "FO", "fn", "format", "n", "K", "k", "日語", "äö", "missing"] {
+            let mut expected: Vec<_> = items.iter().enumerate().filter_map(|(i, item)| {
+                reference_score(pattern, &item.label).map(|(s, at)| (s, i, at))
+            }).collect();
+            expected.sort_unstable_by_key(|&(s, i, _)| (s, items[i].kind, items[i].label.len(), i));
+            expected.truncate(100);
+            assert_eq!(filter(&items, pattern), expected.into_iter().map(|(_, i, at)| (i, at)).collect::<Vec<_>>(), "{pattern:?}");
+        }
     }
 
     #[test]

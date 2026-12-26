@@ -1585,10 +1585,6 @@ impl EditorView {
         let intel = view.intel.take_requests();
         let mut menu = None;
         let mut command = None;
-        let items = opts.menus.items(
-            MenuLocation::EditorContext,
-            &MenuContext { path: doc.path.as_deref(), is_dir: false, has_selection: !sel.is_empty() },
-        );
         let has_selection = !sel.is_empty();
         response.context_menu(|ui| {
             for (id, label, needs_selection) in [
@@ -1605,6 +1601,11 @@ impl EditorView {
                 command = Some("edit.selectAll");
                 ui.close();
             }
+            // 閉じているメニューの文字列や引数は作らない。
+            let items = opts.menus.items(
+                MenuLocation::EditorContext,
+                &MenuContext { path: doc.path.as_deref(), is_dir: false, has_selection },
+            );
             if !items.is_empty() {
                 ui.separator();
             }

@@ -62,8 +62,8 @@ impl App {
         for (path, list) in self.lsp.all_diagnostics() {
             add(path, list);
         }
-        for (path, list) in self.plugins.all_file_diagnostics() {
-            add(&path, &list);
+        for (path, counts) in self.plugins.file_diagnostic_counts() {
+            add_marks(&mut marks, root, &path, counts);
         }
         marks
     }

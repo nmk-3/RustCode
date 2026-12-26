@@ -1,4 +1,5 @@
 //! グループごとのタブの列。クリックで選択、中クリックや × で閉じる、ドラッグで並べ替え。
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
@@ -53,26 +54,36 @@ pub(super) enum TabOp {
 }
 
 /// タブ 1 枚の表示内容。
-struct TabView {
-    title: String,
+struct TabView<'a> {
+    title: Cow<'a, str>,
     dirty: bool,
     color: Option<Color32>,
     /// git の状態の 1 文字。
     mark: Option<crate::git::FileStatus>,
-    path: Option<PathBuf>,
-    icon: TabIcon,
+    path: Option<&'a Path>,
+    icon: TabIcon<'a>,
 }
 
-enum TabIcon {
-    File(String),
+enum TabIcon<'a> {
+    FileTitle,
+    File(Cow<'a, str>),
     Symbol(Icon),
     Logo,
 }
 
+impl<'a> TabView<'a> {
+    fn document(doc: &'a crate::document::Document) -> Self {
+        Self {
+            title: doc.display_name(), dirty: doc.is_dirty(), color: None, mark: None,
+            path: doc.path.as_deref(), icon: TabIcon::FileTitle,
+        }
+    }
+}
+
 impl App {
-    fn tab_view(&self, content: &TabContent) -> TabView {
+    fn tab_view<'a>(&'a self, content: &'a TabContent) -> TabView<'a> {
         let mut view = TabView {
-            title: String::new(),
+            title: Cow::Borrowed(""),
             dirty: false,
             color: None,
             mark: None,
@@ -83,10 +94,7 @@ impl App {
         match content {
             TabContent::Text(id) => {
                 if let Some(doc) = self.index_of(*id).map(|i| &self.docs[i]) {
-                    view.title = doc.name();
-                    view.dirty = doc.is_dirty();
-                    view.path = doc.path.clone();
-                    view.icon = TabIcon::File(view.title.clone());
+                    view = TabView::document(doc);
                     if let Some(git) = doc.path.as_deref().and_then(status) {
                         view.color = Some(git.color(&self.theme));
                         view.mark = Some(git);
@@ -94,24 +102,22 @@ impl App {
                 }
             }
             TabContent::Preview { doc, .. } => {
-                let name = self.index_of(*doc).map(|i| self.docs[i].name()).unwrap_or_default();
-                view.title = tf("Preview: {name}", &[("name", &name)]);
+                let name = self.index_of(*doc).map(|i| self.docs[i].display_name()).unwrap_or_default();
+                view.title = Cow::Owned(tf("Preview: {name}", &[("name", &name)]));
                 view.icon = TabIcon::Symbol(Icon::Preview);
             }
             TabContent::Welcome => {
-                view.title = t("Welcome").into_owned();
+                view.title = t("Welcome");
                 view.icon = TabIcon::Logo;
             }
             TabContent::Settings(_) => {
-                view.title = t("Settings").into_owned();
+                view.title = t("Settings");
                 view.icon = TabIcon::Symbol(Icon::Gear);
             }
             TabContent::Diff(diff) => {
-                view.title = diff.title();
-                view.path = Some(diff.path().to_path_buf());
-                view.icon = TabIcon::File(
-                    diff.path().file_name().unwrap_or_default().to_string_lossy().into_owned(),
-                );
+                view.title = Cow::Owned(diff.title());
+                view.path = Some(diff.path());
+                view.icon = TabIcon::File(diff.path().file_name().unwrap_or_default().to_string_lossy());
                 view.color = status(diff.path()).map(|s| s.color(&self.theme));
             }
         }
@@ -128,7 +134,7 @@ impl App {
         // 選択かタブの列の幅が変わったときだけ、選択中のタブが見える位置へ送る。
         let shown = (active_key, ui.available_width().round() as i32);
         let scroll_to_active = self.chrome.shown_tab.insert(salt, shown) != Some(shown);
-        let views: Vec<(u64, TabView)> =
+        let views: Vec<_> =
             group.tabs.iter().map(|t| (t.key, self.tab_view(&t.content))).collect();
         // ドラッグ中に閉じられたタブは、落とせない。
         let dragging =
@@ -153,7 +159,6 @@ impl App {
                     Some(TabContent::Text(_)) => views[group.active.min(views.len() - 1)]
                         .1
                         .path
-                        .as_deref()
                         .and_then(Path::extension)
                         .map(|e| e.to_string_lossy().to_ascii_lowercase()),
                     _ => None,
@@ -164,11 +169,11 @@ impl App {
                 // プラグインが足した項目(エディターのタブの右側)。
                 let title_items: Vec<MenuItem> = match group.active_tab().map(|t| &t.content) {
                     Some(TabContent::Text(_)) => {
-                        let path = views[group.active.min(views.len() - 1)].1.path.as_deref();
+                        let path = views[group.active.min(views.len() - 1)].1.path;
                         let has_selection = group.active_tab().and_then(|t| t.content.doc_id())
                             .is_some_and(|doc| group.editor.has_selection(doc));
                         let context = MenuContext { path, is_dir: false, has_selection };
-                        self.plugins.menus().items(MenuLocation::EditorTitle, &context).into_iter().take(4).collect()
+                        self.plugins.menus().items_limited(MenuLocation::EditorTitle, &context, 4)
                     }
                     _ => Vec::new(),
                 };
@@ -320,6 +325,7 @@ impl App {
                                     }
                                     let center = pos2(rect.left() + padding / 2.0, rect.center().y + 1.0);
                                     match &view.icon {
+                                        TabIcon::FileTitle => file_icons::file(painter, center, &view.title),
                                         TabIcon::File(name) => file_icons::file(painter, center, name),
                                         TabIcon::Symbol(icon) => {
                                             icons::paint(painter, *icon, center, theme.text_dim, 1.0);
@@ -387,7 +393,7 @@ impl App {
                                     }
                                     let close = close.on_hover_text(crate::shortcuts::tip(&self.settings.shortcut_overrides, "file.close", t("Close (Ctrl+W)")));
                                     drop(close);
-                                    let response = match &view.path {
+                                    let response = match view.path {
                                         Some(path) if dragging.is_none() => {
                                             if !mark_drawn && let Some(mark) = view.mark {
                                                 response.on_hover_ui(|ui| {
@@ -398,7 +404,7 @@ impl App {
                                                 response.on_hover_text(path.display().to_string())
                                             }
                                         }
-                                        None if shortened && dragging.is_none() => response.on_hover_text(&view.title),
+                                        None if shortened && dragging.is_none() => response.on_hover_text(view.title.as_ref()),
                                         _ => response,
                                     };
                                     response.context_menu(|ui| {
@@ -443,6 +449,7 @@ impl App {
                 }
             });
 
+        drop(views);
         if new_drag.is_some() {
             self.chrome.dragged_tab = new_drag;
         }
@@ -460,7 +467,7 @@ impl App {
         let title = self.tab_view(&tab.content).title;
         ctx.set_cursor_icon(CursorIcon::Grabbing);
         let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::unique("tab-drag")));
-        let galley = painter.layout_no_wrap(title, FontId::proportional(12.5), self.theme.text);
+        let galley = painter.layout_no_wrap(title.into_owned(), FontId::proportional(12.5), self.theme.text);
         let rect = Rect::from_min_size(pointer + vec2(12.0, 8.0), galley.size() + vec2(16.0, 8.0));
         painter.rect(
             rect,
@@ -479,37 +486,45 @@ fn tab_menu(
     g: usize,
     i: usize,
     key: u64,
-    view: &TabView,
-    all: &[(u64, TabView)],
+    view: &TabView<'_>,
+    all: &[(u64, TabView<'_>)],
     root: Option<&Path>,
     overrides: &crate::shortcuts::Overrides,
     ops: &mut Vec<TabOp>,
 ) {
     ui.set_min_width(220.0);
-    let mut item = |ui: &mut egui::Ui, label: &str, key: &str, op: TabOp| {
-        if ui.add(egui::Button::new(label).shortcut_text(key)).clicked() {
-            ops.push(op);
-            ui.close();
-        }
+    let item = |ui: &mut egui::Ui, label: &str, key: &str| {
+        let clicked = ui.add(egui::Button::new(label).shortcut_text(key)).clicked();
+        if clicked { ui.close(); }
+        clicked
     };
-    item(ui, &t("Close"), &crate::shortcuts::shown(overrides, "file.close"), TabOp::Close(g, i));
-    let others: Vec<u64> = all.iter().map(|t| t.0).filter(|&k| k != key).collect();
-    item(ui, &t("Close Others"), "", TabOp::CloseMany(others));
-    let right: Vec<u64> = all.iter().skip(i + 1).map(|t| t.0).collect();
-    item(ui, &t("Close to the Right"), "", TabOp::CloseMany(right));
-    let saved: Vec<u64> = all.iter().filter(|t| !t.1.dirty).map(|t| t.0).collect();
-    item(ui, &t("Close Saved"), "", TabOp::CloseMany(saved));
-    item(ui, &t("Close All"), "", TabOp::CloseMany(all.iter().map(|t| t.0).collect()));
+    if item(ui, &t("Close"), &crate::shortcuts::shown(overrides, "file.close")) {
+        ops.push(TabOp::Close(g, i));
+    }
+    if item(ui, &t("Close Others"), "") {
+        ops.push(TabOp::CloseMany(all.iter().map(|t| t.0).filter(|&k| k != key).collect()));
+    }
+    if item(ui, &t("Close to the Right"), "") {
+        ops.push(TabOp::CloseMany(all.iter().skip(i + 1).map(|t| t.0).collect()));
+    }
+    if item(ui, &t("Close Saved"), "") {
+        ops.push(TabOp::CloseMany(all.iter().filter(|t| !t.1.dirty).map(|t| t.0).collect()));
+    }
+    if item(ui, &t("Close All"), "") {
+        ops.push(TabOp::CloseMany(all.iter().map(|t| t.0).collect()));
+    }
     ui.separator();
-    item(ui, &t("Split Editor"), &crate::shortcuts::shown(overrides, "view.splitEditor"), TabOp::Split(g, i));
-    if let Some(path) = &view.path {
+    if item(ui, &t("Split Editor"), &crate::shortcuts::shown(overrides, "view.splitEditor")) {
+        ops.push(TabOp::Split(g, i));
+    }
+    if let Some(path) = view.path {
         ui.separator();
-        item(ui, &t("Copy Path"), "", TabOp::CopyText(path.display().to_string()));
+        if item(ui, &t("Copy Path"), "") { ops.push(TabOp::CopyText(path.display().to_string())); }
         if let Some(relative) = root.and_then(|r| crate::paths::explorer_relative(path, r)) {
-            item(ui, &t("Copy Relative Path"), "", TabOp::CopyText(relative.display().to_string()));
-            item(ui, &t("Reveal in Explorer View"), "", TabOp::Reveal(path.clone()));
+            if item(ui, &t("Copy Relative Path"), "") { ops.push(TabOp::CopyText(relative.display().to_string())); }
+            if item(ui, &t("Reveal in Explorer View"), "") { ops.push(TabOp::Reveal(path.to_path_buf())); }
         }
-        item(ui, &crate::explorer::reveal_label(false), "", TabOp::RevealInWindows(path.clone()));
+        if item(ui, &crate::explorer::reveal_label(false), "") { ops.push(TabOp::RevealInWindows(path.to_path_buf())); }
     }
 }
 
@@ -562,6 +577,17 @@ fn tab_scroll_buttons(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_tab_borrows_name_and_path() {
+        let mut doc = crate::document::Document::untitled(1, 1);
+        doc.path = Some(PathBuf::from("workspace/日本語.rs"));
+        let view = TabView::document(&doc);
+        assert_eq!(view.title, doc.display_name());
+        assert!(matches!(view.title, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(view.path.unwrap(), doc.path.as_deref().unwrap()));
+        assert!(matches!(view.icon, TabIcon::FileTitle));
+    }
 
     #[test]
     fn narrow_tab_rails_leave_room_for_close_and_scroll_controls() {

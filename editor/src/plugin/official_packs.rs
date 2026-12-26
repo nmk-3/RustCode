@@ -1,6 +1,7 @@
 //! Official language updates are inert data overlays, never plugin installs.
 //! The base manifest and translation file must both be recognizable before any
 //! overlay is read or written. Pack directories and shipped assets stay untouched.
+use crate::update::identity::{lower_hex as from_hex, parse_version as version};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -58,38 +59,6 @@ fn normalized_hash(text: &str) -> [u8; 32] {
     } else {
         hash(text)
     }
-}
-
-fn from_hex(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64
-        || !text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return None;
-    }
-    let mut result = [0; 32];
-    for (index, byte) in result.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(result)
-}
-
-fn version(text: &str) -> Option<[u16; 3]> {
-    let mut fields = text.split('.');
-    let mut output = [0; 3];
-    for item in &mut output {
-        let field = fields.next()?;
-        if field.is_empty()
-            || field.len() > 5
-            || !field.bytes().all(|b| b.is_ascii_digit())
-            || (field.len() > 1 && field.starts_with('0'))
-        {
-            return None;
-        }
-        *item = field.parse().ok()?;
-    }
-    fields.next().is_none().then_some(output)
 }
 
 fn newer(candidate: &str, current: &str) -> bool {

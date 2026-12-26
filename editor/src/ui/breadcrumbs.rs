@@ -10,6 +10,15 @@ use crate::explorer::icons as file_icons;
 
 const HEIGHT: f32 = 24.0;
 
+/// クリックされたパンくずだけパスに直す。元の Path の成分を順に使い、表示名から復元しない。
+fn crumb_path(base: Option<&Path>, shown: &Path, index: usize) -> PathBuf {
+    let mut at = base.map_or_else(PathBuf::new, Path::to_path_buf);
+    for part in shown.components().take(index + 1) {
+        at.push(part);
+    }
+    at
+}
+
 impl App {
     pub(super) fn breadcrumbs(&mut self, ui: &mut egui::Ui, g: usize) {
         if !self.settings.breadcrumbs {
@@ -17,22 +26,14 @@ impl App {
         }
         let group = &self.groups[g];
         let Some(doc) = group.active_tab().and_then(|t| t.content.doc_id()) else { return };
-        let Some(path) = self.index_of(doc).and_then(|i| self.docs[i].path.clone()) else { return };
+        let Some(path) = self.index_of(doc).and_then(|i| self.docs[i].path.as_deref()) else { return };
         let salt = group.salt;
-        let root = self.explorer.root().map(Path::to_path_buf);
-        let relative = root.as_deref().and_then(|r| crate::paths::explorer_relative(&path, r));
-        let base = root.as_deref().filter(|_| relative.is_some());
-        let shown = relative.unwrap_or(&path);
+        let root = self.explorer.root();
+        let relative = root.and_then(|r| crate::paths::explorer_relative(path, r));
+        let base = root.filter(|_| relative.is_some());
+        let shown = relative.unwrap_or(path);
 
-        // (表示名, そこまでのパス)。
-        let mut at = base.map_or_else(PathBuf::new, Path::to_path_buf);
-        let parts: Vec<(String, PathBuf)> = shown
-            .components()
-            .map(|c| {
-                at.push(c);
-                (c.as_os_str().to_string_lossy().into_owned(), at.clone())
-            })
-            .collect();
+        let parts: Vec<_> = shown.components().map(|c| c.as_os_str().to_string_lossy()).collect();
 
         let mut clicked = None;
         let theme = &self.theme;
@@ -46,8 +47,8 @@ impl App {
                 let font = FontId::proportional(12.5);
                 let widths: Vec<f32> = parts
                     .iter()
-                    .map(|(name, _)| {
-                        ui.painter().layout_no_wrap(name.clone(), font.clone(), theme.text_dim).size().x
+                    .map(|name| {
+                        ui.painter().layout_no_wrap(name.as_ref().to_owned(), font.clone(), theme.text_dim).size().x
                     })
                     .collect();
                 // 入りきらないときは、前の階層から省く。
@@ -64,7 +65,8 @@ impl App {
                     ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, "…", font.clone(), theme.text_dim);
                     x += 14.0;
                 }
-                for (i, (name, part)) in parts.iter().enumerate().skip(skip) {
+                for (i, name) in parts.iter().enumerate().skip(skip) {
+                    let name = name.as_ref();
                     let last = i + 1 == parts.len();
                     let icon = if last { 20.0 } else { 0.0 };
                     let width = (widths[i] + icon + 6.0).min(bar.right() - x - 4.0);
@@ -93,7 +95,7 @@ impl App {
                         x += 14.0;
                     }
                     if actionable && response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        clicked = Some((part.clone(), last));
+                        clicked = Some((i, last));
                     }
                 }
             });
@@ -103,12 +105,38 @@ impl App {
                 let ctx = ui.ctx().clone();
                 self.run_command("workbench.quickOpen", Some(&ctx));
             }
-            Some((folder, false)) if self.explorer.root().is_some_and(|r| folder.starts_with(r)) => {
-                self.sidebar = Some(View::Explorer);
-                let active = self.active_file_doc().and_then(|i| self.docs[i].path.clone());
-                self.explorer.reveal_while_editing(&folder, true, active.as_deref());
+            Some((index, false)) => {
+                let folder = crumb_path(base, shown, index);
+                if self.explorer.root().is_some_and(|r| folder.starts_with(r)) {
+                    self.sidebar = Some(View::Explorer);
+                    let active = self.active_file_doc().and_then(|i| self.docs[i].path.clone());
+                    self.explorer.reveal_while_editing(&folder, true, active.as_deref());
+                }
             }
-            Some(_) | None => {}
+            None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicked_crumb_uses_original_path_components() {
+        let root = Path::new("workspace");
+        let shown = Path::new("日本語/深い/file.rs");
+        assert_eq!(crumb_path(Some(root), shown, 0), root.join("日本語"));
+        assert_eq!(crumb_path(Some(root), shown, 1), root.join("日本語/深い"));
+        assert_eq!(crumb_path(Some(root), shown, 2), root.join(shown));
+        #[cfg(windows)]
+        let absolute = Path::new(r"\\server\share\日本語\file.rs");
+        #[cfg(not(windows))]
+        let absolute = Path::new("/日本語/file.rs");
+        let mut expected = PathBuf::new();
+        for (i, component) in absolute.components().enumerate() {
+            expected.push(component);
+            assert_eq!(crumb_path(None, absolute, i), expected);
         }
     }
 }

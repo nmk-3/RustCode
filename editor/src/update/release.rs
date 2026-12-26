@@ -1,4 +1,7 @@
 //! GitHub の公開リリースを確認する。実行するファイルの URL はタグと決め打ちの名前から組み立てる。
+/// 配布スクリプトと同じ 3 要素の安定版だけを受け付ける。0.10 は 0.9 より新しい。
+pub(super) use crate::update::identity::parse_version as numbers;
+use crate::update::identity::github_digest as digest;
 use std::io::Read;
 use std::time::Duration;
 
@@ -45,32 +48,6 @@ pub(super) fn version_of_filename(name: &str) -> Option<&str> {
 
 fn url(version: &str) -> String {
     format!("{DOWNLOAD}/v{version}/{}", filename(version))
-}
-
-/// 配布スクリプトと同じ 3 要素の安定版だけを受け付ける。0.10 は 0.9 より新しい。
-pub(super) fn numbers(version: &str) -> Option<[u16; 3]> {
-    let mut parts = version.split('.');
-    let mut result = [0; 3];
-    for item in &mut result {
-        let part = parts.next()?;
-        *item = part.parse().ok()?;
-        if part != item.to_string() {
-            return None;
-        }
-    }
-    parts.next().is_none().then_some(result)
-}
-
-fn digest(text: &str) -> Option<[u8; 32]> {
-    let hex = text.strip_prefix("sha256:")?;
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut hash = [0; 32];
-    for (i, byte) in hash.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(hash)
 }
 
 pub(super) fn parse(bytes: &[u8], current: &str) -> Result<Option<Release>, Failure> {

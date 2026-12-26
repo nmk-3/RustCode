@@ -889,8 +889,13 @@ pub struct Menus(pub Rc<Vec<MenuSpec>>);
 
 impl Menus {
     pub fn items(&self, location: MenuLocation, context: &MenuContext) -> Vec<MenuItem> {
-        let extension = context.path.and_then(Path::extension).map(|e| e.to_string_lossy().to_lowercase());
-        let path = context.path.map(|p| p.to_string_lossy().into_owned());
+        self.items_limited(location, context, usize::MAX)
+    }
+
+    /// 表示する個数を先に絞る。採用しない項目の文字列や JSON は作らない。
+    pub(crate) fn items_limited(&self, location: MenuLocation, context: &MenuContext, limit: usize) -> Vec<MenuItem> {
+        let extension = std::cell::OnceCell::new();
+        let path = std::cell::OnceCell::new();
         self.0
             .iter()
             .filter(|m| m.location == location)
@@ -902,14 +907,16 @@ impl Menus {
             })
             .filter(|m| {
                 m.extensions.is_empty()
-                    || extension.as_ref().is_some_and(|e| {
+                    || extension.get_or_init(|| context.path.and_then(Path::extension)
+                        .map(|e| e.to_string_lossy().to_lowercase())).as_ref().is_some_and(|e| {
                         m.extensions.iter().any(|wanted| wanted.trim_start_matches('.').eq_ignore_ascii_case(e))
                     })
             })
+            .take(limit)
             .map(|m| MenuItem {
                 title: m.title.clone(),
                 command: m.command.clone(),
-                arg: serde_json::json!({ "path": path, "isDir": context.is_dir }),
+                arg: serde_json::json!({ "path": path.get_or_init(|| context.path.map(Path::to_string_lossy)), "isDir": context.is_dir }),
             })
             .collect()
     }

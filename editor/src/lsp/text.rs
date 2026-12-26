@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use super::Pos;
+use crate::document::{UnchangedLineEdges, unchanged_line_edges};
 
 /// 本文の行の切れ目。位置の変換を何度も行うときに 1 回だけ作る。
 pub struct LineIndex<'a> {
@@ -80,12 +81,8 @@ pub struct LineShift {
 
 impl LineShift {
     pub fn between(old: &str, new: &str) -> Self {
-        let old: Vec<&str> = old.split('\n').collect();
-        let new: Vec<&str> = new.split('\n').collect();
-        let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-        let room = old.len().min(new.len()) - head;
-        let tail = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
-        Self { head, old_end: old.len() - tail, new_end: new.len() - tail }
+        let UnchangedLineEdges { old_len, new_len, head, tail } = unchanged_line_edges(old, new);
+        Self { head, old_end: old_len - tail, new_end: new_len - tail }
     }
 
     /// 1 始まりの位置をずらす。

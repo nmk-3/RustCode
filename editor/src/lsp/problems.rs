@@ -132,28 +132,18 @@ fn collect<'a>(
 // Index only file headers, not every diagnostic. The scroll area asks for one
 // contiguous range; find its first file once, then step through the visible rows.
 fn index_rows(files: &mut [File<'_>], collapsed: &BTreeSet<String>) -> usize {
-    let mut next = 0;
-    for file in files {
-        file.first_row = next;
-        next += 1;
-        if !collapsed.contains(&file.shown) {
-            next += file.list.len();
-        }
-    }
-    next
+    crate::ui::grouped_rows::index_rows(files, |file, row| {
+        file.first_row = row;
+        if collapsed.contains(&file.shown) { 0 } else { file.list.len() }
+    })
 }
 
 fn visible_rows(files: &[File<'_>], range: std::ops::Range<usize>) -> impl Iterator<Item = Row> {
-    let mut file = files.partition_point(|f| f.first_row <= range.start).saturating_sub(1);
-    range.map(move |row| {
-        if files.get(file + 1).is_some_and(|next| next.first_row == row) {
-            file += 1;
-        }
-        match row - files[file].first_row {
-            0 => Row::File(file),
-            offset => Row::Item(file, offset - 1),
-        }
-    })
+    crate::ui::grouped_rows::visible_rows(files, range, |file| file.first_row)
+        .map(|(file, item)| match item {
+            Some(item) => Row::Item(file, item),
+            None => Row::File(file),
+        })
 }
 
 fn one_line(job: &mut LayoutJob, width: f32) {

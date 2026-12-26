@@ -183,8 +183,8 @@ const ROWS: &[Row] = &[
     ),
     row(
         Category::Language,
-        mark("Use rust-analyzer"),
-        mark("Use completions, diagnostics and go to definition in Rust files."),
+        mark("Use Language Server"),
+        mark("Use completions, diagnostics and go to definition in supported files."),
         "lsp_enabled",
         switch!(lsp_enabled),
     ),
@@ -198,12 +198,12 @@ const ROWS: &[Row] = &[
 ];
 
 impl Row {
+    /// The caller has already normalized the query for all rows.
     fn matches(&self, query: &str) -> bool {
-        let query = query.trim().to_lowercase();
         // 英語の原文と、表示言語の訳のどちらでも探せる。
         query.is_empty()
             || [self.title, self.description, self.key, self.category.title()].iter().any(|text| {
-                text.to_lowercase().contains(&query) || t_dyn(text).to_lowercase().contains(&query)
+                text.to_lowercase().contains(query) || t_dyn(text).to_lowercase().contains(query)
             })
     }
 
@@ -440,7 +440,8 @@ impl SettingsPage {
         }
         let mut changed = false;
         let mut shown = 0;
-        let filter = self.category.filter(|_| !ignore_category && self.query.trim().is_empty());
+        let query = self.query.trim().to_lowercase();
+        let filter = self.category.filter(|_| !ignore_category && query.is_empty());
         let only = self.only_plugin.as_deref();
         for &category in Category::ALL {
             if only.is_some() {
@@ -449,9 +450,8 @@ impl SettingsPage {
             if filter.is_some_and(|c| c != category) {
                 continue;
             }
-            let rows: Vec<&Row> =
-                ROWS.iter().filter(|r| r.category == category && r.matches(&self.query)).collect();
-            if rows.is_empty() {
+            let mut rows = ROWS.iter().filter(|r| r.category == category && r.matches(&query)).peekable();
+            if rows.peek().is_none() {
                 continue;
             }
             ui.add_space(12.0);
@@ -465,9 +465,8 @@ impl SettingsPage {
         }
         if filter.is_none_or(|c| c == Category::Plugins) {
             let plugins = plugins.iter().filter(|s| only.is_none_or(|id| s.plugin == id));
-            shown += plugin_rows(ui, theme, plugins, &self.query, actions);
+            shown += plugin_rows(ui, theme, plugins, &query, actions);
         }
-        let query = self.query.trim().to_lowercase();
         if only.is_none() && filter.is_none() && !query.is_empty()
             && ("keyboard shortcuts".contains(&query) || t("Keyboard Shortcuts").to_lowercase().contains(&query)) {
             shown += 1;
@@ -562,17 +561,12 @@ fn modified_edge(ui: &mut egui::Ui, theme: &Theme, card: Rect, modified: bool, i
 }
 
 /// 検索語に合う設定。プラグイン名が合えば、そのプラグインのすべて。
-fn matching<'a>(section: &'a SettingsSection, query: &str) -> Vec<&'a (SettingSpec, serde_json::Value)> {
-    let query = query.trim().to_lowercase();
-    let contains = |text: &str| text.to_lowercase().contains(&query);
+fn matching<'a>(section: &'a SettingsSection, query: &'a str) -> impl Iterator<Item = &'a (SettingSpec, serde_json::Value)> {
+    let contains = move |text: &str| text.to_lowercase().contains(query);
     let all = query.is_empty() || contains(&section.name) || contains(&section.plugin) || contains("plugins") || contains(&t_dyn("Plugins"));
-    section
-        .settings
-        .iter()
-        .filter(|(s, _)| {
-            all || contains(&s.title) || contains(&s.description) || contains(&format!("{}.{}", section.plugin, s.key))
-        })
-        .collect()
+    section.settings.iter().filter(move |(s, _)| {
+        all || contains(&s.title) || contains(&s.description) || contains(&format!("{}.{}", section.plugin, s.key))
+    })
 }
 
 /// プラグインの設定を並べて、出した数を返す。
@@ -585,8 +579,8 @@ fn plugin_rows<'a>(
 ) -> usize {
     let mut shown = 0;
     for section in plugins {
-        let settings = matching(section, query);
-        if settings.is_empty() {
+        let mut settings = matching(section, query).peekable();
+        if settings.peek().is_none() {
             continue;
         }
         ui.add_space(12.0);
@@ -904,7 +898,8 @@ mod tests {
     }
     #[test]
     fn rows_can_be_searched_and_reset() {
-        assert!(ROWS.iter().any(|r| r.matches("minimap")));
+        let query = "  MiNiMaP  ".trim().to_lowercase();
+        assert!(ROWS.iter().any(|r| r.matches(&query)));
         assert!(ROWS.iter().any(|r| r.matches("wrap")));
         assert!(ROWS.iter().any(|r| r.matches("auto_update") && r.category == Category::Updates));
         assert!(!ROWS.iter().any(|r| r.matches("no such setting")));

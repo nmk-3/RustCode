@@ -5,6 +5,7 @@ mod archive_apply;
 mod archive_helper;
 mod archive_release;
 mod archive_unpack;
+pub(crate) mod identity;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

@@ -1,6 +1,7 @@
 //! A verified runtime plugin replacement, not an installer. The host owns
 //! the exclusive owner scan and plugin lease and has stopped the runtime
 //! and revoked its old approval before calling apply. No code runs here.
+use crate::update::identity::parse_version as numbers;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -29,18 +30,6 @@ fn present(path: &Path) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(io_error(e)),
     }
-}
-fn numbers(version: &str) -> Option<[u16; 3]> {
-    let mut fields = version.split('.');
-    let mut out = [0; 3];
-    for n in &mut out {
-        let p = fields.next()?;
-        *n = p.parse().ok()?;
-        if p != n.to_string() {
-            return None;
-        }
-    }
-    fields.next().is_none().then_some(out)
 }
 fn newer(b: &Receipt, a: &Receipt) -> bool {
     a.id == b.id

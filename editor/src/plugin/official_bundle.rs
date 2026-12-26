@@ -1,6 +1,7 @@
 //! The official runtime package format is a small, bounded JSON file table,
 //! not an archive extractor. Every installed file is a predeclared source or
 //! resource. This module never fetches or executes plugin code.
+use crate::update::identity::{lower_hex as from_hex, parse_version as version};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -113,38 +114,6 @@ struct PayloadDocument<'a> {
     schema: u8,
     #[serde(borrow, deserialize_with = "limited_list")]
     files: Vec<PayloadFile<'a>>,
-}
-
-fn version(text: &str) -> Option<[u16; 3]> {
-    let mut parts = text.split('.');
-    let mut out = [0; 3];
-    for field in &mut out {
-        let part = parts.next()?;
-        if part.is_empty()
-            || part.len() > 5
-            || !part.bytes().all(|b| b.is_ascii_digit())
-            || (part.len() > 1 && part.starts_with('0'))
-        {
-            return None;
-        }
-        *field = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(out)
-}
-
-fn from_hex(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64
-        || !hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return None;
-    }
-    let mut out = [0; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
 }
 
 fn reserved(segment: &str) -> bool {

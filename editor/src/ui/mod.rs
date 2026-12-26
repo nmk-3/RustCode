@@ -3,6 +3,7 @@ mod activitybar;
 mod breadcrumbs;
 mod editor_area;
 pub(crate) mod filetype;
+pub(crate) mod grouped_rows;
 pub(crate) mod icons;
 pub(crate) mod menus;
 mod panel;

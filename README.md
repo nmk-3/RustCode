@@ -70,15 +70,32 @@ Replace the placeholder with the full path of the affected cache. Do not move th
 
 ## Optional tools
 
-| For | Install |
+| For | Install / launcher |
 |---|---|
 | Source control | `git` on PATH |
 | Rust | `rustup component add rust-analyzer rust-src` |
 | Python | `pylsp` or `pyright` |
 | JavaScript / TypeScript | `typescript-language-server` |
 | C / C++ | `clangd` |
+| Go (`.go`, `go.mod`, `go.work`) | [gopls](https://go.dev/gopls/) (`gopls serve`) |
+| HTML / CSS (SCSS, Less) / JSON (JSONC) | [VS Code language servers](https://github.com/hrsh7th/vscode-langservers-extracted) (`npm install -g vscode-langservers-extracted`); `vscode-html-language-server`, `vscode-css-language-server` and `vscode-json-language-server` with `--stdio` |
+| Java | [Eclipse JDT LS](https://github.com/eclipse-jdtls/eclipse.jdt.ls#running-from-command-line-with-wrapper-script) (`jdtls`; a native `jdtls.exe` launcher is required on Windows). Use a compatible JDK and wrapper. RustCode supplies separate temporary configuration and workspace-data directories for each JDT LS session; unsafe or inaccessible temporary locations are refused. |
+| C# | [csharp-ls](https://github.com/razzmatazz/csharp-language-server), version 0.30.0 or later supporting `csharp-ls server --stdio` (0.30.0 requires the .NET 11 SDK) |
+| PHP | [Phpactor](https://phpactor.readthedocs.io/en/master/usage/standalone.html) (`phpactor language-server`; compatible PHP runtime) |
+| Ruby | [Ruby LSP](https://shopify.github.io/ruby-lsp/editors.html) (`ruby-lsp`; compatible Ruby and project gems; Ruby files, `Gemfile` and `Rakefile`) |
+| Swift | [SourceKit-LSP](https://github.com/swiftlang/sourcekit-lsp) (`sourcekit-lsp`; compatible Swift toolchain or Xcode) |
+| Kotlin | [Official Kotlin LSP](https://github.com/Kotlin/kotlin-lsp#install-kotlin-lsp-cli) (`intellij-server --stdio`, falling back to an installed `kotlin-lsp --stdio` alias); obtain the compatible standalone server and runtime under its own terms |
+| Bash | [Bash Language Server](https://github.com/bash-lsp/bash-language-server) (`bash-language-server start`; Node.js, optional ShellCheck) |
+| Lua | [LuaLS](https://luals.github.io/wiki/usage/) (`lua-language-server`; complete distribution) |
 
-Only `rust-analyzer` has been tested so far.
+The additional language servers are optional external tools: RustCode does not bundle, download or install them. Install their launchers and required runtimes separately according to the linked instructions, put their absolute installation directories on PATH, then restart RustCode. It launches only the server needed for an opened supported file in a trusted workspace, and stops it when the last open file of that server kind is closed. External servers run with the user's permissions and may build or index projects, restore dependencies, or access the network; Ruby LSP may also update its own bundle. Only trust projects and scripts you know. JSON schema lookup is configured for local files, not automatic HTTP downloads.
+
+Available language features depend on the server, toolchain, and project configuration. In addition to earlier `rust-analyzer` validation, native integration checks with real servers cover 11 of the 12 added server kinds (not a complete GUI or feature audit):
+
+- **macOS Apple Silicon:** Go and Swift (hover); Java and Lua (completion and diagnostics); Ruby and Kotlin (completion and unsaved syntax diagnostics; Kotlin type diagnostics have not been verified).
+- **Windows:** HTML, CSS, JSON and C# (completion and diagnostics); Bash (completion only; ShellCheck was not installed).
+
+On-demand start, stop and reopen were verified for all 11 tested new servers. Phpactor and native Linux integration remain untested.
 
 ## Keyboard shortcuts
 

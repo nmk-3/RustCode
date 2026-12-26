@@ -134,12 +134,28 @@ struct FileResult {
     dir: String,
     matches: Vec<Match>,
     collapsed: bool,
+    first_row: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     File(usize),
     Match(usize, usize),
+}
+
+fn index_result_rows(files: &mut [FileResult]) -> usize {
+    crate::ui::grouped_rows::index_rows(files, |file, row| {
+        file.first_row = row;
+        if file.collapsed { 0 } else { file.matches.len() }
+    })
+}
+
+fn visible_result_rows(files: &[FileResult], range: Range<usize>) -> impl Iterator<Item = Row> {
+    crate::ui::grouped_rows::visible_rows(files, range, |file| file.first_row)
+        .map(|(file, item)| match item {
+            Some(item) => Row::Match(file, item),
+            None => Row::File(file),
+        })
 }
 
 impl SearchPanel {
@@ -289,6 +305,7 @@ impl SearchPanel {
                         dir,
                         matches: hit.matches,
                         collapsed: false,
+                        first_row: 0,
                     });
                 }
                 Ok(Msg::Done { capped }) => {
@@ -356,31 +373,25 @@ impl SearchPanel {
     }
 
     fn result_list(&mut self, ui: &mut egui::Ui, theme: &Theme, actions: &mut Vec<AppAction>) {
-        let mut rows = Vec::new();
-        for (f, file) in self.results.iter().enumerate() {
-            rows.push(Row::File(f));
-            if !file.collapsed {
-                rows.extend((0..file.matches.len()).map(|m| Row::Match(f, m)));
-            }
-        }
+        let row_count = index_result_rows(&mut self.results);
         let mut clicked = None;
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical().id_salt("search_results").auto_shrink(false).show_rows(
             ui,
             ROW_HEIGHT,
-            rows.len(),
+            row_count,
             |ui, range| {
-                for row in &rows[range] {
+                for row in visible_result_rows(&self.results, range) {
                     let size = vec2(ui.available_width(), ROW_HEIGHT);
                     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                    let selected = matches!(*row, Row::Match(f, m) if self.selected == Some((f, m)));
+                    let selected = matches!(row, Row::Match(f, m) if self.selected == Some((f, m)));
                     if selected {
                         ui.painter().rect_filled(rect, 2.0, theme.selection);
                     } else if resp.hovered() {
                         ui.painter().rect_filled(rect, 2.0, theme.hover);
                     }
                     let y = rect.center().y;
-                    match *row {
+                    match row {
                         Row::File(f) => {
                             let file = &self.results[f];
                             let painter = ui.painter();
@@ -415,7 +426,7 @@ impl SearchPanel {
                             ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(at, galley, theme.text);
                         }
                     }
-                    let resp = match *row {
+                    let resp = match row {
                         Row::File(f) => resp.on_hover_text(self.results[f].path.display().to_string()),
                         Row::Match(f, m) => resp.on_hover_ui(|ui| {
                             let hit = &self.results[f].matches[m];
@@ -424,7 +435,7 @@ impl SearchPanel {
                         }),
                     };
                     if resp.clicked() {
-                        clicked = Some(*row);
+                        clicked = Some(row);
                     }
                 }
             },
@@ -481,6 +492,29 @@ fn format(font: FontId, color: egui::Color32) -> TextFormat {
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+
+    #[test]
+    fn result_rows_keep_file_and_match_indices_when_collapsed() {
+        let file = |name: &str, count, collapsed| FileResult {
+            path: PathBuf::from(name), name: name.into(), dir: String::new(),
+            matches: (0..count).map(|i| Match {
+                line: i + 1, col: 1, preview: "x".into(), highlight: 0..1,
+            }).collect(), collapsed, first_row: 0,
+        };
+        let mut files = [file("a", 3, false), file("b", 2, true), file("c", 1, false)];
+        assert_eq!(index_result_rows(&mut files), 7);
+        assert_eq!(visible_result_rows(&files, 2..7).collect::<Vec<_>>(), [
+            Row::Match(0, 1), Row::Match(0, 2), Row::File(1), Row::File(2), Row::Match(2, 0),
+        ]);
+        files[0].collapsed = true;
+        files[1].collapsed = false;
+        assert_eq!(index_result_rows(&mut files), 6);
+        assert_eq!(visible_result_rows(&files, 0..6).collect::<Vec<_>>(), [
+            Row::File(0), Row::File(1), Row::Match(1, 0), Row::Match(1, 1),
+            Row::File(2), Row::Match(2, 0),
+        ]);
+        assert_eq!(visible_result_rows(&[], 0..0).next(), None);
+    }
 
     #[test]
     fn result_galley_keeps_match_glyphs_on_screen_with_narrow_prefix() {

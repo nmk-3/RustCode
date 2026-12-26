@@ -23,7 +23,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -49,6 +49,13 @@ const MAX_CRASHES: usize = 4;
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// 本文が変わったと言われた依頼を送り直す回数。
 const MAX_RETRIES: u8 = 3;
+const PULL_DELAY: Duration = Duration::from_millis(350);
+const PULL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Only change negotiation for servers whose real implementation requires pull diagnostics.
+fn pull_kind(kind: ServerKind) -> bool {
+    matches!(kind, ServerKind::Ruby | ServerKind::Kotlin)
+}
 
 /// 言語サーバーの実行ファイル探し。
 #[derive(Default)]
@@ -75,6 +82,40 @@ struct Doc {
     opened: Option<u64>,
     /// まだ送っていない変更の (最初, 最後) の時刻。
     changed: Option<(Instant, Instant)>,
+    pull_due: Option<Instant>,
+    pull_retried: bool,
+}
+
+struct PullDiagnostic {
+    id: RequestId,
+    key: String,
+    generation: u64,
+    version: i32,
+    text: Arc<String>,
+    deadline: Instant,
+    retried: bool,
+    cancelled: bool,
+}
+
+struct PullOptions {
+    identifier: Option<String>,
+}
+
+impl PullOptions {
+    fn read(value: &Value) -> Option<Self> {
+        value.as_object()?;
+        value["interFileDependencies"].as_bool()?;
+        value["workspaceDiagnostics"].as_bool()?;
+        let identifier = match value.get("identifier") {
+            None => None,
+            Some(value) => {
+                let name = value.as_str()?;
+                if name.len() > 1024 { return None; }
+                Some(name.to_owned())
+            }
+        };
+        Some(Self { identifier })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -122,6 +163,7 @@ struct Pending {
 
 #[derive(Default)]
 struct Capabilities {
+    sync: protocol::DocumentSync,
     completion: bool,
     resolve: bool,
     triggers: Vec<String>,
@@ -129,12 +171,14 @@ struct Capabilities {
     definition: bool,
     signature: bool,
     formatting: bool,
+    pull: Option<PullOptions>,
 }
 
 impl Capabilities {
     fn read(value: &Value) -> Self {
         let provides = |name: &str| !matches!(value[name], Value::Null | Value::Bool(false));
         Self {
+            sync: protocol::DocumentSync::read(&value["textDocumentSync"]),
             completion: provides("completionProvider"),
             resolve: value["completionProvider"]["resolveProvider"] == true,
             triggers: value["completionProvider"]["triggerCharacters"]
@@ -147,6 +191,7 @@ impl Capabilities {
             definition: provides("definitionProvider"),
             signature: provides("signatureHelpProvider"),
             formatting: provides("documentFormattingProvider"),
+            pull: PullOptions::read(&value["diagnosticProvider"]),
         }
     }
 }
@@ -165,6 +210,8 @@ struct Server {
     started: Instant,
     capabilities: Capabilities,
     pending: HashMap<RequestId, Pending>,
+    pull: Option<PullDiagnostic>,
+    pull_stalled: bool,
     progress: BTreeMap<String, Progress>,
     /// serverStatus: (準備が終わった, 問題がある)。
     quiescent: bool,
@@ -186,6 +233,11 @@ struct FileDiagnostics {
     list: Vec<Diagnostic>,
 }
 
+struct Retirement {
+    done: Receiver<()>,
+    stop: process::StopHandle,
+}
+
 pub struct LanguageService {
     enabled: bool,
     root: Option<PathBuf>,
@@ -193,6 +245,8 @@ pub struct LanguageService {
     ctx: Option<egui::Context>,
     specs: Specs,
     servers: BTreeMap<ServerKind, Server>,
+    /// 前の同種サーバーの停止が済むまでは、次を起動しない。
+    retiring: BTreeMap<ServerKind, Retirement>,
     slots: BTreeMap<ServerKind, Slot>,
     /// 鍵は `text::key`。
     docs: BTreeMap<String, Doc>,
@@ -213,6 +267,7 @@ pub struct LanguageService {
     asked: Cell<Option<ServerKind>>,
     /// 直前の `poll` で、確認を待っていたサーバー。
     blocked: Option<ServerKind>,
+    trust_review: Option<trust::FolderReview>,
 }
 
 impl Default for LanguageService {
@@ -226,6 +281,7 @@ impl Default for LanguageService {
             // テストでは、明示しない限りサーバーを探さない(起動もしない)。
             specs: Specs { wanted: !cfg!(test), ..Specs::default() },
             servers: BTreeMap::new(),
+            retiring: BTreeMap::new(),
             slots: BTreeMap::new(),
             docs: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
@@ -241,6 +297,7 @@ impl Default for LanguageService {
             trust_dismissed: false,
             asked: Cell::new(None),
             blocked: None,
+            trust_review: None,
         }
     }
 }
@@ -256,6 +313,7 @@ impl LanguageService {
                 self.trust_dismissed = false;
                 self.asked.set(None);
                 self.blocked = None;
+                self.trust_review = None;
                 self.scope.reset(root);
                 self.docs.retain(|_, doc| self.scope.contains_now(&doc.path));
             }
@@ -318,18 +376,35 @@ impl LanguageService {
     /// 扱うファイルが開かれていて、フォルダーがまだ信頼されていなければ、確認を出す。
     fn ask_for_trust(&mut self, prompt_theme: Option<&crate::theme::Theme>) {
         self.blocked = self.asked.take().filter(|_| !self.trusted());
-        let (Some(kind), Some(root), Some(ctx)) = (self.blocked, &self.root, &self.ctx) else { return };
+        let (Some(kind), Some(root), Some(ctx)) = (self.blocked, &self.root, &self.ctx) else {
+            self.trust_review = None;
+            return;
+        };
         let Some(spec) = self.specs.found.get(&kind).filter(|_| !self.trust_dismissed) else { return };
         let Some(theme) = prompt_theme else { return };
+        if self.trust_review.is_none() {
+            match trust::FolderReview::capture(root) {
+                Ok(review) => self.trust_review = Some(review),
+                Err(e) => {
+                    self.events.push(LspEvent::Message(e));
+                    self.trust_dismissed = true;
+                    return;
+                }
+            }
+        }
         match trust::prompt(ctx, spec.name, root, theme) {
             Some(trust::Answer::Trust) => {
-                if let Err(e) = self.trust.grant(root) {
+                if let Some(review) = self.trust_review.take()
+                    && let Err(e) = self.trust.grant_reviewed(&review, self.root.as_deref())
+                {
                     self.events.push(LspEvent::Message(e));
+                    self.trust_dismissed = true;
                 }
                 self.blocked = None;
                 ctx.request_repaint();
             }
             Some(trust::Answer::NotNow) => {
+                self.trust_review = None;
                 self.trust_dismissed = true;
                 self.events.push(LspEvent::Message(
                     crate::i18n::t("The language server will not start. Use \"Language Server: Restart\" to ask again.").into_owned(),
@@ -359,8 +434,16 @@ impl LanguageService {
                 latest_diagnostic_version: None,
                 opened: None,
                 changed: None,
+                pull_due: None,
+                pull_retried: false,
             };
             self.docs.insert(key.clone(), doc);
+            // 閉じたファイルについて別のサーバーが出した診断は、開いた文書の版を持たない。
+            if self.diagnostics.get(&key).is_some_and(|file| file.kind != kind) {
+                self.diagnostics.remove(&key);
+                self.recount();
+                self.events.push(LspEvent::Diagnostics);
+            }
         }
         self.send_open(&key);
         true
@@ -375,8 +458,13 @@ impl LanguageService {
         doc.opened = Some(server.generation);
         doc.latest_diagnostic_version = None;
         doc.changed = None;
+        doc.pull_due = None;
+        doc.pull_retried = false;
         doc.sent = doc.text.clone();
         doc.previous = doc.text.clone();
+        if !server.capabilities.sync.open_close {
+            return;
+        }
         doc.version += 1;
         server.link.notify(
             "textDocument/didOpen",
@@ -387,6 +475,9 @@ impl LanguageService {
                 "text": doc.sent.as_str(),
             }}),
         );
+        if server.capabilities.pull.is_some() {
+            doc.pull_due = Some(Instant::now() + PULL_DELAY);
+        }
     }
 
     pub fn did_change(&mut self, path: &Path, _version: i32, text: &str) -> bool {
@@ -414,19 +505,28 @@ impl LanguageService {
         if doc.changed.take().is_none() {
             return;
         }
-        let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready) else { return };
+        let Some(server) = self.servers.get_mut(&doc.kind).filter(|s| s.ready) else { return };
         if doc.opened != Some(server.generation) || doc.sent == doc.text || !self.scope.contains_now(&doc.path) {
             return;
         }
+        let Some(change) = server.capabilities.sync.change_event(&doc.sent, &doc.text) else { return };
         doc.previous = std::mem::replace(&mut doc.sent, doc.text.clone());
         doc.version += 1;
         server.link.notify(
             "textDocument/didChange",
             json!({
                 "textDocument": {"uri": text::path_to_uri(&doc.path), "version": doc.version},
-                "contentChanges": [{"text": doc.sent.as_str()}],
+                "contentChanges": [change],
             }),
         );
+        if server.capabilities.pull.is_some() {
+            doc.pull_due = Some(Instant::now() + PULL_DELAY);
+            doc.pull_retried = false;
+            if let Some(pull) = server.pull.as_mut().filter(|p| p.key == key && !p.cancelled) {
+                server.link.notify("$/cancelRequest", json!({"id": pull.id}));
+                pull.cancelled = true;
+            }
+        }
     }
 
     fn flush_due(&mut self) {
@@ -458,28 +558,38 @@ impl LanguageService {
     }
 
     pub fn did_save(&mut self, path: &Path, text: &str) {
-        self.did_change(path, 0, text);
+        if !self.did_change(path, 0, text) { return; }
         let key = text::key(path);
         self.flush(&key);
         let Some(doc) = self.docs.get(&key) else { return };
         let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready) else { return };
-        if doc.opened == Some(server.generation) && self.scope.contains_now(&doc.path) {
-            server.link.notify(
-                "textDocument/didSave",
-                json!({"textDocument": {"uri": text::path_to_uri(&doc.path)}}),
-            );
+        if doc.opened == Some(server.generation) && self.scope.contains_now(&doc.path)
+            && let Some(params) = server.capabilities.sync.save_event(text::path_to_uri(&doc.path), &doc.text)
+        {
+            server.link.notify("textDocument/didSave", params);
         }
     }
 
     pub fn did_close(&mut self, path: &Path) {
-        let Some(doc) = self.docs.remove(&text::key(path)) else { return };
-        if let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready)
-            && doc.opened == Some(server.generation)
-        {
+        let key = text::key(path);
+        let Some(doc) = self.docs.remove(&key) else { return };
+        let Some(server) = self.servers.get_mut(&doc.kind).filter(|s| s.ready) else { return };
+        if doc.opened == Some(server.generation) && server.capabilities.sync.open_close {
             server.link.notify(
                 "textDocument/didClose",
                 json!({"textDocument": {"uri": text::path_to_uri(&doc.path)}}),
             );
+        }
+        if server.capabilities.pull.is_some() {
+            if let Some(pull) = server.pull.as_mut().filter(|p| p.key == key && !p.cancelled) {
+                server.link.notify("$/cancelRequest", json!({"id": pull.id}));
+                pull.cancelled = true;
+            }
+            if self.diagnostics.get(&key).is_some_and(|f| f.kind == doc.kind) {
+                self.diagnostics.remove(&key);
+                self.recount();
+                self.events.push(LspEvent::Diagnostics);
+            }
         }
     }
 
@@ -490,7 +600,7 @@ impl LanguageService {
         }
         let kinds: BTreeSet<ServerKind> = self.docs.values().map(|d| d.kind).collect();
         for kind in kinds {
-            if self.servers.contains_key(&kind) || !self.specs.found.contains_key(&kind) {
+            if self.servers.contains_key(&kind) || self.retiring.contains_key(&kind) || !self.specs.found.contains_key(&kind) {
                 continue;
             }
             let slot = self.slots.entry(kind).or_default();
@@ -515,29 +625,27 @@ impl LanguageService {
         else {
             return;
         };
-        if !self.trust.trusted_now(&root) || !self.scope.same_root(&root) { return; }
+        let Ok(canonical_root) = root.canonicalize() else { return };
+        if !self.trust.trusted_now(&root) || !self.scope.same_root(&canonical_root) { return; }
         let Some(first) = self.docs.values().find(|d| d.kind == kind && self.scope.contains_now(&d.path)) else { return };
         let name = spec.name;
         let mut program = spec.program.clone();
-        let mut options = Value::Null;
+        let mut options = kind.initialization_options();
+        let mut settings = kind.workspace_settings();
         if kind == ServerKind::Rust {
             let target = discover::cargo_target_dir(&root).into_os_string();
             program.env.push(("CARGO_TARGET_DIR".into(), target));
             let linked = discover::detached_cargo_project(&root, &first.path)
                 .filter(|manifest| self.scope.contains_now(manifest));
             options = protocol::rust_settings(linked.as_deref());
+            settings = json!({ "rust-analyzer": options.clone() });
         }
         self.generation += 1;
-        let initialize = protocol::initialize_params(&root, options.clone());
-        let link = process::launch(
-            program,
-            root,
-            initialize,
-            options,
-            self.generation,
-            self.sender.clone(),
-            ctx,
-        );
+        let initialize = protocol::initialize_params(&root, options, pull_kind(kind));
+        let request = process::LaunchRequest {
+            kind, program, cwd: root, canonical_root, trust: self.trust.clone(), initialize, settings,
+        };
+        let link = process::launch(request, self.generation, self.sender.clone(), ctx);
         self.slots.entry(kind).or_default().name = name;
         let server = Server {
             name,
@@ -547,6 +655,8 @@ impl LanguageService {
             started: Instant::now(),
             capabilities: Capabilities::default(),
             pending: HashMap::new(),
+            pull: None,
+            pull_stalled: false,
             progress: BTreeMap::new(),
             quiescent: true,
             unhealthy: false,
@@ -555,21 +665,66 @@ impl LanguageService {
         self.repaint_after(START_TIMEOUT);
     }
 
+    /// サーバーを取り外した後、終了を別スレッドで待つ。起動途中の競合にも対応する。
+    fn retire_server(&mut self, kind: ServerKind, server: Server) {
+        for (id, pending) in server.pending {
+            self.events.push(pending.request.empty(id));
+        }
+        if server.ready {
+            let id = self.next_id;
+            self.next_id += 1;
+            server.link.send_shutdown(id);
+        } else {
+            server.link.cancel_start();
+        }
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        self.retiring.insert(kind, Retirement { done: rx, stop: server.link.stop_handle() });
+        std::thread::spawn(move || {
+            server.link.retire(server.ready, Instant::now() + Duration::from_secs(3));
+            let _ = tx.send(());
+            if let Some(ctx) = ctx { ctx.request_repaint(); }
+        });
+    }
+
+    /// その種類の文書をすべて閉じたら、他の種類は動かしたまま終了する。
+    /// 1 フレームの close/open をまとめて調べるので、同種の文書を開き直すだけでは終了しない。
+    fn retire_unused(&mut self) {
+        let mut disconnected = Vec::new();
+        self.retiring.retain(|kind, retirement| match retirement.done.try_recv() {
+            Ok(()) => false,
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => {
+                // 停止が確認できない場合は、新しい世代を起動せず停止を再指示する。
+                retirement.stop.force_stop();
+                disconnected.push(*kind);
+                true
+            }
+        });
+        for kind in disconnected {
+            if let Some(spec) = self.specs.found.get(&kind) {
+                let slot = self.slots.entry(kind).or_default();
+                slot.name = spec.name;
+                slot.failed = true;
+            }
+        }
+        let idle: Vec<_> = self.servers.keys().copied()
+            .filter(|kind| !self.docs.values().any(|doc| doc.kind == *kind)).collect();
+        if idle.is_empty() { return; }
+        for kind in idle {
+            if let Some(server) = self.servers.remove(&kind) {
+                self.retire_server(kind, server);
+                self.diagnostics.retain(|_, file| file.kind != kind);
+            }
+        }
+        self.recount();
+        self.events.push(LspEvent::Diagnostics);
+    }
+
     /// すべてのサーバーを止める。待つのは別スレッドで行う。
     fn stop_all(&mut self) {
-        for (_, server) in std::mem::take(&mut self.servers) {
-            for (id, pending) in server.pending {
-                self.events.push(pending.request.empty(id));
-            }
-            if server.ready {
-                let id = self.next_id;
-                self.next_id += 1;
-                server.link.send_shutdown(id);
-                let link = server.link;
-                std::thread::spawn(move || link.wait_or_kill(Instant::now() + Duration::from_secs(3)));
-            } else {
-                server.link.kill();
-            }
+        for (kind, server) in std::mem::take(&mut self.servers) {
+            self.retire_server(kind, server);
         }
         self.slots.clear();
         self.diagnostics.clear();
@@ -586,6 +741,7 @@ impl LanguageService {
             self.docs.clear();
         }
         self.trust_dismissed = false;
+        self.trust_review = None;
         // 後から入れたサーバーも見つかるように、探し直す。
         if !cfg!(test) {
             self.specs.wanted = true;
@@ -606,6 +762,7 @@ impl LanguageService {
             }
         }
         self.receive_specs();
+        self.retire_unused();
         while let Ok((generation, incoming)) = self.inbox.try_recv() {
             // 止めたサーバーからの遅れた知らせは捨てる。
             let Some(kind) =
@@ -624,6 +781,7 @@ impl LanguageService {
         self.ask_for_trust(prompt_theme);
         self.ensure_servers();
         self.flush_due();
+        self.poll_pull_diagnostics();
         self.update_status();
         std::mem::take(&mut self.events)
     }
@@ -634,6 +792,7 @@ impl LanguageService {
                 if let Some(server) = self.servers.get_mut(&kind) {
                     server.ready = true;
                     server.capabilities = Capabilities::read(&capabilities);
+                    if !pull_kind(kind) { server.capabilities.pull = None; }
                 }
                 let keys: Vec<String> =
                     self.docs.iter().filter(|(_, d)| d.kind == kind).map(|(k, _)| k.clone()).collect();
@@ -705,8 +864,92 @@ impl LanguageService {
         }
     }
 
+    /// Issue at most one current-document pull per server. A nonresponsive server is
+    /// not fed an unlimited queue; restart is needed after a timeout.
+    fn poll_pull_diagnostics(&mut self) {
+        let now = Instant::now();
+        let mut wake = None::<Instant>;
+        let mut next_wake = |at| wake = Some(wake.map_or(at, |old| old.min(at)));
+        for (&kind, server) in &mut self.servers {
+            let Some(options) = server.capabilities.pull.as_ref().filter(|_| server.ready && !server.pull_stalled) else { continue };
+            if let Some(pending) = &server.pull {
+                if now < pending.deadline {
+                    next_wake(pending.deadline);
+                } else {
+                    if !pending.cancelled {
+                        server.link.notify("$/cancelRequest", json!({"id": pending.id}));
+                    }
+                    server.pull = None;
+                    server.pull_stalled = true;
+                }
+                continue;
+            }
+            // The normal poll has already rechecked workspace trust.
+            for (key, doc) in &mut self.docs {
+                if doc.kind != kind { continue; }
+                let Some(due) = doc.pull_due else { continue };
+                if now < due { next_wake(due); continue; }
+                if doc.opened != Some(server.generation) || !server.capabilities.sync.open_close
+                    || doc.text != doc.sent || !self.scope.contains_now(&doc.path)
+                {
+                    doc.pull_due = None;
+                    continue;
+                }
+                doc.pull_due = None;
+                let id = self.next_id;
+                self.next_id += 1;
+                let mut params = json!({"textDocument":{"uri":text::path_to_uri(&doc.path)}});
+                if let Some(identifier) = &options.identifier { params["identifier"] = json!(identifier); }
+                server.link.request(id, "textDocument/diagnostic", params);
+                let deadline = now + PULL_TIMEOUT;
+                server.pull = Some(PullDiagnostic {
+                    id, key: key.clone(), generation: server.generation, version: doc.version,
+                    text: doc.sent.clone(), deadline, retried: doc.pull_retried, cancelled: false,
+                });
+                next_wake(deadline);
+                break;
+            }
+        }
+        if let Some(at) = wake { self.repaint_after(at.saturating_duration_since(now)); }
+    }
+
+    fn receive_pull_diagnostic(&mut self, kind: ServerKind, pending: PullDiagnostic, message: &Value) {
+        if !self.enabled || !self.trusted() { return; }
+        let Some(server) = self.servers.get_mut(&kind) else { return };
+        if Instant::now() >= pending.deadline {
+            server.pull_stalled = true;
+            return;
+        }
+        let Some(doc) = self.docs.get_mut(&pending.key) else { return };
+        if pending.cancelled || doc.kind != kind || doc.opened != Some(pending.generation)
+            || server.generation != pending.generation || doc.version != pending.version
+            || !Arc::ptr_eq(&doc.sent, &pending.text) || doc.text != pending.text
+            || !self.scope.contains_now(&doc.path)
+        {
+            return;
+        }
+        if let Some(error) = message.get("error") {
+            let code = error["code"].as_i64();
+            if !pending.retried && error["data"]["retriggerRequest"] != false
+                && matches!(code, Some(protocol::SERVER_CANCELLED | protocol::CONTENT_MODIFIED))
+            {
+                doc.pull_retried = true;
+                doc.pull_due = Some(Instant::now() + PULL_DELAY);
+            }
+            return;
+        }
+        let Some(list) = protocol::pull_diagnostics(&message["result"], &LineIndex::new(&pending.text)) else { return };
+        doc.latest_diagnostic_version = Some(i64::from(pending.version));
+        let path = doc.path.clone();
+        self.store_diagnostics(pending.key, path, kind, list);
+    }
+
     fn response(&mut self, kind: ServerKind, mut message: Value) {
         let Some(id) = message["id"].as_u64() else { return };
+        if let Some(pending) = self.servers.get_mut(&kind).and_then(|server| server.pull.take_if(|p| p.id == id)) {
+            self.receive_pull_diagnostic(kind, pending, &message);
+            return;
+        }
         let Some(server) = self.servers.get_mut(&kind) else { return };
         let Some(mut pending) = server.pending.remove(&id) else { return };
         if let Some(error) = message.get("error") {
@@ -769,6 +1012,16 @@ impl LanguageService {
     fn publish(&mut self, kind: ServerKind, params: &Value, disk: Option<String>) {
         let Some(path) = params["uri"].as_str().and_then(text::uri_to_path) else { return };
         let key = text::key(&path);
+        // 別の言語サーバーが、開いている文書の版や診断を上書きしないようにする。
+        if self.docs.get(&key).is_some_and(|doc| doc.kind != kind) {
+            return;
+        }
+        if !self.docs.contains_key(&key)
+            && self.diagnostics.get(&key).is_some_and(|file| file.kind != kind)
+            && !language_of(&path).is_some_and(|(preferred, _)| preferred == kind)
+        {
+            return;
+        }
         let version = params["version"].as_i64();
         if let (Some(doc), Some(version)) = (self.docs.get_mut(&key), version) {
             let current = i64::from(doc.version);
@@ -800,10 +1053,14 @@ impl LanguageService {
                 diagnostic.span.end = shift.apply(diagnostic.span.end).max(diagnostic.span.start);
             }
         }
+        self.store_diagnostics(key, path, kind, list);
+    }
+
+    fn store_diagnostics(&mut self, key: String, path: PathBuf, kind: ServerKind, list: Vec<Diagnostic>) {
         if list.is_empty() {
             self.diagnostics.remove(&key);
         } else {
-            self.diagnostics.insert(key, FileDiagnostics { path: path.clone(), kind, list });
+            self.diagnostics.insert(key, FileDiagnostics { path, kind, list });
         }
         self.recount();
         self.events.push(LspEvent::Diagnostics);
@@ -871,6 +1128,7 @@ impl LanguageService {
             .or(untrusted)
             .or_else(|| {
                 self.slots.iter().find_map(|(kind, slot)| {
+                    if !self.docs.values().any(|doc| doc.kind == *kind) { return None; }
                     if slot.failed {
                         Some(crate::i18n::tf("{name}: Stopped", &[("name", &slot.name)]))
                     } else {
@@ -907,7 +1165,9 @@ impl LanguageService {
             Request::SignatureHelp => caps.signature,
             Request::Formatting => caps.formatting,
         };
-        if !supported || doc.opened != Some(server.generation) {
+        if !supported || doc.opened != Some(server.generation)
+            || !caps.sync.open_close || doc.sent != doc.text
+        {
             return None;
         }
         let params = params(caps, text::path_to_uri(&doc.path), &LineIndex::new(&doc.sent));
@@ -1030,20 +1290,26 @@ impl LanguageService {
 
 impl Drop for LanguageService {
     fn drop(&mut self) {
-        // アプリの終了時。先に全部へ終了を頼んでから、まとめて少しだけ待つ。
-        let mut links = Vec::new();
-        for (_, server) in std::mem::take(&mut self.servers) {
-            if server.ready {
-                server.link.send_shutdown(self.next_id);
-                self.next_id += 1;
-                links.push(server.link);
-            } else {
-                server.link.kill();
-            }
+        // 閉じた文書のサーバーも終了時に取り残さない。待ち時間は全サーバーで共有する。
+        for retirement in self.retiring.values() {
+            retirement.stop.force_stop();
+        }
+        for (kind, server) in std::mem::take(&mut self.servers) {
+            self.retire_server(kind, server);
         }
         let deadline = Instant::now() + Duration::from_secs(1);
-        for link in links {
-            link.wait_or_kill(deadline);
+        let force_at = deadline - Duration::from_millis(100);
+        loop {
+            self.retiring.retain(|_, retirement| retirement.done.try_recv().is_err());
+            if self.retiring.is_empty() { break; }
+            let now = Instant::now();
+            if now >= force_at {
+                for retirement in self.retiring.values() {
+                    retirement.stop.force_stop();
+                }
+            }
+            if now >= deadline { break; }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
