@@ -18,6 +18,79 @@ use crate::theme::Theme;
 
 const VISIBLE_ROWS: usize = 12;
 
+/// 言語サーバー補完だけの単語の扱い。通常入力・単語選択・内蔵補完は変えない。
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum TokenMode {
+    #[default]
+    Plain,
+    Hyphen,
+    Php,
+    EcmaScript,
+}
+
+impl TokenMode {
+    pub(super) fn for_path(path: Option<&std::path::Path>) -> Self {
+        match path.and_then(crate::lsp::language_id) {
+            Some("html" | "css" | "scss" | "less") => Self::Hyphen,
+            Some("php") => Self::Php,
+            Some("javascript" | "javascriptreact" | "typescript" | "typescriptreact") => Self::EcmaScript,
+            _ => Self::Plain,
+        }
+    }
+
+    pub(super) fn token_char(self, c: char) -> bool {
+        is_word(c) || match self {
+            Self::Hyphen => c == '-',
+            Self::Php | Self::EcmaScript => c == '$',
+            Self::Plain => false,
+        }
+    }
+
+    pub(super) fn prefix_ok(self, prefix: &str) -> bool {
+        if self == Self::Php {
+            // $$foo は先の $ と変数名 $foo。前の $ は置換対象に含めない。
+            prefix.strip_prefix('$').unwrap_or(prefix).chars().all(is_word)
+        } else {
+            prefix.chars().all(|c| self.token_char(c))
+        }
+    }
+
+    pub(super) fn anchor(self, text: &str, caret: usize) -> usize {
+        let byte = ops::byte_of(text, caret);
+        let mut chars = text[..byte].chars().rev().peekable();
+        let mut count = 0;
+        while chars.peek().is_some_and(|&c| {
+            if self == Self::Php { is_word(c) } else { self.token_char(c) }
+        }) {
+            chars.next();
+            count += 1;
+        }
+        if self == Self::Php && chars.peek() == Some(&'$') {
+            count += 1;
+        }
+        let caret = if byte == text.len() { text.chars().count() } else { caret };
+        caret.saturating_sub(count)
+    }
+
+    /// 候補が既に書いてある $ を持っていなければ、その分を残す。
+    /// 置換範囲が明示された場合、呼び出し側はこの補正をしない。
+    fn preserved_sigils(self, typed: &str, insertion: &str) -> usize {
+        if matches!(self, Self::Php | Self::EcmaScript) {
+            let leading = |text: &str| text.bytes().take_while(|&b| b == b'$').count();
+            leading(typed).saturating_sub(leading(insertion))
+        } else {
+            0
+        }
+    }
+
+    fn rank(self, pattern: &str, candidate: &str, positions: &mut Vec<usize>) -> Option<u32> {
+        rank(pattern, candidate, positions).or_else(|| {
+            let skip = self.preserved_sigils(pattern, candidate);
+            if skip > 0 { rank(&pattern[skip..], candidate, positions) } else { None }
+        })
+    }
+}
+
 /// 候補を出している間の状態。
 pub(super) struct Completion {
     /// 一覧の中身が入れ替わるたびに変わる番号。
@@ -25,6 +98,7 @@ pub(super) struct Completion {
     /// 置き換える単語の先頭(文字位置)と、その行。
     pub anchor: usize,
     pub line: usize,
+    pub mode: TokenMode,
     /// Ctrl+Space で出した。
     pub explicit: bool,
     /// `.` などの直後から始めた(単語が空でも閉じない)。
@@ -35,7 +109,11 @@ pub(super) struct Completion {
     pub selected: usize,
     scroll: usize,
     wheel: f32,
+    // 候補ごとの明示範囲を照合するための、必要な分だけの行の接頭辞。
     prefix: String,
+    prefix_col: usize,
+    anchor_col: usize,
+    caret_col: usize,
     /// 返事を待っている。
     pub waiting: bool,
     /// 返事を待つ間に本文が変わった。
@@ -57,11 +135,12 @@ pub(super) struct Completion {
 }
 
 impl Completion {
-    pub fn new(token: u64, anchor: usize, line: usize, explicit: bool, triggered: bool) -> Self {
+    pub fn new(token: u64, anchor: usize, line: usize, explicit: bool, triggered: bool, mode: TokenMode) -> Self {
         Self {
             token,
             anchor,
             line,
+            mode,
             explicit,
             triggered,
             items: Vec::new(),
@@ -70,6 +149,9 @@ impl Completion {
             scroll: 0,
             wheel: 0.0,
             prefix: String::new(),
+            prefix_col: 1,
+            anchor_col: 1,
+            caret_col: 1,
             waiting: true,
             stale: false,
             incomplete: false,
@@ -85,7 +167,7 @@ impl Completion {
         }
     }
 
-    pub fn receive(&mut self, token: u64, items: Vec<CompletionItem>, incomplete: bool, prefix: &str) {
+    pub fn receive(&mut self, token: u64, items: Vec<CompletionItem>, incomplete: bool, text: &str, caret: usize) {
         let keep = self.moved.then(|| self.current().map(|i| self.items[i].label.clone())).flatten();
         // 一覧を取り直すたびに説明の欄がちらつかないように、選択中の説明は引き継ぐ。
         let described = self
@@ -109,7 +191,7 @@ impl Completion {
         self.extra_sources.clear();
         self.resolved.clear();
         self.accepting = None;
-        self.filter(prefix);
+        self.filter(text, caret);
         if let Some(at) = keep.and_then(|label| self.filtered.iter().position(|&i| self.items[i].label == label))
         {
             self.selected = at;
@@ -124,20 +206,60 @@ impl Completion {
             return false;
         }
         let prefix = ops::slice(text, self.anchor, caret);
-        if !prefix.chars().all(is_word) {
+        if !self.mode.prefix_ok(prefix) {
             return false;
         }
-        self.filter(prefix);
+        self.filter(text, caret);
         true
     }
 
-    pub fn filter(&mut self, prefix: &str) {
+    fn requested_at(&self) -> Pos {
+        self.source.as_ref().map_or(Pos { line: self.line, col: self.caret_col }, |(_, at)| *at)
+    }
+
+    fn filter_start(&self, item: &CompletionItem) -> Option<usize> {
+        // The Kotlin no-op range is at the caret, not its typed filter prefix.
+        if item.kotlin_offer.is_some() { return Some(self.anchor_col); }
+        match item.replace {
+            Some(span) => {
+                let asked = self.requested_at();
+                (span.start.line == self.line && span.end.line == self.line
+                    && span.start.col > 0 && span.start <= asked && asked <= span.end
+                    && span.start.col <= self.caret_col)
+                    .then_some(span.start.col)
+            }
+            None => (!item.insert_text.is_empty()).then_some(self.anchor_col),
+        }
+    }
+
+    fn item_prefix(&self, item: &CompletionItem) -> Option<&str> {
+        let offset = self.filter_start(item)?.checked_sub(self.prefix_col)?;
+        Some(&self.prefix[ops::byte_of(&self.prefix, offset)..])
+    }
+
+    fn filter(&mut self, text: &str, caret: usize) {
+        self.caret_col = position(text, caret).col;
+        let local = ops::slice(text, self.anchor, caret);
+        self.anchor_col = self.caret_col.saturating_sub(local.chars().count()).max(1);
+        self.prefix_col = self.items.iter().filter_map(|item| self.filter_start(item))
+            .min().unwrap_or(self.anchor_col).min(self.anchor_col)
+            // A filtered candidate must match its complete prefix; overlong
+            // prefixes are excluded, never silently shortened to a suffix.
+            .max(self.caret_col.saturating_sub(4096));
+        let line = text[..ops::byte_of(text, caret)].rsplit('\n').next().unwrap_or("");
+        line[ops::byte_of(line, self.prefix_col - 1)..].clone_into(&mut self.prefix);
+
         let mut positions = Vec::new();
         let mut found: Vec<(u32, usize)> = self
             .items
             .iter()
             .enumerate()
-            .filter_map(|(i, item)| Some((rank(prefix, &item.filter_text, &mut positions)?, i)))
+            .filter_map(|(i, item)| {
+                // textEdit の正しい範囲があれば、その候補だけの入力範囲で照合。
+                // ハイフンの途中だけを見て別の候補が最上位になることを防ぐ。
+                let prefix = self.item_prefix(item)?;
+                Some((self.mode.rank(prefix, &item.filter_text, &mut positions)?, i))
+            })
             .collect();
         let items = &self.items;
         // 同点はサーバーから受け取った順。並べ替えには候補の文字列を借りる。
@@ -146,7 +268,6 @@ impl Completion {
             (Reverse(tier), &item.sort_text, item.label.len(), &item.label, i)
         });
         self.filtered = found.into_iter().map(|(_, i)| i).collect();
-        prefix.clone_into(&mut self.prefix);
         self.selected = 0;
         self.scroll = 0;
         self.moved = false;
@@ -164,7 +285,14 @@ impl Completion {
             [] => false,
             [only] => {
                 let item = &self.items[*only];
-                self.explicit || item.insert_text != self.prefix || !item.extra_edits.is_empty()
+                self.explicit || !item.extra_edits.is_empty()
+                    || item.replace.is_some_and(|span| span.end != self.requested_at())
+                    || self.item_prefix(item).is_none_or(|prefix| {
+                        let skip = if item.replace.is_none() {
+                            self.mode.preserved_sigils(prefix, &item.insert_text)
+                        } else { 0 };
+                        item.insert_text != prefix[skip..]
+                    })
             }
             _ => true,
         }
@@ -182,7 +310,7 @@ impl Completion {
     }
 
     pub fn needs_resolve(&self, index: usize) -> bool {
-        self.items.get(index).is_some_and(|i| i.data.is_some()) && !self.resolved.contains(&index)
+        self.items.get(index).is_some_and(|i| i.data.is_some() && i.kotlin_offer.is_none()) && !self.resolved.contains(&index)
     }
 
     /// 詳しい情報を取り込む。
@@ -239,6 +367,7 @@ fn rank(pattern: &str, candidate: &str, positions: &mut Vec<usize>) -> Option<u3
     None
 }
 
+#[cfg(test)]
 pub(super) fn score(pattern: &str, candidate: &str) -> Option<(u32, Vec<usize>)> {
     let mut positions = Vec::new();
     let tier = rank(pattern, candidate, &mut positions)?;
@@ -306,7 +435,7 @@ struct Coordinates<'a> {
 }
 
 impl<'a> Coordinates<'a> {
-    fn new(current: &'a str, caret: usize, anchor: usize, origin: Option<&'a Origin>) -> Option<Self> {
+    fn new(current: &'a str, caret: usize, anchor: usize, mode: TokenMode, origin: Option<&'a Origin>) -> Option<Self> {
         let Some((old, asked)) = origin else { return Some(Self { text: current, delta: None }) };
         if current == old.as_str() {
             return Some(Self { text: current, delta: None });
@@ -318,12 +447,13 @@ impl<'a> Coordinates<'a> {
         let a = &old[..old_byte];
         let b = &current[..new_byte];
         let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
-        if same < anchor || !a.chars().skip(same).chain(b.chars().skip(same)).all(is_word) { return None; }
+        if same < anchor || !a.chars().skip(same).chain(b.chars().skip(same)).all(|c| mode.token_char(c)) { return None; }
         Some(Self { text: old.as_str(), delta: Some((same, old_caret, caret)) })
     }
 
     fn index(&self, pos: Pos, right: bool) -> Option<usize> {
         let n = index_of(self.text, pos);
+        if position(self.text, n) != pos { return None; }
         let Some((same, old, new)) = self.delta else { return Some(n) };
         if n >= old && (right || n > same) { return Some(new + (n - old)); }
         (n <= same).then_some(n)
@@ -332,21 +462,27 @@ impl<'a> Coordinates<'a> {
 
 #[cfg(test)]
 pub(super) fn accept(text: &str, caret: usize, anchor: usize, item: &CompletionItem) -> Edit {
-    accept_in(text, caret, anchor, item, None, None).unwrap()
+    accept_in(text, caret, anchor, item, None, None, TokenMode::Plain).unwrap()
 }
 
 pub(super) fn accept_in(
     text: &str, caret: usize, anchor: usize, item: &CompletionItem,
-    origin: Option<&Origin>, extra_origin: Option<&Origin>,
+    origin: Option<&Origin>, extra_origin: Option<&Origin>, mode: TokenMode,
 ) -> Option<Edit> {
+    if item.kotlin_offer.is_some() { return None; }
     let line = position(text, caret).line;
-    let map = Coordinates::new(text, caret, anchor, origin)?;
-    let (start, end) = match item.replace {
+    let map = Coordinates::new(text, caret, anchor, mode, origin)?;
+    let (mut start, end) = match item.replace {
         // The decoder already chose the insert range for InsertReplaceEdit.
-        Some(span) if span.start.line == line && span.end.line == line && span.start <= span.end => {
+        Some(span) => {
+            if span.start.line != line || span.end.line != line || span.start > span.end
+                || origin.is_some_and(|(_, asked)| span.start > *asked || span.end < *asked)
+            {
+                return None;
+            }
             (map.index(span.start, false)?, map.index(span.end, true)?)
         }
-        _ => (anchor.min(caret), caret),
+        None => (anchor.min(caret), caret),
     };
     if start > caret || end < caret { return None; }
     let (insert, select) = if item.snippet {
@@ -359,13 +495,23 @@ pub(super) fn accept_in(
         let end = item.insert_text.chars().count();
         (item.insert_text.clone(), (end, end))
     };
+    // 空の挿入を暗黙の単語削除にしない。空に展開されるスニペットも同様。
+    if insert.is_empty() && (item.replace.is_none() || item.snippet) {
+        return None;
+    }
+    let original_start = start;
+    if item.replace.is_none() {
+        // 先行する $ は、実際に挿入される文字（スニペット展開後）に合わせて残す。
+        start += mode.preserved_sigils(ops::slice(text, start, caret), &insert);
+    }
     let mut changes = Vec::with_capacity(item.extra_edits.len() + 1);
-    let resolved = extra_origin.map(|source| Coordinates::new(text, caret, anchor, Some(source)));
+    let resolved = extra_origin.map(|source| Coordinates::new(text, caret, anchor, mode, Some(source)));
     let extra_map = match resolved { Some(Some(ref m)) => m, Some(None) => return None, None => &map };
     for edit in &item.extra_edits {
         let from = extra_map.index(edit.span.start, false)?;
         let to = extra_map.index(edit.span.end, true)?;
-        if to <= start || from >= end {
+        if to < from { return None; }
+        if to <= original_start || from >= end {
             changes.push((from, to, edit.new_text.clone()));
         }
     }
@@ -427,9 +573,14 @@ fn label_job(item: &CompletionItem, matched: &[usize], font: &FontId, theme: &Th
     };
     let highlight = if theme.dark { Color32::from_rgb(0x2a, 0xaa, 0xff) } else { theme.accent };
     let mut buffer = [0; 4];
-    for (i, c) in item.label.chars().enumerate() {
-        let color = if matched.contains(&i) { highlight } else { theme.text };
+    // LayoutJob stores a section per append. Bound the painted label independently
+    // of the server text used for ranking/acceptance.
+    for (i, c) in item.label.chars().take(512).enumerate() {
+        let color = if matched.binary_search(&i).is_ok() { highlight } else { theme.text };
         job.append(c.encode_utf8(&mut buffer), 0.0, format(color));
+    }
+    if item.label.chars().nth(512).is_some() {
+        job.append("…", 0.0, format(theme.text_dim));
     }
     if !item.label_detail.is_empty() {
         let short: String = item.label_detail.chars().take(48).collect();
@@ -528,7 +679,10 @@ pub(super) fn show(
                     color,
                 );
 
-                let matched = score(&state.prefix, &item.label).map_or_else(Vec::new, |s| s.1);
+                let mut matched = Vec::new();
+                if let Some(prefix) = state.item_prefix(item) {
+                    state.mode.rank(prefix, &item.label, &mut matched);
+                }
                 let mut job = label_job(item, &matched, &font, theme);
                 job.wrap.max_width = line.width() - 32.0;
                 job.wrap.max_rows = 1;

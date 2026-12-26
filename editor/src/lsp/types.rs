@@ -43,6 +43,17 @@ pub struct TextChange {
     pub new_text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KotlinOffer {
+    pub(super) key: u64,
+    pub(super) request: RequestId,
+    pub(super) generation: u64,
+    pub(super) version: i32,
+    pub(super) at: Pos,
+    pub(super) suffix: String,
+    pub(super) callable: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompletionItem {
     pub label: String,
@@ -65,6 +76,7 @@ pub struct CompletionItem {
     pub deprecated: bool,
     /// 詳しい情報を後から問い合わせるときに送り返す元のデータ。
     pub data: Option<Arc<serde_json::Value>>,
+    pub kotlin_offer: Option<Arc<KotlinOffer>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +116,9 @@ pub enum LspEvent {
     Definition { id: RequestId, locations: Vec<Location> },
     SignatureHelp { id: RequestId, help: Option<SignatureHelp> },
     Formatting { id: RequestId, edits: Vec<TextChange> },
+    /// A selected Kotlin completion has offered one insertion; the editor still decides.
+    KotlinEdit { id: RequestId },
+    KotlinDone { id: RequestId },
     /// 診断が変わった。
     Diagnostics,
     /// ユーザーに見せる通知。

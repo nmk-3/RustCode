@@ -1030,5 +1030,8 @@
   "Official plugin {id} updated to {version}.": "公式プラグイン {id} を {version} に更新しました。",
   "Could not update official plugin: {error}": "公式プラグインを更新できませんでした: {error}",
   "The update is complete.": "更新が完了しました。",
-  "View full changelog": "変更履歴の全文を見る"
+  "View full changelog": "変更履歴の全文を見る",
+  "Finish or cancel text composition first.": "文字の変換を確定または取り消してから操作してください。",
+  "This document is too large to display safely. Its text is preserved.": "この文書は大きすぎるため、安全に表示できません。本文は保持されています。",
+  "This edit was not applied because it would make the document too large to display safely.": "この編集は、文書が安全に表示できるサイズを超えるため適用されませんでした。"
 }

@@ -13,6 +13,9 @@ struct Harness {
     time: f64,
     word_wrap: bool,
     tab_size: usize,
+    screen: egui::Vec2,
+    pane: Option<Rect>,
+    other: Option<(EditorView, Document)>,
     contributions: crate::plugin::contrib::EditorContributions,
 }
 
@@ -29,6 +32,9 @@ impl Harness {
             time: 0.0,
             word_wrap: false,
             tab_size: 4,
+            screen: vec2(900.0, 600.0),
+            pane: None,
+            other: None,
             contributions: Default::default(),
         };
         harness.frame(Vec::new());
@@ -40,7 +46,7 @@ impl Harness {
         // 連続入力がまとまりすぎないよう、フレームごとに時間を進める。
         self.time += 0.05;
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
             time: Some(self.time),
             focused: true,
             events,
@@ -65,8 +71,25 @@ impl Harness {
             menus: &Default::default(),
         };
         let (view, doc) = (&mut self.view, &mut self.doc);
+        let pane_rect = self.pane;
+        let other = &mut self.other;
         let mut output = self.ctx.run_ui(input, |ui| {
-            eframe::egui::CentralPanel::default().show(ui, |ui| info = view.ui(ui, doc, &options).cursor);
+            eframe::egui::CentralPanel::default().show(ui, |ui| {
+                if let Some(rect) = pane_rect {
+                    let mut pane = ui.new_child(UiBuilder::new().max_rect(rect));
+                    pane.set_clip_rect(rect.intersect(ui.clip_rect()));
+                    info = view.ui(&mut pane, doc, &options).cursor;
+                    if let Some((other_view, other_doc)) = other {
+                        let rect = Rect::from_min_max(pos2(rect.right(), rect.top()), pos2(ui.max_rect().right(), rect.bottom()));
+                        let mut pane = ui.new_child(UiBuilder::new().max_rect(rect));
+                        pane.set_clip_rect(rect.intersect(ui.clip_rect()));
+                        let other_options = EditorOptions { focus_allowed: false, ..options };
+                        other_view.ui(&mut pane, other_doc, &other_options);
+                    }
+                } else {
+                    info = view.ui(ui, doc, &options).cursor;
+                }
+            });
         });
         output.textures_delta.clear();
         info
@@ -622,4 +645,165 @@ fn commands_wait_while_either_view_is_composing() {
     h.doc.undo.composing = None;
     h.view.handle_find(&h.ctx.clone(), &mut h.doc, id, FindAction::ReplaceAll);
     assert_ne!(h.doc.text, text, "変換が終われば置換できる");
+}
+
+fn ime_preedit(s: &str) -> Event {
+    Event::Ime(ImeEvent::Preedit { text: s.into(), active_range_chars: None })
+}
+
+fn ime_escape_key() -> Event {
+    Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+}
+
+#[test]
+fn xim_escape_control_and_paired_escape_cancel_without_replacing_selection() {
+    for events in [
+        vec![ime_preedit(""), Event::Ime(ImeEvent::Commit("\u{1b}".into()))],
+        vec![Event::Text("\u{1b}".into())],
+        vec![ime_escape_key(), ime_preedit("")],
+        vec![ime_escape_key()],
+    ] {
+        let mut h = Harness::new("escape.txt", "original selection");
+        let id = editor_id(0, h.doc.id);
+        let selection = Sel::new(0, h.doc.text.chars().count());
+        h.view.docs.get_mut(&h.doc.id).unwrap().select(&h.ctx, id, selection);
+        h.ctx.memory_mut(|m| m.request_focus(id));
+        let version = h.doc.undo.version;
+        h.frame(vec![ime_preedit("とちゅう")]);
+        assert_eq!(h.doc.text, "とちゅう");
+        assert!(h.doc.undo.has_preedit());
+        h.frame(events);
+        assert_eq!(h.doc.text, "original selection");
+        assert!(!h.doc.undo.has_preedit());
+        assert_eq!(h.doc.undo.version, version);
+        assert_eq!(h.view.position_of(h.doc.id).unwrap().sel, selection);
+        // Some XIMs send a trailing Escape commit after ending composition.
+        // Do not replace the restored selection or record a phantom edit.
+        h.frame(vec![Event::Ime(ImeEvent::Commit("\u{1b}".into())), Event::Text("\u{1b}".into())]);
+        assert_eq!(h.doc.text, "original selection");
+        assert_eq!(h.doc.undo.version, version);
+        assert_eq!(h.view.position_of(h.doc.id).unwrap().sel, selection);
+        // Explicit clipboard bytes are not equivalent to native Escape.
+        h.frame(vec![Event::Paste("\u{1b}".into())]);
+        assert_eq!(h.doc.text, "\u{1b}");
+        h.undo();
+        assert_eq!(h.doc.text, "original selection");
+    }
+}
+
+#[test]
+fn escape_packet_does_not_discard_a_real_commit_before_new_preedit() {
+    let mut h = Harness::new("escape-commit.txt", "base");
+    let id = editor_id(0, h.doc.id);
+    h.view.docs.get_mut(&h.doc.id).unwrap().select(&h.ctx, id, Sel::new(0, 4));
+    h.ctx.memory_mut(|m| m.request_focus(id));
+    h.frame(vec![ime_preedit("かくてい")]);
+    h.frame(vec![ime_escape_key(), ime_preedit(""), Event::Ime(ImeEvent::Commit("確定".into())), ime_preedit("未確定")]);
+    assert_eq!(h.doc.text, "確定未確定");
+    assert!(h.doc.undo.has_preedit());
+    h.frame(vec![ime_preedit(""), Event::Ime(ImeEvent::Commit("\u{1b}".into()))]);
+    assert_eq!(h.doc.text, "確定");
+    assert!(!h.doc.undo.has_preedit());
+    h.undo();
+    assert_eq!(h.doc.text, "base");
+}
+
+#[test]
+fn oversized_document_skips_editor_layout_without_mutating_text() {
+    let text = "x".repeat(4 * 1024 * 1024);
+    let mut h = Harness::new("huge.txt", &text);
+    assert_eq!(h.doc.text, text);
+    assert!(h.view.docs[&h.doc.id].layout.job.is_none());
+    h.word_wrap = true;
+    h.frame(Vec::new());
+    assert_eq!(h.doc.text, text);
+    assert!(h.view.docs[&h.doc.id].layout.job.is_none());
+}
+
+#[test]
+fn oversized_paste_does_not_replace_selection_or_enter_history() {
+    let mut h = Harness::new("paste.txt", "日本語\noriginal");
+    let id = editor_id(0, h.doc.id);
+    let sel = Sel::new(0, 3);
+    h.view.docs.get_mut(&h.doc.id).unwrap().select(&h.ctx, id, sel);
+    h.ctx.memory_mut(|m| m.request_focus(id));
+    let version = h.doc.undo.version;
+    h.frame(vec![Event::Paste("x".repeat(2 * 1024 * 1024))]);
+    assert_eq!(h.doc.text, "日本語\noriginal");
+    assert_eq!(h.view.position_of(h.doc.id).unwrap().sel, sel);
+    assert_eq!(h.doc.undo.version, version);
+    h.frame(vec![Event::Paste("abc".into())]);
+    assert_eq!(h.doc.text, "abc\noriginal");
+}
+
+fn drag_pointer_press(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+}
+
+#[test]
+fn drag_scrolls_selection_at_small_viewport_edges_and_stops_on_release() {
+    let text = "one two three four five six seven eight nine ten\n".repeat(250);
+    let mut h = Harness::new("drag.txt", &text);
+    h.screen = vec2(480.0, 300.0);
+    h.pane = Some(Rect::from_min_max(pos2(8.0, 8.0), pos2(360.0, 240.0)));
+    h.frame(Vec::new());
+    h.frame(Vec::new());
+    let at = pos2(150.0, 65.0);
+    let below = pos2(150.0, 275.0);
+    h.frame(vec![Event::PointerMoved(at), drag_pointer_press(at, true)]);
+    h.frame(vec![Event::PointerMoved(below)]);
+    let first = h.view.position_of(h.doc.id).unwrap();
+    for _ in 0..12 { h.frame(Vec::new()); }
+    let later = h.view.position_of(h.doc.id).unwrap();
+    assert!(later.offset > first.offset + 4.0, "held drag must scroll down");
+    assert_eq!(later.sel.anchor, first.sel.anchor);
+    assert!(later.sel.head > first.sel.head, "selection must extend with stationary pointer");
+    h.frame(vec![drag_pointer_press(below, false)]);
+    h.frame(Vec::new());
+    let stopped = h.view.position_of(h.doc.id).unwrap();
+    for _ in 0..6 { h.frame(Vec::new()); }
+    assert!((h.view.position_of(h.doc.id).unwrap().offset - stopped.offset).abs() < 0.5);
+    h.frame(vec![Event::PointerMoved(at), drag_pointer_press(at, true)]);
+    let above = pos2(150.0, 0.0);
+    h.frame(vec![Event::PointerMoved(above)]);
+    let first = h.view.position_of(h.doc.id).unwrap();
+    for _ in 0..12 { h.frame(Vec::new()); }
+    let later = h.view.position_of(h.doc.id).unwrap();
+    assert!(later.offset < first.offset - 4.0, "held drag must scroll up");
+    assert_eq!(later.sel.anchor, first.sel.anchor);
+    assert!(later.sel.head < first.sel.head, "selection must extend backwards");
+    h.frame(vec![drag_pointer_press(above, false)]);
+    assert_eq!(h.doc.text, text);
+    assert_eq!(h.doc.undo.version, 0);
+}
+
+#[test]
+fn drag_scroll_stays_in_originating_split_and_ignores_hover_from_outside() {
+    let text = "line of text one two three four five\n".repeat(250);
+    let mut h = Harness::new("drag.txt", &text);
+    h.screen = vec2(720.0, 300.0);
+    h.pane = Some(Rect::from_min_max(pos2(8.0, 8.0), pos2(360.0, 240.0)));
+    let mut other = Document::untitled(2, 2);
+    other.text = text.clone();
+    h.other = Some((EditorView::new(1), other));
+    h.frame(Vec::new());
+    h.frame(Vec::new());
+    let outside = pos2(500.0, 280.0);
+    h.frame(vec![Event::PointerMoved(outside), drag_pointer_press(outside, true)]);
+    h.frame(vec![Event::PointerMoved(pos2(150.0, 80.0))]);
+    h.frame(vec![Event::PointerMoved(pos2(150.0, 280.0))]);
+    for _ in 0..6 { h.frame(Vec::new()); }
+    assert_eq!(h.view.position_of(h.doc.id).unwrap().offset, 0.0);
+    h.frame(vec![drag_pointer_press(outside, false)]);
+    h.frame(Vec::new());
+    let start = pos2(150.0, 75.0);
+    h.frame(vec![Event::PointerMoved(start), drag_pointer_press(start, true)]);
+    h.frame(vec![Event::PointerMoved(outside)]);
+    for _ in 0..12 { h.frame(Vec::new()); }
+    assert!(h.view.position_of(h.doc.id).unwrap().offset > 4.0);
+    let (other_view, other_doc) = h.other.as_ref().unwrap();
+    assert_eq!(other_view.position_of(other_doc.id).unwrap().offset, 0.0);
+    assert!(other_view.position_of(other_doc.id).unwrap().sel.is_empty());
+    assert_eq!(other_doc.text, text);
+    h.frame(vec![drag_pointer_press(outside, false)]);
 }

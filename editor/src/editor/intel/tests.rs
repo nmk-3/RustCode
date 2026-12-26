@@ -94,12 +94,12 @@ fn oversized_snippet_rejects_the_entire_completion() {
         span: span((1, 1), (1, 1)),
         new_text: "// import\n".into(),
     }];
-    let normal = completion::accept_in(text, caret, anchor, &c, None, None).unwrap();
+    let normal = completion::accept_in(text, caret, anchor, &c, None, None, TokenMode::Plain).unwrap();
     assert_eq!(normal.text, "// import\nfn main() {\n    body\n}\n");
 
     // The input fits the byte budget; adding ordinary auto-indentation does not.
     c.insert_text = format!("{}\n", "x".repeat(1024 * 1024 - 1));
-    assert!(completion::accept_in(text, caret, anchor, &c, None, None).is_none());
+    assert!(completion::accept_in(text, caret, anchor, &c, None, None, TokenMode::Plain).is_none());
 }
 
 #[test]
@@ -113,16 +113,16 @@ fn completion_honours_full_edit_and_rebases_only_changes_to_the_prefix() {
         TextChange { span: span((1, 7), (1, 8)), new_text: "overlap".into() },
         TextChange { span: span((1, 10), (1, 11)), new_text: "y".into() },
     ];
-    let edit = completion::accept_in("😀 print; x", 6, 2, &c, src, None).unwrap();
+    let edit = completion::accept_in("😀 print; x", 6, 2, &c, src, None, TokenMode::Plain).unwrap();
     assert_eq!((edit.text.as_str(), edit.sel), ("😀 print; y", Sel::caret(7)));
-    let typed = completion::accept_in("😀 prinsst; x", 8, 2, &c, src, None).unwrap();
+    let typed = completion::accept_in("😀 prinsst; x", 8, 2, &c, src, None, TokenMode::Plain).unwrap();
     assert_eq!((typed.text.as_str(), typed.sel), ("😀 print; y", Sel::caret(7)));
-    assert!(completion::accept_in("😀 print; elsewhere", 6, 2, &c, src, None).is_none());
+    assert!(completion::accept_in("😀 print; elsewhere", 6, 2, &c, src, None, TokenMode::Plain).is_none());
     // Moving the caret, without typing, must not apply a range behind it.
     let moved = (Arc::new("printing".to_owned()), Pos { line: 1, col: 3 });
     let mut partial = item("printer");
     partial.replace = Some(span((1, 1), (1, 6)));
-    assert!(completion::accept_in("printing", 6, 0, &partial, Some(&moved), None).is_none());
+    assert!(completion::accept_in("printing", 6, 0, &partial, Some(&moved), None, TokenMode::Plain).is_none());
 
     let mut insert = item("two");
     insert.replace = Some(span((1, 2), (1, 2)));
@@ -289,6 +289,143 @@ fn completion_opens_filters_and_accepts_with_the_keyboard() {
     assert!(d.shown().is_empty());
     // 一覧がなければ、Enter は本文に渡る。
     assert_eq!(d.press(Key::Enter).1.len(), 1);
+}
+
+#[test]
+fn hyphenated_server_edits_filter_their_actual_range_and_accept() {
+    for (path, typed, expected, distractor) in [
+        ("style.css", "background-c", "background-color", "color"),
+        ("style.scss", "align-i", "align-items", "inset"),
+        ("style.less", "font-siz", "font-size", "size"),
+        ("index.html", "data-i", "data-id", "id"),
+    ] {
+        let prefix = "😀\n    ";
+        let mut d = Driver::new(&format!("{prefix}{typed}"));
+        d.state.set_completion_path(Some(std::path::Path::new(path)));
+        d.state.command(IntelCommand::TriggerSuggest, &d.text, d.sel);
+        let at = position(&d.text, d.sel.head);
+        let from = Pos { line: at.line, col: at.col - typed.chars().count() };
+        let mut correct = item(expected);
+        correct.sort_text = "z".into();
+        correct.replace = Some(Span { start: from, end: at });
+        let mut wrong = item(distractor);
+        wrong.sort_text = "a".into();
+        wrong.replace = correct.replace;
+        let source = Some(Arc::new(d.text.clone()));
+        d.state.command(IntelCommand::Completion { at, items: vec![wrong, correct], incomplete: false, source }, &d.text, d.sel);
+        d.frame(Vec::new(), false);
+        assert_eq!(d.shown().first(), Some(&expected), "{path}");
+        d.press(Key::Enter);
+        assert_eq!(d.text, format!("{prefix}{expected}"), "{path}");
+    }
+}
+
+#[test]
+fn a_server_can_choose_a_suffix_range_or_omit_the_range() {
+    let mut d = Driver::new("a {\n    background-");
+    d.state.set_completion_path(Some(std::path::Path::new("style.css")));
+    d.type_char('c');
+    let at = position(&d.text, d.sel.head);
+    let mut suffix = item("color");
+    suffix.replace = Some(Span { start: Pos { line: at.line, col: at.col - 1 }, end: at });
+    let source = Some(Arc::new(d.text.clone()));
+    d.state.command(IntelCommand::Completion { at, items: vec![suffix], incomplete: false, source }, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    assert_eq!(d.shown(), ["color"]);
+    d.type_char('o'); // 依頼した後に増えた文字も、同じ範囲として扱う。
+    d.press(Key::Tab);
+    assert_eq!(d.text, "a {\n    background-color");
+
+    let mut d = Driver::new("<div data-");
+    d.state.set_completion_path(Some(std::path::Path::new("index.html")));
+    d.type_char('i');
+    d.reply(&["data-id", "id"]);
+    assert_eq!(d.shown().first(), Some(&"data-id"));
+    d.press(Key::Enter);
+    assert_eq!(d.text, "<div data-id");
+}
+
+#[test]
+fn sigil_fallback_never_duplicates_or_loses_the_typed_leading_dollar() {
+    for (mode, text, insertion, snippet, expected) in [
+        (TokenMode::Php, "$", "$foobar", false, "$foobar"),
+        (TokenMode::Php, "$fo", "$foobar", false, "$foobar"),
+        (TokenMode::Php, "$fo", "foobar", false, "$foobar"),
+        (TokenMode::Php, "$$fo", "$foobar", false, "$$foobar"),
+        (TokenMode::Php, "$$fo", "foobar", false, "$$foobar"),
+        (TokenMode::Php, "😀 $fo", r"\$foobar($0)", true, "😀 $foobar()"),
+        (TokenMode::EcmaScript, "$fo", "$foobar", false, "$foobar"),
+        (TokenMode::EcmaScript, "$fo", "foobar", false, "$foobar"),
+        (TokenMode::EcmaScript, "foo$ba", "foo$baz", false, "foo$baz"),
+        (TokenMode::EcmaScript, "$$fo", "$foobar", false, "$$foobar"),
+    ] {
+        let caret = text.chars().count();
+        let anchor = mode.anchor(text, caret);
+        let mut candidate = item(insertion);
+        candidate.snippet = snippet;
+        let edit = completion::accept_in(text, caret, anchor, &candidate, None, None, mode).unwrap();
+        assert_eq!(edit.text, expected, "{text} → {insertion}");
+        assert!(edit.sel.head <= edit.text.chars().count());
+    }
+
+    // 明示範囲は先頭 $ の有無にかかわらず、そのまま使う。
+    for (from, new_text, expected) in [(1, "$foobar", "$foobar"), (2, "foobar", "$foobar"), (1, "foobar", "foobar")] {
+        let mut candidate = item(new_text);
+        candidate.replace = Some(span((1, from), (1, 4)));
+        let edit = completion::accept_in("$fo", 3, 0, &candidate, None, None, TokenMode::Php).unwrap();
+        assert_eq!(edit.text, expected);
+    }
+}
+
+#[test]
+fn php_and_javascript_accept_range_less_candidates_through_the_keyboard() {
+    for (path, initial, label, inserted) in [
+        ("main.php", "<?php\n$", "$foobar", "$foobar"),
+        ("main.php", "<?php\n$$", "foobar", "foobar"),
+        ("main.js", "let $", "$foobar", "$foobar"),
+    ] {
+        let mut d = Driver::new(initial);
+        d.state.set_completion_path(Some(std::path::Path::new(path)));
+        d.type_char('f');
+        d.type_char('o');
+        let at = position(&d.text, d.sel.head);
+        let mut candidate = item(label);
+        candidate.insert_text = inserted.into();
+        let source = Some(Arc::new(d.text.clone()));
+        d.state.command(IntelCommand::Completion { at, items: vec![candidate], incomplete: false, source }, &d.text, d.sel);
+        d.frame(Vec::new(), false);
+        assert_eq!(d.shown(), [label], "{path}");
+        d.press(Key::Enter);
+        assert_eq!(d.text, format!("{initial}foobar"), "{path}");
+    }
+
+    let mut d = Driver::new("<?php\n");
+    d.state.set_completion_path(Some(std::path::Path::new("main.php")));
+    d.type_char('$');
+    d.reply(&["$foobar"]);
+    assert_eq!(d.shown(), ["$foobar"]);
+    d.press(Key::Enter);
+    assert_eq!(d.text, "<?php\n$foobar");
+}
+
+#[test]
+fn bad_completion_ranges_and_empty_implicit_edits_never_delete_input() {
+    let mut malformed = item("greet");
+    malformed.replace = Some(span((1, 1), (2, 1)));
+    assert!(completion::accept_in("gre\nnext", 3, 0, &malformed, None, None, TokenMode::Plain).is_none());
+    malformed.replace = Some(span((1, 1), (1, 400)));
+    assert!(completion::accept_in("gre", 3, 0, &malformed, None, None, TokenMode::Plain).is_none());
+    malformed.replace = None;
+    malformed.insert_text.clear();
+    assert!(completion::accept_in("gre", 3, 0, &malformed, None, None, TokenMode::Plain).is_none());
+    let mut d = Driver::new("gre");
+    d.state.command(IntelCommand::TriggerSuggest, &d.text, d.sel);
+    let at = position(&d.text, d.sel.head);
+    d.state.command(IntelCommand::Completion { at, items: vec![malformed], incomplete: false, source: None }, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    assert!(d.shown().is_empty());
+    assert!(!d.press(Key::Enter).1.is_empty());
+    assert_eq!(d.text, "gre");
 }
 
 #[test]

@@ -663,6 +663,31 @@ fn verify_payload(
     Ok(())
 }
 
+// The private staging parent is 0700, but this known stock tree is moved
+// into the original installation path. Never inherit group-write from the
+// host umask or archive headers. A stricter umask may still narrow these modes.
+pub(super) fn create_stock_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder.create(path)
+}
+
+pub(super) fn create_stock_file(path: &Path) -> std::io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
 /// The caller owns a new, private staging directory on the install volume;
 /// partial trees are never installed and are cleaned up by the caller.
 pub(super) fn unpack(
@@ -725,12 +750,15 @@ pub(super) fn unpack(
     )?;
     layout.check_listing(&names, &details)?;
     let root = stage.join(&layout.root);
-    fs::create_dir(&root).map_err(|_| Failure::Disk)?;
+    let exe = root.join(&layout.executable);
+    create_stock_dir(&root, false).map_err(|_| Failure::Disk)?;
+    #[cfg(unix)]
+    let mut executable_file = None;
     let mut left = MAX_TOTAL;
     for (member, cap) in &layout.files {
         let out = stage.join(member);
-        fs::create_dir_all(out.parent().ok_or(Failure::Invalid)?).map_err(|_| Failure::Disk)?;
-        let mut file = File::create_new(&out).map_err(|_| Failure::Disk)?;
+        create_stock_dir(out.parent().ok_or(Failure::Invalid)?, true).map_err(|_| Failure::Disk)?;
+        let mut file = create_stock_file(&out).map_err(|_| Failure::Disk)?;
         let mut cmd = tar("-xOf", archive.path())?;
         cmd.arg("--").arg(member);
         let n = decode(&mut cmd, &mut file, left.min(*cap), stop, deadline)?;
@@ -739,6 +767,12 @@ pub(super) fn unpack(
         }
         left -= n;
         file.flush().map_err(|_| Failure::Disk)?;
+        #[cfg(unix)]
+        if out == exe {
+            // Keep the create-new FD for the eventual executable mode change;
+            // never chmod a path that could have been substituted meanwhile.
+            executable_file = Some(file);
+        }
     }
     let bytes = fs::read(root.join(&layout.marker)).map_err(|_| Failure::Disk)?;
     let marker: Marker = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?;
@@ -746,7 +780,6 @@ pub(super) fn unpack(
         return Err(Failure::Invalid);
     }
     verify_payload(&root, release, &layout, stop, deadline)?;
-    let exe = root.join(layout.executable);
     match release.kind {
         ArchiveKind::WindowsZip => {
             use std::io::{Seek, SeekFrom};
@@ -779,8 +812,17 @@ pub(super) fn unpack(
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).map_err(|_| Failure::Disk)?;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let file = executable_file.ok_or(Failure::Invalid)?;
+        let opened = file.metadata().map_err(|_| Failure::Disk)?;
+        let named = exe.symlink_metadata().map_err(|_| Failure::Disk)?;
+        if !opened.is_file() || !named.is_file()
+            || opened.dev() != named.dev() || opened.ino() != named.ino()
+            || opened.nlink() != 1 || named.nlink() != 1
+        {
+            return Err(Failure::Invalid);
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o755)).map_err(|_| Failure::Disk)?;
     }
     #[cfg(target_os = "macos")]
     {

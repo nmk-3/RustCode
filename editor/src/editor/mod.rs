@@ -8,6 +8,7 @@ mod find;
 mod highlight;
 mod history;
 pub mod intel;
+mod layout_guard;
 mod line_ops;
 mod matcher;
 mod ops;
@@ -89,6 +90,7 @@ pub struct EditorResponse {
     pub menu: Option<MenuItem>,
     /// 右クリックのメニューで選ばれた、組み込みのコマンド(切り取り・コピーなど)。
     pub command: Option<&'static str>,
+    pub notice: Option<String>,
 }
 
 /// 直近に描画したドキュメントのカーソル状態。
@@ -180,6 +182,7 @@ struct DocView {
     /// `syntax` を決めたときの、プラグインが足した言語の版。
     contrib_rev: u64,
     layout: LayoutCache,
+    layout_safety: layout_guard::Cache,
     composing: bool,
     /// カーソルが見える位置へスクロールする(Some(align))。
     scroll_to_cursor: Option<Option<Align>>,
@@ -200,6 +203,8 @@ struct DocView {
     last_head: usize,
     /// 行番号をドラッグして行を選んでいるときの起点の行。
     gutter_anchor: Option<usize>,
+    // Only a primary press starting in this text widget can autoscroll it.
+    drag_select: bool,
     /// 直近に描いた縦のスクロール位置。
     offset: f32,
     /// 別の表示から引き継いだ選択を、次の描画で反映する。
@@ -421,6 +426,21 @@ impl DocView {
         self.store_sel(ctx, id);
     }
 
+    fn layout_revision(&self, doc: &Document) -> Option<(u64, u64)> {
+        // The undo version tracks every recorded textual change, including reload
+        // and programmatic edits. Uncommitted IME text must never reuse that key.
+        (!self.busy(&doc.undo) && doc.undo.composing.is_none())
+            .then_some((doc.undo.version, doc.text.len() as u64))
+    }
+
+    fn layout_cursor(&self, doc: &Document, syntax: &SyntaxReference, indent: Indent) -> CursorInfo {
+        let (line, col) = ops::line_col(&doc.text, self.sel.head);
+        CursorInfo {
+            line, col, selection: self.sel.min()..self.sel.max(),
+            language: syntax.name.clone(), indent_size: indent.size, insert_spaces: indent.spaces,
+        }
+    }
+
     /// この表示か、同じ本文を開いたもう一方の表示が IME の変換中。本文を書き換えてはいけない。
     fn busy(&self, undo: &UndoState) -> bool {
         self.composing || undo.composing.is_some_and(|salt| salt != self.salt)
@@ -481,28 +501,171 @@ impl DocView {
     }
 
     /// IME の変換中かどうかを更新し、このフレームに IME の入力があれば true。
+    /// 他の入力欄のイベントやメニューのクリックだけでは未確定文字を確定扱いしない。
     fn track_ime(&mut self, ui: &egui::Ui, focused: bool) -> bool {
+        if !focused { return false; }
         let mut any = false;
         ui.input(|i| {
             for event in &i.events {
                 match event {
-                    Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                    Event::Ime(ImeEvent::Preedit { text, .. }) if text != "\n" && text != "\r" => {
                         any = true;
                         self.composing = !text.is_empty();
                     }
-                    Event::Ime(_) => {
+                    Event::Ime(ImeEvent::Commit(text)) if text != "\n" && text != "\r" => {
                         any = true;
                         self.composing = false;
                     }
-                    Event::Text(_) | Event::PointerButton { pressed: true, .. } => self.composing = false,
+                    Event::Ime(_) => any = true,
+                    Event::Text(text) if !text.is_empty() && text != "\n" && text != "\r" => self.composing = false,
+                    Event::Paste(text) if !text.is_empty() => self.composing = false,
+                    Event::Cut => self.composing = false,
                     _ => {}
                 }
             }
         });
-        if !focused {
-            self.composing = false;
-        }
         any
+    }
+
+    /// X11 XIM can return Escape as an IME commit rather than a key event.
+    /// egui-winit forwards IME commits verbatim (ordinary keyboard Text filters
+    /// control characters), so this is a cancellation, not literal user text.
+    /// Only the focused document editor does this: clipboard Paste, other
+    /// control characters, terminal input and ordinary Escape remain untouched.
+    fn normalize_ime_escape(ui: &egui::Ui, composing: bool) {
+        ui.input_mut(|i| {
+            let escape_text = |event: &Event| matches!(event,
+                Event::Ime(ImeEvent::Commit(text)) | Event::Text(text) if text == "\u{1b}");
+            let incoming_preedit = i.events.iter().any(|event| matches!(event,
+                Event::Ime(ImeEvent::Preedit { text, .. }) if !text.is_empty() && text != "\n" && text != "\r"));
+            let active = composing || incoming_preedit;
+            let explicit_cancel = i.events.iter().any(|event| escape_text(event) || matches!(event,
+                Event::Ime(ImeEvent::Preedit { text, .. } | ImeEvent::Commit(text)) if text.is_empty()));
+            i.events.retain_mut(|event| {
+                if escape_text(event) {
+                    if !active { return false; }
+                    // Winit may deliver Preedit("") then Commit("ESC") in one
+                    // batch; treating the latter as text would replace the restored
+                    // selection with an invisible byte. Preserve genuine commits.
+                    *event = Event::Ime(ImeEvent::Preedit { text: String::new(), active_range_chars: None });
+                    true
+                } else {
+                    // A paired physical Escape is already represented by the
+                    // cancellation event. Don't let it block settlement of a
+                    // batch that also includes committed text.
+                    !(active && explicit_cancel && matches!(event,
+                        Event::Key { key: Key::Escape, pressed: true, modifiers, .. } if modifiers.is_none()))
+                }
+            });
+        });
+    }
+
+    /// TextEdit handles the visible IME range. Its empty Preedit/Commit, however,
+    /// deletes that range rather than restoring the selection replaced by preedit.
+    /// Also, it processes a whole batch before we can record a committed baseline.
+    /// Normalize pure text/IME batches only when crossing these boundaries: keep
+    /// real committed input, restore the original selection on cancellation, and
+    /// hand the final provisional event back to TextEdit for native IME drawing.
+    fn settle_ime_batch(&mut self, ui: &egui::Ui, id: Id, doc: &mut Document) -> bool {
+        if !ui.memory(|m| m.owns_ime_events(id)) { return false; }
+        let valid_ime_text = |s: &str| !s.is_empty() && s != "\n" && s != "\r";
+        let plan = ui.input(|i| {
+            // Most frames have no IME event, and ordinary single preedit/commit
+            // events do not need an allocated copy of the buffer or event list.
+            if !i.events.iter().any(|e| matches!(e, Event::Ime(ImeEvent::Preedit { .. } | ImeEvent::Commit(_)))) {
+                return None;
+            }
+            let mut canceled = false;
+            let mut composing = self.composing;
+            let mut final_preedit = None;
+            let mut committed = false;
+            for (index, event) in i.events.iter().enumerate() {
+                match event {
+                    Event::Ime(ImeEvent::Preedit { text, .. }) if text != "\n" && text != "\r" => {
+                        canceled |= composing && text.is_empty();
+                        composing = !text.is_empty();
+                        final_preedit = composing.then_some(index);
+                    }
+                    Event::Ime(ImeEvent::Commit(text)) if text != "\n" && text != "\r" => {
+                        canceled |= composing && text.is_empty();
+                        committed |= !text.is_empty();
+                        composing = false;
+                        final_preedit = None;
+                    }
+                    Event::Text(text) if valid_ime_text(text) => {
+                        committed = true;
+                        composing = false;
+                        final_preedit = None;
+                    }
+                    Event::Paste(text) if !text.is_empty() => {
+                        committed = true;
+                        composing = false;
+                        final_preedit = None;
+                    }
+                    #[allow(deprecated)]
+                    Event::Ime(ImeEvent::Disabled) => {
+                        canceled |= composing;
+                        composing = false;
+                        final_preedit = None;
+                    }
+                    // Do not reorder cursor commands, clipboard cuts, or surrounding
+                    // deletion. The ordinary TextEdit path still handles them.
+                    Event::Key { pressed: true, .. } | Event::PointerButton { pressed: true, .. }
+                    | Event::Cut | Event::Copy | Event::Ime(ImeEvent::DeleteSurrounding { .. }) => return None,
+                    _ => {}
+                }
+            }
+            if !canceled && !(committed && final_preedit.is_some()) { return None; }
+            let mut text = String::new();
+            for event in &i.events {
+                match event {
+                    Event::Ime(ImeEvent::Commit(s)) | Event::Text(s) if valid_ime_text(s) => text.push_str(s),
+                    Event::Paste(s) => text.push_str(s),
+                    _ => {}
+                }
+            }
+            Some((final_preedit, text))
+        });
+        let Some((final_preedit, committed)) = plan else { return false; };
+        let ctx = ui.ctx();
+        if doc.undo.composing == Some(self.salt) {
+            if !doc.undo.cancel_preedit(&mut doc.text) { return false; }
+            // The integration itself sent the cancellation/commit. Do not interrupt
+            // a new native composition that is already arriving in the same batch.
+            self.reset_preedit_view(ctx, id, doc);
+        }
+        if !committed.is_empty() {
+            let edit = ops::replace_selection(&doc.text, self.sel.clamp_text(&doc.text), &committed);
+            self.apply(ctx, id, doc, edit);
+        }
+        let mut index = 0;
+        ui.input_mut(|i| i.events.retain(|event| {
+            let keep = Some(index) == final_preedit || !matches!(event,
+                Event::Ime(ImeEvent::Preedit { .. } | ImeEvent::Commit(_)) | Event::Text(_) | Event::Paste(_));
+            index += 1;
+            keep
+        }));
+        true
+    }
+
+    fn reset_preedit_view(&mut self, ctx: &egui::Context, id: Id, doc: &Document) {
+        self.composing = false;
+        self.sel = self.committed_sel.clamp_text(&doc.text);
+        self.analysis = None;
+        // cursor_purpose is private to egui. A new state removes a stale IME range,
+        // so a later Commit cannot delete the old provisional selection.
+        let mut state = egui::text_edit::TextEditState::default();
+        state.cursor.set_char_range(Some(cursor_range(self.sel)));
+        state.store(ctx, id);
+        ctx.request_repaint();
+    }
+
+    fn cancel_preedit(&mut self, ctx: &egui::Context, id: Id, doc: &mut Document) {
+        if doc.undo.composing == Some(self.salt) && !doc.undo.cancel_preedit(&mut doc.text) {
+            return; // No known committed baseline: keep the save fence.
+        }
+        if ctx.memory(|m| m.owns_ime_events(id)) { ctx.memory_mut(|m| m.interrupt_ime()); }
+        self.reset_preedit_view(ctx, id, doc);
     }
 
     fn file_key(&self) -> String {
@@ -778,6 +941,15 @@ struct Painted {
 }
 
 /// カーソル位置の画面上の矩形。
+// Signed scroll offset in points. Bound both the speed and a stalled frame,
+// so a pointer far outside the editor cannot skip large parts of a document.
+fn drag_scroll_step(position: f32, min: f32, max: f32, dt: f32) -> f32 {
+    let outside = if position < min { position - min }
+        else if position > max { position - max }
+        else { return 0.0 };
+    outside.signum() * (60.0 + outside.abs() * 8.0).min(1200.0) * dt.clamp(0.0, 0.05)
+}
+
 fn caret_rect(galley: &egui::Galley, origin: Pos2, index: usize) -> Rect {
     galley.pos_from_cursor(CCursor::new(index)).translate(origin.to_vec2())
 }
@@ -843,9 +1015,17 @@ impl EditorView {
         self.docs.get(&self.last_doc?)?.intel.selected_label()
     }
 
-    /// 表示中の本文で IME の変換をしている。
-    pub fn is_composing(&self) -> bool {
-        self.last_doc.and_then(|id| self.docs.get(&id)).is_some_and(|v| v.composing)
+    /// This view owns the document-wide provisional IME buffer.
+    pub(crate) fn owns_preedit(&self, doc: &Document) -> bool { doc.undo.composing == Some(self.salt) }
+
+    pub(crate) fn cancel_hidden_preedit(&mut self, ctx: &egui::Context, doc: &mut Document) {
+        if !self.owns_preedit(doc) { return; }
+        let id = editor_id(self.salt, doc.id);
+        if let Some(view) = self.docs.get_mut(&doc.id) {
+            view.cancel_preedit(ctx, id, doc);
+        } else {
+            doc.undo.cancel_preedit(&mut doc.text);
+        }
     }
 
     /// 他に入力先がなければ、本文へフォーカスを戻す。
@@ -864,6 +1044,43 @@ impl EditorView {
     /// 本文にキーボードフォーカスがある。
     pub fn has_focus(&self, ctx: &egui::Context) -> bool {
         self.last_doc.is_some_and(|id| ctx.memory(|m| m.has_focus(editor_id(self.salt, id))))
+    }
+
+    pub(crate) fn kotlin_insertion_ready(&self, ctx: &egui::Context, doc: &Document, at: crate::lsp::Pos, source: &str) -> bool {
+        self.last_doc == Some(doc.id) && self.has_focus(ctx) && doc.text == source
+            && self.docs.get(&doc.id).is_some_and(|view| {
+                view.sel.is_empty() && !view.busy(&doc.undo)
+                    && ops::line_col(&doc.text, view.sel.head) == (at.line, at.col)
+            })
+    }
+
+    pub(crate) fn apply_kotlin_insertion(&mut self, ctx: &egui::Context, doc: &mut Document, at: crate::lsp::Pos,
+        source: &str, insertion: &str) -> bool
+    {
+        if insertion.is_empty() || !self.kotlin_insertion_ready(ctx, doc, at, source) {
+            return false;
+        }
+        let id = editor_id(self.salt, doc.id);
+        let view = self.docs.get_mut(&doc.id).unwrap();
+        let start = ops::byte_of(source, view.sel.head);
+        let end = start + insertion.len();
+        let version = doc.undo.version;
+        let edit = ops::replace_selection(&doc.text, view.sel, insertion);
+        if edit.text == doc.text { return false; }
+        let caret = edit.sel;
+        view.apply(ctx, id, doc, edit);
+        // A render/size guard may refuse an edit. ACK only the exact committed
+        // insertion, caret and new undo entry, without copying the full document again.
+        let applied = doc.undo.version != version && view.sel == caret && view.committed_sel == caret
+            && doc.text.len() == source.len() + insertion.len()
+            && doc.text.get(..start) == Some(&source[..start])
+            && doc.text.get(start..end) == Some(insertion)
+            && doc.text.get(end..) == Some(&source[start..]);
+        if applied {
+            doc.sync_revision();
+            ctx.request_repaint();
+        }
+        applied
     }
 
     pub(crate) fn focused_find_field(&self, ctx: &egui::Context, document: u64) -> Option<Id> {
@@ -1129,6 +1346,7 @@ impl EditorView {
         }
         doc.undo.begin(&doc.text);
         let view = self.docs.entry(doc.id).or_insert_with(|| DocView { salt, ..Default::default() });
+        if previous_editor.is_some() { view.drag_select = false; }
         if view.syntax.is_none()
             || view.path != doc.path
             || view.language != doc.language
@@ -1137,6 +1355,7 @@ impl EditorView {
             view.contrib_rev = opts.contributions.revision;
             view.language.clone_from(&doc.language);
             view.path = doc.path.clone();
+            view.intel.set_completion_path(doc.path.as_deref());
             let first_line = doc.text.lines().next().unwrap_or("");
             let chosen = doc.language.as_deref().and_then(highlight::syntax_named);
             view.syntax = Some(chosen.unwrap_or_else(|| {
@@ -1149,9 +1368,41 @@ impl EditorView {
             view.store_sel(&ctx, id);
         }
         let syntax = view.syntax.unwrap_or_else(|| highlight::syntax_for(None, ""));
-        // 入力を受ける側が優先。閉じられた表示の変換中の印が残らないようにする。
-        if modal_free && ui.memory(|m| m.has_focus(id)) && doc.undo.composing != Some(salt) {
-            doc.undo.composing = None;
+        // A split/tab may be drawn after its previous IME owner loses focus. Restore
+        // the committed buffer before releasing ownership; merely clearing the flag
+        // would allow an unconfirmed string left by TextEdit to reach disk.
+        let owns_input = modal_free && ui.memory(|m| m.owns_ime_events(id));
+        if owns_input && doc.undo.composing.is_some_and(|owner| owner != salt) {
+            doc.undo.cancel_preedit(&mut doc.text);
+        }
+        if view.composing && doc.undo.composing != Some(salt) {
+            view.reset_preedit_view(&ctx, id, doc);
+        }
+        if owns_input {
+            DocView::normalize_ime_escape(ui, doc.undo.composing == Some(salt));
+        }
+        if doc.undo.composing == Some(salt) {
+            let (resolved, interrupted, escape) = ui.input(|i| {
+                let resolved = i.events.iter().any(|event| match event {
+                    Event::Ime(ImeEvent::Commit(text)) => text != "\n" && text != "\r",
+                    Event::Ime(ImeEvent::Preedit { text, .. }) => text.is_empty(),
+                    Event::Text(text) => !text.is_empty() && text != "\n" && text != "\r",
+                    Event::Paste(text) => !text.is_empty(),
+                    Event::Cut => true,
+                    _ => false,
+                });
+                #[allow(deprecated)]
+                let disabled = i.events.iter().any(|event| matches!(event, Event::Ime(ImeEvent::Disabled)));
+                let escape = i.key_pressed(Key::Escape);
+                // Only a press in this editor can reposition its IME cursor. A click
+                // in the File menu must not make an unresolved composition saveable.
+                let cursor_press = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| ui.max_rect().contains(pos));
+                (resolved, disabled || escape || cursor_press, escape)
+            });
+            if !owns_input || !view.composing || (interrupted && !resolved) {
+                view.cancel_preedit(&ctx, id, doc);
+                if owns_input && escape { ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)); }
+            }
         }
         // プラグインや再読み込みなど、外からの変更も undo できるようにする。
         view.sel = view.sel.clamp_text(&doc.text);
@@ -1181,8 +1432,40 @@ impl EditorView {
                 Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if modifiers.ctrl || modifiers.command
             )));
         }
+        let full = ui.available_rect_before_wrap();
+        let line_height = (opts.font_size * 1.4).round();
+        let render_rows = layout_guard::visible_rows(full.height(), line_height);
+        let key = view.layout_revision(doc);
+        let mut safe_before = view.layout_safety.check(&doc.text, render_rows, key);
+        if !safe_before && doc.undo.composing == Some(salt) {
+            // A resize can invalidate a previously safe preedit. Keep the committed
+            // text rather than letting the provisional buffer become saveable.
+            view.cancel_preedit(&ctx, id, doc);
+            let key = view.layout_revision(doc);
+            safe_before = view.layout_safety.check(&doc.text, render_rows, key);
+        }
+        if !safe_before && focused && !view.busy(&doc.undo) {
+            // The safe placeholder still accepts Undo/Redo to recover an oversized
+            // edit but does not type into a document the user cannot see.
+            let commands = ui.input_mut(|i| {
+                let mut redo = Vec::new();
+                i.events.retain(|event| {
+                    let Event::Key { key, pressed: true, modifiers, .. } = event else { return true };
+                    match classify_key(*key, *modifiers, opts.word_wrap) {
+                        Input::Special(Special::Undo) => { redo.push(false); false }
+                        Input::Special(Special::Redo) => { redo.push(true); false }
+                        _ => true,
+                    }
+                });
+                redo
+            });
+            for redo in commands { view.undo_redo(&ctx, id, doc, redo); }
+            let key = view.layout_revision(doc);
+            safe_before = view.layout_safety.check(&doc.text, render_rows, key);
+        }
         let was_composing = view.composing;
-        let ime_event = view.track_ime(ui, focused);
+        let settled = safe_before && focused && view.settle_ime_batch(ui, id, doc);
+        let ime_event = (safe_before && view.track_ime(ui, focused)) || settled;
         // 確定を待っていた書き換えを、次の描画で反映する。
         if was_composing && !view.composing && self.pending.iter().any(|p| p.0 == doc.id) {
             ctx.request_repaint();
@@ -1192,7 +1475,7 @@ impl EditorView {
         } else if doc.undo.composing == Some(salt) {
             doc.undo.composing = None;
         }
-        if focused && !ime_event && !view.composing {
+        if safe_before && focused && !ime_event && !view.composing {
             if !opts.lsp
                 && let Some(edit) = view.suggest.before_keys(ui, &doc.text, view.sel, indent)
             {
@@ -1210,10 +1493,37 @@ impl EditorView {
         }
 
         // ---- 配置 -------------------------------------------------------
+        // Check again after requests, Undo and specialized key handling. The
+        // TextEdit guard handles the remaining primitive edits inside relayout.
+        let key = if was_composing || ime_event { None } else { view.layout_revision(doc) };
+        if !view.layout_safety.check(&doc.text, render_rows, key) {
+            if doc.undo.composing == Some(salt) {
+                view.cancel_preedit(&ctx, id, doc);
+            }
+            view.layout = LayoutCache::default();
+            view.analysis = None;
+            view.suggest.close();
+            let _ = view.intel.take_requests();
+            view.drag_select = false;
+            let response = ui.interact(full, id, Sense::click());
+            if modal_free && opts.focus_allowed && (response.clicked() || self.force_focus
+                || (self.want_focus > 0 && ui.memory(|m| m.focused().is_none() || m.focused() == previous_editor)))
+            {
+                response.request_focus();
+                self.want_focus = 0;
+                self.force_focus = false;
+            }
+            let mut message = ui.new_child(UiBuilder::new().max_rect(full.shrink2(vec2(
+                full.width().clamp(0.0, 24.0) / 2.0,
+                full.height().clamp(0.0, 24.0) / 2.0,
+            ))));
+            message.add(egui::Label::new(t("This document is too large to display safely. Its text is preserved.")).wrap());
+            ui.advance_cursor_after_rect(full);
+            return EditorResponse { cursor: view.layout_cursor(doc, syntax, indent), ..Default::default() };
+        }
+
         let theme = opts.theme;
-        let full = ui.available_rect_before_wrap();
         let font = FontId::monospace(opts.font_size);
-        let line_height = (opts.font_size * 1.4).round();
         let (char_width, space_width) = ui.fonts_mut(|f| (f.glyph_width(&font, '0'), f.glyph_width(&font, ' ')));
         let line_count = doc.text.bytes().filter(|&b| b == b'\n').count() + 1;
         let digits = line_count.to_string().len().max(3);
@@ -1273,13 +1583,13 @@ impl EditorView {
         let mut sel = view.sel;
         let mut scroll_request = view.scroll_to_cursor.take();
         let above = (view.sticky + 2) as f32 * line_height;
-        let text = &mut doc.text;
+        let mut text = layout_guard::GuardedBuffer::new(&mut doc.text, render_rows);
         let mut clicked_below = false;
-        let scrolled = area.show(&mut child, |ui| {
+        let scrolled = area.show_viewport(&mut child, |ui, viewport| {
             // 背景の強調は文字の下に描くので、先に場所を確保する。
             let background = ui.painter().add(Shape::Noop);
             let margin = Margin { left: 4, right: 16, top: 2, bottom: 2 };
-            let output = TextEdit::multiline(text)
+            let output = TextEdit::multiline(&mut text)
                 .id(id)
                 .font(font.clone())
                 .frame(Frame::NONE.inner_margin(margin))
@@ -1306,8 +1616,11 @@ impl EditorView {
 
             let has_focus = ui.memory(|m| m.has_focus(id));
             let mut state = output.state.clone();
-            if below_clicked {
-                sel = Sel::caret(text.chars().count());
+            if text.rejected() {
+                // A failed selection replacement must not move either endpoint.
+                state.cursor.set_char_range(Some(cursor_range(sel)));
+            } else if below_clicked {
+                sel = Sel::caret(text.as_str().chars().count());
                 state.cursor.set_char_range(Some(cursor_range(sel)));
                 state.clone().store(ui.ctx(), id);
                 clicked_below = true;
@@ -1332,6 +1645,48 @@ impl EditorView {
             state.clear_undoer();
             state.clone().store(ui.ctx(), id);
 
+            // egui continues extending its own char/word/line selection on each
+            // drag frame, but does not scroll for pointer-driven caret changes.
+            // Ask this ScrollArea (not the other split pane) to move by a small
+            // step; its repaint gives TextEdit a fresh galley origin even when
+            // the held pointer is stationary outside the viewport.
+            let response = &output.response.response;
+            let (pressed, down, pointer, dt, window_focused) = ui.input(|i| (
+                i.pointer.button_pressed(egui::PointerButton::Primary),
+                i.pointer.primary_down(),
+                i.pointer.interact_pos(),
+                i.stable_dt,
+                i.focused,
+            ));
+            let visible = Rect::from_min_size(text_rect.min, viewport.size()).intersect(ui.clip_rect());
+            if pressed {
+                view.drag_select = response.hovered() && response.is_pointer_button_down_on()
+                    && pointer.is_some_and(|p| visible.contains(p));
+            }
+            if !down || !window_focused || !modal_free || !opts.focus_allowed || !has_focus
+                || view.composing || text.rejected() || pointer.is_none()
+            {
+                view.drag_select = false;
+            }
+            if view.drag_select && response.dragged_by(egui::PointerButton::Primary)
+                && visible.is_positive() && let Some(pointer) = pointer
+            {
+                let top = visible.top() + (view.sticky as f32 * line_height).min(visible.height() * 0.5);
+                let y = drag_scroll_step(pointer.y, top, visible.bottom(), dt)
+                    .clamp(-viewport.min.y.max(0.0), (text_bottom - visible.bottom()).max(0.0));
+                let x = if wrap { 0.0 } else {
+                    let text_right = output.galley_pos.x + output.galley.size().x + f32::from(margin.right);
+                    drag_scroll_step(pointer.x, visible.left(), visible.right(), dt)
+                        .clamp(-viewport.min.x.max(0.0), (text_right - visible.right()).max(0.0))
+                };
+                let delta = vec2(x, y);
+                if delta != egui::Vec2::ZERO {
+                    // Positive offsets mean the displayed content moves up/left.
+                    scroll_request = None;
+                    ui.scroll_with_delta(-delta);
+                    ui.ctx().request_repaint();
+                }
+            }
             let origin = output.galley_pos;
             if let Some(align) = scroll_request.take() {
                 // 折り返し位置でどちらの行にいるかは state にしかない。
@@ -1361,6 +1716,28 @@ impl EditorView {
                 response: output.response.response.clone(),
             }
         });
+        let rejected = text.rejected();
+        drop(text);
+        let notice = rejected.then(|| t("This edit was not applied because it would make the document too large to display safely.").into_owned());
+        if rejected {
+            if was_composing || ime_event || view.composing {
+                // A rejected IME commit may already have dropped the composing flag.
+                // Restore only the committed baseline (including any separately
+                // settled input), not an unconfirmed string from the previous frame.
+                if doc.undo.composing.is_none() { doc.undo.composing = Some(salt); }
+                view.cancel_preedit(&ctx, id, doc);
+            } else {
+                let mut state = TextEditState::default();
+                state.cursor.set_char_range(Some(cursor_range(view.sel)));
+                state.store(&ctx,id);
+            }
+            view.layout = LayoutCache::default();
+            view.analysis = None;
+            view.layout_safety = layout_guard::Cache::default();
+            ctx.request_repaint();
+            ui.advance_cursor_after_rect(full);
+            return EditorResponse { cursor: view.layout_cursor(doc, syntax, indent), notice, ..Default::default() };
+        }
         let Painted { galley, origin, painter, background, response } = scrolled.inner;
         let clip = scrolled.inner_rect;
         let offset = scrolled.state.clamped_offset().y;
@@ -1371,6 +1748,9 @@ impl EditorView {
 
         view.sel = sel;
         view.record(&mut doc.undo, &doc.text, time);
+        if let Some(key) = view.layout_revision(doc) {
+            view.layout_safety.verified(render_rows, key);
+        }
         let analysis = view.analyze(doc);
         let rows = paint::Rows::new(&galley);
         let visible = paint::Rows::visible(&galley, origin, clip);
@@ -1458,7 +1838,10 @@ impl EditorView {
             .unwrap_or(visible.start);
         let top_line = rows.lines.get(top_row).copied().unwrap_or(0);
         let max = ((clip.height() / line_height) as usize / 3).min(MAX_STICKY);
-        let headers = analysis::sticky_lines(&analysis.scopes, top_line, max);
+        let mut headers = analysis::sticky_lines(&analysis.scopes, top_line, max);
+        // Sticky headers are arbitrary off-screen lines, not covered by the
+        // consecutive visible-row budget. Omit abnormally large header copies.
+        headers.retain(|line| analysis.line(&doc.text, *line).len() <= 4096);
         view.sticky = headers.len();
         let sticky_height = headers.len() as f32 * line_height;
 
@@ -1770,7 +2153,7 @@ impl EditorView {
             indent_size: indent.size,
             insert_spaces: indent.spaces,
         };
-        EditorResponse { cursor, intel, menu, command }
+        EditorResponse { cursor, intel, menu, command, notice }
     }
 }
 

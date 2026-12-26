@@ -1030,5 +1030,8 @@
   "Official plugin {id} updated to {version}.": "官方外掛 {id} 已更新至 {version}。",
   "Could not update official plugin: {error}": "無法更新官方外掛：{error}",
   "The update is complete.": "更新已完成。",
-  "View full changelog": "查看完整更新記錄"
+  "View full changelog": "查看完整更新記錄",
+  "Finish or cancel text composition first.": "請先確定或取消文字組字，再進行操作。",
+  "This document is too large to display safely. Its text is preserved.": "此文件過大，無法安全顯示。文字內容仍保留不變。",
+  "This edit was not applied because it would make the document too large to display safely.": "這次編輯會使文件過大而無法安全顯示，因此未套用。"
 }

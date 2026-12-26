@@ -21,12 +21,12 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Event, Galley, ImeEvent, Key, Pos2, Rect, Stroke, pos2};
 
-use self::completion::Completion;
+use self::completion::{Completion, TokenMode};
 use self::hover::{HoverPopup, Signature};
 use super::line_ops::{is_word, word_around};
 use super::ops::{self, Edit, Sel, slice};
 use super::paint::Rows;
-use crate::lsp::{CompletionItem, Diagnostic, Hover, Pos, SignatureHelp, TextChange};
+use crate::lsp::{CompletionItem, Diagnostic, Hover, KotlinOffer, Pos, SignatureHelp, TextChange};
 use crate::i18n::t;
 use crate::theme::Theme;
 
@@ -46,6 +46,7 @@ pub enum IntelRequest {
     Definition { at: Pos },
     SignatureHelp { at: Pos },
     Resolve { at: Pos, token: ResolveToken, item: Box<CompletionItem> },
+    KotlinCompletion { at: Pos, offer: Arc<KotlinOffer>, source: Arc<String> },
     Format { at: Pos },
 }
 
@@ -95,6 +96,7 @@ pub struct IntelState {
     /// このフレームで打たれた文字。
     typed: Option<char>,
     completion: Option<Completion>,
+    completion_mode: TokenMode,
     /// Esc で閉じた単語の先頭。同じ単語では自動で出さない。
     dismissed: Option<usize>,
     /// 候補の一覧が画面の外にある。
@@ -175,6 +177,15 @@ fn take_keys(ui: &mut egui::Ui, wanted: &[Key]) -> Vec<Key> {
 }
 
 impl IntelState {
+    pub(super) fn set_completion_path(&mut self, path: Option<&std::path::Path>) {
+        let mode = TokenMode::for_path(path);
+        if self.completion_mode != mode {
+            self.dismiss();
+            self.dismissed = None;
+            self.completion_mode = mode;
+        }
+    }
+
     /// 表示中の候補で選んでいる項目の名前。
     #[cfg(test)]
     pub(super) fn selected_label(&self) -> Option<&str> {
@@ -190,7 +201,7 @@ impl IntelState {
                 match &mut self.completion {
                     Some(state) => state.explicit = true,
                     None => {
-                        let start = word_around(text, sel.head).0;
+                        let start = self.completion_mode.anchor(text, sel.head);
                         self.start_completion(text, start, at, None, true);
                     }
                 }
@@ -256,7 +267,7 @@ impl IntelState {
 
     fn start_completion(&mut self, text: &str, anchor: usize, at: Pos, trigger: Option<char>, explicit: bool) {
         self.tokens += 1;
-        let mut completion = Completion::new(self.tokens, anchor, at.line, explicit, trigger.is_some());
+        let mut completion = Completion::new(self.tokens, anchor, at.line, explicit, trigger.is_some(), self.completion_mode);
         completion.before = hash_before(text, anchor);
         self.offscreen = false;
         self.completion = Some(completion);
@@ -281,12 +292,17 @@ impl IntelState {
             return;
         }
         // 閉じた一覧への遅れた返事は使わない。
-        if asked.line != state.line || asked.col < anchor.col || !sel.is_empty() || sel.head < state.anchor {
+        if asked.line != state.line || asked.col < anchor.col || !sel.is_empty() || sel.head < state.anchor
+            || position(text, sel.head).line != state.line
+            || !state.mode.prefix_ok(slice(text, state.anchor, sel.head))
+        {
             return;
         }
         self.tokens += 1;
-        state.receive(self.tokens, items, incomplete, slice(text, state.anchor, sel.head));
+        // A Kotlin command key belongs to one exact source and caret.
+        let incomplete = incomplete || items.iter().any(|item| item.kotlin_offer.is_some());
         state.source = source.map(|s| (s, asked));
+        state.receive(self.tokens, items, incomplete, text, sel.head);
         if state.stale {
             state.stale = false;
             state.waiting = true;
@@ -328,8 +344,8 @@ impl IntelState {
         if self.completion.is_none()
             && let Some(c) = typed
         {
-            if is_word(c) {
-                let start = word_around(text, caret).0;
+            if self.completion_mode.token_char(c) {
+                let start = self.completion_mode.anchor(text, caret);
                 let number = slice(text, start, caret).starts_with(|c: char| c.is_ascii_digit());
                 if !number && self.dismissed != Some(start) {
                     self.start_completion(text, start, at, None, false);
@@ -400,7 +416,19 @@ impl IntelState {
         if state.before != hash_before(text, state.anchor) {
             return None;
         }
-        let edit = completion::accept_in(text, caret, state.anchor, item, state.source.as_ref(), state.extra_sources.get(&index))?;
+        if let Some(offer) = &item.kotlin_offer {
+            let at = position(text, caret);
+            if let Some((source, asked)) = &state.source
+                && *asked == at && source.as_str() == text
+            {
+                self.requests.push(IntelRequest::KotlinCompletion { at, offer:offer.clone(), source:source.clone() });
+            } else {
+                // A stale key is not executable. Refresh without modifying input.
+                self.start_completion(text, state.anchor, at, None, true);
+            }
+            return None;
+        }
+        let edit = completion::accept_in(text, caret, state.anchor, item, state.source.as_ref(), state.extra_sources.get(&index), state.mode)?;
         // 関数を選んで `()` の中に入ったら、引数のヒントを出す。
         if edit.sel.is_empty() && item.snippet && slice(&edit.text, 0, edit.sel.head).ends_with('(') {
             self.start_signature(position(&edit.text, edit.sel.head));
@@ -428,7 +456,7 @@ impl IntelState {
         });
         // 行ジャンプなどでキャレットが単語の外へ移っていたら閉じる。そのまま確定すると間の本文が消える。
         let left = self.completion.as_ref().is_some_and(|c| {
-            !sel.is_empty() || sel.head < c.anchor || !slice(text, c.anchor, sel.head).chars().all(is_word)
+            !sel.is_empty() || sel.head < c.anchor || !c.mode.prefix_ok(slice(text, c.anchor, sel.head))
         });
         if left {
             self.completion = None;

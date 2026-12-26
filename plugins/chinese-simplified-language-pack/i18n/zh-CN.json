@@ -1030,5 +1030,8 @@
   "Official plugin {id} updated to {version}.": "官方插件 {id} 已更新至 {version}。",
   "Could not update official plugin: {error}": "无法更新官方插件：{error}",
   "The update is complete.": "更新已完成。",
-  "View full changelog": "查看完整更新日志"
+  "View full changelog": "查看完整更新日志",
+  "Finish or cancel text composition first.": "请先确认或取消正在输入的文字，再进行操作。",
+  "This document is too large to display safely. Its text is preserved.": "此文档过大，无法安全显示。文本内容仍保持不变。",
+  "This edit was not applied because it would make the document too large to display safely.": "此次编辑会使文档过大而无法安全显示，因此未应用。"
 }

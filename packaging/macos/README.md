@@ -1,13 +1,13 @@
-# RustCode for macOS (preview)
+# RustCode for macOS
 
-Starting with v0.3.0, [GitHub Releases](https://github.com/nmk-3/RustCode/releases) includes two native Mac preview downloads alongside the Windows and Linux packages:
+From v0.3.2, [GitHub Releases](https://github.com/nmk-3/RustCode/releases) provides the stable Apple Silicon build and an Intel preview alongside the Windows and Linux packages:
 
 | About This Mac | Download |
 | --- | --- |
-| Apple Silicon (M-series chip) | `RustCode-v0.3.1-macos-arm64-preview.zip` |
-| Intel processor | `RustCode-v0.3.1-macos-x86_64-preview.zip` |
+| Apple Silicon (M-series chip) | `RustCode-v0.3.2-macos-arm64-preview.zip` |
+| Intel processor (preview) | `RustCode-v0.3.2-macos-x86_64-preview.zip` |
 
-Download the `.sha256` file with the same name as your ZIP. These are separate architecture-specific packages, not a Universal binary.
+Download the `.sha256` file with the same name as your ZIP. These are separate architecture-specific packages, not a Universal binary. Both retain the historical -preview.zip filename for compatibility with existing automatic updates; this does not indicate preview status for Apple Silicon.
 
 ## Build from source
 
@@ -17,13 +17,13 @@ Build on a native Apple Silicon (`arm64`) or Intel (`x86_64`) Mac using stable R
 bash packaging/macos/package.sh
 ```
 
-This creates an architecture-specific preview ZIP and `.sha256` sidecar in `dist/`. From the download directory, verify the digest before extracting:
+This creates an architecture-specific ZIP and `.sha256` sidecar in `dist/`. From the download directory, verify the digest before extracting:
 
 ```sh
-shasum -a 256 -c RustCode-v0.3.1-macos-arm64-preview.zip.sha256
+shasum -a 256 -c RustCode-v0.3.2-macos-arm64-preview.zip.sha256
 ```
 
-(For Intel, replace `arm64` with `x86_64`, and adjust the version for later releases.) Extract the full bundle and test `RustCode.app` on macOS 14 or newer. The minimum deployment target is a build choice, not a verified claim of support on every macOS 14+ system. The bundle is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may prevent launching a downloaded copy. Leave Gatekeeper enabled; a trusted local build is an alternative to the prebuilt preview.
+(For Intel, replace `arm64` with `x86_64`, and adjust the version for later releases.) Extract the full bundle and test `RustCode.app` on macOS 14 or newer. The minimum deployment target is a build choice, not a verified claim of support on every macOS 14+ system. The bundle is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may prevent launching a downloaded copy. Leave Gatekeeper enabled; a trusted local build is an alternative to the prebuilt distribution.
 
 ## Storage and updates
 
@@ -36,7 +36,7 @@ shasum -a 256 -c RustCode-v0.3.1-macos-arm64-preview.zip.sha256
 - **Terminal and processes:** The integrated terminal uses the user's absolute executable `SHELL`, falling back to `zsh`, `bash`, or `sh`. Run/build/test starts a separate `/bin/sh` process. The POSIX Job implementation cleans up owned process groups during normal shutdown, but macOS does not have Linux's `PR_SET_PDEATHSIG` guarantee on forced app termination, and detached descendants are not guaranteed to stop.
 - **File metadata on save:** When replacing an existing file, RustCode copies and verifies ordinary user extended attributes, quarantine, FinderInfo, last-use metadata, Finder tags, bounded resource forks, and the hidden/no-dump flags (up to 1 MiB total attribute values per file). An uncopyable attribute, system-managed metadata, a non-plain ACL, or protected flags/mode causes a safe refusal rather than a stripped replacement.
 - **File renaming:** Explorer rename uses an exclusive, non-overwriting operation (`renamex_np`) on macOS. A volume that rejects an equivalent-name rename may still report an error rather than overwriting; ambiguous hard-link aliases are not automatically remapped when an Explorer entry is moved.
-- **Preview verification status:** Mac-specific shortcut labels, native file-dialog behavior, font faces, IME, clipboard, and app launch still require testing on real Macs. CI verifies source and packaging, not physical desktop compatibility.
+- **Verification status:** Apple Silicon has been exercised in an ARM64 macOS virtual machine; Intel remains a preview with CI builds and tests, not physical-machine validation. Not all macOS versions, hardware, or update paths have been verified. CI verifies source and packaging, not physical desktop compatibility.
 
 ## Verify Finder document opening on a Mac
 

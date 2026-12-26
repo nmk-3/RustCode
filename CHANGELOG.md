@@ -1,5 +1,56 @@
 # Changelog
 
+## v0.3.2
+
+**RustCode 0.3.2 expands on-demand language server support, improves editing and update reliability, and reduces unnecessary memory allocations.**
+
+### Update summary (en)
+
+- **Language servers**: Support for 12 more on-demand language servers, with improved completion.
+- **Editor**: Drag selections scroll automatically; safer handling of long lines and IME input.
+- **Reliability**: Safer close, plugin imports, Linux and macOS archive updates.
+- **Performance & UI**: Fewer temporary allocations, compact release notes and Mac shortcuts.
+
+### Update summary (ja)
+
+- **言語サーバー**: 12種類のLSPを必要時のみ起動し、補完も改善。
+- **エディター**: 選択中の自動スクロール、長い行とIME入力の安全性向上。
+- **安定性**: 終了時のデータ保護、プラグイン、Linux・Macの更新を改善。
+- **軽量化・UI**: 一時メモリを削減し、変更履歴とMacのショートカットを改善。
+
+### What's changed
+
+- **Language servers**: Added on-demand integration for Go, HTML, CSS, JSON, Java, C#, PHP, Ruby, Swift, Kotlin, Bash and Lua. Servers must be installed separately; RustCode starts only the matching server in a trusted workspace and stops it when the last matching document closes.
+- **Completion and diagnostics**: Improved LSP position validation, CSS/HTML hyphenated completions and PHP variable insertion. Added bounded pull diagnostics for compatible Ruby and Kotlin servers, clearer timeout handling, and narrowly scoped Kotlin completion application. Complex command-driven and multi-file edits remain unsupported.
+- **Editing**: Automatically scroll vertically and horizontally while dragging a text selection beyond the editor viewport; horizontal scrolling applies when wrapping is off. Split panes are independent. Prevent unsafe oversized text layouts and preserve existing document contents. Committed IME text is saved without saving an unfinished composition.
+- **Data protection and updates**: Protect unsaved documents when closing an obscured or minimized window. Linux and macOS archive and official-pack updates use private locks and staging permissions regardless of collaborative umask. Incompatible metadata, modified stock files and uncertain ownership still cause safe refusal.
+- **Plugin safety**: Bound nested Rhai module loading, compilation and evaluation budgets while preserving existing permissions and errors.
+- **Performance**: Reuse shared buffers and rendering helpers, avoid unnecessary path and search allocations, and reduce transient allocations for LSP diagnostics. No fixed memory-use reduction is promised.
+- **Interface**: Compact bilingual post-update release notes with a link to the complete release; improved default macOS completion and plugin-selection shortcut (Cmd+Shift+Space), leaving customized shortcuts intact. Updated official translations.
+
+### Install or update on Windows 10 or 11 (x64)
+
+From v0.3.1, use **Help → Check for Updates** or the automatic update setting. For a manual update, close RustCode and run **`RustCode-v0.3.2-windows-x64-setup.exe`** over the existing installation. For the portable version, verify and extract **`RustCode-v0.3.2-windows-x64.zip`** to a writable folder. Back up settings and personal plugins first. Both downloads have matching .sha256 files; unsigned builds may trigger a Windows SmartScreen warning.
+
+### Install on Linux (x86-64 preview)
+
+On Ubuntu Desktop 24.04, Debian 13 or another x86-64 desktop with glibc 2.39+, verify and extract **`RustCode-v0.3.2-linux-x86_64.tar.xz`**, then run `./rustcode`. X11 needs `libxkbcommon-x11-0` on Ubuntu/Debian. File dialogs need a desktop portal with a file chooser backend or `zenity`. Wayland clipboard support depends on the compositor. Eligible v0.3.1 archives support confirmed automatic updates; use a manual update if the installation fails validation.
+
+### Install on macOS (Apple Silicon; Intel preview)
+
+In **Apple menu → About This Mac**, check **Chip** or **Processor**. Choose **`RustCode-v0.3.2-macos-arm64-preview.zip`** for Apple Silicon or **`RustCode-v0.3.2-macos-x86_64-preview.zip`** for Intel. Verify the matching .sha256 with `shasum -a 256 -c RustCode-v0.3.2-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`). Extract the entire RustCode.app bundle. Apple Silicon moves out of preview in v0.3.2; Intel remains a preview. Both ZIP filenames retain the historical -preview suffix for existing auto-updater compatibility. Both builds target macOS 14.0 or later. The app is ad-hoc signed, not Developer ID signed or notarized; Gatekeeper may block launch. Eligible v0.3.1 archives support confirmed automatic updates.
+
+### 日本語での更新方法
+
+Go、HTML、CSS、JSON、Java、C#、PHP、Ruby、Swift、Kotlin、Bash、Lua の言語サーバーに対応しました。外部サーバーは別途インストールが必要で、信頼済みワークスペースで該当ファイルを開いた際だけ起動し、最後の該当ファイルを閉じると停止します。CSS・HTML・PHP・Kotlinの補完やRuby・Kotlinの診断を改善しました。文字選択中の自動スクロール、長い行の表示保護、IME変換中の保存保護、最小化時の未保存確認、Linux・Macの更新権限、Rhaiプラグインの読み込み制限を改善しました。検索や診断などの一時メモリ割り当てを削減し、変更履歴を読みやすく整理しました。Macの既定の補完・プラグイン選択キーは Cmd+Shift+Space です。安全に処理できないファイル権限・属性は従来通り拒否します。
+
+- **Windows**：v0.3.1からは自動更新または「ヘルプ → 更新の確認」を利用できます。手動なら新しい Setup を既存のインストール先で実行し、ZIP版はSHA-256を照合して展開してください。
+- **Linux**：x86-64・glibc 2.39 以上が対象です。SHA-256 を照合して展開し、`./rustcode` を実行します。
+- **Mac**：Apple Silicon は v0.3.2 から正式版、Intel はプレビュー版です。旧版の自動更新との互換性のためファイル名は従来通りです。Apple Silicon は `arm64`、Intel は `x86_64` の ZIP を選び、同名の .sha256 と照合して展開します。macOS 14.0 以上が対象で、アドホック署名のみのため Gatekeeper が起動を止める場合があります。
+- **アーカイブ版**：v0.3.1は確認付き自動更新に対応します。検証できないインストール先は手動更新が必要です。設定と自作プラグインは更新前に控えてください。
+
+[Full changelog](https://github.com/nmk-3/RustCode/compare/v0.3.1...v0.3.2) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v0.3.2/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
+
 ## v0.3.1
 
 **RustCode 0.3.1 introduces confirmed automatic updates for supported portable builds, improves workspace and plugin safety, and stabilizes interface layouts.**

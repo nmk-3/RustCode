@@ -8,7 +8,8 @@ use eframe::egui;
 use super::App;
 use crate::editor::EditorRequest;
 use crate::editor::intel::{IntelCommand, IntelRequest, ResolveToken};
-use crate::lsp::{LanguageService, LspEvent, Pos, RequestId};
+use crate::lsp::{KotlinOffer, LanguageService, LspEvent, Pos, RequestId};
+use std::sync::Arc;
 
 /// これより大きい本文は言語サーバーに送らない(打鍵のたびに全文を送るため)。
 const MAX_SYNC_BYTES: usize = 3 * 1024 * 1024;
@@ -23,6 +24,18 @@ pub(crate) struct LspGlue {
     synced: HashMap<u64, (PathBuf, u64)>,
     /// 返事を待っている依頼。
     pending: HashMap<RequestId, Pending>,
+    kotlin: Option<KotlinOrigin>,
+    kotlin_interaction: u64,
+}
+
+struct KotlinOrigin {
+    request: RequestId,
+    salt: u64,
+    doc: u64,
+    revision: u64,
+    interaction: u64,
+    at: Pos,
+    source: Arc<String>,
 }
 
 /// 依頼したエディター(salt)とドキュメント、依頼した位置。
@@ -46,11 +59,24 @@ fn version(revision: u64) -> i32 {
 }
 
 impl App {
-    pub(crate) fn lsp_frame(&mut self, ctx: &egui::Context, requests: IntelRequests) {
+    pub(crate) fn lsp_frame(&mut self, ctx: &egui::Context, requests: IntelRequests, ui_action: bool) {
         self.lsp.configure(self.settings.lsp_enabled, self.explorer.root(), ctx);
         self.lsp_sync();
+        if ui_action || !Self::quiet_native_search_input(ctx) {
+            // Use unconsumed raw-frame input; Escape or move-and-return may leave
+            // identical source/caret. The original selection records this frame's epoch.
+            self.lsp_glue.kotlin_interaction = self.lsp_glue.kotlin_interaction.wrapping_add(1);
+        }
+        if self.lsp_glue.kotlin.as_ref().is_some_and(|origin| !self.kotlin_origin_valid(ctx, origin)) {
+            let origin = self.lsp_glue.kotlin.take().unwrap();
+            self.lsp.cancel_kotlin_completion(origin.request);
+        }
         for (salt, doc, request) in requests {
-            self.lsp_request(salt, doc, request);
+            if let IntelRequest::KotlinCompletion { at, offer, source } = request {
+                self.lsp_select_kotlin(ctx, salt, doc, at, offer, source);
+            } else {
+                self.lsp_request(salt, doc, request);
+            }
         }
         let other_modal = self.palette.is_open()
             || self.dialog.is_some()
@@ -93,10 +119,69 @@ impl App {
                         None => {}
                     }
                 }
+                LspEvent::KotlinEdit { id } => self.lsp_apply_kotlin(ctx, id),
+                LspEvent::KotlinDone { id } => {
+                    self.lsp_glue.kotlin.take_if(|origin| origin.request == id);
+                }
                 LspEvent::Diagnostics => ctx.request_repaint(),
                 LspEvent::Message(message) => self.notify(message),
             }
         }
+    }
+
+    fn kotlin_origin_valid(&self, ctx: &egui::Context, origin: &KotlinOrigin) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.mac_close.parked || self.mac_close.park_approved || self.mac_close.requested.is_some()
+            || self.mac_close.prompt.is_some()
+            || self.native_menus.as_ref().is_some_and(|m| !m.root_is_interactive())
+        { return false; }
+        #[cfg(not(target_os = "macos"))]
+        if self.close_input_pending || self.close_after_input { return false; }
+        if origin.interaction != self.lsp_glue.kotlin_interaction
+            || !self.definition_origin_is_active(origin.salt, origin.doc)
+            || self.panel_covers_editor() || self.modal_open(ctx) || self.explorer.delete_dialog_open()
+            || self.is_composing() || self.terminal.has_focus() || self.quit_confirmed
+            || self.chrome.pending_input.is_some()
+            || self.updates.changelog().is_some()
+            || self.settings.auto_update && !self.settings_broken
+                && (self.updates.offer().is_some() || self.plugins.runtime_update_offer().is_some())
+            || ctx.input(|i| !i.focused || i.viewport().close_requested()
+                || !i.raw.dropped_files.is_empty()
+                || i.raw.events.iter().any(|event| matches!(event, egui::Event::Ime(_) | egui::Event::WindowFocused(false))))
+        {
+            return false;
+        }
+        self.index_of(origin.doc).is_some_and(|i| {
+            let doc = &self.docs[i];
+            doc.revision == origin.revision && syncable(&self.lsp, doc)
+                && self.group().editor.kotlin_insertion_ready(ctx, doc, origin.at, &origin.source)
+        })
+    }
+
+    fn lsp_select_kotlin(&mut self, ctx: &egui::Context, salt: u64, doc: u64, at: Pos, offer: Arc<KotlinOffer>, source: Arc<String>) {
+        if self.lsp_glue.kotlin.is_some() { return; }
+        let Some(i) = self.index_of(doc) else { return };
+        let mut origin = KotlinOrigin { request: 0, salt, doc, revision: self.docs[i].revision, interaction:self.lsp_glue.kotlin_interaction, at, source };
+        if !self.kotlin_origin_valid(ctx, &origin) { return; }
+        let Some(path) = self.docs[i].path.as_deref() else { return };
+        let Some(id) = self.lsp.select_kotlin_completion(path, &offer, at, origin.source.clone()) else { return };
+        origin.request = id;
+        self.lsp_glue.kotlin = Some(origin);
+    }
+
+    fn lsp_apply_kotlin(&mut self, ctx: &egui::Context, id: RequestId) {
+        let Some(origin) = self.lsp_glue.kotlin.take_if(|origin| origin.request == id) else {
+            self.lsp.apply_selected_kotlin(id, |_| false);
+            return;
+        };
+        if !self.kotlin_origin_valid(ctx, &origin) {
+            self.lsp.apply_selected_kotlin(id, |_| false);
+            return;
+        }
+        let i = self.index_of(origin.doc).unwrap();
+        let editor = &mut self.groups[self.focused].editor;
+        let doc = &mut self.docs[i];
+        self.lsp.apply_selected_kotlin(id, |insert| editor.apply_kotlin_insertion(ctx, doc, origin.at, &origin.source, insert));
     }
 
     fn definition_origin_is_active(&self, salt: u64, doc: u64) -> bool {
@@ -159,6 +244,7 @@ impl App {
                 (self.lsp.resolve(&path, &item), at)
             }
             IntelRequest::Format { at } => (self.lsp.format(&path, indent.0, indent.1), at),
+            IntelRequest::KotlinCompletion { .. } => return,
         };
         if let Some(id) = id {
             if latest_only {
@@ -306,6 +392,21 @@ mod tests {
     use crate::app::tests::Harness;
     use crate::editor::EditorRequest;
     use crate::lsp::LanguageService;
+
+    #[test]
+    fn selected_kotlin_input_epoch_detects_escape_and_roundtrip_keys() {
+        let mut h=Harness::new();
+        h.idle();
+        let before=h.app.lsp_glue.kotlin_interaction;
+        h.press(Key::Escape,Modifiers::NONE);
+        let after=h.app.lsp_glue.kotlin_interaction;
+        assert_ne!(before,after,"Escape can leave the source and caret unchanged");
+        h.idle();
+        assert_eq!(h.app.lsp_glue.kotlin_interaction,after,"passive frames do not cancel");
+        h.frame(vec![crate::app::tests::key_event(Key::ArrowLeft,Modifiers::NONE),
+            crate::app::tests::key_event(Key::ArrowRight,Modifiers::NONE)]);
+        assert_ne!(h.app.lsp_glue.kotlin_interaction,after,"round trip interaction is still input");
+    }
 
     #[cfg(unix)]
     #[test]

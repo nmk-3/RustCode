@@ -175,6 +175,11 @@ pub struct App {
     /// パレットかダイアログの表示中は Some。中身は出す前にフォーカスがあった欄。
     pub(crate) overlay: Option<Option<egui::Id>>,
     pub(crate) quit_confirmed: bool,
+    // A logic-only pass leaves raw input queued for the next visible pass.
+    #[cfg(not(target_os = "macos"))]
+    close_input_pending: bool,
+    #[cfg(not(target_os = "macos"))]
+    close_after_input: bool,
     pub(crate) was_focused: bool,
     /// Change イベントを最後に送った状態と時刻。
     pub(crate) change_seen: (u64, u64, usize, usize),
@@ -259,20 +264,51 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    fn guard_dirty_window_close(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.quit_confirmed
-            && (0..self.docs.len()).any(|i| self.changed_after_save(i))
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-            if minimized {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            }
-            if minimized || cfg!(target_os = "macos") {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
-            self.dialog = Some(Dialog::Quit);
+    fn cancel_and_surface_close(ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        let (minimized, focused) = ctx.input(|i| (i.viewport().minimized == Some(true), i.raw.focused));
+        if minimized { ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)); }
+        // A dirty window may be occluded rather than minimized, or be on another workspace.
+        // Focus is a best-effort request (some Wayland compositors may refuse it).
+        if minimized || !focused || cfg!(target_os = "macos") { ctx.send_viewport_cmd(egui::ViewportCommand::Focus); }
+        ctx.request_repaint();
+    }
+
+    /// Do not replace an outstanding decision or an unfinished IME composition.
+    fn close_blocked(&self, ctx: &egui::Context) -> bool {
+        // The command palette is not a decision dialog; opening Quit can close it as before.
+        self.dialog.is_some() || self.git.dialog_open() || self.plugins.has_dialog()
+            || self.explorer.delete_dialog_open() || ctx.memory(|m| m.top_modal_layer().is_some())
+            || self.is_composing()
+    }
+
+    /// Retain dirty buffers and any existing decision instead of replacing it with Quit.
+    /// The non-native path also runs during eframe logic-only passes.
+    fn protect_window_close(&mut self, ctx: &egui::Context) -> bool {
+        if self.quit_confirmed { return false; }
+        let blocked = self.close_blocked(ctx);
+        let dirty = (0..self.docs.len()).any(|i| self.changed_after_save(i));
+        if !blocked && !dirty { return false; }
+        Self::cancel_and_surface_close(ctx);
+        if !blocked && dirty { self.dialog = Some(Dialog::Quit); }
+        true
+    }
+
+    fn guard_dirty_window_close(&mut self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.viewport().close_requested()) && self.protect_window_close(ctx)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn window_close_logic(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) || self.quit_confirmed { return; }
+        if !self.close_blocked(ctx) && (self.close_input_pending || self.close_after_input) {
+            // Even an already-dirty document can have one last edit or undo queued.
+            // Opening Quit before the visible UI consumes it would steal editor focus.
+            // Keep a canceled native Close pending through repeated logic-only passes.
+            self.close_after_input = true;
+            Self::cancel_and_surface_close(ctx);
+        } else if self.protect_window_close(ctx) {
+            self.close_after_input = false;
         }
     }
 
@@ -375,6 +411,10 @@ impl App {
             chain_deadline: Instant::now(),
             overlay: None,
             quit_confirmed: false,
+            #[cfg(not(target_os = "macos"))]
+            close_input_pending: false,
+            #[cfg(not(target_os = "macos"))]
+            close_after_input: false,
             was_focused: true,
             change_seen: (0, 0, 0, 0),
             change_sent: Instant::now(),
@@ -788,7 +828,22 @@ impl App {
 
     /// いずれかのエディターで IME の変換中。
     pub(crate) fn is_composing(&self) -> bool {
-        self.groups.iter().any(|g| g.editor.is_composing())
+        // Documents own the preedit fence, including a view hidden by a tab switch.
+        self.docs.iter().any(|doc| doc.undo.has_preedit())
+    }
+
+    fn cancel_hidden_compositions(&mut self, ctx: &egui::Context) {
+        let editor_hidden = self.panel_covers_editor();
+        for doc in self.docs.iter_mut().filter(|doc| doc.undo.has_preedit()) {
+            if let Some(group) = self.groups.iter_mut().find(|group| group.editor.owns_preedit(doc)) {
+                let visible = !editor_hidden && matches!(group.active_tab().map(|tab| &tab.content),
+                    Some(TabContent::Text(id)) if *id == doc.id);
+                if !visible { group.editor.cancel_hidden_preedit(ctx, doc); }
+            } else {
+                // The owning group may have been collapsed or closed.
+                doc.undo.cancel_preedit(&mut doc.text);
+            }
+        }
     }
 
     /// 1 フレーム分の処理。
@@ -803,7 +858,15 @@ impl App {
         let focus_before = ctx.memory(|m| m.focused());
 
         #[cfg(not(target_os = "macos"))]
-        self.guard_dirty_window_close(&ctx);
+        let late_close = {
+            let guarded = if self.close_after_input && !self.close_blocked(&ctx) {
+                false // native Close was canceled; finish the pending input before deciding
+            } else {
+                self.guard_dirty_window_close(&ctx)
+            };
+            if guarded { self.close_after_input = false; }
+            ctx.input(|i| i.viewport().close_requested()) && !guarded
+        };
         // App::logic already guarded existing edits. Check again after drawing only when
         // fresh input may create the first dirty document in this very same close frame.
         #[cfg(target_os = "macos")]
@@ -884,6 +947,7 @@ impl App {
             self.update_native_menus(&ctx, &mut actions);
         }
         self.finish_inline_search_selection(&ctx, actions.is_empty());
+        let ui_action = !actions.is_empty();
         let ran_command =
             actions.iter().any(|a| matches!(a, AppAction::RunCommand(_) | AppAction::PluginCommand { .. }));
         for action in actions {
@@ -900,6 +964,9 @@ impl App {
             self.save_settings();
         }
 
+        // A tab or group may have changed while handling actions. Do not leave a
+        // hidden document permanently blocked by a composition whose owner vanished.
+        self.cancel_hidden_compositions(&ctx);
         // 変換中の文字は本文の版に数えない。
         if !self.is_composing() {
             let mut changed = false;
@@ -922,11 +989,13 @@ impl App {
         self.plugins.poll_runtime_updates(&ctx, self.settings.auto_update && !self.settings_broken);
         self.flush_plugin_settings(&ctx);
         self.git_frame(&ctx);
-        self.lsp_frame(&ctx, intel);
+        self.lsp_frame(&ctx, intel, ui_action);
         self.plugin_frame(&ctx);
 
         self.queue_update_dialog(&ctx);
         self.dialogs(&ctx);
+        #[cfg(not(target_os = "macos"))]
+        if self.quit_confirmed { return; }
         #[cfg(target_os = "macos")]
         if self.mac_close.park_approved {
             // Discard only the window the user just approved; no later plugin callback can add edits.
@@ -972,6 +1041,17 @@ impl App {
             self.window_title.clone_from(&title);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let delayed = std::mem::take(&mut self.close_after_input);
+            // Recheck after edits, plug-ins and all other actions. A canceled dialog
+            // must not be reopened from the same raw Close event (late_close is false).
+            if (late_close || delayed) && !self.quit_confirmed
+                && !self.protect_window_close(&ctx) && delayed
+            {
+                self.confirm_close(&ctx);
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             if late_close {
@@ -995,21 +1075,32 @@ fn changed_window_title(previous: &str, document: Option<&Document>) -> Option<S
 }
 
 impl eframe::App for App {
-    #[cfg(target_os = "macos")]
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        #[cfg(target_os = "macos")]
         self.control_click.normalize(input);
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.close_input_pending = input.viewport().close_requested() && (!input.dropped_files.is_empty()
+                || input.events.iter().any(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone
+                    | egui::Event::MouseMoved(_) | egui::Event::WindowFocused(_))));
+        }
     }
 
-    #[cfg(target_os = "macos")]
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe calls only logic (not ui) for an occluded/minimized root window.
-        self.mac_window_logic(ctx);
-        self.reply_to_native_quit_if_decided();
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_window_logic(ctx);
+            self.reply_to_native_quit_if_decided();
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.window_close_logic(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         #[cfg(target_os = "macos")]
-        if self.mac_close.parked || self.quit_confirmed { return; }
+        if self.mac_close.parked { return; }
+        if self.quit_confirmed { return; }
         theme::sync_fonts(ui.ctx());
         self.draw(ui);
     }

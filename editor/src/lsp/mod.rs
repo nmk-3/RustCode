@@ -10,6 +10,7 @@
 //! サーバーは、扱うファイルを最初に開いたときに起動する。フォルダーを開いていなければ起動しない。
 //! サーバーはプロジェクトのプログラムを実行するので、信頼されていないフォルダーでも起動しない(`trust`)。
 mod discover;
+mod kotlin;
 mod problems;
 mod process;
 mod protocol;
@@ -22,7 +23,7 @@ mod types;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,11 @@ use self::text::{LineIndex, LineShift};
 
 pub use problems::{problems_ui, severity_color, severity_icon};
 pub use types::*;
+
+/// エディターの LSP 専用入力候補でも、実際のサーバーと同じ languageId を使う。
+pub(crate) fn language_id(path: &Path) -> Option<&'static str> {
+    language_of(path).map(|(_, id)| id)
+}
 pub(crate) use text::key as path_key;
 pub(crate) use text::normalize as normalize_path;
 
@@ -84,6 +90,10 @@ struct Doc {
     changed: Option<(Instant, Instant)>,
     pull_due: Option<Instant>,
     pull_retried: bool,
+    // A timeout retry has its own budget; ordinary server-cancel retries are unchanged.
+    pull_timeout_retried: bool,
+    // Keep reporting unavailable diagnostics until a valid current report arrives.
+    pull_failed: bool,
 }
 
 struct PullDiagnostic {
@@ -95,6 +105,36 @@ struct PullDiagnostic {
     deadline: Instant,
     retried: bool,
     cancelled: bool,
+}
+
+/// A timed-out request still occupies the server's single pull slot until its
+/// matching response or retirement. Keep only identity, never the old text alive.
+struct TimedOutPull {
+    id: RequestId,
+    key: String,
+    generation: u64,
+    version: i32,
+    text: Weak<String>,
+}
+
+impl From<PullDiagnostic> for TimedOutPull {
+    fn from(pending: PullDiagnostic) -> Self {
+        Self {
+            id: pending.id,
+            key: pending.key,
+            generation: pending.generation,
+            version: pending.version,
+            text: Arc::downgrade(&pending.text),
+        }
+    }
+}
+
+impl TimedOutPull {
+    fn matches_version(&self, doc: &Doc, kind: ServerKind, generation: u64) -> bool {
+        generation == self.generation && doc.kind == kind
+            && doc.opened == Some(generation) && doc.version == self.version
+            && self.text.ptr_eq(&Arc::downgrade(&doc.sent))
+    }
 }
 
 struct PullOptions {
@@ -159,6 +199,7 @@ struct Pending {
     /// 依頼した時点の本文(返事の位置の変換に使う)。
     text: Arc<String>,
     retries: u8,
+    kotlin_version: Option<i32>,
 }
 
 #[derive(Default)]
@@ -172,6 +213,7 @@ struct Capabilities {
     signature: bool,
     formatting: bool,
     pull: Option<PullOptions>,
+    kotlin_apply: bool,
 }
 
 impl Capabilities {
@@ -192,6 +234,8 @@ impl Capabilities {
             signature: provides("signatureHelpProvider"),
             formatting: provides("documentFormattingProvider"),
             pull: PullOptions::read(&value["diagnosticProvider"]),
+            kotlin_apply: value["executeCommandProvider"]["commands"].as_array()
+                .is_some_and(|commands| commands.iter().any(|command| command == kotlin::COMMAND)),
         }
     }
 }
@@ -211,7 +255,8 @@ struct Server {
     capabilities: Capabilities,
     pending: HashMap<RequestId, Pending>,
     pull: Option<PullDiagnostic>,
-    pull_stalled: bool,
+    pull_timeout: Option<TimedOutPull>,
+    kotlin: kotlin::State,
     progress: BTreeMap<String, Progress>,
     /// serverStatus: (準備が終わった, 問題がある)。
     quiescent: bool,
@@ -436,6 +481,8 @@ impl LanguageService {
                 changed: None,
                 pull_due: None,
                 pull_retried: false,
+                pull_timeout_retried: false,
+                pull_failed: false,
             };
             self.docs.insert(key.clone(), doc);
             // 閉じたファイルについて別のサーバーが出した診断は、開いた文書の版を持たない。
@@ -460,6 +507,8 @@ impl LanguageService {
         doc.changed = None;
         doc.pull_due = None;
         doc.pull_retried = false;
+        doc.pull_timeout_retried = false;
+        doc.pull_failed = false;
         doc.sent = doc.text.clone();
         doc.previous = doc.text.clone();
         if !server.capabilities.sync.open_close {
@@ -522,6 +571,7 @@ impl LanguageService {
         if server.capabilities.pull.is_some() {
             doc.pull_due = Some(Instant::now() + PULL_DELAY);
             doc.pull_retried = false;
+            doc.pull_timeout_retried = false;
             if let Some(pull) = server.pull.as_mut().filter(|p| p.key == key && !p.cancelled) {
                 server.link.notify("$/cancelRequest", json!({"id": pull.id}));
                 pull.cancelled = true;
@@ -656,7 +706,8 @@ impl LanguageService {
             capabilities: Capabilities::default(),
             pending: HashMap::new(),
             pull: None,
-            pull_stalled: false,
+            pull_timeout: None,
+            kotlin: kotlin::State::default(),
             progress: BTreeMap::new(),
             quiescent: true,
             unhealthy: false,
@@ -666,7 +717,8 @@ impl LanguageService {
     }
 
     /// サーバーを取り外した後、終了を別スレッドで待つ。起動途中の競合にも対応する。
-    fn retire_server(&mut self, kind: ServerKind, server: Server) {
+    fn retire_server(&mut self, kind: ServerKind, mut server: Server) {
+        self.events.extend(server.kotlin.finish(&server.link));
         for (id, pending) in server.pending {
             self.events.push(pending.request.empty(id));
         }
@@ -763,6 +815,7 @@ impl LanguageService {
         }
         self.receive_specs();
         self.retire_unused();
+        self.poll_kotlin_completion();
         while let Ok((generation, incoming)) = self.inbox.try_recv() {
             // 止めたサーバーからの遅れた知らせは捨てる。
             let Some(kind) =
@@ -805,6 +858,7 @@ impl LanguageService {
                 None => self.response(kind, message),
             },
             Incoming::Diagnostics { params, disk } => self.publish(kind, &params, disk),
+            Incoming::KotlinEdit { id, edit } => self.receive_kotlin_edit(kind, id, edit),
             Incoming::Exited { reason, started } => self.exited(kind, &reason, started),
         }
     }
@@ -864,23 +918,30 @@ impl LanguageService {
         }
     }
 
-    /// Issue at most one current-document pull per server. A nonresponsive server is
-    /// not fed an unlimited queue; restart is needed after a timeout.
+    /// Issue at most one current-document pull per server. A timeout cancels once
+    /// and fences the slot until that exact request responds. An unresponsive
+    /// server must be restarted; even edits cannot create an unbounded queue.
     fn poll_pull_diagnostics(&mut self) {
         let now = Instant::now();
         let mut wake = None::<Instant>;
         let mut next_wake = |at| wake = Some(wake.map_or(at, |old| old.min(at)));
         for (&kind, server) in &mut self.servers {
-            let Some(options) = server.capabilities.pull.as_ref().filter(|_| server.ready && !server.pull_stalled) else { continue };
+            let Some(options) = server.capabilities.pull.as_ref().filter(|_| server.ready && server.pull_timeout.is_none()) else { continue };
             if let Some(pending) = &server.pull {
                 if now < pending.deadline {
                     next_wake(pending.deadline);
                 } else {
+                    let pending = server.pull.take().expect("pending pull");
                     if !pending.cancelled {
                         server.link.notify("$/cancelRequest", json!({"id": pending.id}));
                     }
-                    server.pull = None;
-                    server.pull_stalled = true;
+                    let timed_out = TimedOutPull::from(pending);
+                    if let Some(doc) = self.docs.get_mut(&timed_out.key)
+                        && timed_out.matches_version(doc, kind, server.generation)
+                    {
+                        doc.pull_failed = true;
+                    }
+                    server.pull_timeout = Some(timed_out);
                 }
                 continue;
             }
@@ -890,9 +951,18 @@ impl LanguageService {
                 let Some(due) = doc.pull_due else { continue };
                 if now < due { next_wake(due); continue; }
                 if doc.opened != Some(server.generation) || !server.capabilities.sync.open_close
-                    || doc.text != doc.sent || !self.scope.contains_now(&doc.path)
+                    || !self.scope.contains_now(&doc.path)
                 {
                     doc.pull_due = None;
+                    continue;
+                }
+                if doc.text != doc.sent {
+                    // Debounced edits may still revert to exactly the sent text.
+                    // Keep their due request until flush; never request stale text.
+                    if doc.changed.is_none() {
+                        doc.pull_due = None;
+                        doc.pull_failed = true;
+                    }
                     continue;
                 }
                 doc.pull_due = None;
@@ -913,19 +983,57 @@ impl LanguageService {
         if let Some(at) = wake { self.repaint_after(at.saturating_duration_since(now)); }
     }
 
-    fn receive_pull_diagnostic(&mut self, kind: ServerKind, pending: PullDiagnostic, message: &Value) {
-        if !self.enabled || !self.trusted() { return; }
-        let Some(server) = self.servers.get_mut(&kind) else { return };
-        if Instant::now() >= pending.deadline {
-            server.pull_stalled = true;
+    /// A late response only releases the fence. Never parse or publish its diagnostics.
+    /// Retry the unchanged document at most once per version. New edits/opened
+    /// documents retain their own scheduled pulls and retry budgets.
+    fn finish_timed_out_pull(&mut self, kind: ServerKind, timed_out: TimedOutPull, message: &Value) {
+        if !self.enabled || !self.root.as_deref().is_some_and(|root| {
+            self.scope.same_root(root) && self.trust.trusted_now(root)
+        }) {
             return;
         }
+        let Some(server) = self.servers.get(&kind).filter(|s| s.ready) else { return };
+        let Some(doc) = self.docs.get_mut(&timed_out.key) else { return };
+        if !timed_out.matches_version(doc, kind, server.generation) || !self.scope.contains_now(&doc.path) {
+            return;
+        }
+        doc.pull_failed = true;
+        if !doc.pull_timeout_retried && message["error"]["data"]["retriggerRequest"] != false {
+            doc.pull_timeout_retried = true;
+            doc.pull_due = Some(Instant::now() + PULL_DELAY);
+        } else {
+            doc.pull_due = None; // this exact version has exhausted its timeout retry
+        }
+    }
+
+    fn receive_pull_diagnostic(&mut self, kind: ServerKind, pending: PullDiagnostic, message: &Value) {
+        if !self.enabled || !self.trusted() { return; }
+        if Instant::now() >= pending.deadline {
+            // The inbox is drained before polling deadlines: this response
+            // already acknowledges the request. No cancellation/fence is needed.
+            self.finish_timed_out_pull(kind, pending.into(), message);
+            return;
+        }
+        let Some(server) = self.servers.get_mut(&kind) else { return };
         let Some(doc) = self.docs.get_mut(&pending.key) else { return };
         if pending.cancelled || doc.kind != kind || doc.opened != Some(pending.generation)
             || server.generation != pending.generation || doc.version != pending.version
-            || !Arc::ptr_eq(&doc.sent, &pending.text) || doc.text != pending.text
+            || !Arc::ptr_eq(&doc.sent, &pending.text)
             || !self.scope.contains_now(&doc.path)
         {
+            return;
+        }
+        if doc.text != pending.text {
+            // An unsent edit may revert without advancing the sent version.
+            // Discard this report while retaining one bounded retry for that
+            // version, just as for a server's content-modified response.
+            doc.pull_failed = true;
+            if !pending.retried && message["error"]["data"]["retriggerRequest"] != false {
+                doc.pull_retried = true;
+                doc.pull_due = Some(Instant::now() + PULL_DELAY);
+            } else {
+                doc.pull_due = None;
+            }
             return;
         }
         if let Some(error) = message.get("error") {
@@ -935,10 +1043,16 @@ impl LanguageService {
             {
                 doc.pull_retried = true;
                 doc.pull_due = Some(Instant::now() + PULL_DELAY);
+            } else {
+                doc.pull_failed = true;
             }
             return;
         }
-        let Some(list) = protocol::pull_diagnostics(&message["result"], &LineIndex::new(&pending.text)) else { return };
+        let Some(list) = protocol::pull_diagnostics(&message["result"], &LineIndex::new(&pending.text)) else {
+            doc.pull_failed = true;
+            return;
+        };
+        doc.pull_failed = false;
         doc.latest_diagnostic_version = Some(i64::from(pending.version));
         let path = doc.path.clone();
         self.store_diagnostics(pending.key, path, kind, list);
@@ -946,6 +1060,24 @@ impl LanguageService {
 
     fn response(&mut self, kind: ServerKind, mut message: Value) {
         let Some(id) = message["id"].as_u64() else { return };
+        if self.finish_kotlin_response(kind, id) { return; }
+        // A bare or ambiguous ID is not a completed diagnostic request. Keep
+        // the slot fenced until a result or an actual RPC error acknowledges it.
+        if pull_kind(kind) && self.servers.get(&kind).is_some_and(|server| {
+            server.pull.as_ref().is_some_and(|p| p.id == id)
+                || server.pull_timeout.as_ref().is_some_and(|p| p.id == id)
+        }) {
+            let acknowledged = match (message.get("result"), message.get("error")) {
+                (Some(_), None) => true,
+                (None, Some(error)) => error["code"].is_i64(),
+                _ => false,
+            };
+            if !acknowledged { return; }
+        }
+        if let Some(timed_out) = self.servers.get_mut(&kind).and_then(|server| server.pull_timeout.take_if(|p| p.id == id)) {
+            self.finish_timed_out_pull(kind, timed_out, &message);
+            return;
+        }
         if let Some(pending) = self.servers.get_mut(&kind).and_then(|server| server.pull.take_if(|p| p.id == id)) {
             self.receive_pull_diagnostic(kind, pending, &message);
             return;
@@ -968,11 +1100,19 @@ impl LanguageService {
         let lines = LineIndex::new(&pending.text);
         let event = match pending.request {
             Request::Completion => {
-                let (items, incomplete) = protocol::completion(result, &lines, resolvable);
+                let (items, incomplete) = protocol::completion_position(&pending.params["position"], &lines)
+                    .map_or_else(|| (Vec::new(), false), |at| {
+                        if kind == ServerKind::Kotlin {
+                            let context = kotlin::OfferContext::new(server,id,&pending,&lines,at);
+                            protocol::completion_with_kotlin(result,&lines,resolvable,at,context.as_ref())
+                        } else {
+                            protocol::completion(result,&lines,resolvable,at)
+                        }
+                    });
                 LspEvent::Completion { id, items, incomplete, source: Some(pending.text.clone()) }
             }
             Request::Resolve => {
-                LspEvent::Resolved { id, item: protocol::completion_item(result, &lines, true), source: Some(pending.text.clone()) }
+                LspEvent::Resolved { id, item: protocol::completion_item(result, &lines, true, None), source: Some(pending.text.clone()) }
             }
             Request::Hover => LspEvent::Hover { id, hover: protocol::hover(&result, &lines) },
             Request::Definition => {
@@ -1078,7 +1218,8 @@ impl LanguageService {
     }
 
     fn exited(&mut self, kind: ServerKind, reason: &str, started: bool) {
-        let Some(server) = self.servers.remove(&kind) else { return };
+        let Some(mut server) = self.servers.remove(&kind) else { return };
+        self.events.extend(server.kotlin.finish(&server.link));
         server.link.kill();
         for (id, pending) in server.pending {
             self.events.push(pending.request.empty(id));
@@ -1108,23 +1249,39 @@ impl LanguageService {
     }
 
     fn update_status(&mut self) {
-        let busy = self.servers.values().find_map(|server| {
+        // Prefer a diagnostic problem over another server's Ready/progress.
+        // Error/warning counts only contain received reports, not a promise
+        // that an unavailable document has no errors.
+        let pull_problem = self.servers.iter().find_map(|(&kind, server)| {
+            let failed = server.capabilities.pull.is_some() && (server.pull_timeout.is_some()
+                || self.docs.values().any(|doc| {
+                    doc.kind == kind && doc.opened == Some(server.generation) && doc.pull_failed
+                }));
+            failed.then(|| format!("{}: {}", server.name, crate::i18n::t("Has problems")))
+        });
+        let busy = self.servers.iter().find_map(|(&kind, server)| {
             let name = server.name;
             if !server.ready {
                 return Some(crate::i18n::tf("{name}: Starting…", &[("name", &name)]));
             }
             let progress =
                 server.progress.values().find(|p| p.percentage.is_some()).or(server.progress.values().next());
+            let pulling = server.capabilities.pull.is_some() && server.capabilities.sync.open_close
+                && (server.pull.is_some() || self.docs.values().any(|doc| {
+                    doc.kind == kind && doc.opened == Some(server.generation)
+                        && (doc.pull_due.is_some() || doc.changed.is_some())
+                }));
             match progress {
                 Some(p) => Some(format!("{name}: {}", progress_label(p))),
-                None => (!server.quiescent).then(|| crate::i18n::tf("{name}: Loading…", &[("name", &name)])),
+                None => (!server.quiescent || pulling).then(|| crate::i18n::tf("{name}: Loading…", &[("name", &name)])),
             }
         });
         let untrusted = self
             .blocked
             .and_then(|kind| self.specs.found.get(&kind))
             .map(|spec| crate::i18n::tf("{name}: Untrusted folder", &[("name", &spec.name)]));
-        self.status = busy
+        self.status = pull_problem
+            .or(busy)
             .or(untrusted)
             .or_else(|| {
                 self.slots.iter().find_map(|(kind, slot)| {
@@ -1156,6 +1313,11 @@ impl LanguageService {
         self.flush(&key);
         let doc = self.docs.get(&key)?;
         let server = self.servers.get_mut(&doc.kind).filter(|s| s.ready)?;
+        if doc.kind == ServerKind::Kotlin && matches!(request, Request::Completion | Request::Resolve)
+            && (server.kotlin.active() || server.pending.values().any(|p| matches!(p.request, Request::Completion | Request::Resolve)))
+        {
+            return None;
+        }
         let caps = &server.capabilities;
         let supported = match request {
             Request::Completion => caps.completion,
@@ -1178,7 +1340,14 @@ impl LanguageService {
         let id = self.next_id;
         self.next_id += 1;
         server.link.request(id, request.method(), params.clone());
-        let pending = Pending { request, params, text: doc.sent.clone(), retries: 0 };
+        let kotlin_version = (doc.kind == ServerKind::Kotlin && request == Request::Completion)
+            .then_some(doc.version);
+        if kotlin_version.is_some() {
+            server.kotlin.latest = Some(id);
+        } else if doc.kind == ServerKind::Kotlin && request == Request::Resolve {
+            server.kotlin.latest = None;
+        }
+        let pending = Pending { request, params, text: doc.sent.clone(), retries: 0, kotlin_version };
         server.pending.insert(id, pending);
         Some(id)
     }

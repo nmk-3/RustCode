@@ -324,17 +324,28 @@ fn read_outcome(inst: &Installation) -> Option<String> {
     let _ = fs::remove_file(path);
     Some(text)
 }
+pub(super) fn create_stage(cache: &Path) -> Result<tempfile::TempDir, Failure> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("archive-stage-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(cache).map_err(|_| Failure::Disk)
+}
+
 fn prepare(cache: &Path, release: ArchiveRelease, stop: &AtomicBool) -> Result<Ready, Failure> {
-    let staging = tempfile::Builder::new()
-        .prefix("archive-stage-")
-        .tempdir_in(cache)
-        .map_err(|_| Failure::Disk)?;
+    let staging = create_stage(cache)?;
     let archive = staging.path().join(release.kind.filename(&release.version));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&archive)
-        .map_err(|_| Failure::Disk)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&archive).map_err(|_| Failure::Disk)?;
     archive_release::download_verified(&release, &mut file, stop)?;
     file.sync_all().map_err(|_| Failure::Disk)?;
     drop(file);
@@ -433,13 +444,14 @@ impl Notes {
         if lock.symlink_metadata().is_ok_and(|m| !regular(&m)) {
             return Self::default();
         }
-        let Ok(lease) = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock)
-        else {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let Ok(lease) = options.open(lock) else {
             return Self::default();
         };
         if lease.try_lock().is_err() {

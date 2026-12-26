@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::text::LineIndex;
-use super::{CompletionItem, Diagnostic, Hover, Severity, SignatureHelp, Span, TextChange};
+use super::{CompletionItem, Diagnostic, Hover, Pos, Severity, SignatureHelp, Span, TextChange};
 
 pub const CONTENT_MODIFIED: i64 = -32801;
 pub const SERVER_CANCELLED: i64 = -32802;
@@ -301,36 +301,152 @@ pub fn text_changes(list: &Value, lines: &LineIndex) -> Vec<TextChange> {
     list.as_array().into_iter().flatten().filter_map(|e| text_change(e, lines)).collect()
 }
 
+// Bound untrusted completion list processing independently of the transport limit.
+const MAX_COMPLETION_ITEMS: usize = 4096;
+const MAX_COMPLETION_POSITION_WORK: usize = 16 * 1024 * 1024;
+const MAX_COMPLETION_NAME_BYTES: usize = 4096;
+const MAX_COMPLETION_DETAIL_BYTES: usize = 8192;
+const MAX_COMPLETION_DOC_BYTES: usize = 64 * 1024;
+
+/// 補完の編集範囲は診断の表示位置と違い、範囲外やサロゲートペアの途中を丸めない。
+pub(super) fn completion_position(value: &Value, lines: &LineIndex) -> Option<Pos> {
+    let mut work = MAX_COMPLETION_POSITION_WORK;
+    completion_position_bounded(value, lines, &mut work)
+}
+
+fn completion_position_bounded(value: &Value, lines: &LineIndex, work: &mut usize) -> Option<Pos> {
+    let line = usize::try_from(value["line"].as_u64()?).ok()?;
+    let mut units = usize::try_from(value["character"].as_u64()?).ok()?;
+    if line >= lines.count() {
+        return None;
+    }
+    let content = lines.line(line);
+    if units > content.len() { return None; } // UTF-16 units cannot exceed UTF-8 bytes.
+    // The scan visits at most units + 1 characters. Charge even failed conversions.
+    let cost = units.saturating_add(1);
+    if cost > *work {
+        *work = 0;
+        return None;
+    }
+    *work -= cost;
+    let mut col = 1;
+    for c in content.chars() {
+        if units == 0 {
+            return Some(Pos { line: line + 1, col });
+        }
+        units = units.checked_sub(c.len_utf16())?;
+        col += 1;
+    }
+    (units == 0).then_some(Pos { line: line + 1, col })
+}
+
+fn completion_span(value: &Value, lines: &LineIndex, work: &mut usize) -> Option<Span> {
+    let start = completion_position_bounded(&value["start"], lines, work)?;
+    let end = completion_position_bounded(&value["end"], lines, work)?;
+    (start <= end).then_some(Span { start, end })
+}
+
+fn main_completion_span(edit: &Value, lines: &LineIndex, asked: Option<Pos>, work: &mut usize) -> Option<Span> {
+    let field = |name| edit.get(name).filter(|value| !value.is_null());
+    let range = match (field("range"), field("insert"), field("replace")) {
+        (Some(range), None, None) => completion_span(range, lines, work)?,
+        (None, Some(insert), Some(replace)) => {
+            let insert = completion_span(insert, lines, work)?;
+            let replace = completion_span(replace, lines, work)?;
+            if insert.start != replace.start || insert.end > replace.end
+                || replace.start.line != replace.end.line
+            {
+                return None;
+            }
+            // InsertReplaceEdit は従来どおり insert を使う。
+            insert
+        }
+        _ => return None,
+    };
+    (range.start.line == range.end.line
+        && asked.is_none_or(|at| range.start <= at && at <= range.end))
+        .then_some(range)
+}
+
+fn completion_extra_edits(item: &Value, lines: &LineIndex, work: &mut usize) -> Option<Vec<TextChange>> {
+    let Some(list) = item.get("additionalTextEdits").filter(|value| !value.is_null()) else {
+        return Some(Vec::new());
+    };
+    // 不正な追加編集の一部だけを適用しない。
+    let edits = list.as_array()?;
+    if edits.len() > 256 { return None; }
+    edits.iter().map(|edit| Some(TextChange {
+        span: completion_span(&edit["range"], lines, work)?,
+        new_text: edit["newText"].as_str()?.replace("\r\n", "\n"),
+    })).collect()
+}
+
 /// 1 つの候補。`resolvable` なら、後で詳しく聞くために元の形を残す。
-pub fn completion_item(item: Value, lines: &LineIndex, resolvable: bool) -> Option<CompletionItem> {
-    let label = item["label"].as_str()?.to_owned();
-    let text_edit = &item["textEdit"];
-    let range = text_edit.get("insert").or_else(|| text_edit.get("range"));
-    let insert_text = text_edit["newText"]
-        .as_str()
-        .or_else(|| item["insertText"].as_str())
-        .unwrap_or(&label)
-        .replace("\r\n", "\n");
-    let detail = item["detail"]
-        .as_str()
-        .or_else(|| item["labelDetails"]["description"].as_str())
-        .unwrap_or_default()
-        .to_owned();
+pub fn completion_item(item: Value, lines: &LineIndex, resolvable: bool, asked: Option<Pos>) -> Option<CompletionItem> {
+    let mut work = MAX_COMPLETION_POSITION_WORK;
+    completion_item_bounded(item, lines, resolvable, asked, &mut work, None)
+}
+
+fn completion_item_bounded(item: Value, lines: &LineIndex, resolvable: bool, asked: Option<Pos>, work: &mut usize,
+    kotlin: Option<&super::kotlin::OfferContext<'_>>) -> Option<CompletionItem> {
+    let label = item["label"].as_str()?;
+    let filter = item["filterText"].as_str().unwrap_or(label);
+    let sort = item["sortText"].as_str().unwrap_or(label);
+    if [label, filter, sort].iter().any(|text| text.len() > MAX_COMPLETION_NAME_BYTES) {
+        return None;
+    }
+    let (insert_text, replace) = if let Some(edit) = item.get("textEdit").filter(|value| !value.is_null()) {
+        // 範囲や newText が不正でも、単語置換へ切り替えてはいけない。
+        (edit["newText"].as_str()?, Some(main_completion_span(edit, lines, asked, work)?))
+    } else {
+        // CompletionList.itemDefaults は要求していない。範囲の分からない
+        // textEditText をラベルや単語置換として使わない。
+        if item.get("textEditText").is_some_and(|value| !value.is_null()) {
+            return None;
+        }
+        let text = match item.get("insertText").filter(|value| !value.is_null()) {
+            Some(value) => value.as_str()?,
+            None => label,
+        };
+        (text, None)
+    };
+    // Only an explicitly qualified Kotlin no-op can carry the opaque selected key.
+    // Other command-only/implicit empty candidates must not delete a prefix.
+    // A valid ordinary explicit empty TextEdit remains an ordinary edit.
+    let kotlin_offer = if insert_text.is_empty() {
+        replace?;
+        if item["command"].is_null() { None } else { Some(kotlin?.offer(&item)?) }
+    } else { None };
+    let insert_text = insert_text.replace("\r\n", "\n");
+    let display = |text: &str, max: usize| text[..text.floor_char_boundary(max.min(text.len()))].to_owned();
+    let detail = item["detail"].as_str()
+        .or_else(|| item["labelDetails"]["description"].as_str()).unwrap_or_default();
+    let docs = &item["documentation"];
+    let raw = docs.as_str().or_else(|| docs["value"].as_str()).unwrap_or_default();
+    let documentation = if raw.len() > MAX_COMPLETION_DOC_BYTES {
+        display(raw, MAX_COMPLETION_DOC_BYTES)
+    } else {
+        let formatted = markdown(docs);
+        if formatted.len() > MAX_COMPLETION_DOC_BYTES {
+            display(&formatted, MAX_COMPLETION_DOC_BYTES)
+        } else { formatted }
+    };
     let mut found = CompletionItem {
-        label_detail: string(&item["labelDetails"]["detail"]),
-        detail,
-        documentation: markdown(&item["documentation"]),
+        label_detail: display(item["labelDetails"]["detail"].as_str().unwrap_or_default(), MAX_COMPLETION_DETAIL_BYTES),
+        detail: display(detail, MAX_COMPLETION_DETAIL_BYTES),
+        documentation,
         kind: item["kind"].as_u64().map_or(0, |k| u8::try_from(k).unwrap_or(0)),
         snippet: item["insertTextFormat"] == 2,
-        replace: range.and_then(|r| span(r, lines)),
-        filter_text: item["filterText"].as_str().unwrap_or(&label).to_owned(),
-        sort_text: item["sortText"].as_str().unwrap_or(&label).to_owned(),
-        extra_edits: text_changes(&item["additionalTextEdits"], lines),
+        replace,
+        filter_text: filter.to_owned(),
+        sort_text: sort.to_owned(),
+        extra_edits: completion_extra_edits(&item, lines, work)?,
         deprecated: item["deprecated"] == true
             || item["tags"].as_array().is_some_and(|t| t.iter().any(|t| *t == 1)),
         data: None,
+        kotlin_offer,
         insert_text,
-        label,
+        label: label.to_owned(),
     };
     if resolvable {
         found.data = Some(Arc::new(item));
@@ -339,7 +455,12 @@ pub fn completion_item(item: Value, lines: &LineIndex, resolvable: bool) -> Opti
 }
 
 /// (候補, まだ続きがある)。
-pub fn completion(result: Value, lines: &LineIndex, resolvable: bool) -> (Vec<CompletionItem>, bool) {
+pub fn completion(result: Value, lines: &LineIndex, resolvable: bool, asked: Pos) -> (Vec<CompletionItem>, bool) {
+    completion_with_kotlin(result,lines,resolvable,asked,None)
+}
+
+pub(super) fn completion_with_kotlin(result: Value, lines: &LineIndex, resolvable: bool, asked: Pos,
+    kotlin: Option<&super::kotlin::OfferContext<'_>>) -> (Vec<CompletionItem>, bool) {
     let (items, incomplete) = match result {
         Value::Array(items) => (items, false),
         Value::Object(mut map) => {
@@ -351,8 +472,17 @@ pub fn completion(result: Value, lines: &LineIndex, resolvable: bool) -> (Vec<Co
         }
         _ => (Vec::new(), false),
     };
-    let items = items.into_iter().filter_map(|i| completion_item(i, lines, resolvable)).collect();
-    (items, incomplete)
+    // Keep a bounded server-ordered prefix, and do not reinterpret a local cap as
+    // isIncomplete: that would invite repeated requests for the same oversized reply.
+    let mut work = MAX_COMPLETION_POSITION_WORK;
+    let mut found = Vec::new();
+    for item in items.into_iter().take(MAX_COMPLETION_ITEMS) {
+        if let Some(item) = completion_item_bounded(item, lines, resolvable, Some(asked), &mut work, kotlin) {
+            found.push(item);
+        }
+        if work == 0 { break; }
+    }
+    (found, incomplete)
 }
 
 pub fn hover(result: &Value, lines: &LineIndex) -> Option<Hover> {

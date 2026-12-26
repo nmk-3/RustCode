@@ -41,12 +41,13 @@ impl Harness {
             input.viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
         }
         let app = &mut self.app;
+        eframe::App::raw_input_hook(app, &self.ctx, &mut input);
+        let mut frame = eframe::Frame::_new_kittest();
         let mut output = self.ctx.run_ui(input, |ui| {
             if modal {
                 egui::Modal::new(egui::Id::unique("other-modal")).show(ui.ctx(), |ui| ui.label("?"));
             }
-            #[cfg(target_os = "macos")]
-            app.guard_dirty_window_close(ui.ctx());
+            eframe::App::logic(app, ui.ctx(), &mut frame);
             app.draw(ui);
         });
         output.textures_delta.clear();
@@ -147,7 +148,15 @@ fn typing_under_a_dialog_does_not_change_the_document() {
     h.idle();
     h.run(vec![Event::Text("y".into())], true, false);
     h.text("z");
-    assert_eq!(h.doc(0), "a");
+    // Native macOS uses its separate close/park flow; other platforms defer Quit
+    // until the final queued edit has reached the document.
+    assert_eq!(h.doc(0), if cfg!(target_os = "macos") { "a" } else { "ay" });
+}
+
+fn run_native_logic(h: &mut Harness, input: &mut RawInput) -> egui::LogicOutput {
+    eframe::App::raw_input_hook(&mut h.app, &h.ctx, input);
+    let mut frame = eframe::Frame::_new_kittest();
+    h.ctx.run_logic(input, |ctx| eframe::App::logic(&mut h.app, ctx, &mut frame))
 }
 
 #[test]
@@ -158,7 +167,7 @@ fn minimized_close_without_a_ui_pass_cancels_and_preserves_dirty_text() {
     let root = input.viewports.entry(ViewportId::ROOT).or_default();
     root.minimized = Some(true);
     root.events.push(ViewportEvent::Close);
-    let output = h.ctx.run_logic(&input, |ctx| h.app.guard_dirty_window_close(ctx));
+    let output = run_native_logic(&mut h, &mut input);
     let commands = &output.viewport_commands[&ViewportId::ROOT];
     assert!(commands.contains(&egui::ViewportCommand::CancelClose));
     assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
@@ -166,7 +175,6 @@ fn minimized_close_without_a_ui_pass_cancels_and_preserves_dirty_text() {
     assert_eq!(h.doc(0), "not saved");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn first_edit_in_native_close_frame_still_prompts() {
     let mut h = Harness::new();
@@ -174,6 +182,120 @@ fn first_edit_in_native_close_frame_still_prompts() {
     h.run(vec![Event::Text("last character".into())], true, false);
     assert_eq!(h.doc(0), "last character");
     assert!(matches!(h.app.dialog, Some(Dialog::Quit)));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn occluded_logic_only_close_keeps_existing_dialog_and_dirty_document() {
+    let mut h = Harness::new();
+    h.text("retained");
+    h.app.dialog = Some(Dialog::CloseDirty(h.app.docs[0].id));
+    let mut input = RawInput { focused: false, ..Default::default() };
+    let root = input.viewports.entry(ViewportId::ROOT).or_default();
+    root.minimized = Some(false); // occluded/another workspace, not minimized
+    root.events.push(ViewportEvent::Close);
+    let output = run_native_logic(&mut h, &mut input);
+    let commands = &output.viewport_commands[&ViewportId::ROOT];
+    assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(commands.contains(&egui::ViewportCommand::Focus));
+    assert!(matches!(h.app.dialog, Some(Dialog::CloseDirty(_))));
+    assert_eq!(h.doc(0), "retained");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn logic_only_close_does_not_discard_unconsumed_first_edit() {
+    let mut h = Harness::new();
+    assert!(!h.app.changed_after_save(0));
+    let mut input = RawInput { focused: true, events: vec![Event::Text("last character".into())], ..Default::default() };
+    let root = input.viewports.entry(ViewportId::ROOT).or_default();
+    root.minimized = Some(true);
+    root.events.push(ViewportEvent::Close);
+    let output = run_native_logic(&mut h, &mut input);
+    assert!(output.viewport_commands[&ViewportId::ROOT].contains(&egui::ViewportCommand::CancelClose));
+    assert!(h.app.close_after_input && !h.app.quit_confirmed);
+    assert_eq!(h.doc(0), ""); // eframe has not delivered the raw input to the UI yet
+    // eframe replays the same unconsumed Close and the pending text on a visible pass.
+    h.run(input.events, true, false);
+    assert_eq!(h.doc(0), "last character");
+    assert!(matches!(h.app.dialog, Some(Dialog::Quit)));
+    assert!(!h.app.quit_confirmed && !h.app.close_after_input);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn dirty_close_preserves_final_text_or_paste_in_visible_and_logic_only_passes() {
+    for hidden in [false, true] {
+        let mut h = Harness::new();
+        h.text("before");
+        let events = vec![Event::Text("!".into()), Event::Paste(" after".into())];
+        if hidden {
+            let mut input = RawInput { focused: true, events: events.clone(), ..Default::default() };
+            let root = input.viewports.entry(ViewportId::ROOT).or_default();
+            root.minimized = Some(true);
+            root.events.push(ViewportEvent::Close);
+            let output = run_native_logic(&mut h, &mut input);
+            assert!(output.viewport_commands[&ViewportId::ROOT].contains(&egui::ViewportCommand::CancelClose));
+            assert!(h.app.dialog.is_none() && h.app.close_after_input);
+            // A subsequent logic-only pass may have no new events; do not consume
+            // the queued native close until the actual visible editor pass.
+            let mut again = RawInput::default();
+            again.viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+            let output = run_native_logic(&mut h, &mut again);
+            assert!(output.viewport_commands[&ViewportId::ROOT].contains(&egui::ViewportCommand::CancelClose));
+            assert!(h.app.dialog.is_none() && h.app.close_after_input);
+            assert_eq!(h.doc(0), "before");
+        }
+        h.run(events, true, false);
+        assert_eq!(h.doc(0), "before! after");
+        assert!(matches!(h.app.dialog, Some(Dialog::Quit)));
+        assert!(!h.app.close_after_input && !h.app.quit_confirmed);
+        h.idle();
+        assert_eq!(h.doc(0), "before! after");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn undo_in_close_frame_can_make_an_existing_document_clean() {
+    let temp = TempDir::new("close-undo-clean");
+    let file = temp.file("source.txt", "base");
+    let mut h = Harness::new();
+    assert!(h.app.open_file(&file));
+    h.idle();
+    let i = h.app.active_text_doc().unwrap();
+    h.app.request(EditorRequest::GotoPosition { line: 1, col: 5 });
+    h.idle();
+    h.text("!");
+    assert!(h.app.changed_after_save(i));
+    h.run(vec![key_event(Key::Z, CTRL)], true, false);
+    assert_eq!(h.doc(i), "base");
+    assert!(!h.app.changed_after_save(i));
+    assert!(h.app.dialog.is_none() && h.app.quit_confirmed && !h.app.close_after_input);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn clean_logic_only_close_without_pending_input_needs_no_confirmation() {
+    let mut h = Harness::new();
+    let mut input = RawInput::default();
+    input.viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+    let output = run_native_logic(&mut h, &mut input);
+    assert!(!output.viewport_commands.get(&ViewportId::ROOT).is_some_and(|commands| commands.contains(&egui::ViewportCommand::CancelClose)));
+    assert!(h.app.dialog.is_none() && !h.app.close_after_input);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn delayed_clean_close_finishes_if_pending_input_has_no_edit() {
+    let mut h = Harness::new();
+    let mut input = RawInput { events: vec![key_event(Key::F6, Modifiers::NONE)], ..Default::default() };
+    input.viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+    let output = run_native_logic(&mut h, &mut input);
+    assert!(output.viewport_commands[&ViewportId::ROOT].contains(&egui::ViewportCommand::CancelClose));
+    h.run(input.events, true, false);
+    assert!(h.app.quit_confirmed && !h.app.close_after_input);
+    assert!(h.app.dialog.is_none());
 }
 
 #[test]
@@ -822,6 +944,155 @@ fn choose_inline_edit(h: &mut Harness, menu: &str, item: &str) {
     click_inline_label(h, menu);
     h.idle();
     click_inline_label(h, item);
+}
+
+fn preedit(text: &str) -> Event {
+    Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None })
+}
+
+#[test]
+fn unconfirmed_ime_is_never_saved_and_commit_or_cancel_allows_saving() {
+    let temp = TempDir::new("ime-save-fence");
+    let file = temp.file("source.txt", "base");
+    let mut h = Harness::new();
+    assert!(h.app.open_file(&file));
+    h.idle();
+    let i = h.app.active_text_doc().unwrap();
+    h.app.request(EditorRequest::GotoPosition { line: 1, col: 5 });
+    h.idle();
+    h.frame(vec![preedit("とちゅう")]);
+    assert!(h.app.is_composing() && h.doc(i).contains("とちゅう"));
+    let ctx = h.ctx.clone();
+    h.app.run_command("file.save", Some(&ctx));
+    h.app.run_command("file.saveAll", Some(&ctx));
+    assert!(!h.app.save_at(i, file.clone(), true, false));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "base");
+    assert!(h.app.is_composing());
+    h.frame(vec![Event::Ime(egui::ImeEvent::Commit("途中".into()))]);
+    h.idle();
+    assert!(!h.app.is_composing());
+    h.app.run_command("file.save", Some(&ctx));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "base途中");
+    h.frame(vec![preedit("とりけし")]);
+    assert!(h.app.is_composing());
+    h.frame(vec![preedit("")]);
+    h.idle();
+    assert!(!h.app.is_composing());
+    assert!(h.app.save_all());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "base途中");
+}
+
+#[test]
+fn canceling_ime_over_selection_restores_the_original_text() {
+    for cancel in [preedit(""), Event::Ime(egui::ImeEvent::Commit(String::new()))] {
+        let temp = TempDir::new("ime-selected-cancel");
+        let file = temp.file("source.txt", "original");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&file));
+        h.idle();
+        let i = h.app.active_text_doc().unwrap();
+        h.press(Key::A, CTRL);
+        h.frame(vec![preedit("仮")]);
+        assert_eq!(h.doc(i), "仮");
+        assert!(h.app.is_composing());
+        h.frame(vec![cancel]);
+        assert_eq!(h.doc(i), "original");
+        assert!(!h.app.is_composing());
+        assert!(h.app.save(i, false, false));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    }
+}
+
+#[test]
+fn ime_batch_commit_or_plain_text_before_new_preedit_is_not_lost_on_cancel() {
+    for prior_composition in [false, true] {
+        let temp = TempDir::new("ime-batch-cancel");
+        let file = temp.file("source.txt", "base");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&file));
+        h.idle();
+        let i = h.app.active_text_doc().unwrap();
+        h.app.request(EditorRequest::GotoPosition { line: 1, col: 5 });
+        h.idle();
+        let committed = if prior_composition {
+            h.frame(vec![preedit("かくてい")]);
+            assert!(h.app.is_composing());
+            Event::Ime(egui::ImeEvent::Commit("確定".into()))
+        } else {
+            Event::Text("確定".into())
+        };
+        h.frame(vec![committed, preedit("未確定")]);
+        assert_eq!(h.doc(i), "base確定未確定");
+        assert!(h.app.is_composing());
+        assert!(!h.app.save(i, false, false));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "base");
+        h.frame(vec![preedit("")]);
+        assert_eq!(h.doc(i), "base確定");
+        assert!(!h.app.is_composing());
+        assert!(h.app.save(i, false, false));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "base確定");
+    }
+}
+
+#[test]
+fn actual_file_menu_save_never_persists_preedit_after_pointer_focus_change() {
+    let temp = TempDir::new("ime-menu-save");
+    let file = temp.file("source.txt", "base");
+    let mut h = Harness::new();
+    assert!(h.app.open_file(&file));
+    h.idle();
+    let i = h.app.active_text_doc().unwrap();
+    h.app.request(EditorRequest::GotoPosition { line: 1, col: 5 });
+    h.idle();
+    h.frame(vec![preedit("とちゅう")]);
+    assert!(h.app.is_composing() && h.doc(i).contains("とちゅう"));
+    choose_inline_edit(&mut h, "File", "Save");
+    h.idle();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "base");
+    // Focus can be retained (save was refused) or explicitly canceled.
+    // Either way the editor can resume ordinary saving after cancellation.
+    h.app.request(EditorRequest::GotoPosition { line: 1, col: 5 });
+    h.idle();
+    if h.app.is_composing() {
+        h.frame(vec![preedit("")]);
+        h.idle();
+    }
+    assert!(!h.app.is_composing());
+    assert!(h.app.save(i, false, false));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "base");
+}
+
+#[test]
+fn losing_ime_owner_or_disabling_cancels_only_provisional_text() {
+    let temp = TempDir::new("ime-switch-save");
+    let a = temp.file("a.txt", "base");
+    let b = temp.file("b.txt", "other");
+    let mut h = Harness::new();
+    assert!(h.app.open_file(&a));
+    h.idle();
+    let i = h.app.active_text_doc().unwrap();
+    h.app.request(EditorRequest::GotoPosition { line: 1, col: 5 });
+    h.idle();
+    h.text("!");
+    h.frame(vec![preedit("未確定")]);
+    assert!(h.app.is_composing() && h.doc(i).contains("未確定"));
+    assert!(h.app.open_file(&b));
+    h.idle();
+    assert!(!h.app.is_composing());
+    assert_eq!(h.doc(i), "base!");
+    assert!(h.app.save_all());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "base!");
+    assert!(h.app.open_file(&a));
+    h.idle();
+    h.frame(vec![preedit("別の未確定")]);
+    assert!(h.app.is_composing());
+    #[allow(deprecated)]
+    h.frame(vec![Event::Ime(egui::ImeEvent::Disabled)]);
+    h.idle();
+    assert!(!h.app.is_composing());
+    assert_eq!(h.doc(i), "base!");
+    assert!(h.app.save(i, false, false));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "base!");
 }
 
 #[test]

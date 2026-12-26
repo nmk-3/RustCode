@@ -136,6 +136,9 @@ struct Limits {
     deadline: Instant,
     memory: usize,
     next_memory_check: Instant,
+    // Module resolution shares these budgets across all imported ASTs in this invocation.
+    module_attempts: usize,
+    module_bytes: usize,
 }
 
 impl Limits {
@@ -143,7 +146,7 @@ impl Limits {
         let now = Instant::now();
         let memory = memory::committed().and_then(|base| base.checked_add(MAX_MEMORY_GROWTH))
             .ok_or_else(|| crate::tr!("Cannot measure process memory").into_owned())?;
-        Ok(Self { deadline: now + time, memory, next_memory_check: now })
+        Ok(Self { deadline: now + time, memory, next_memory_check: now, module_attempts: 0, module_bytes: 0 })
     }
 }
 
@@ -196,7 +199,7 @@ fn hidden_globals(source: &str, ast: &AST) -> HashMap<String, &'static str> {
 
 fn build_engine(shared: &Rc<Shared>, limits: &Rc<Cell<Limits>>) -> Result<Engine, String> {
     let mut engine = Engine::new();
-    modules::configure(&mut engine, &shared.info.dir);
+    modules::configure(&mut engine, &shared.info.dir, limits.clone());
     engine.disable_symbol("eval");
     // curry は大きさの上限に数えられない入れ子を作れて、破棄するときにスタックがあふれる。
     engine.disable_symbol("curry");

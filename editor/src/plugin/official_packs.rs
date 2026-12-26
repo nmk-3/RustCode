@@ -407,6 +407,14 @@ fn existing(path: &Path, target: &Target) -> Result<Option<Envelope>, String> {
     Ok(Some(envelope))
 }
 
+#[cfg(unix)]
+fn lock(cache: &Path) -> Result<File, String> {
+    // Same inode-bound policy as archive updates. Fresh locks are private
+    // even under umask 0002; only the known empty legacy lock may be repaired.
+    crate::update::official_language_lease(cache)
+}
+
+#[cfg(windows)]
 fn lock(cache: &Path) -> Result<File, String> {
     let path = cache.join("updates.lock");
     let mut options = OpenOptions::new();
@@ -520,6 +528,10 @@ pub(super) fn apply_overlay(
     // Never replace an unrelated/corrupted file even if it appeared during
     // our write. Ordinary RustCode writers are serialized by updates.lock.
     let latest = existing(&path, target)?;
+    #[cfg(unix)]
+    if !crate::update::revalidate_official_language_lease(&cache, &_lease) {
+        return Err(invalid());
+    }
     match (&prior, &latest) {
         (None, None) => {
             file.persist_noclobber(&path)
@@ -592,7 +604,12 @@ mod tests {
             .tempdir_in(std::env::home_dir().unwrap())
             .unwrap();
         #[cfg(unix)]
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = {
+            use std::os::unix::fs::PermissionsExt;
+            tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir().unwrap()
+        };
         let root = tmp.path().canonicalize().unwrap();
         let dir = root.join("manually-added");
         fs::create_dir_all(dir.join("i18n")).unwrap();
@@ -654,6 +671,31 @@ mod tests {
         fs::write(original.dir.join("plugin.toml"), &fork).unwrap();
         assert!(!is_current(&original));
         assert!(target(&loaded(&original.dir, &fork), &text).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn official_overlay_works_with_private_lock_under_umask() {
+        if !crate::update::isolated_umasks("plugin::official_packs::tests::official_overlay_works_with_private_lock_under_umask") {
+            return;
+        }
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (_tmp, data, target) = fixture();
+        let first = payload(&target, "Plain code");
+        let second = payload(&target, "Raw text");
+        let original = fs::read(translation_path(&target.dir, target.locale)).unwrap();
+        assert!(apply_overlay(&data, &target, "1.0.1", hash(&first), &first).unwrap());
+        let cache = cache_dir(&data, false).unwrap();
+        let path = cache.join("updates.lock");
+        assert_eq!(fs::metadata(&cache).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let old = fs::metadata(&path).unwrap().ino();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(apply_overlay(&data, &target, "1.1.0", hash(&second), &second).unwrap());
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), old);
+        assert_eq!(read_overlay(&data, &target), Some(second));
+        assert_eq!(fs::read(translation_path(&target.dir, target.locale)).unwrap(), original);
     }
 
     #[test]

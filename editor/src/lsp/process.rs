@@ -4,7 +4,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,6 +56,7 @@ pub enum Incoming {
     Message(Value),
     /// 診断の通知。`disk` はディスク上の本文(開いていないファイルの位置の変換に使う)。
     Diagnostics { params: Value, disk: Option<String> },
+    KotlinEdit { id: Value, edit: super::kotlin::Insertion },
     /// 終了した。起動できなかったときは `started` が false。
     Exited { reason: String, started: bool },
 }
@@ -131,6 +132,30 @@ impl StopHandle {
     }
 }
 
+/// Only the outgoing writer can arm a queued selected command. Cancel cannot
+/// resurrect a request already disarmed; the reader can consume one armed gate.
+#[derive(Default)]
+struct SelectedGate(AtomicU64);
+
+impl SelectedGate {
+    fn queue(&self, id: u64) -> bool {
+        id.checked_mul(2).filter(|&id| id != 0).is_some_and(|id|
+            self.0.compare_exchange(0,id,Ordering::AcqRel,Ordering::Acquire).is_ok())
+    }
+
+    fn arm(&self, id: u64) -> bool {
+        id.checked_mul(2).filter(|&id| id != 0).is_some_and(|id|
+            self.0.compare_exchange(id,id|1,Ordering::AcqRel,Ordering::Acquire).is_ok())
+    }
+
+    fn consume(&self) -> bool {
+        let state=self.0.load(Ordering::Acquire);
+        state&1!=0 && self.0.compare_exchange(state,0,Ordering::AcqRel,Ordering::Acquire).is_ok()
+    }
+
+    fn clear(&self) { self.0.store(0,Ordering::Release); }
+}
+
 /// 起動したサーバーとの接続。
 pub struct Link {
     tx: Sender<Value>,
@@ -138,6 +163,7 @@ pub struct Link {
     cancelled: Arc<AtomicBool>,
     /// 起動スレッドが child を記録し終えるか、起動を断念するまで送信側が残る。
     launch_done: Receiver<()>,
+    selected_edit: Arc<SelectedGate>,
 }
 
 impl Link {
@@ -154,7 +180,27 @@ impl Link {
         self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
     }
 
+    pub(super) fn selected_completion(&self, id: u64, key: u64) -> bool {
+        if !self.selected_edit.queue(id) { return false; }
+        if self.tx.send(json!({"jsonrpc":"2.0", "id":id, "method":"workspace/executeCommand", "params":{
+            "command": super::kotlin::COMMAND, "arguments": [key],
+        }})).is_err() {
+            self.selected_edit.clear();
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn disarm_selected_edit(&self) {
+        self.selected_edit.clear();
+    }
+
+    pub(super) fn reply_selected_edit(&self, id: Value, applied: bool) {
+        self.send(json!({"jsonrpc":"2.0", "id":id, "result":{"applied":applied}}));
+    }
+
     pub fn kill(&self) {
+        self.disarm_selected_edit();
         self.cancel_start();
         lock(&self.proc).kill();
     }
@@ -202,6 +248,62 @@ impl Link {
     }
 }
 
+#[cfg(test)]
+pub(super) fn test_selected_link() -> (Link, Receiver<Value>) {
+    let (tx, rx) = channel();
+    let (_, launch_done) = channel();
+    (Link {
+        tx, proc: Arc::new(Mutex::new(Proc::default())),
+        cancelled: Arc::new(AtomicBool::new(false)), launch_done,
+        selected_edit: Arc::new(SelectedGate::default()),
+    }, rx)
+}
+
+#[cfg(test)]
+#[test]
+fn selected_edit_gate_forwards_only_one_bounded_request() {
+    let (link, output) = test_selected_link();
+    let (events, incoming) = channel();
+    let session = Session {
+        proc:link.proc.clone(), cancelled:link.cancelled.clone(), tx:link.tx.clone(),
+        settings:Value::Null, folders:Value::Null, generation:7, selected_edit:link.selected_edit.clone(),
+        events,ctx:egui::Context::default(),
+    };
+    let at=json!({"line":0,"character":5});
+    let request = json!({"jsonrpc":"2.0","id":3,"method":"workspace/applyEdit","params":{
+        "edit":{"documentChanges":[{"textDocument":{"uri":"file:///Main.kt","version":1},
+            "edits":[{"range":{"start":at,"end":at},"newText":"et()"}]}]}
+    }});
+    session.handle(request.clone());
+    assert_eq!(output.try_recv().unwrap()["result"]["applied"],false);
+    assert!(incoming.try_recv().is_err());
+    assert!(link.selected_completion(12,1));
+    assert_eq!(output.try_recv().unwrap()["method"],"workspace/executeCommand");
+    session.handle(request.clone()); // queued but not yet writer-ready
+    assert_eq!(output.try_recv().unwrap()["result"]["applied"],false);
+    assert!(incoming.try_recv().is_err());
+    assert!(link.selected_edit.arm(12));
+    session.handle(request.clone());
+    assert!(matches!(incoming.try_recv().unwrap(),(7,Incoming::KotlinEdit{..})));
+    assert!(output.try_recv().is_err());
+    session.handle(request.clone());
+    assert_eq!(output.try_recv().unwrap()["result"]["applied"],false);
+    assert!(incoming.try_recv().is_err());
+    assert!(link.selected_completion(13,2));
+    output.try_recv().unwrap();
+    assert!(link.selected_edit.arm(13));
+    let mut invalid = request.clone();
+    invalid["params"]["edit"]["documentChanges"][0]["edits"][0]["newText"]=json!("");
+    session.handle(invalid);
+    assert_eq!(output.try_recv().unwrap()["result"]["applied"],false);
+    session.handle(request);
+    assert_eq!(output.try_recv().unwrap()["result"]["applied"],false);
+    assert!(incoming.try_recv().is_err());
+    assert!(link.selected_completion(14,3));
+    link.disarm_selected_edit();
+    assert!(!link.selected_edit.arm(14));
+}
+
 /// サーバーを起動する。失敗も結果も `events` に `generation` を付けて届く。
 pub(super) fn launch(
     mut request: LaunchRequest,
@@ -213,10 +315,13 @@ pub(super) fn launch(
     let (launching, launch_done) = channel();
     let proc = Arc::new(Mutex::new(Proc::default()));
     let cancelled = Arc::new(AtomicBool::new(false));
-    let link = Link { tx: tx.clone(), proc: proc.clone(), cancelled: cancelled.clone(), launch_done };
+    let selected_edit = Arc::new(SelectedGate::default());
+    let link = Link { tx: tx.clone(), proc: proc.clone(), cancelled: cancelled.clone(), launch_done,
+        selected_edit: selected_edit.clone() };
     let folders = request.initialize["workspaceFolders"].clone();
     let settings = std::mem::take(&mut request.settings);
-    let session = Session { proc, cancelled, tx, settings, folders, generation, events: events.clone(), ctx: ctx.clone() };
+    let session = Session { proc, cancelled, tx, settings, folders, generation, selected_edit,
+        events: events.clone(), ctx: ctx.clone() };
     let spawned = thread::Builder::new()
         .name("lsp-read".into())
         .spawn(move || session.run(request, rx, launching));
@@ -238,6 +343,7 @@ struct Session {
     /// workspace/workspaceFolders への返事。
     folders: Value,
     generation: u64,
+    selected_edit: Arc<SelectedGate>,
     events: Events,
     ctx: egui::Context,
 }
@@ -334,7 +440,8 @@ impl Session {
                 }
             })
         });
-        thread::spawn(move || write_loop(stdin, rx));
+        let selected_edit = self.selected_edit.clone();
+        thread::spawn(move || write_loop(stdin, rx, selected_edit));
 
         let _ = self.tx.send(json!({
             "jsonrpc": "2.0", "id": INITIALIZE_ID, "method": "initialize", "params": request.initialize,
@@ -405,6 +512,16 @@ impl Session {
         match (method, message.get("id").cloned()) {
             // サーバーからの依頼は、画面の更新を待たずにここで返事をする。
             (Some(method), Some(id)) => {
+                // Forward at most one strictly-shaped insertion during an explicit selection.
+                // No general workspace edit passes through this gate.
+                if method == "workspace/applyEdit"
+                    && self.selected_edit.consume()
+                    && super::kotlin::valid_rpc_id(&id)
+                    && let Some(edit) = super::kotlin::Insertion::read(&message["params"])
+                {
+                    self.emit(Incoming::KotlinEdit { id, edit });
+                    return;
+                }
                 let reply = match method.as_str() {
                     "workspace/workspaceFolders" => Some(self.folders.clone()),
                     _ => server_request(&method, &message["params"], &self.settings),
@@ -494,10 +611,18 @@ pub fn read_text(path: &Path) -> Option<String> {
     crate::document::decode_lf(&bytes)
 }
 
-fn write_loop(mut stdin: ChildStdin, rx: Receiver<Value>) {
+fn write_loop(mut stdin: ChildStdin, rx: Receiver<Value>, selected_edit: Arc<SelectedGate>) {
     for message in rx {
         let exit = message["method"] == "exit";
+        if message["method"] == "workspace/executeCommand" {
+            // Nothing else in the client issues command requests. Even a queued
+            // permitted selection is discarded if its editor cancelled before write.
+            if message["params"]["command"] != super::kotlin::COMMAND
+                || !message["id"].as_u64().is_some_and(|id| selected_edit.arm(id))
+            { continue; }
+        }
         if write_message(&mut stdin, &message).is_err() || exit {
+            selected_edit.clear();
             break;
         }
     }

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Produce a native, ad-hoc-signed preview bundle on the matching Mac.
 set -euo pipefail
+# Match the archive updater's stock permissions, independently of login umask.
+umask 022
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$root"
 if [[ $(uname -s) != Darwin ]]; then

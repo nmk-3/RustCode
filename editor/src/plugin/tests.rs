@@ -822,6 +822,31 @@ fn scripts_can_import_modules_from_their_own_folder_only() {
 }
 
 #[test]
+fn nested_plugin_imports_are_bounded_without_stopping_the_host() {
+    let script = r#"
+        fn act() { import "m0" as first; notify("unexpected"); }
+        fn normal() { import "outer" as first; notify(first::value()); }
+    "#;
+    let mut rig = Rig::new(&[], script);
+    let dir = rig.temp.0.join("p");
+    // A tiny finite chain exercises the resolver limit, not a stack overflow.
+    for i in 0..9 {
+        let source = if i == 8 { "export const VALUE = 42;".to_owned() } else {
+            format!("import \"m{}\" as next; export const VALUE = 42;", i + 1)
+        };
+        std::fs::write(dir.join(format!("m{i}.rhai")), source).unwrap();
+    }
+    std::fs::write(dir.join("outer.rhai"), "import \"inner\" as inner; fn value() { inner::value() }").unwrap();
+    std::fs::write(dir.join("inner.rhai"), "fn value() { \"alive\" }").unwrap();
+    rig.host.load(&rig.temp.0, &BTreeSet::new());
+    let notes = Rig::notes(&rig.act());
+    assert!(!notes.is_empty() && !notes.iter().any(|n| n == "unexpected"), "{notes:?}");
+    std::fs::write(dir.join("plugin.toml"),
+        "id='p'\nname='p'\n[[commands]]\nid='act'\ntitle='a'\nfunction='normal'\n").unwrap();
+    rig.host.load(&rig.temp.0, &BTreeSet::new());
+    assert_eq!(Rig::notes(&rig.act()), ["alive"]);
+}
+#[test]
 fn modules_cannot_loop_or_escape_through_links() {
     let script = "fn act() { import \"a\" as a; notify(\"loaded\"); }";
     let mut rig = Rig::new(&[], script);

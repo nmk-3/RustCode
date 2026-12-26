@@ -217,6 +217,9 @@ impl App {
                 actions.push(AppAction::PluginCommand { id: item.command, arg: item.arg });
             }
             intel.extend(response.intel.into_iter().map(|request| (salt, doc_id, request)));
+            if let Some(notice) = response.notice {
+                self.notify(notice);
+            }
             return;
         }
 

@@ -7,7 +7,7 @@ Edit side by side, run commands in the integrated terminal and review Git change
 
 [![CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml/badge.svg)](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platforms: Windows, Linux preview, macOS preview](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20preview%20%7C%20macOS%20preview-lightgrey)
+![Platforms: Windows, macOS Apple Silicon, macOS Intel preview, Linux preview](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20Apple%20Silicon%20%7C%20macOS%20Intel%20preview%20%7C%20Linux%20preview-lightgrey)
 
 **[Download latest release](https://github.com/nmk-3/RustCode/releases)** · [Install](#install) · [Keyboard shortcuts](#keyboard-shortcuts) · [Plugins](#plugins) · [日本語](README.ja.md)
 
@@ -17,21 +17,21 @@ Edit side by side, run commands in the integrated terminal and review Git change
 
 ## Install
 
-Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a download under **Assets** for Windows 10/11 (x64), Linux x86-64 (preview), or macOS (preview).
+Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a download under **Assets** for Windows 10/11 (x64), macOS Apple Silicon, macOS Intel (preview), or Linux x86-64 (preview).
 
 | Download | First launch |
 | --- | --- |
 | **Windows Installer** · `RustCode-v…-windows-x64-setup.exe` | Run Setup and open **RustCode** from Start. Installs for your account without administrator access. The desktop shortcut is optional. |
 | **Windows Portable** · `RustCode-v…-windows-x64.zip` | Extract the entire ZIP to a writable folder and run `rustcode.exe`. Keep `plugins` next to the executable. |
 | **Linux x86-64 (preview)** · `RustCode-v…-linux-x86_64.tar.xz` | For Ubuntu Desktop 24.04 / Debian 13 (glibc 2.39+). Extract the archive and run `./rustcode`. No installer is needed. |
-| **macOS Apple Silicon (preview)** · `RustCode-v…-macos-arm64-preview.zip` | For Macs with an Apple M-series chip. Verify the ZIP, then extract the entire `RustCode.app` bundle. |
+| **macOS Apple Silicon** · `RustCode-v…-macos-arm64-preview.zip` | For Macs with an Apple M-series chip. Verify the ZIP, then extract the entire `RustCode.app` bundle. |
 | **macOS Intel (preview)** · `RustCode-v…-macos-x86_64-preview.zip` | For Macs with an Intel processor. Verify and extract the ZIP as above. |
 
 **Platform notes**
 
 - **Windows:** The installer and editor are unsigned, so Windows SmartScreen may show a warning. Compare downloads against their `.sha256` file in PowerShell with `Get-FileHash .\filename.exe -Algorithm SHA256`. GitHub’s **Source code** archives require [building from source](#building-from-source).
 - **Linux:** On X11, install `libxkbcommon-x11-0`. File dialogs require a working `xdg-desktop-portal` file chooser backend or `zenity`. See the [Linux preview notes](packaging/linux/README.md).
-- **macOS:** Check **Apple menu → About This Mac** for the chip or processor, then verify the ZIP with `shasum -a 256 -c RustCode-v0.3.1-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; adjust the version to match your download). Both builds target macOS 14.0 and later; not every version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may block launch. See the [macOS preview notes](packaging/macos/README.md).
+- **macOS:** Check **Apple menu → About This Mac** for the chip or processor, then verify the ZIP with `shasum -a 256 -c RustCode-v0.3.2-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; adjust the version to match your download). Both builds target macOS 14.0 and later; not every version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may block launch. The historical -preview.zip filename is retained for compatibility with existing automatic updates; Apple Silicon is a stable distribution from v0.3.2, while Intel remains a preview. See the [macOS notes](packaging/macos/README.md).
 
 **First project** · Press `Ctrl+Shift+O` (`⌘⇧O` on Mac) to open a folder, `Ctrl+P` (`⌘P`) to find a file, or `Ctrl+Shift+P` (`⌘⇧P`) to browse commands. Only trust folders whose contents you know.
 
@@ -40,6 +40,7 @@ Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a downloa
 - **Windows installer:** Checks GitHub for stable updates automatically (SHA-256 verified) and applies them when you close the last RustCode window. After a successful version upgrade, the release notes appear once on the next launch (a fresh install does not show upgrade notes). Turn automatic updates off in **Settings → Updates** or check manually via **Help → Check for Updates**, or close RustCode and run a newer installer over the existing installation. Uninstall from **Settings → Apps**; settings in `data` and personal plugin folders in `plugins` stay in the installation folder (normally `%LOCALAPPDATA%\Programs\RustCode`).
 - **Archive builds (Windows ZIP, Linux, macOS):** Ask before **each** update; declining leaves your current copy unchanged. The updater verifies the new archive, updates in place at the same installation path, and retains at most one managed previous package for recovery. If an existing recovery backup cannot be verified, the update is refused without replacing your current package. Save your work and close RustCode to apply an approved update, then reopen it from its usual location to see that version’s release notes once.
   - Requires a recognized package in a user-writable location (never requests administrator access). Older archives (including v0.3.0), custom builds, or locations that cannot be updated safely require a manual download and SHA-256 verification.
+  - Linux archive updates create private locks and staging directories even with `umask 0002`. Only a verified empty legacy lock in a private cache can be repaired automatically; shared or unverifiable installation and data locations are still refused, not re-permissioned.
   - Windows ZIP updates preserve `data` and separately added personal plugin folders; modified bundled files or unknown extra files may prevent an automatic update. Linux stores user data under XDG directories and macOS uses Application Support. Before updating manually, back up settings and personal plugins first. On Mac, Gatekeeper still applies.
 
 <details>
@@ -90,12 +91,15 @@ Replace the placeholder with the full path of the affected cache. Do not move th
 
 The additional language servers are optional external tools: RustCode does not bundle, download or install them. Install their launchers and required runtimes separately according to the linked instructions, put their absolute installation directories on PATH, then restart RustCode. It launches only the server needed for an opened supported file in a trusted workspace, and stops it when the last open file of that server kind is closed. External servers run with the user's permissions and may build or index projects, restore dependencies, or access the network; Ruby LSP may also update its own bundle. Only trust projects and scripts you know. JSON schema lookup is configured for local files, not automatic HTTP downloads.
 
-Available language features depend on the server, toolchain, and project configuration. In addition to earlier `rust-analyzer` validation, native integration checks with real servers cover 11 of the 12 added server kinds (not a complete GUI or feature audit):
+Available language features depend on the server, toolchain, and project configuration. In addition to earlier `rust-analyzer` validation, real-server checks have covered the new launchers on these platforms (not a complete GUI or feature audit):
 
-- **macOS Apple Silicon:** Go and Swift (hover); Java and Lua (completion and diagnostics); Ruby and Kotlin (completion and unsaved syntax diagnostics; Kotlin type diagnostics have not been verified).
+- **macOS Apple Silicon:** Go and Swift (hover); Java and Lua (completion and diagnostics); Ruby and Kotlin (completion and unsaved syntax diagnostics).
 - **Windows:** HTML, CSS, JSON and C# (completion and diagnostics); Bash (completion only; ShellCheck was not installed).
+- **Ubuntu 24.04:** an independent audit of the pre-fix build connected all 12 new server kinds, including Phpactor, verified their on-demand start, diagnostics, stop and reopen, and identified completion acceptance issues in HTML, CSS, PHP and Kotlin.
 
-On-demand start, stop and reopen were verified for all 11 tested new servers. Phpactor and native Linux integration remain untested.
+Targeted follow-up checks verified HTML/CSS completion acceptance via Enter and Tab on Windows, and the simple `gre` → `greet()` Kotlin completion (including undo, caret placement and cancellation) in an isolated macOS candidate. On an integrated Ubuntu 24.04 release candidate (before subsequent non-completion fixes), real Phpactor completion accepted `$fo` and `$` as `$foobar` via both Enter and Tab. The same GUI test verified default CSS completions for `font-size` and `background-color`, and HTML `aria-label` via Enter. All seven cases confirmed the expected saved text, cursor placement and exact restoration with one Undo. These checks do not imply that every language or OS configuration has passed the final integrated build.
+
+For command-dependent Kotlin completion, RustCode accepts only a simple ASCII identifier suffix and optional empty parentheses from the selected latest candidate, as a single insertion in the same document at its unchanged version and cursor. Arbitrary server commands, general workspace edits, imports, edits to other files and complex command-based edits are not allowed.
 
 ## Keyboard shortcuts
 
@@ -145,7 +149,7 @@ Guides: [PLUGINS.md](PLUGINS.md) · [Process plugins](docs/plugins-process.md) �
 
 For Linux x86_64 source builds and packaging (`packaging/linux/package.sh`), see the [Linux build and verification notes](docs/releasing.md#linux-開発ビルド).
 
-For a native Mac build, see [Build the macOS preview](packaging/macos/README.md) (`bash packaging/macos/package.sh`).
+For a native Mac build, see [Build for macOS](packaging/macos/README.md) (`bash packaging/macos/package.sh`).
 
 For a Windows build, you need Rust (stable, MSVC toolchain), the Visual Studio C++ build tools and the Windows SDK.
 
@@ -172,7 +176,7 @@ From the repository root, `.\package.ps1` builds Setup, the portable ZIP and SHA
 | `sdk/` | SDKs and examples for process plugins |
 | `docs/` | Plugin documentation, release/update guides, translation keys, images |
 | `installer/` | Windows setup definition and installation tests |
-| `packaging/` | Linux and macOS packaging scripts and preview guides |
+| `packaging/` | Linux and macOS packaging scripts and guides |
 
 ## Feedback
 

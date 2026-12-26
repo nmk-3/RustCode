@@ -189,7 +189,7 @@ fn completion_results_are_converted() {
          "additionalTextEdits": [{"range": range(0, 0), "newText": "use a;\r\n"}]},
         {"nolabel": true},
     ]});
-    let (items, incomplete) = protocol::completion(result, &lines, true);
+    let (items, incomplete) = protocol::completion(result, &lines, true, Pos { line: 1, col: 13 });
     assert!(incomplete);
     assert_eq!(items.len(), 2);
     let push = &items[0];
@@ -202,14 +202,91 @@ fn completion_results_are_converted() {
     assert_eq!(items[1].extra_edits[0].new_text, "use a;\n");
     let unicode = LineIndex::new("😀 print");
     let ordinary = protocol::completion_item(json!({"label":"println",
-        "textEdit":{"newText":"println","range":range(3,8)}}), &unicode, false).unwrap();
+        "textEdit":{"newText":"println","range":range(3,8)}}), &unicode, false, None).unwrap();
     let insert = protocol::completion_item(json!({"label":"println",
-        "textEdit":{"newText":"println","insert":range(3,6),"replace":range(3,8)}}), &unicode, false).unwrap();
+        "textEdit":{"newText":"println","insert":range(3,6),"replace":range(3,8)}}), &unicode, false, None).unwrap();
     assert_eq!(ordinary.replace.unwrap().end.col, 8);
     assert_eq!(insert.replace.unwrap().end.col, 6);
-    let (items, incomplete) = protocol::completion(json!([{"label": "x"}]), &lines, false);
+    let (items, incomplete) = protocol::completion(json!([{"label": "x"}]), &lines, false, Pos { line: 1, col: 13 });
     assert!(!incomplete && items[0].data.is_none() && items[0].insert_text == "x");
-    assert!(protocol::completion(serde_json::Value::Null, &lines, false).0.is_empty());
+    assert!(protocol::completion(serde_json::Value::Null, &lines, false, Pos { line: 1, col: 13 }).0.is_empty());
+}
+
+#[test]
+fn completion_response_bounds_preserve_normal_candidates_and_exact_insertions() {
+    let text = "a".repeat(100_000);
+    let lines = LineIndex::new(&text);
+    let at = Pos { line: 1, col: 100_001 };
+    let item = json!({"label":"answer","textEdit":{"newText":"answer","range":{
+        "start":{"line":0,"character":100000},"end":{"line":0,"character":100000}}}});
+    let (items, incomplete) = protocol::completion(json!(vec![item; 1000]), &lines, false, at);
+    assert!(!incomplete && !items.is_empty() && items.len() <= 83);
+    assert!(items.iter().all(|i| i.replace.unwrap().start == at && i.insert_text == "answer"));
+    let at = Pos { line: 1, col: 1 };
+    let ordinary = json!({"label":"option"});
+    assert_eq!(protocol::completion(json!(vec![ordinary.clone(); 888]), &lines, false, at).0.len(), 888);
+    assert_eq!(protocol::completion(json!(vec![ordinary; 5000]), &lines, false, at).0.len(), 4096);
+    assert!(protocol::completion_item(json!({"label":"x".repeat(4097)}), &lines, false, Some(at)).is_none());
+    let insert = "文".repeat(5000);
+    let item = protocol::completion_item(json!({"label":"ok","insertText":insert,
+        "detail":"文".repeat(10000),"documentation":"文".repeat(30000)}), &lines, false, Some(at)).unwrap();
+    assert_eq!(item.insert_text, insert);
+    assert!(item.detail.len() <= 8192 && item.documentation.len() <= 65536);
+}
+
+#[test]
+fn completion_edits_require_exact_utf16_ranges_and_the_request_position() {
+    let lines = LineIndex::new("😀 font-s\nnext");
+    let at = Pos { line: 1, col: 9 };
+    let p = |line, character| json!({"line": line, "character": character});
+    let range = |a, b| json!({"start": p(0, a), "end": p(0, b)});
+    let decode = |edit| protocol::completion_item(json!({
+        "label": "font-size", "textEdit": edit
+    }), &lines, false, Some(at));
+    assert!(decode(json!({"newText":"font-size", "range":range(3,9)})).is_some());
+    for bad in [
+        json!({"newText":"x", "range":range(1,9)}),    // サロゲートの途中
+        json!({"newText":"x", "range":range(3,999)}),  // 行末を越える
+        json!({"newText":"x", "range":range(9,3)}),    // 逆順
+        json!({"newText":"x", "range":range(3,8)}),    // 依頼位置を含まない
+        json!({"newText":"x", "range":{"start":p(0,3),"end":p(1,0)}}),
+        json!({"newText":"x", "range":null}),
+        json!({"newText":"x", "insert":range(3,9)}),
+        json!({"newText":"x", "insert":range(3,9), "replace":range(2,9)}),
+        json!({"newText":"x", "insert":range(3,9), "replace":range(3,8)}),
+        json!({"range":range(3,9)}),
+    ] {
+        assert!(decode(bad.clone()).is_none(), "{bad}");
+    }
+    let good = decode(json!({"newText":"font-size", "insert":range(3,9), "replace":range(3,9)})).unwrap();
+    assert_eq!(good.replace.unwrap().start, Pos { line: 1, col: 3 });
+    let mut additional = json!({"label":"font-size", "textEdit":{"newText":"font-size","range":range(3,9)},
+        "additionalTextEdits":[{"newText":"invalid","range":range(0,1)}]});
+    assert!(protocol::completion_item(additional.clone(), &lines, false, Some(at)).is_none());
+    additional["additionalTextEdits"][0]["range"] = range(0,0);
+    assert!(protocol::completion_item(additional, &lines, false, Some(at)).is_some());
+}
+
+#[test]
+fn command_only_completions_cannot_become_empty_word_replacements() {
+    let lines = LineIndex::new("gre");
+    let at = Pos { line: 1, col: 4 };
+    let command = json!({"title":"insert selected name","command":"kotlin/unknown","arguments":[{}]});
+    for item in [
+        json!({"label":"greet","insertText":"","command":command}),
+        json!({"label":"greet","textEdit":{"newText":"","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}}},"command":command}),
+        json!({"label":"greet","insertText":""}),
+    ] {
+        assert!(protocol::completion_item(item, &lines, false, Some(at)).is_none());
+    }
+    // null は省略された optional フィールドとして扱う。非空の挿入は従来どおり。
+    let ordinary = protocol::completion_item(json!({"label":"greet","textEdit":null,"insertText":"greet","command":command}), &lines, false, Some(at)).unwrap();
+    assert_eq!(ordinary.insert_text, "greet");
+    assert!(ordinary.replace.is_none());
+    // 明示的で妥当な空 TextEdit は、それ自体を選んだ場合の削除として維持。
+    let deletion = protocol::completion_item(json!({"label":"remove","textEdit":{"newText":"","range":{
+        "start":{"line":0,"character":0},"end":{"line":0,"character":3}}}}), &lines, false, Some(at)).unwrap();
+    assert!(deletion.insert_text.is_empty() && deletion.replace.is_some());
 }
 
 #[test]
@@ -1048,16 +1125,51 @@ fn pull_diagnostics_coalesce_and_reject_stale_reopened_documents() {
     let id = launch_pull(&mut service);
     service.response(kind, json!({"id":id,"error":{"code":protocol::SERVER_CANCELLED}}));
     assert!(service.docs[&key].pull_due.is_none());
-    let _ = launch_pull(&mut service);
+    let id = launch_pull(&mut service);
     service.servers.get_mut(&kind).unwrap().pull.as_mut().unwrap().deadline = Instant::now();
     service.poll_pull_diagnostics();
-    assert!(service.servers[&kind].pull_stalled && service.servers[&kind].pull.is_none());
+    assert_eq!(service.servers[&kind].pull_timeout.as_ref().unwrap().id, id);
+    assert!(service.servers[&kind].pull.is_none());
+    service.update_status();
+    assert!(service.status().unwrap().ends_with("Has problems"));
     let next_id = service.next_id;
     service.did_change(&file, 3, "again");
     service.flush(&key);
     service.docs.get_mut(&key).unwrap().pull_due = Some(Instant::now());
-    service.poll_pull_diagnostics();
+    // Neither repeated polls, typing, another document, nor a response with
+    // a different ID releases the old request's slot.
+    service.docs.get_mut(&super::text::key(&other)).unwrap().pull_due = Some(Instant::now());
+    service.response(kind, report(id + 12345, json!([])));
+    service.response(kind, json!({"id":id}));
+    service.response(kind, json!({"id":id,"result":null,"error":{"code":protocol::SERVER_CANCELLED}}));
+    for _ in 0..100 { service.poll_pull_diagnostics(); }
     assert_eq!(service.next_id, next_id);
+    assert_eq!(service.servers[&kind].pull_timeout.as_ref().unwrap().id, id);
+    assert!(service.servers[&kind].pull.is_none());
+    service.response(kind, report(id, json!([{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"late and stale"}])));
+    assert!(service.diagnostics(&file).is_empty());
+    assert!(service.servers[&kind].pull_timeout.is_none());
+    assert!(!service.docs[&key].pull_timeout_retried, "new document version has a new budget");
+    assert!(service.docs[&key].pull_due.is_some());
+    service.poll_pull_diagnostics();
+    let current = service.servers[&kind].pull.as_ref().unwrap();
+    assert_eq!(current.id, next_id);
+    assert_eq!(current.key, key);
+    assert_eq!(current.text.as_str(), "again");
+    let current_id = current.id;
+    // Duplicate acknowledgement cannot release a new in-flight request.
+    service.response(kind, report(id, json!([])));
+    assert_eq!(service.servers[&kind].pull.as_ref().unwrap().id, current_id);
+    service.response(kind, report(current_id, json!([{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"current"}])));
+    assert_eq!(service.diagnostics(&file)[0].message, "current");
+    assert!(!service.docs[&key].pull_failed);
+    service.poll_pull_diagnostics();
+    let other_pull = service.servers[&kind].pull.as_ref().unwrap();
+    assert_eq!(other_pull.key, super::text::key(&other));
+    let other_id = other_pull.id;
+    service.response(kind, report(other_id, json!([])));
+    service.update_status();
+    assert!(service.status().unwrap().ends_with("Ready"));
     service.did_close(&file);
     service.did_close(&other);
 }
@@ -1088,9 +1200,240 @@ fn overdue_pull_response_cannot_update_diagnostics() {
     let report = json!({"id":id,"result":{"kind":"full","items":[
         {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"overdue"}
     ]}});
-    // Inbox dispatch precedes timeout polling, so the response itself must check.
-    service.response(kind, report);
-    assert!(service.servers[&kind].pull_stalled);
+    // Inbox dispatch precedes timeout polling. The late response itself is
+    // an acknowledgement, not a permanent stall and never a diagnostic.
+    // The user is editing, but didChange has not been sent yet.
+    service.did_change(&file, 2, "intermediate");
+    service.response(kind, report.clone());
+    assert!(service.servers[&kind].pull_timeout.is_none());
+    assert!(service.docs[&key].pull_failed);
+    assert!(service.docs[&key].pull_timeout_retried);
+    assert!(service.docs[&key].pull_due.is_some());
     assert!(service.diagnostics(&file).is_empty());
+    service.update_status();
+    assert!(service.status().unwrap().ends_with("Has problems"));
+
+    // Do not send a pull for the old text while the edit is unsent, but keep
+    // the due request if the user immediately reverts to that exact version.
+    let next_id = service.next_id;
+    service.docs.get_mut(&key).unwrap().pull_due = Some(Instant::now());
+    service.poll_pull_diagnostics();
+    assert_eq!(service.next_id, next_id);
+    assert!(service.docs[&key].pull_due.is_some());
+    service.did_change(&file, 3, "abc");
+    service.flush(&key);
+    // One retry of the same version. A second late response releases the
+    // slot but must not schedule it forever, nor incorrectly report Ready.
+    service.poll_pull_diagnostics();
+    let retry = service.servers[&kind].pull.as_ref().unwrap().id;
+    assert_ne!(retry, id);
+    // Server-cancelled/content-modified retries have separate budgets.
+    service.response(kind, json!({"id":retry,"error":{"code":protocol::SERVER_CANCELLED}}));
+    assert!(service.docs[&key].pull_retried);
+    assert!(service.docs[&key].pull_timeout_retried);
+    assert!(service.docs[&key].pull_due.is_some());
+    service.docs.get_mut(&key).unwrap().pull_due = Some(Instant::now());
+    service.poll_pull_diagnostics();
+    let pending = service.servers.get_mut(&kind).unwrap().pull.as_mut().unwrap();
+    let retry = pending.id;
+    pending.deadline = Instant::now();
+    service.poll_pull_diagnostics();
+    assert_eq!(service.servers[&kind].pull_timeout.as_ref().unwrap().id, retry);
+    let mut late = report;
+    late["id"] = json!(retry);
+    service.response(kind, late);
+    assert!(service.servers[&kind].pull_timeout.is_none());
+    assert!(service.docs[&key].pull_due.is_none());
+    let next_id = service.next_id;
+    for _ in 0..100 { service.poll_pull_diagnostics(); }
+    assert_eq!(service.next_id, next_id);
+    service.update_status();
+    assert!(service.status().unwrap().ends_with("Has problems"));
+
+    // An actual edit resets the timeout budget; only a fresh accepted report
+    // clears the diagnostic failure state.
+    service.did_change(&file, 2, "new text");
+    service.flush(&key);
+    assert!(!service.docs[&key].pull_timeout_retried);
+    assert!(service.docs[&key].pull_failed);
+    service.docs.get_mut(&key).unwrap().pull_due = Some(Instant::now());
+    service.poll_pull_diagnostics();
+    let fresh = service.servers[&kind].pull.as_ref().unwrap().id;
+    service.response(kind, json!({"id":fresh,"result":{"kind":"full","items":[]}}));
+    assert!(!service.docs[&key].pull_failed);
+    assert_eq!(service.docs[&key].latest_diagnostic_version, Some(i64::from(service.docs[&key].version)));
+    service.update_status();
+    assert!(service.status().unwrap().ends_with("Ready"));
+    service.did_close(&file);
+}
+
+#[test]
+fn timed_out_pull_does_not_keep_old_text_or_confuse_reopened_document() {
+    let temp = TempDir::new("pull-timeout-reopen");
+    let file = temp.0.join("example.rb");
+    let other = temp.0.join("other.rb");
+    let key = key(&file);
+    let other_key = super::text::key(&other);
+    let kind = ServerKind::Ruby;
+    let mut service = LanguageService::default();
+    service.configure(true, Some(&temp.0), &egui::Context::default());
+    service.specs.found.insert(kind, silent_server(kind));
+    service.did_open(&file, 1, "same text");
+    service.poll(None);
+    let server = service.servers.get_mut(&kind).unwrap();
+    server.ready = true;
+    server.capabilities = Capabilities::read(&json!({
+        "textDocumentSync":{"openClose":true,"change":2},
+        "diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":false},
+    }));
+    service.send_open(&key);
+    service.did_open(&other, 1, "other");
+    service.docs.get_mut(&other_key).unwrap().pull_due = None;
+    service.docs.get_mut(&key).unwrap().pull_due = Some(Instant::now());
+    service.poll_pull_diagnostics();
+    let pending = service.servers.get_mut(&kind).unwrap().pull.as_mut().unwrap();
+    let id = pending.id;
+    let generation = pending.generation;
+    let old_version = pending.version;
+    pending.deadline = Instant::now();
+    service.poll_pull_diagnostics();
+    service.did_close(&file);
+    service.did_open(&file, 1, "same text");
+    assert_eq!(service.docs[&key].version, old_version, "same path/version is not an identity");
+    assert_eq!(service.docs[&key].opened, Some(generation));
+    let tombstone = service.servers[&kind].pull_timeout.as_ref().unwrap();
+    assert_eq!(tombstone.text.strong_count(), 0, "old contents are not retained by the fence");
+    service.docs.get_mut(&key).unwrap().pull_due = Some(Instant::now());
+    let next_id = service.next_id;
+    service.poll_pull_diagnostics();
+    assert_eq!(service.next_id, next_id);
+    service.response(kind, json!({"id":id,"result":{"kind":"full","items":[
+        {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"late old document"}
+    ]}}));
+    assert!(service.servers[&kind].pull_timeout.is_none());
+    assert!(service.diagnostics(&file).is_empty());
+    assert!(!service.docs[&key].pull_timeout_retried);
+    service.poll_pull_diagnostics();
+    let fresh = service.servers[&kind].pull.as_ref().unwrap();
+    assert_eq!(fresh.id, next_id);
+    assert_eq!(fresh.key, key);
+    let fresh_id = fresh.id;
+    service.response(kind, json!({"id":fresh_id,"result":{"kind":"full","items":[]}}));
+    assert_eq!(service.docs[&key].latest_diagnostic_version, Some(i64::from(old_version)));
+    service.did_close(&file);
+    service.did_close(&other);
+}
+
+#[test]
+fn timed_out_pull_is_retired_on_restart_and_cannot_release_a_new_generation() {
+    let temp = TempDir::new("pull-timeout-restart");
+    let file = temp.0.join("example.rb");
+    let key = key(&file);
+    let kind = ServerKind::Ruby;
+    let mut service = LanguageService::default();
+    service.configure(true, Some(&temp.0), &egui::Context::default());
+    service.specs.found.insert(kind, silent_server(kind));
+    service.did_open(&file, 1, "abc");
+    service.poll(None);
+    let make_ready = |s: &mut LanguageService| {
+        let server = s.servers.get_mut(&kind).unwrap();
+        server.ready = true;
+        server.capabilities = Capabilities::read(&json!({
+            "textDocumentSync":{"openClose":true,"change":2},
+            "diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":false},
+        }));
+        s.send_open(&key);
+        s.docs.get_mut(&key).unwrap().pull_due = Some(Instant::now());
+        s.poll_pull_diagnostics();
+    };
+    make_ready(&mut service);
+    let pending = service.servers.get_mut(&kind).unwrap().pull.as_mut().unwrap();
+    let old_id = pending.id;
+    let old_generation = pending.generation;
+    pending.deadline = Instant::now();
+    service.poll_pull_diagnostics();
+    service.restart();
+    assert!(poll_until(&mut service, 8, |s, _| s.servers.get(&kind).is_some_and(|server| server.generation > old_generation)));
+    make_ready(&mut service);
+    let fresh = service.servers[&kind].pull.as_ref().unwrap().id;
+    service.sender.send((old_generation, Incoming::Message(json!({"id":old_id,"result":{"kind":"full","items":[]}})))).unwrap();
+    service.poll(None);
+    assert_eq!(service.servers[&kind].pull.as_ref().unwrap().id, fresh);
+    assert!(service.servers[&kind].pull_timeout.is_none());
+    assert!(!service.docs[&key].pull_timeout_retried);
+    // A revoked workspace stops the pending request and ignores any late report.
+    let fresh_generation = service.servers[&kind].generation;
+    service.require_trust();
+    service.sender.send((fresh_generation, Incoming::Message(json!({"id":fresh,"result":{"kind":"full","items":[
+        {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"not trusted"}
+    ]}})))).unwrap();
+    service.poll(None);
+    assert!(service.servers.is_empty());
+    assert!(service.docs.is_empty());
+    assert!(service.diagnostics(&file).is_empty());
+}
+
+#[test]
+fn pull_response_during_unsent_edit_recovers_once_after_revert() {
+    let temp = TempDir::new("pull-in-time-revert");
+    let file = temp.0.join("example.rb");
+    let key = key(&file);
+    let kind = ServerKind::Ruby;
+    let mut service = LanguageService::default();
+    service.configure(true, Some(&temp.0), &egui::Context::default());
+    service.specs.found.insert(kind, silent_server(kind));
+    service.did_open(&file, 1, "abc");
+    service.poll(None);
+    let server = service.servers.get_mut(&kind).unwrap();
+    server.ready = true;
+    server.capabilities = Capabilities::read(&json!({
+        "textDocumentSync":{"openClose":true,"change":2},
+        "diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":false},
+    }));
+    service.send_open(&key);
+    let run_pull = |s: &mut LanguageService| {
+        s.docs.get_mut(&key).unwrap().pull_due = Some(Instant::now());
+        s.poll_pull_diagnostics();
+        s.servers[&kind].pull.as_ref().unwrap().id
+    };
+    let report = |id| json!({"id":id,"result":{"kind":"full","items":[
+        {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"not synchronized"}
+    ]}});
+    let id = run_pull(&mut service);
+    service.did_change(&file, 2, "temporary");
+    service.response(kind, report(id));
+    assert!(service.diagnostics(&file).is_empty());
+    assert!(service.docs[&key].pull_retried);
+    assert!(!service.docs[&key].pull_timeout_retried);
+    assert!(service.docs[&key].pull_failed);
+    service.docs.get_mut(&key).unwrap().pull_due = Some(Instant::now());
+    let next_id = service.next_id;
+    service.poll_pull_diagnostics();
+    assert_eq!(service.next_id, next_id);
+    assert!(service.docs[&key].pull_due.is_some());
+    service.did_change(&file, 3, "abc");
+    service.flush(&key);
+    service.poll_pull_diagnostics();
+    let retry = service.servers[&kind].pull.as_ref().unwrap().id;
+    assert_eq!(retry, next_id);
+    service.did_change(&file, 4, "another temporary edit");
+    service.response(kind, report(retry));
+    service.did_change(&file, 5, "abc");
+    service.flush(&key);
+    assert!(service.docs[&key].pull_due.is_none());
+    let next_id = service.next_id;
+    for _ in 0..100 { service.poll_pull_diagnostics(); }
+    assert_eq!(service.next_id, next_id);
+    service.update_status();
+    assert!(service.status().unwrap().ends_with("Has problems"));
+    service.did_change(&file, 6, "real update");
+    service.flush(&key);
+    assert!(!service.docs[&key].pull_retried);
+    assert!(service.docs[&key].pull_failed);
+    let fresh = run_pull(&mut service);
+    service.response(kind, json!({"id":fresh,"result":{"kind":"full","items":[]}}));
+    assert!(!service.docs[&key].pull_failed);
+    service.update_status();
+    assert!(service.status().unwrap().ends_with("Ready"));
     service.did_close(&file);
 }

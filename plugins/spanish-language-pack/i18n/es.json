@@ -1030,5 +1030,8 @@
   "Official plugin {id} updated to {version}.": "Plugin oficial {id} actualizado a {version}.",
   "Could not update official plugin: {error}": "No se pudo actualizar el plugin oficial: {error}",
   "The update is complete.": "La actualización ha finalizado.",
-  "View full changelog": "Ver el historial completo de cambios"
+  "View full changelog": "Ver el historial completo de cambios",
+  "Finish or cancel text composition first.": "Confirme o cancele primero la composición del texto.",
+  "This document is too large to display safely. Its text is preserved.": "Este documento es demasiado grande para mostrarlo de forma segura. Su texto se conserva.",
+  "This edit was not applied because it would make the document too large to display safely.": "No se aplicó esta edición porque el documento quedaría demasiado grande para mostrarlo de forma segura."
 }

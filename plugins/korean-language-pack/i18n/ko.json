@@ -1030,5 +1030,8 @@
   "Official plugin {id} updated to {version}.": "공식 플러그인 {id}을(를) {version}(으)로 업데이트했습니다.",
   "Could not update official plugin: {error}": "공식 플러그인을 업데이트할 수 없습니다: {error}",
   "The update is complete.": "업데이트가 완료되었습니다.",
-  "View full changelog": "전체 변경 내역 보기"
+  "View full changelog": "전체 변경 내역 보기",
+  "Finish or cancel text composition first.": "입력 중인 글자를 확정하거나 취소한 후 작업하세요.",
+  "This document is too large to display safely. Its text is preserved.": "이 문서는 너무 커서 안전하게 표시할 수 없습니다. 텍스트는 그대로 유지됩니다.",
+  "This edit was not applied because it would make the document too large to display safely.": "이 편집을 적용하면 문서가 너무 커져 안전하게 표시할 수 없으므로 적용하지 않았습니다."
 }

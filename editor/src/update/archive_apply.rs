@@ -305,6 +305,193 @@ fn cache_for(root: &Path) -> Result<PathBuf> {
     Ok(cache)
 }
 
+#[cfg(unix)]
+fn lease(cache: &Path) -> Result<File> {
+    posix_lease(cache, c"windows.lock", true)
+}
+
+// Bind the lease to an opened directory and inode, not merely a checked path.
+// Legacy 0664 was produced by RustCode's own default creation mode under
+// umask 0002. Repair only its empty, unlinked, owner-controlled lock, never
+// a permission-bearing file or a shared installation.
+#[cfg(unix)]
+pub(super) fn posix_lease(cache: &Path, name: &std::ffi::CStr, shared: bool) -> Result<File> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{MetadataExt, PermissionsExt},
+    };
+    let path = cache.join(name.to_str().map_err(|_| Failure::Invalid)?);
+    let dir = open_lease_dir(cache)?;
+
+    let open = |create| {
+        let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let flags = flags | if create { libc::O_CREAT | libc::O_EXCL } else { 0 };
+        // SAFETY: dir is an open directory, name is a fixed NUL-terminated
+        // basename supplied by the caller, and the creation mode is explicit.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o600 as libc::c_int) };
+        if fd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            // SAFETY: openat returned a fresh descriptor owned by this call.
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    };
+    let (file, created) = match open(true) {
+        Ok(file) => (file, true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            checked(&path, false)?;
+            (open(false).map_err(|_| Failure::Disk)?, false)
+        }
+        Err(_) => return Err(Failure::Disk),
+    };
+    let (_, before) = lease_metadata(cache, &dir, &path, &file)?;
+    if before.mode() & 0o022 != 0 {
+        // Only the known legacy empty lock mode is repairable. Cooperating
+        // old processes can still hold shared locks from their first run.
+        if created || before.mode() & 0o7777 != 0o664 {
+            return Err(Failure::Invalid);
+        }
+        file.try_lock().map_err(|_| Failure::Disk)?;
+        let (parent, locked) = lease_metadata(cache, &dir, &path, &file)?;
+        if parent.mode() & 0o077 != 0 || locked.mode() & 0o7777 != 0o664 {
+            return Err(Failure::Invalid);
+        }
+        no_lease_attributes(&dir)?;
+        no_lease_attributes(&file)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| Failure::Disk)?;
+        let (parent, repaired) = lease_metadata(cache, &dir, &path, &file)?;
+        if repaired.mode() & 0o7777 != 0o600 || parent.mode() & 0o077 != 0 {
+            return Err(Failure::Invalid);
+        }
+        no_lease_attributes(&dir)?;
+        no_lease_attributes(&file)?;
+        if shared {
+            // Keep the inode in place. If another updater wins the conversion
+            // gap, fail safely and let normal preflight retry the same lease.
+            file.unlock().map_err(|_| Failure::Disk)?;
+            file.try_lock_shared().map_err(|_| Failure::Disk)?;
+        }
+    } else if shared {
+        file.try_lock_shared().map_err(|_| Failure::Disk)?;
+    } else {
+        file.try_lock().map_err(|_| Failure::Disk)?;
+    }
+    let (_, locked) = lease_metadata(cache, &dir, &path, &file)?;
+    if locked.mode() & 0o022 != 0 {
+        return Err(Failure::Invalid);
+    }
+    #[cfg(target_os = "macos")]
+    safe_mac_acl_file(&file, false)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_lease_dir(cache: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    plain_chain(cache)?;
+    protected(cache)?;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(cache)
+        .map_err(|_| Failure::Disk)
+}
+
+// Before mutating data with a long-lived lease, establish again that
+// cooperating new instances will lock the very same named inode.
+#[cfg(unix)]
+pub(super) fn revalidate_posix_lease(
+    cache: &Path,
+    name: &std::ffi::CStr,
+    file: &File,
+    owner_only_parent: bool,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = open_lease_dir(cache)?;
+    let path = cache.join(name.to_str().map_err(|_| Failure::Invalid)?);
+    let (parent, locked) = lease_metadata(cache, &dir, &path, file)?;
+    if locked.mode() & 0o022 != 0 || (owner_only_parent && parent.mode() & 0o077 != 0) {
+        return Err(Failure::Invalid);
+    }
+    #[cfg(target_os = "macos")]
+    safe_mac_acl_file(file, false)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn lease_metadata(cache: &Path, dir: &File, path: &Path, file: &File) -> Result<(fs::Metadata, fs::Metadata)> {
+    use std::os::unix::fs::MetadataExt;
+    // An owner/private directory protects the cached pathname; also reject a
+    // substituted ancestor or a different directory/file than the open FD.
+    plain_chain(cache)?;
+    let parent = dir.metadata().map_err(|_| Failure::Disk)?;
+    let current_parent = checked(cache, true)?;
+    let opened = file.metadata().map_err(|_| Failure::Disk)?;
+    let current = checked(path, false)?;
+    let same = |a: &fs::Metadata, b: &fs::Metadata| {
+        a.dev() == b.dev() && a.ino() == b.ino() && a.mode() == b.mode()
+    };
+    let uid = unsafe { libc::getuid() };
+    if unsafe { libc::geteuid() } != uid
+        || !parent.is_dir()
+        || parent.uid() != uid
+        || current_parent.uid() != uid
+        || parent.mode() & 0o022 != 0
+        || !same(&parent, &current_parent)
+        || !same(&opened, &current)
+        || [&opened, &current].iter().any(|m| {
+            !m.is_file() || m.uid() != uid || m.nlink() != 1 || m.len() != 0 || m.mode() & 0o7000 != 0
+        })
+    {
+        return Err(Failure::Invalid);
+    }
+    #[cfg(target_os = "macos")]
+    safe_mac_acl_file(dir, false)?;
+    Ok((parent, opened))
+}
+
+#[cfg(target_os = "macos")]
+const LEASE_PROVENANCE: &[u8] = b"com.apple.provenance\0";
+
+#[cfg(target_os = "macos")]
+fn safe_lease_xattr_names(names: &[u8]) -> bool {
+    names.is_empty() || names == LEASE_PROVENANCE
+}
+
+#[cfg(unix)]
+fn no_lease_attributes(file: &File) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    // Check the open, locked descriptor. Other metadata makes legacy recovery
+    // ambiguous; never remove or rewrite it. macOS can attach its own
+    // provenance marker to every fresh private directory and lock.
+    #[cfg(target_os = "linux")]
+    {
+        let n = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
+        if n != 0 && !(n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSUP)) {
+            return Err(Failure::Invalid);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // A fixed buffer accepts no attributes or exactly the single NUL-
+        // terminated OS marker. ERANGE, mixed, unknown, and malformed names
+        // are refused. The stricter 0600 chmod leaves provenance intact.
+        let mut names = [0u8; LEASE_PROVENANCE.len()];
+        // SAFETY: valid open FD and a writable buffer of the specified length.
+        let n = unsafe { libc::flistxattr(file.as_raw_fd(), names.as_mut_ptr().cast(), names.len(), 0) };
+        let allowed = if n < 0 {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSUP)
+        } else {
+            names.get(..n as usize).is_some_and(safe_lease_xattr_names)
+        };
+        if !allowed { return Err(Failure::Invalid); }
+        safe_mac_acl_file(file, true)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn lease(cache: &Path) -> Result<File> {
     let path = cache.join("windows.lock");
     // Only the current user's private cache can be populated; refuse even preexisting links.
@@ -357,10 +544,14 @@ pub(super) fn enabled_now() -> Result<()> {
 
 impl Installation {
     pub(super) fn detect_startup() -> Result<Option<Self>> {
-        static MANUAL_LEASE: std::sync::OnceLock<File> = std::sync::OnceLock::new();
         let Some((root, kind)) = candidate()? else {
             return Ok(None);
         };
+        Self::detect_candidate(root, kind)
+    }
+
+    fn detect_candidate(root: PathBuf, kind: ArchiveKind) -> Result<Option<Self>> {
+        static MANUAL_LEASE: std::sync::OnceLock<File> = std::sync::OnceLock::new();
         let path = cache_path(&root)?;
         let mut preexisting = exists(&path)?;
         if !preexisting && !marker_dir(&root).join(MARKER).is_file() {
@@ -398,6 +589,8 @@ impl Installation {
         if exists(&install.cache.join("swap.json"))? {
             install.lease.unlock().map_err(|_| Failure::Disk)?;
             install.lease.try_lock().map_err(|_| Failure::Disk)?;
+            #[cfg(unix)]
+            revalidate_posix_lease(&install.cache, c"windows.lock", &install.lease, true)?;
             let result = recover(&install.root, &install.cache);
             if result.is_err() && exists(&install.cache.join("swap.json"))? {
                 result?;
@@ -405,15 +598,21 @@ impl Installation {
             // A cleanup-only receipt never prevents the current valid app from opening.
             install.lease.unlock().map_err(|_| Failure::Disk)?;
             install.lease.try_lock_shared().map_err(|_| Failure::Disk)?;
+            #[cfg(unix)]
+            revalidate_posix_lease(&install.cache, c"windows.lock", &install.lease, true)?;
         } else if exists(&install.cache.join("cleanup.json"))? {
             // A hard stop during backup rotation is retried opportunistically;
             // personal/unknown contents in that slot never block ordinary editing.
             install.lease.unlock().map_err(|_| Failure::Disk)?;
             if install.lease.try_lock().is_ok() {
+                #[cfg(unix)]
+                revalidate_posix_lease(&install.cache, c"windows.lock", &install.lease, true)?;
                 let _ = finish_cleanup(&install.cache, kind);
                 install.lease.unlock().map_err(|_| Failure::Disk)?;
             }
             install.lease.try_lock_shared().map_err(|_| Failure::Disk)?;
+            #[cfg(unix)]
+            revalidate_posix_lease(&install.cache, c"windows.lock", &install.lease, true)?;
         }
         let marker = marker_dir(&install.root).join(MARKER);
         if exists(&marker)? {
@@ -453,6 +652,7 @@ impl Installation {
         }
         #[cfg(not(windows))]
         {
+            revalidate_posix_lease(&self.cache, c"windows.lock", &self.lease, true)?;
             apply_package(&root, &self.cache, &ready.package_root, &ready.release)?;
             Ok(ApplyOutcome::Installed)
         }
@@ -549,6 +749,12 @@ pub(super) fn protected(path: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn safe_mac_acl(path: &Path, reject_entries: bool) -> Result<()> {
+    let file = File::open(path).map_err(|_| Failure::Disk)?;
+    safe_mac_acl_file(&file, reject_entries)
+}
+
+#[cfg(target_os = "macos")]
+fn safe_mac_acl_file(file: &File, reject_entries: bool) -> Result<()> {
     use std::{ffi::c_void, os::fd::AsRawFd};
     unsafe extern "C" {
         fn acl_get_fd_np(fd: i32, ty: i32) -> *mut c_void;
@@ -556,7 +762,6 @@ fn safe_mac_acl(path: &Path, reject_entries: bool) -> Result<()> {
         fn acl_get_tag_type(entry: *mut c_void, tag: *mut i32) -> i32;
         fn acl_free(acl: *mut c_void) -> i32;
     }
-    let file = File::open(path).map_err(|_| Failure::Disk)?;
     // SAFETY: the descriptor is open and each ACL/entry pointer stays live until acl_free.
     unsafe {
         let acl = acl_get_fd_np(file.as_raw_fd(), 0x100);
@@ -1818,7 +2023,15 @@ mod tests {
             );
             return None;
         }
-        let container = tempfile::tempdir().unwrap();
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(windows)]
+        builder.prefix("rustcode-archive-test-");
+        let container = builder.tempdir().unwrap();
         let root = container.path().join("owner-only");
         ensure_dir(&root).expect("fixture private directory");
         Some(FixtureDir {
@@ -1884,36 +2097,57 @@ mod tests {
             result
         }
     }
+    fn write_stock_fixture(path: &Path, bytes: &[u8]) {
+        use std::io::Write as _;
+        super::super::archive_unpack::create_stock_file(path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+
     fn fixture(root: &Path, version: &str) -> ArchiveRelease {
         let kind = host_kind().expect("tests run on a supported desktop");
         let assets = marker_dir(root);
-        fs::create_dir_all(&assets).unwrap();
+        super::super::archive_unpack::create_stock_dir(&assets, true).unwrap();
         let files = super::super::archive_unpack::fixture_paths(kind, version);
         let mut manifest = String::new();
         for rel in files {
             let path = root.join(&rel);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            super::super::archive_unpack::create_stock_dir(path.parent().unwrap(), true).unwrap();
             if path == assets.join(MARKER) {
-                fs::write(
-                    path,
-                    format!(r#"{{"version":"{version}","kind":"{}"}}"#, label(kind)),
-                )
-                .unwrap();
+                write_stock_fixture(
+                    &path,
+                    format!(r#"{{"version":"{version}","kind":"{}"}}"#, label(kind)).as_bytes(),
+                );
                 continue;
             }
             if rel == "rustcode-payload.sha256" {
                 continue;
             }
-            let bytes = format!("fixture: {rel} {version}");
-            fs::write(&path, bytes.as_bytes()).unwrap();
+            let bytes = if cfg!(target_os = "linux") && path == payload_file(root) {
+                // Minimal header for the actual native unpack decoder. It is
+                // never executable machine code and is not launched in tests.
+                let mut bytes = vec![0; 128];
+                bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+                bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+                bytes
+            } else {
+                format!("fixture: {rel} {version}").into_bytes()
+            };
+            write_stock_fixture(&path, &bytes);
             use std::fmt::Write;
-            for b in digest(&SHA256, bytes.as_bytes()).as_ref() {
+            for b in digest(&SHA256, &bytes).as_ref() {
                 write!(manifest, "{b:02x}").unwrap();
             }
             writeln!(manifest, "  {rel}").unwrap();
         }
         #[cfg(not(target_os = "macos"))]
-        fs::write(root.join("rustcode-payload.sha256"), manifest).unwrap();
+        write_stock_fixture(&root.join("rustcode-payload.sha256"), manifest.as_bytes());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(payload_file(root), fs::Permissions::from_mode(0o755)).unwrap();
+        }
         #[cfg(target_os = "macos")]
         {
             use std::process::Command;
@@ -1944,6 +2178,218 @@ mod tests {
         assert!(!owner_allowed(false, true, false));
         assert!(!owner_allowed(false, false, true));
         assert!(!owner_allowed(false, false, false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_legacy_lease_xattr_names_allow_only_os_provenance() {
+        assert!(safe_lease_xattr_names(b""));
+        assert!(safe_lease_xattr_names(b"com.apple.provenance\0"));
+        for invalid in [
+            b"com.apple.provenance".as_slice(),
+            b"com.apple.provenance-extra\0",
+            b"com.apple.quarantine\0",
+            b"com.apple.provenance\0com.apple.quarantine\0",
+            b"com.rustcode.test\0",
+            b"\0",
+        ] {
+            assert!(!safe_lease_xattr_names(invalid));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_archive_lease_umask_and_legacy_repair() {
+        if !crate::update::isolated_umasks("update::archive_apply::tests::posix_archive_lease_umask_and_legacy_repair") {
+            return;
+        }
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let tmp = fixture_dir().unwrap();
+        let cache = tmp.path().canonicalize().unwrap();
+        let path = cache.join("windows.lock");
+        let mode = || fs::symlink_metadata(&path).unwrap().mode() & 0o7777;
+        let first = lease(&cache).unwrap();
+        assert_eq!(mode(), 0o600);
+        let second = lease(&cache).unwrap();
+        drop((first, second));
+        assert_eq!(mode(), 0o600);
+
+        // Reproduce an existing empty 0664 lock left by the old version.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        let old = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let inode = old.metadata().unwrap().ino();
+        #[cfg(target_os = "macos")]
+        let provenance = |file: &File| -> Option<Vec<u8>> {
+            use std::os::fd::AsRawFd;
+            // Read only the OS marker on the disposable test fixture. If
+            // the host denies reading it, don't invent a value.
+            let mut bytes = [0u8; 256];
+            // SAFETY: valid FD, NUL-terminated name and writable bounded buffer.
+            let n = unsafe { libc::fgetxattr(file.as_raw_fd(), c"com.apple.provenance".as_ptr(),
+                bytes.as_mut_ptr().cast(), bytes.len(), 0, 0) };
+            (n >= 0).then(|| bytes[..n as usize].to_vec())
+        };
+        #[cfg(target_os = "macos")]
+        let parent = File::open(&cache).unwrap();
+        #[cfg(target_os = "macos")]
+        let before_provenance = (provenance(&parent), provenance(&old));
+        old.try_lock_shared().unwrap();
+        assert!(lease(&cache).is_err()); // do not take an active old lease
+        assert_eq!(mode(), 0o664);
+        old.unlock().unwrap();
+        drop(old);
+        let repaired = lease(&cache).unwrap();
+        assert_eq!(repaired.metadata().unwrap().ino(), inode);
+        assert_eq!(mode(), 0o600);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!((provenance(&parent), provenance(&repaired)), before_provenance);
+            eprintln!("Mac lease provenance preserved: directory={}, lock={}",
+                before_provenance.0.is_some(), before_provenance.1.is_some());
+        }
+        drop(repaired);
+        assert!(lease(&cache).is_ok());
+
+        // An unexpected payload, hard link, symlink, public parent or xattr
+        // is not an original empty private legacy lock. Preserve untouched.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        fs::write(&path, b"not an empty lock").unwrap();
+        assert!(lease(&cache).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"not an empty lock");
+        assert_eq!(mode(), 0o664);
+        fs::write(&path, b"").unwrap();
+        let alias = cache.join("hardlink");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(lease(&cache).is_err());
+        assert_eq!(mode(), 0o664);
+        fs::remove_file(&alias).unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(lease(&cache).is_err());
+        assert_eq!(mode(), 0o664);
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let file = File::open(&path).unwrap();
+            let value = b"fixture";
+            // SAFETY: valid open FD, NUL-terminated name and value buffer.
+            let rc = unsafe { libc::fsetxattr(file.as_raw_fd(), c"user.rustcode-test".as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+            if rc == 0 {
+                assert!(lease(&cache).is_err());
+                assert_eq!(mode(), 0o664);
+                // SAFETY: remove only the test-created attribute.
+                assert_eq!(unsafe { libc::fremovexattr(file.as_raw_fd(), c"user.rustcode-test".as_ptr()) }, 0);
+            } else {
+                assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOTSUP));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            for marked in [&parent, &file] {
+                let value = b"fixture";
+                let name = c"com.rustcode.lease-fixture";
+                // SAFETY: valid FD and bounded value, only this disposable fixture.
+                let rc = unsafe { libc::fsetxattr(marked.as_raw_fd(), name.as_ptr(),
+                    value.as_ptr().cast(), value.len(), 0, 0) };
+                if rc == 0 {
+                    assert!(lease(&cache).is_err());
+                    assert_eq!(mode(), 0o664);
+                    let mut read = [0u8; 7];
+                    // SAFETY: valid FD/name and writable buffer.
+                    let n = unsafe { libc::fgetxattr(marked.as_raw_fd(), name.as_ptr(),
+                        read.as_mut_ptr().cast(), read.len(), 0, 0) };
+                    assert_eq!(n, value.len() as isize);
+                    assert_eq!(&read, value);
+                    // Remove only the attribute that this disposable fixture added.
+                    assert_eq!(unsafe { libc::fremovexattr(marked.as_raw_fd(), name.as_ptr(), 0) }, 0);
+                } else {
+                    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOTSUP));
+                }
+            }
+        }
+        fs::rename(&path, &alias).unwrap();
+        symlink(&alias, &path).unwrap();
+        assert!(lease(&cache).is_err());
+        assert_eq!(fs::metadata(&alias).unwrap().mode() & 0o7777, 0o664);
+        fs::remove_file(&path).unwrap();
+
+        // FD mismatch is refused even when both named files look like locks.
+        fs::write(&path, b"").unwrap();
+        let named = File::open(&path).unwrap();
+        let anchor = File::open(&cache).unwrap();
+        assert!(lease_metadata(&cache, &anchor, &alias, &named).is_err());
+        assert!(revalidate_posix_lease(&cache, c"hardlink", &named, true).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn posix_archive_startup_and_unpack_apply_under_umask() {
+        if !crate::update::isolated_umasks("update::archive_apply::tests::posix_archive_startup_and_unpack_apply_under_umask") {
+            return;
+        }
+        use std::{os::unix::fs::{MetadataExt, PermissionsExt}, sync::atomic::AtomicBool};
+        // Detect through the same startup path after candidate resolution.
+        // Root is intentionally unsupported for archive installation; still
+        // exercise unpack/apply below when testing as an elevated user.
+        if unsafe { libc::geteuid() } != 0 {
+            let home = std::env::home_dir().unwrap().canonicalize().unwrap();
+            if protected(&home).is_ok() && plain_chain(&home).is_ok() {
+                let parent = tempfile::Builder::new().prefix("rustcode-relaunch-test-")
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir_in(home).unwrap();
+                let app = parent.path().join("RustCode");
+                let release = fixture(&app, CURRENT);
+                let first = Installation::detect_candidate(app.clone(), release.kind).unwrap().unwrap();
+                let lock = first.cache.join("windows.lock");
+                assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o777, 0o600);
+                drop(first);
+                fs::set_permissions(&lock, fs::Permissions::from_mode(0o664)).unwrap();
+                drop(Installation::detect_candidate(app.clone(), release.kind).unwrap().unwrap());
+                assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o777, 0o600);
+                drop(Installation::detect_candidate(app, release.kind).unwrap().unwrap());
+            } else {
+                eprintln!("Home is not an eligible owner-controlled archive location; startup fixture unavailable");
+            }
+        }
+
+        let tmp = fixture_dir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let app = base.join("RustCode");
+        let original = fixture(&app, "1.0.0");
+        let cache = cache_for(&app).unwrap();
+        let lease = lease(&cache).unwrap();
+        lease.unlock().unwrap();
+        lease.try_lock().unwrap();
+        let stage = super::super::archive::create_stage(&cache).unwrap();
+        assert_eq!(fs::metadata(stage.path()).unwrap().mode() & 0o777, 0o700);
+        let source = base.join(package(original.kind, "1.1.0"));
+        let mut release = fixture(&source, "1.1.0");
+        let archive = stage.path().join("fixture.tar.xz");
+        assert!(std::process::Command::new("/usr/bin/tar")
+            .args(["-cJf"]).arg(&archive).arg("-C").arg(&base)
+            .arg(source.file_name().unwrap()).status().unwrap().success());
+        let bytes = fs::read(&archive).unwrap();
+        release.size = bytes.len() as u64;
+        release.sha256 = digest(&SHA256, &bytes).as_ref().try_into().unwrap();
+        let product = super::super::archive_unpack::unpack(
+            &archive, stage.path(), &release, &AtomicBool::new(false)
+        ).unwrap();
+        validate_stage(&cache, &product, &release, stage.path()).unwrap();
+        for (relative, expected) in [("", 0o755), ("plugins", 0o755), ("README.md", 0o644), ("rustcode", 0o755)] {
+            assert_eq!(fs::metadata(product.join(relative)).unwrap().mode() & 0o777, expected);
+        }
+        apply_package_from(&app, &cache, &product, &release, "1.0.0").unwrap();
+        marker_matches(&app, release.kind, "1.1.0").unwrap();
+        marker_matches(&slot(&cache, "previous"), release.kind, "1.0.0").unwrap();
+        assert_eq!(fs::metadata(payload_file(&app)).unwrap().mode() & 0o777, 0o755);
+        assert!(!exists(&slot(&cache, "replacement")).unwrap());
+        drop(lease);
+        // Existing second-update and unknown-file preservation tests also use
+        // the true masked stock modes under each isolated umask.
+        two_updates_keep_same_path_only_immediate_previous_and_never_rotate_edits();
     }
 
     #[test]

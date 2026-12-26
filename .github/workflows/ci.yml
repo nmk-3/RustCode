@@ -129,11 +129,31 @@ jobs:
       - name: Build Linux x86-64 portable archive
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then export RUSTCODE_RELEASE_TAG="$GITHUB_REF_NAME"; fi
-          bash packaging/linux/package.sh
+          # Exercise the collaborative login umask without a second build.
+          (umask 0002; bash packaging/linux/package.sh)
       - name: Verify packaged X11 open, edit and save (default and OpenGL)
         run: |
           set -euo pipefail
           (cd dist && sha256sum -c RustCode-v*-linux-x86_64.tar.xz.sha256)
+          # Inspect the archived modes, not extraction modes masked by the runner.
+          python3 - dist/RustCode-v*-linux-x86_64.tar.xz <<'PY'
+          import sys
+          import tarfile
+
+          if len(sys.argv) != 2:
+              raise SystemExit("Expected exactly one Linux archive")
+          executable = False
+          with tarfile.open(sys.argv[1], "r:xz") as archive:
+              for member in archive:
+                  if (member.isfile() or member.isdir()) and member.mode & 0o022:
+                      raise SystemExit(f"Group/other-writable archive member: {member.name}")
+                  if member.isfile() and member.name.count("/") == 1 and member.name.endswith("/rustcode"):
+                      if not member.mode & 0o100:
+                          raise SystemExit("Packaged RustCode is not owner-executable")
+                      executable = True
+          if not executable:
+              raise SystemExit("Missing packaged RustCode executable")
+          PY
           tmp=$(mktemp -d)
           trap 'rm -r -- "$tmp"' EXIT
           tar -C "$tmp" -xf dist/RustCode-v*-linux-x86_64.tar.xz

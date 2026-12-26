@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# A build user's collaborative umask must never grant write access to
+# distributed stock. This only changes the packaging process and its children.
+umask 022
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$root"
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then

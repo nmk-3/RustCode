@@ -1,6 +1,6 @@
 [package]
 name = "rustcode"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "A lightweight VS Code-like code editor with plugins, written in Rust"
 publish = false
@@ -20,7 +20,7 @@ pulldown-cmark = "0.13"
 regex = "1"
 rfd = "0.17"
 # no_closure: 変数を取り込むクロージャは、大きさの上限に数えられない入れ子を作れてアプリごと落ちる。
-rhai = { version = "1", features = ["no_closure"] }
+rhai = { version = "1", features = ["no_closure", "internals"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

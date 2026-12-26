@@ -1030,5 +1030,8 @@
   "Official plugin {id} updated to {version}.": "Extension officielle {id} mise à jour vers {version}.",
   "Could not update official plugin: {error}": "Impossible de mettre à jour l’extension officielle : {error}",
   "The update is complete.": "La mise à jour est terminée.",
-  "View full changelog": "Voir toutes les notes de version"
+  "View full changelog": "Voir toutes les notes de version",
+  "Finish or cancel text composition first.": "Validez ou annulez d’abord la composition du texte.",
+  "This document is too large to display safely. Its text is preserved.": "Ce document est trop volumineux pour être affiché en toute sécurité. Son texte reste intact.",
+  "This edit was not applied because it would make the document too large to display safely.": "Cette modification n’a pas été appliquée, car elle rendrait le document trop volumineux pour un affichage sûr."
 }

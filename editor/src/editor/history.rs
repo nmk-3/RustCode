@@ -43,6 +43,19 @@ pub struct UndoState {
 }
 
 impl UndoState {
+    /// True while the displayed buffer includes an unconfirmed IME edit.
+    pub(crate) fn has_preedit(&self) -> bool { self.composing.is_some() }
+
+    /// If the input target disappears or the IME is interrupted, restore the
+    /// last committed buffer instead of treating provisional text as a saveable edit.
+    pub(crate) fn cancel_preedit(&mut self, text: &mut String) -> bool {
+        if self.composing.is_none() { return true; }
+        let Some(baseline) = &self.baseline else { return false; };
+        text.clone_from(baseline);
+        self.composing = None;
+        true
+    }
+
     /// 今の本文を基準にする。開いた直後に呼ぶと、描画より前の変更も戻せる。
     pub fn begin(&mut self, text: &str) {
         self.baseline.get_or_insert_with(|| text.to_owned());

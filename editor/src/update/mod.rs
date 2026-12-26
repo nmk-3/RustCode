@@ -35,6 +35,55 @@ pub(crate) fn stock_data_member(path: &std::path::Path, directory: bool) -> bool
     archive_apply::stock_metadata(path,directory).is_ok()
 }
 
+#[cfg(unix)]
+pub(crate) fn official_language_lease(cache: &std::path::Path) -> Result<std::fs::File, String> {
+    archive_apply::posix_lease(cache, c"updates.lock", false).map_err(|error| {
+        if error == archive_release::Failure::Invalid {
+            "Invalid official language-pack update".to_owned()
+        } else {
+            "Another official language update is in progress".to_owned()
+        }
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn revalidate_official_language_lease(cache: &std::path::Path, lease: &std::fs::File) -> bool {
+    archive_apply::revalidate_posix_lease(cache, c"updates.lock", lease, false).is_ok()
+}
+
+// Run permission regressions in isolated copies of the test executable.
+// umask is process-wide: never change it in the parallel test runner.
+#[cfg(all(test, unix))]
+pub(crate) fn isolated_umasks(test: &str) -> bool {
+    const CHILD: &str = "RUSTCODE_TEST_ISOLATED_UMASK";
+    if std::env::var(CHILD).ok().as_deref() == Some(test) {
+        return true;
+    }
+    use std::os::unix::process::CommandExt;
+    for mask in [0o022, 0o002] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, test)
+            .env_remove("RUSTCODE_HOME");
+        // SAFETY: umask is async-signal-safe and runs only in the child
+        // between fork and exec. The parent's mask is unchanged.
+        unsafe {
+            command.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "umask {mask:o}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    false
+}
+
 // Hold the shared installation lease before settings or plug-ins are loaded.
 static PREPARED: std::sync::Mutex<Option<archive_apply::Installation>> =
     std::sync::Mutex::new(None);

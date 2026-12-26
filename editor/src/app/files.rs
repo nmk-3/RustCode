@@ -1,5 +1,5 @@
 //! フォルダーとファイルを開く・保存する・読み直す(担当: editor エージェント)。
-use crate::i18n::tf;
+use crate::i18n::{t, tf};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -205,8 +205,17 @@ impl App {
         self.add_tab(TabContent::Text(id));
     }
 
+    /// Save actions, including menu Save As and previously approved Overwrite,
+    /// must never persist an unresolved IME composition.
+    fn can_save_text(&mut self) -> bool {
+        if !self.is_composing() { return true; }
+        self.notify(t("Finish or cancel text composition first."));
+        false
+    }
+
     /// 保存する。ユーザーがキャンセルした場合や失敗した場合は false。
     pub(crate) fn save(&mut self, index: usize, save_as: bool, force: bool) -> bool {
+        if !self.can_save_text() { return false; }
         let Some(doc) = self.docs.get(index) else { return false };
         let path = match (&doc.path, save_as) {
             (Some(p), false) => p.clone(),
@@ -225,6 +234,7 @@ impl App {
     }
 
     pub(super) fn save_at(&mut self, index: usize, path: PathBuf, force: bool, export_if_oversize: bool) -> bool {
+        if !self.can_save_text() { return false; }
         let doc = &self.docs[index];
         let id = doc.id;
         // "Overwrite" only confirms an external edit. It cannot authorize replacing an
@@ -279,6 +289,7 @@ impl App {
 
     /// 1 つが失敗しても残りは保存する。すべて保存できたら true。
     pub(crate) fn save_all(&mut self) -> bool {
+        if !self.can_save_text() { return false; }
         // 保存でドキュメントが閉じると番号がずれるので、id でたどる。
         let dirty: Vec<u64> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| d.id).collect();
         let mut all = true;
