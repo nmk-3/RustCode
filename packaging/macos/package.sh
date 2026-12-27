@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Produce the official native, ad-hoc-signed Apple Silicon bundle.
+# Produce an official native, ad-hoc-signed macOS bundle for the host architecture.
 set -euo pipefail
 # Match the archive updater's stock permissions, independently of login umask.
 umask 022
@@ -9,12 +9,16 @@ if [[ $(uname -s) != Darwin ]]; then
     echo 'Build the macOS bundle on macOS.' >&2
     exit 1
 fi
-if [[ $(uname -m) != arm64 ]]; then
-    echo 'Official macOS packages require native Apple Silicon (arm64). v0.3.3 was the last Intel release.' >&2
+case "$(uname -m)" in
+    arm64) arch=arm64; target=aarch64-apple-darwin ;;
+    x86_64) arch=x86_64; target=x86_64-apple-darwin ;;
+    *) echo 'Unsupported Mac architecture.' >&2; exit 1 ;;
+esac
+# Do not accidentally build an Intel package under Rosetta on Apple Silicon.
+if [[ "$arch" == x86_64 && $(sysctl -in sysctl.proc_translated 2>/dev/null || true) == 1 ]]; then
+    echo 'Use a native shell on the matching Mac architecture.' >&2
     exit 1
 fi
-arch=arm64
-target=aarch64-apple-darwin
 version=$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' editor/Cargo.toml)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected one stable Cargo version.' >&2; exit 1; }
 if [[ -n ${RUSTCODE_RELEASE_TAG:-} && $RUSTCODE_RELEASE_TAG != "v$version" ]]; then

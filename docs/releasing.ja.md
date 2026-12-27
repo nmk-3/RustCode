@@ -59,16 +59,16 @@ Setup は既存の未選択言語パックを意図的に保持します。旧�
 
 ## GitHub からの公開
 
-1. 変更をコミットし、`main` を Push します。[CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml) の **check**、**check-linux**、**package**、**package-linux** ジョブ、および [macOS (Apple Silicon)](../.github/workflows/macos-preview.yml) のネイティブジョブの成功を待ちます。Windows、Linux、Apple Silicon のジョブはプラットフォームごとに別の配布物を作成します。
+1. 変更をコミットし、`main` を Push します。[CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml) の **check**、**check-linux**、**package**、**package-linux** ジョブ、および [macOS (Apple Silicon and Intel)](../.github/workflows/macos-preview.yml) の両アーキテクチャのネイティブジョブの成功を待ちます。各アーキテクチャで個別の配布物を作成します。
 2. GitHub Desktop の **History** を開き、検証済みコミットを右クリックして **Create Tag** を選択し、新バージョンと一致するタグを入力します。タグを origin に Push します。
-3. [Release](https://github.com/nmk-3/RustCode/actions/workflows/release.yml) はタグに対して Windows/Linux の CI を再実行し、Apple Silicon Mac のネイティブジョブも実行します。すべて成功すると検証済みの成果物から**下書き**を作成します。バージョン不一致またはジョブ失敗時はリリースを停止します。
-4. [Releases](https://github.com/nmk-3/RustCode/releases) を開き、下書きを確認します。Windows Setup とポータブル ZIP、Linux tarball、Apple Silicon の macOS ZIP、およびそれぞれの `.sha256` の**計8点**がアップロードされていることを確認してください。GitHub が生成するソースアーカイブは数に含めません。ダウンロードしたファイルを対応するハッシュファイルと照合します。クリーンな Windows アカウント、Ubuntu 24.04 デスクトップ、Apple Silicon Mac またはネイティブ ARM64 VM でテストし、実際に確認できた範囲を報告してください。Intel の公式プレビュー配布は v0.3.3 が最後です。以降は Intel 向け配布物を追加せず、過去の配布物は削除しないでください。正式リリースでは GitHub の prerelease チェックボックスをオフにします（v0.3.2 から Apple Silicon は正式版、v0.3.4 から Linux x86_64 も正式版です）。確認後、**Publish release** を選択します。
+3. [Release](https://github.com/nmk-3/RustCode/actions/workflows/release.yml) はタグに対して Windows/Linux の CI を再実行し、macOS の両ネイティブジョブを実行します。すべて成功すると検証済みの成果物から**下書き**を作成します。バージョン不一致またはジョブ失敗時はリリースを停止します。
+4. [Releases](https://github.com/nmk-3/RustCode/releases) を開き、下書きを確認します。Windows Setup とポータブル ZIP、Linux tarball、Apple Silicon と Intel の macOS ZIP、およびそれぞれの `.sha256` の**計10点**がアップロードされていることを確認してください。GitHub が生成するソースアーカイブは数に含めません。クリーンな Windows アカウント、Ubuntu 24.04 デスクトップ、Apple Silicon Mac またはネイティブ ARM64 VM でテストし、実際に確認できた範囲を報告します。Intel Mac 実機は未検証のため、Intel CI のビルド・自動テスト・パッケージ検査の成功を公開条件とし、注意を明記します。過去の配布物は削除しません。正式リリースでは GitHub の prerelease チェックボックスをオフにします。確認後、**Publish release** を選択します。
 
 Windows バイナリは未署名です。macOS バンドルはアドホック署名のみで、Developer ID 署名・公証はありません。ダウンロードしたアプリの起動が Gatekeeper で阻止される場合があります。ハッシュは**同一ビルド**のファイルと照合してください。今後署名を導入する場合は、ハッシュ計算とパッケージテストの前に署名します。Inno Setup の `AppId` は更新間で変更しないでください。
 
 ## 公開前の確認
 
-`main` の Windows・Linux CI と macOS Apple Silicon のジョブが成功したコミットに、`editor/Cargo.toml` と一致するタグを付けて送信します。タグの Release ワークフローは再検証して下書きを作ります。Windows のインストーラー・ZIP、Linux の `tar.xz`、Apple Silicon Mac の ZIP と各 `.sha256`（配布物4種・計8点）をダウンロードして照合し、対象 OS で試してから公開します。v0.3.2 から Apple Silicon は正式版、v0.3.4 から Linux x86_64 も正式版です。Intel プレビュー版は v0.3.3 が最後となり、以降の Intel CI・公式配布物・公式更新はありません。過去のリリースは残します。
+`main` の Windows・Linux CI と macOS 両アーキテクチャのジョブが成功したコミットに、`editor/Cargo.toml` と一致するタグを付けて送信します。タグの Release ワークフローは再検証して下書きを作ります。配布物5種と各 `.sha256`（計10点）をダウンロードして照合します。v0.3.2 から Apple Silicon は正式版、v0.3.4 から Linux x86_64 も正式版です。Intel 版は v1.0.0 から CI の成功を条件に配布を再開しますが、Intel Mac 実機での動作は未検証です。リリースノートとドキュメントで注意を明記し、過去のリリースは残します。
 
 ## Linux 開発ビルド
 
@@ -88,11 +88,11 @@ cargo run --manifest-path editor/Cargo.toml --locked
 
 ## macOS パッケージ
 
-Release ワークフローは **macOS (Apple Silicon)** のネイティブジョブを実行します。`RustCode-v…-macos-arm64-preview.zip` を対応するハッシュファイルで確認してください。Apple Silicon の ZIP を Windows、Linux の配布物とともに保持し、新規 Intel ZIP を公開しないでください。従来の自動アップデーターとの互換性のため、歴史的な `-preview.zip` というファイル名を維持します。[macOS のビルドと Finder のスモークテスト手順](../packaging/macos/README.md) を参照してください。Apple Silicon ビルドは macOS 14.0 を対象としますが、全 OS・ハードウェアの組み合わせで動作確認済みであることを示すものではありません。v0.3.3 以前の Intel 向け公開資産・タグは変更しません。旧 Intel 版の更新機能は自分のアーキテクチャと完全一致する配布物のみ確認するため、Intel 向け配布物がなくなると検証エラーを表示する場合があります。ARM 版を取得することはありません。
+Release ワークフローは Apple Silicon と Intel のネイティブ macOS ジョブを実行します。`RustCode-v…-macos-arm64-preview.zip` と `RustCode-v…-macos-x86_64-preview.zip` を、それぞれ対応するハッシュファイルで確認してください。従来の自動アップデーターとの互換性のため歴史的なファイル名を維持します。[macOS のビルドと Finder のスモークテスト手順](../packaging/macos/README.md) を参照してください。両ビルドは macOS 14.0 以降を対象とします。Intel CI はビルドと自動検証を行いますが、Intel 実機の動作・GUI 操作は未検証です。v0.3.3 以前の公開資産・タグは変更せず、ARM 版を Intel 版の代替として扱いません。
 
 ## アーカイブ更新のメタデータと検証
 
-- **アーカイブマーカーと変更履歴：** Windows ZIP と Linux `tar.xz` はパッケージの最上位ディレクトリ、Apple Silicon Mac の ZIP は `RustCode.app/Contents/Resources/` に `rustcode-archive.json` と `RELEASE_NOTES.md` があることを確認します。マーカーはパッケージされた Cargo バージョンと対応する種類（`windows-x64-zip`、`linux-x86_64`、`macos-arm64`）を含む必要があります。過去の `macos-x86_64` マーカーの認識は残しますが、公式 macOS パッケージ作成では新規生成しません。`RELEASE_NOTES.md` はそのリリースに対応する `CHANGELOG.md` のセクションのみ（UTF-8 で最大64 KiB）を含みます。
+- **アーカイブマーカーと変更履歴：** Windows ZIP と Linux `tar.xz` はパッケージの最上位ディレクトリ、各 macOS ZIP は `RustCode.app/Contents/Resources/` に `rustcode-archive.json` と `RELEASE_NOTES.md` があることを確認します。マーカーはパッケージされた Cargo バージョンと対応する種類（`windows-x64-zip`、`linux-x86_64`、`macos-arm64`、`macos-x86_64`）を含む必要があります。`RELEASE_NOTES.md` はそのリリースに対応する `CHANGELOG.md` のセクションのみ（UTF-8 で最大64 KiB）を含みます。
 - **ハッシュマニフェスト：** Windows ZIP には同梱プラグインファイルの SHA-256 をソート順で記載した `rustcode-plugins.sha256` を含めます。Windows ZIP と Linux `tar.xz` の両方には、マーカーとハッシュ一覧自体を除く全管理対象ファイル（`RELEASE_NOTES.md` を含む）の SHA-256 をソート順で記載した `rustcode-payload.sha256` を含めます。Mac バンドルは追加のハッシュ一覧ではなくアドホック署名を使用します。Windows Setup は同じ `RELEASE_NOTES.md` をインストールしますが、アーカイブマーカーやハッシュマニフェストは含めません。
 - **公開前のスモークテスト：** 新たな単独の配布ファイルは不要です。公開前に全ハッシュとファイルパスを確認したうえで、更新確認と延期、対応アーキテクチャで同じインストール先への正常更新、再起動時の変更履歴の一度だけの表示、2回目の更新（管理対象の復旧バックアップが最大1つであること）、設定と自作プラグインの保持、認識できないファイルやバックアップのために更新できない場合の安全な拒否、失敗・ロールバック時の挙動をスモークテストします。静的な確認やパッケージビルドの成功だけでは、ネイティブ環境でのアップデーターの動作が確認されたことにはなりません。
 

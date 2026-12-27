@@ -12,10 +12,12 @@ const LATEST: &str = "https://api.github.com/repos/nmk-3/RustCode/releases/lates
 const DOWNLOAD: &str = "https://github.com/nmk-3/RustCode/releases/download";
 const MAX_JSON: u64 = 1024 * 1024;
 const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
-// Intel bundles through v0.3.3 remain historical assets; later official releases are ARM-only.
-const LAST_INTEL: [u16; 3] = [0, 3, 3];
+// Keep the historical Intel bundles and the deliberate retirement gap.
+// Official Intel distribution resumes from v1.0.0; its exact asset is still required.
+const LAST_HISTORICAL_INTEL: [u16; 3] = [0, 3, 3];
+const FIRST_RESTORED_INTEL: [u16; 3] = [1, 0, 0];
 
-/// The three current archive kinds and the historical Intel Mac archive.
+/// Four architecture-specific archive kinds. A machine normally requests only one.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ArchiveKind {
@@ -37,7 +39,9 @@ impl ArchiveKind {
     }
 
     fn eligible_version(self, version: &str) -> bool {
-        numbers(version).is_some_and(|v| self != Self::MacX64 || v <= LAST_INTEL)
+        numbers(version).is_some_and(|v| {
+            self != Self::MacX64 || v <= LAST_HISTORICAL_INTEL || v >= FIRST_RESTORED_INTEL
+        })
     }
 
     fn url(self, version: &str) -> String {
@@ -99,7 +103,7 @@ fn parse(
         return Ok(None);
     }
     if !kind.eligible_version(version) {
-        return Ok(None); // Intel Mac has no official release after v0.3.3.
+        return Ok(None); // No official Intel archive during the retirement gap.
     }
     let name = kind.filename(version);
     let mut candidates = published.assets.iter().filter(|a| a.name == name);
@@ -278,26 +282,51 @@ mod tests {
     }
 
     #[test]
-    fn intel_mac_is_historical_only_and_never_accepts_an_arm_asset() {
-        let kind = ArchiveKind::MacX64;
+    fn intel_mac_restores_distribution_without_filling_the_retirement_gap() {
+        let intel = ArchiveKind::MacX64;
+        let arm = ArchiveKind::MacArm64;
+        let metadata_for = |kind: ArchiveKind, version: &str| {
+            json!({"tag_name": format!("v{version}"), "draft":false, "prerelease":false,
+                "assets":[{"name":kind.filename(version), "state":"uploaded", "size":3,
+                    "digest":ABC_SHA,"browser_download_url":kind.url(version)}]})
+        };
+        let parse_for = |data: &Value, current: &str, kind: ArchiveKind| {
+            parse(&serde_json::to_vec(data).unwrap(), current, kind)
+        };
         let last = "0.3.3";
-        let historical = json!({"tag_name": format!("v{last}"), "draft":false, "prerelease":false,
-            "assets":[{"name":kind.filename(last), "state":"uploaded", "size":3,
-                "digest":ABC_SHA,"browser_download_url":kind.url(last)}]});
-        let offer = parse(&serde_json::to_vec(&historical).unwrap(), "0.3.2", kind).unwrap().unwrap();
-        assert_eq!((offer.kind, offer.version.as_str()), (kind, last));
-        assert_eq!(kind.filename(last), "RustCode-v0.3.3-macos-x86_64-preview.zip");
-        assert_eq!(parse(&serde_json::to_vec(&historical).unwrap(), last, kind), Ok(None));
+        let historical = metadata_for(intel, last);
+        let offer = parse_for(&historical, "0.3.2", intel).unwrap().unwrap();
+        assert_eq!((offer.kind, offer.version.as_str()), (intel, last));
+        assert_eq!(intel.filename(last), "RustCode-v0.3.3-macos-x86_64-preview.zip");
+        assert_eq!(parse_for(&historical, last, intel), Ok(None));
 
-        // A post-retirement release will normally contain only the ARM archive.
-        let arm = metadata(ArchiveKind::MacArm64);
-        assert_eq!(parse_json(&arm, kind), Ok(None));
-        assert_eq!(parse_json(&arm, ArchiveKind::MacArm64).unwrap().unwrap().kind, ArchiveKind::MacArm64);
-        // An accidentally published Intel asset after retirement is not eligible either.
-        assert_eq!(parse_json(&metadata(kind), kind), Ok(None));
-        let mut future = offer;
-        future.version = VERSION.to_owned();
-        assert_eq!(download_verified(&future, &mut Vec::new(), &AtomicBool::new(false)), Err(Failure::Invalid));
+        for gap in ["0.3.4", "0.10.0", "0.65535.65535"] {
+            let arm_only = metadata_for(arm, gap);
+            assert_eq!(parse_for(&arm_only, last, intel), Ok(None));
+            assert_eq!(parse_for(&arm_only, last, arm).unwrap().unwrap().kind, arm);
+            assert_eq!(parse_for(&metadata_for(intel, gap), last, intel), Ok(None));
+            let mut ineligible = offer.clone();
+            ineligible.version = gap.into();
+            assert_eq!(
+                download_verified(&ineligible, &mut Vec::new(), &AtomicBool::new(false)),
+                Err(Failure::Invalid)
+            );
+        }
+
+        for restored in ["1.0.0", "1.0.1", "2.0.0"] {
+            let intel_only = metadata_for(intel, restored);
+            let arm_only = metadata_for(arm, restored);
+            assert_eq!(parse_for(&intel_only, last, arm), Err(Failure::Invalid));
+            assert_eq!(parse_for(&arm_only, last, intel), Err(Failure::Invalid));
+            let mut both = intel_only.clone();
+            both["assets"].as_array_mut().unwrap().push(arm_only["assets"][0].clone());
+            for kind in [intel, arm] {
+                let selected = parse_for(&both, last, kind).unwrap().unwrap();
+                assert_eq!((selected.kind, selected.version.as_str()), (kind, restored));
+                assert_eq!(parse_for(&both, restored, kind), Ok(None));
+                assert_eq!(parse_for(&both, "3.0.0", kind), Ok(None));
+            }
+        }
     }
 
     #[test]

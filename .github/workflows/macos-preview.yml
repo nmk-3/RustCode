@@ -1,4 +1,4 @@
-name: macOS (Apple Silicon)
+name: macOS (Apple Silicon and Intel)
 on:
   push:
     branches: [main]
@@ -9,7 +9,15 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
@@ -19,6 +27,7 @@ jobs:
           persist-credentials: false
       - name: Prepare native toolchain
         run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
           rustup update stable --no-self-update
           rustup default stable
           rustup component add clippy rust-analyzer rust-src
@@ -41,21 +50,21 @@ jobs:
         env:
           RUSTCODE_I18N_STRICT: "1"
         run: cargo test --locked -- --test-threads=5
-      - name: Package native Apple Silicon bundle
+      - name: Package native macOS bundle
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then export RUSTCODE_RELEASE_TAG="$GITHUB_REF_NAME"; fi
           bash packaging/macos/package.sh
       - name: Verify archive layout and signature
         run: |
           set -euo pipefail
-          (cd dist && shasum -a 256 -c RustCode-v*-macos-arm64-preview.zip.sha256)
+          (cd dist && shasum -a 256 -c RustCode-v*-macos-${{ matrix.arch }}-preview.zip.sha256)
           tmp=$(mktemp -d)
           trap 'rm -r -- "$tmp"' EXIT
-          ditto -x -k dist/RustCode-v*-macos-arm64-preview.zip "$tmp"
+          ditto -x -k dist/RustCode-v*-macos-${{ matrix.arch }}-preview.zip "$tmp"
           app="$tmp/RustCode.app"
           codesign --verify --strict "$app"
           file "$app/Contents/MacOS/rustcode"
-          test "$(lipo -archs "$app/Contents/MacOS/rustcode")" = "arm64"
+          test "$(lipo -archs "$app/Contents/MacOS/rustcode")" = "${{ matrix.arch }}"
           test "$(find "$app/Contents/Resources/plugins" -name plugin.toml | wc -l | tr -d ' ')" = 9
           test -s "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
       - name: Attempt native app startup smoke
@@ -64,7 +73,7 @@ jobs:
           tmp=$(mktemp -d)
           pid=''
           trap 'if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -r -- "$tmp"' EXIT
-          ditto -x -k dist/RustCode-v*-macos-arm64-preview.zip "$tmp"
+          ditto -x -k dist/RustCode-v*-macos-${{ matrix.arch }}-preview.zip "$tmp"
           mkdir "$tmp/home"
           printf 'RustCode macOS startup smoke\n' > "$tmp/smoke.txt"
           unset RUSTCODE_HOME
@@ -86,9 +95,9 @@ jobs:
           echo 'The native process stayed alive for 12 seconds. GUI interaction requires separate desktop testing.'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: RustCode-macos-arm64-preview
+          name: RustCode-macos-${{ matrix.arch }}-preview
           if-no-files-found: error
           compression-level: 0
           path: |
-            dist/RustCode-v*-macos-arm64-preview.zip
-            dist/RustCode-v*-macos-arm64-preview.zip.sha256
+            dist/RustCode-v*-macos-${{ matrix.arch }}-preview.zip
+            dist/RustCode-v*-macos-${{ matrix.arch }}-preview.zip.sha256

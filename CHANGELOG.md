@@ -4,19 +4,21 @@
 
 **RustCode 1.0.0 marks the first major stable release, focused on reliability, safety and bug fixes across Windows, macOS and Linux.**
 
+Intel Mac distribution resumes in this release. **Physical Intel Mac operation has not been verified.** Intel builds and automated tests are separate release CI requirements.
+
 ### Update summary (en)
 
 - **Files & updates**: Improve safe saving, FAT32 compatibility, file identity checks and interrupted-update recovery.
 - **Editor & LSP**: Fix completion, formatting, diagnostics, navigation and editing behavior; clarify the file search limit.
 - **Terminal & Git**: Improve terminal output and selection, Git operations and cross-platform file handling.
-- **Plugins & stability**: Strengthen permission checks, process and storage cleanup, and error handling.
+- **Plugins & stability**: Strengthen permission checks, process and storage cleanup, and error handling; resume Intel Mac distribution (physical device unverified).
 
 ### Update summary (ja)
 
 - **保存・更新**: 安全な保存、FAT32互換性、ファイルの同一性確認、更新時の復旧を改善。
 - **エディター・LSP**: 補完、整形、診断、移動、編集を修正し、ファイル検索の上限を明示。
 - **ターミナル・Git**: 端末の出力と選択、Git操作、OS間のファイル処理を改善。
-- **プラグイン・安定性**: 権限検証、プロセスと保存データの管理、エラー処理を強化。
+- **プラグイン・安定性**: 権限検証、プロセスと保存データの管理、エラー処理を強化。Intel Mac版の配布を再開（実機未検証）。
 
 ### What's changed
 
@@ -34,7 +36,7 @@ Use Help → Check for Updates or the matching package from the official release
 
 - Windows 10/11 x64: `RustCode-v1.0.0-windows-x64-setup.exe` or `RustCode-v1.0.0-windows-x64.zip`.
 - Linux x86-64: `RustCode-v1.0.0-linux-x86_64.tar.xz` (Ubuntu Desktop 24.04 is the tested baseline; glibc 2.39 or later).
-- macOS 14 or later, Apple Silicon: `RustCode-v1.0.0-macos-arm64-preview.zip`. The historical filename is retained for updater compatibility; the distribution is stable. The app is ad-hoc signed, not Developer ID signed or notarized. Gatekeeper may block launch; leave it enabled. Intel Mac distribution ended with v0.3.3.
+- macOS 14 or later: `RustCode-v1.0.0-macos-arm64-preview.zip` for Apple Silicon or `RustCode-v1.0.0-macos-x86_64-preview.zip` for Intel. **Physical Intel Mac operation is unverified.** Both historical filenames are retained for updater compatibility. The app is ad-hoc signed, not Developer ID signed or notarized. Gatekeeper may block launch; leave it enabled.
 
 Automatic archive updates remain restricted to eligible protected installation locations; unsupported locations need manual updates. If the previous version cannot update automatically, use a verified full package. Keep recovery folders when troubleshooting an interrupted update.
 
@@ -45,15 +47,15 @@ RustCode 1.0.0 は、独立した監査と三OSの検証で発見した不具合
 - 保存・更新：WindowsのFAT32保存、実行パスの大文字・小文字によるZIP更新不良、更新中断からの復旧を改善。安全に確認できない復旧ファイルは保持します。通常エディターの8 MiB上限は維持し、プラグインの既存32 MiB範囲の書込みを修正しました。
 - エディター・言語サーバー：補完、整形、診断、移動、Undoなどを改善。Ctrl+Pのファイル検索は2万件の上限を維持し、上限に達すると案内を表示します。
 - Git・ターミナル・プラグイン：パス・権限・プロセス・端末出力や選択、設定と復旧処理の不具合を修正し、同梱9言語パックも更新しました。
-- 配布対象：Windows 10/11 x64、Linux x86-64、Apple SiliconのmacOS 14以降。Intel Macの新規配布はありません。Apple Silicon ZIPの歴史的な `-preview.zip` ファイル名は既存更新との互換性のため維持しています。
+- 配布対象：Windows 10/11 x64、Linux x86-64、macOS 14以降（Apple Silicon・Intel）。Intel版は配布再開しますが、**Intel Mac実機での動作は未検証です。** 両ZIPの歴史的な `-preview.zip` ファイル名は既存更新との互換性のため維持しています。
 
 ヘルプから更新を確認するか、対応する配布物とSHA-256を照合して手動更新してください。更新に失敗した場合は設定・個人用プラグインと復旧フォルダーを保持してから、検証済みのパッケージを使用してください。GatekeeperなどOSの保護は無効にしないでください。
 
 ### Verification and limitations / 検証範囲
 
-The pre-release source passed 3,159 native regression tests across Windows, Apple Silicon macOS and Ubuntu Linux with zero failures and strict Clippy checks. Targeted native checks covered local FAT32 saves, macOS file metadata and terminal behavior, selected language servers, and Linux X11/Wayland file dialogs, saves and terminal output. Release package CI and actual upgrade/restart paths are separate checks. Native Japanese IME conversion, exFAT and SELinux enforcing were not verified in this final audit; not every supported OS configuration or language server has been individually tested.
+The pre-release source passed 3,159 native regression tests across Windows, Apple Silicon macOS and Ubuntu Linux with zero failures and strict Clippy checks. Targeted native checks covered local FAT32 saves, macOS file metadata and terminal behavior, selected language servers, and Linux X11/Wayland file dialogs, saves and terminal output. Release package CI and actual upgrade/restart paths are separate checks. Physical Intel Mac operation, native Japanese IME conversion, exFAT and SELinux enforcing were not verified in this audit; not every supported OS configuration or language server has been individually tested.
 
-公開前のソース検証ではWindows・Apple Silicon macOS・Ubuntu Linuxの合計3,159件に成功し、失敗0件・厳格なClippy検証も成功しました。FAT32保存、Macの保存属性と端末、一部実言語サーバー、LinuxのX11/Waylandのファイル選択・保存・端末を確認済みです。今回の確認には正式配布物によるすべての更新・再起動経路、日本語IMEの実変換、exFAT、SELinux enforcing、全環境・全言語サーバーの実機検証は含まれません。
+公開前のソース検証ではWindows・Apple Silicon macOS・Ubuntu Linuxの合計3,159件に成功し、失敗0件・厳格なClippy検証も成功しました。FAT32保存、Macの保存属性と端末、一部実言語サーバー、LinuxのX11/Waylandのファイル選択・保存・端末を確認済みです。今回の確認にはIntel Mac実機、正式配布物によるすべての更新・再起動経路、日本語IMEの実変換、exFAT、SELinux enforcing、全環境・全言語サーバーの実機検証は含まれません。
 
 [Full changelog](https://github.com/nmk-3/RustCode/compare/v0.3.4...v1.0.0) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v1.0.0/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
 

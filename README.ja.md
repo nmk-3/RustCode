@@ -2,12 +2,12 @@
 
 # RustCode
 
-**Windows・Linux・macOS（Apple Silicon）で使える、Rust 製の軽量なコードエディターです。**<br>
+**Windows・Linux・macOS で使える、Rust 製の軽量なコードエディターです。**<br>
 ファイルを並べて編集し、内蔵ターミナルでコマンドを実行し、Git の変更を同じ画面で確認できます。
 
 [![CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml/badge.svg)](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platforms: Windows, macOS Apple Silicon, Linux](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20Apple%20Silicon%20%7C%20Linux-lightgrey)
+![Platforms: Windows, macOS, Linux](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
 **[最新版をダウンロード](https://github.com/nmk-3/RustCode/releases)** · [公式サイト](https://rustcode.net/) · [インストール](#インストール) · [主なキー操作](#主なキー操作) · [プラグイン](#プラグイン) · [English](README.md)
 
@@ -17,7 +17,7 @@
 
 ## インストール
 
-Windows 10 / 11（x64）、macOS Apple Silicon、Linux x86_64向けです。[Releases](https://github.com/nmk-3/RustCode/releases) の **Assets** から環境に合わせてダウンロードします。
+Windows 10 / 11（x64）、macOS（Apple Silicon・Intel）、Linux x86_64向けです。[Releases](https://github.com/nmk-3/RustCode/releases) の **Assets** から環境に合わせてダウンロードします。
 
 | 配布ファイル | 起動方法 |
 | --- | --- |
@@ -25,12 +25,13 @@ Windows 10 / 11（x64）、macOS Apple Silicon、Linux x86_64向けです。[Rel
 | **Windows ポータブル版** · `RustCode-v…-windows-x64.zip` | 書き込み可能なフォルダーにすべて展開し、`rustcode.exe` を実行します。`plugins` は exe の隣に置いてください。 |
 | **Linux x86_64** · `RustCode-v…-linux-x86_64.tar.xz` | Ubuntu Desktop 24.04 / Debian 13（glibc 2.39 以上）向け。フォルダーごと展開して `./rustcode` を実行します。インストーラーは不要です。 |
 | **macOS Apple Silicon** · `RustCode-v…-macos-arm64-preview.zip` | M シリーズのチップを搭載した Mac 用です。ZIP を検証し、`RustCode.app` を丸ごと展開します。 |
+| **macOS Intel（実機未検証）** · `RustCode-v…-macos-x86_64-preview.zip` | Intel プロセッサを搭載した Mac 用です。ZIP を検証し、`RustCode.app` を丸ごと展開します。 |
 
 **OS ごとの注意点**
 
 - **Windows:** インストーラーと本体は未署名のため、Windows SmartScreen の警告が出ることがあります。ダウンロード後は PowerShell で `Get-FileHash .\ファイル名.exe -Algorithm SHA256` を実行し、同名の `.sha256` と照合してください。GitHub の **Source code** は[自分でビルドする方向け](#ソースからビルドする)です。
 - **Linux:** X11 では `libxkbcommon-x11-0` が必要です。ファイル選択ダイアログには動作する `xdg-desktop-portal` のファイル選択バックエンド、または `zenity` が必要です。v0.3.4 から Linux は正式版です。検証済みの基準は Ubuntu Desktop 24.04 x86_64 です。他の glibc 2.39 以上のディストリビューション・デスクトップ環境のすべてを検証したわけではなく、監査 VM での日本語 IME の実変換は未確認です。詳しくは [Linux 版の詳細](packaging/linux/README.ja.md)を参照してください。
-- **macOS:** 「この Mac について」で Apple 製チップを確認し、`shasum -a 256 -c RustCode-v1.0.0-macos-arm64-preview.zip.sha256` で照合してください（バージョンは入手したものに合わせてください）。Apple Silicon 版の下限は macOS 14.0 ですが、全バージョン・機種で動作確認済みではありません。アドホック署名のみで Developer ID 署名・公証はなく、Gatekeeper により起動できない場合があります。v0.3.2 から Apple Silicon は正式版で、既存の自動更新と互換性を保つため `-preview.zip` のファイル名を維持します。**Intel Mac：** [v0.3.3](https://github.com/nmk-3/RustCode/releases/tag/v0.3.3) が最後の公式 Intel プレビュー版です。v0.3.4 以降は新規 Intel 配布物・公式更新を提供しません。既存リリースは残りますが、Apple Silicon 版は Intel Mac では動作しません。詳しくは [macOS 版の詳細](packaging/macos/README.md)を参照してください。
+- **macOS:** 「この Mac について」で「チップ」（Apple Silicon）または「プロセッサ」（Intel）を確認し、対応する ZIP を `shasum -a 256 -c RustCode-v1.0.0-macos-arm64-preview.zip.sha256` で照合してください（Intel は `arm64` を `x86_64` に変更し、バージョンは入手したものに合わせます）。両方とも macOS 14.0 以降を対象としています。Apple Silicon は ARM64 macOS VM で動作確認済みで v0.3.2 から正式版です。**Intel 版は v1.0.0 で配布を再開しますが、Intel Mac 実機での動作は未検証です。** Intel CI のビルド・自動テストの成功を公開条件とし、実機検証とは区別します。両 ZIP の歴史的な `-preview.zip` ファイル名は既存自動更新との互換性のため維持します。アドホック署名のみで Developer ID 署名・公証はなく、Gatekeeper により起動できない場合があります。詳しくは [macOS 版の詳細](packaging/macos/README.md)を参照してください。
 
 **最初の操作**　`Ctrl+Shift+O`（Mac は `⌘⇧O`）でフォルダーを開き、`Ctrl+P`（`⌘P`）でファイル検索、`Ctrl+Shift+P`（`⌘⇧P`）でコマンド一覧を開けます。内容がわかるフォルダーだけを信頼してください。
 
@@ -39,7 +40,7 @@ Windows 10 / 11（x64）、macOS Apple Silicon、Linux x86_64向けです。[Rel
 - **Windows インストーラー版:** GitHub の安定版を自動で確認し（SHA-256 検証）、最後の RustCode ウィンドウを閉じたときに適用します。バージョン更新に成功した後の初回起動では変更履歴を一度だけ表示します（新規インストールでは表示しません）。自動更新は **設定 → 更新** でオフにでき、**ヘルプ → 更新を確認** から手動確認も可能です。RustCode を閉じて新しいインストーラーを上書き実行することもできます。削除は Windows の **設定 → アプリ** から行い、`data` 内の設定と `plugins` の自作プラグインはインストール先（既定は `%LOCALAPPDATA%\Programs\RustCode`）に残ります。
 - **アーカイブ版（Windows ZIP・Linux・macOS）:** 更新のたびに確認が出ます（後回しにすれば現在の版をそのまま使えます）。配布物を検証してから現在のインストール先を変えずに新版を適用し、復旧用に管理する直前のパッケージは最大 1 世代です。既存の復旧用バックアップを安全に確認できない場合は置き換えを中止します。承認後は作業を保存して RustCode を終了し、普段と同じ場所から起動するとその版の変更履歴が一度だけ表示されます。
   - アプリ内更新の対象は安全性を確認できる自分所有の場所にある対応パッケージのみで、管理者権限は要求しません。Windows ZIP 版と macOS 版の自動更新はユーザープロファイルまたはホーム配下の対応場所に限られ、D ドライブ直下のフォルダーや /Applications などは手動更新してください。v0.3.0 などの旧アーカイブ、自作ビルド、安全に更新できない配置では手動でダウンロード・SHA-256 検証して更新してください。
-  - macOS の一部環境では v0.3.2 / v0.3.3 が正常なアーカイブを更新検証で拒否することがあります。その場合は RustCode を終了し、Apple Silicon 用 ZIP と SHA-256 を照合し、個人データをバックアップして手動更新してください。Gatekeeper は無効にしないでください。Windows ZIP の旧版でも、OS が所有する安全なプロファイル祖先が拒否される場合は手動更新してください。
+  - macOS の一部環境では v0.3.2 / v0.3.3 が正常なアーカイブを更新検証で拒否することがあります。その場合は RustCode を終了し、Mac のアーキテクチャに合う ZIP と SHA-256 を照合し、個人データをバックアップして手動更新してください。Gatekeeper は無効にしないでください。Windows ZIP の旧版でも、OS が所有する安全なプロファイル祖先が拒否される場合は手動更新してください。
   - Linux のアーカイブ更新は `umask 0002` でも専用のロックと展開用ディレクトリを保護して作成します。安全な専用キャッシュ内にある確認済みの空の旧ロックだけを修復し、共有されている場所や安全性を確認できないインストール先・データ領域の権限は変更せず、更新を拒否します。
   - Windows ZIP 版は `data` と追加した個人用プラグインを保持します（同梱ファイルの変更や想定外ファイルがあると自動更新を中止する場合があります）。Linux は XDG ディレクトリ、macOS は Application Support に設定を保存します。手動更新の前は設定と個人用プラグインをバックアップしてください。Mac の Gatekeeper の扱いは変わりません。
 
