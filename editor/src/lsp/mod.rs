@@ -50,7 +50,7 @@ pub(crate) use text::lexical_key as path_key;
 #[cfg(windows)]
 pub(crate) use text::key as resolved_path_key;
 #[cfg(windows)]
-pub(crate) use text::{current_document_alias, diagnostic_alias, entry_spelling};
+pub(crate) use text::{current_document_alias, diagnostic_alias, explorer_entry_spelling};
 pub(crate) use text::normalize as normalize_path;
 
 use crate::trust::{self, Trust};

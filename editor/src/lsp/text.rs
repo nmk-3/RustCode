@@ -198,6 +198,14 @@ pub(crate) fn entry_spelling(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// A native Explorer spelling can only lose its verbatim prefix when the
+/// stored name itself is representable in the ordinary Win32 namespace.
+#[cfg(windows)]
+pub(crate) fn explorer_entry_spelling(path: &Path) -> Option<PathBuf> {
+    let stored = entry_spelling(path)?;
+    plain_windows_spelling(&stored).then(|| normalize(&stored))
+}
+
 /// Permit an ASCII case alias of the already-open document only when every
 /// actual parent directory proves case-insensitive. Never open the requested
 /// (plugin-controlled) spelling; case-sensitive/unknown directories fail closed.

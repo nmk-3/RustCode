@@ -96,8 +96,7 @@ fn disk_spelling(path: &Path) -> PathBuf {
 // only its still-existing parent may need its spelling resolved.
 #[cfg(windows)]
 fn disk_spelling(path: &Path) -> PathBuf {
-    crate::lsp::entry_spelling(path)
-        .map_or_else(|| path.to_owned(), |p| crate::lsp::normalize_path(&p))
+    crate::lsp::explorer_entry_spelling(path).unwrap_or_else(|| path.to_owned())
 }
 
 #[cfg(any(target_os = "macos", windows))]

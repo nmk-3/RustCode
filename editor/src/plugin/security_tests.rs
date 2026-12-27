@@ -224,9 +224,22 @@ fn storing_big_values_back_to_back_is_refused_so_the_disk_cannot_be_flooded() {
     assert!(matches!(&effects[..], [PluginEffect::Notify(m)] if m.contains("too often")), "{effects:?}");
     // 小さな値を続けて保存するぶんには、間はほとんどあかない。
     host.services.borrow_mut().storage_next.clear();
-    temp.plugin("t", ACT, r#"fn act() { for i in 0..50 { storage_set("k", i); } notify("ok"); }"#);
+    // Exercise 50 consecutive writes through the same owner without conflating
+    // disk-write throttling with the per-invocation script execution deadline.
+    temp.plugin("t", ACT, r#"fn act() {
+        let old = storage_get("k");
+        let next = if old == () { 1 } else { old + 1 };
+        storage_set("k", next);
+        notify("ok");
+    }"#);
     let mut host = temp.host();
-    assert_eq!(host.run_command("plugin.t.act", &ctx()), [PluginEffect::Notify("ok".into())]);
+    for _ in 0..50 {
+        assert_eq!(host.run_command("plugin.t.act", &ctx()), [PluginEffect::Notify("ok".into())]);
+    }
+    let stored: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(super::api::storage_path(&temp.data(), "t")).unwrap()
+    ).unwrap();
+    assert_eq!(stored["k"], serde_json::json!(50));
 }
 
 #[test]

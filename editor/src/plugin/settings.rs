@@ -20,7 +20,19 @@ pub struct PluginSettings {
 
 /// Serializes owner discovery against other instances and ordinary setting writes.
 /// The stable sidecar is never renamed with the JSON file.
-pub(super) struct OwnerScan { _guard: Option<File> }
+pub(super) struct OwnerScan { guard: Option<File> }
+
+impl Drop for OwnerScan {
+    fn drop(&mut self) {
+        // Unix flock belongs to the open file description, not the descriptor.
+        // A simultaneous fork can briefly inherit it even with CLOEXEC set.
+        // Release the scan lock at the end of its scope, before closing our
+        // descriptor, so an unrelated child cannot delay the next scan.
+        if let Some(guard) = &self.guard {
+            let _ = guard.unlock();
+        }
+    }
+}
 
 fn read_values(path: &Path) -> io::Result<Values> {
     match File::open(path) {
@@ -85,15 +97,17 @@ impl PluginSettings {
     }
 
     pub(super) fn begin_scan(&mut self) -> io::Result<OwnerScan> {
-        let Some(file) = &self.file else { return Ok(OwnerScan { _guard: None }) };
+        let Some(file) = &self.file else { return Ok(OwnerScan { guard: None }) };
         let lock = open_lock(&file.with_extension("json.lock"))?;
         lock.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
             std::fs::TryLockError::Error(error) => error,
         })?;
+        // Guard the lock immediately, including an error while reading settings.
+        let scan = OwnerScan { guard: Some(lock) };
         // Don't overwrite unreadable or malformed settings with an empty map.
         self.values = read_values(file)?;
-        Ok(OwnerScan { _guard: Some(lock) })
+        Ok(scan)
     }
 
     pub(super) fn absent_owners(&self, present: &BTreeSet<String>) -> Vec<String> {
@@ -235,6 +249,27 @@ fn archive_storage(path: &Path) -> io::Result<Option<PathBuf>> {
 mod rollback_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn owner_scan_releases_flock_even_if_a_descriptor_was_inherited() {
+        let dir = crate::paths::TempDir::new("plugin-scan-inherited");
+        let path = dir.0.join("settings.json");
+        let mut first = PluginSettings::load(path.clone());
+        let mut second = PluginSettings::load(path);
+        let scan = first.begin_scan().unwrap();
+        // A duplicated descriptor shares the flock just as a forked child does.
+        let inherited = scan.guard.as_ref().unwrap().try_clone().unwrap();
+        assert!(matches!(second.begin_scan(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        drop(scan);
+        // The logical scan is over, even if the other descriptor has not closed.
+        let next = second.begin_scan().expect("completed scan retained its lock");
+        assert!(matches!(first.begin_scan(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        drop(inherited);
+        // Closing the old descriptor must not unlock the second scan.
+        assert!(matches!(first.begin_scan(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        drop(next);
+        assert!(first.begin_scan().is_ok());
+    }
     #[test]
     fn active_owner_blocks_transfer_until_both_editors_close() {
         let dir = crate::paths::TempDir::with_plugins();

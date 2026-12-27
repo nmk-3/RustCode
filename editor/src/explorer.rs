@@ -876,6 +876,13 @@ impl Explorer {
 
     fn reveal_entry(&mut self, root: &Path, path: &Path, is_dir: bool) -> bool {
         // Store the tree's spelling, rather than the native file picker's alias.
+        // The Windows workspace root uses the stored spelling, while a tab or
+        // file picker may retain an 8.3 name or alternate case. Resolve only
+        // when revealing (not on every frame) and keep the exact root match.
+        #[cfg(windows)]
+        let stored = crate::lsp::explorer_entry_spelling(path);
+        #[cfg(windows)]
+        let path = stored.as_deref().filter(|p| p.starts_with(root)).unwrap_or(path);
         let Some(relative) = crate::paths::explorer_relative(path, root) else { return false };
         let mapped;
         let path = if path.starts_with(root) { path } else {
@@ -1525,6 +1532,33 @@ mod tests {
             assert_eq!(tree.selected, Some((root.join("docs"), true)));
             assert_eq!(tree.target_dir(&root), root.join("docs"));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reveal_uses_the_stored_windows_spelling_without_merging_siblings() {
+        let fixture = crate::paths::TempDir::new("explorer-spelling");
+        let workspace = fixture.0.join("WorkspaceCase");
+        let shown = workspace.join("Nested/Note.txt");
+        std::fs::create_dir_all(shown.parent().unwrap()).unwrap();
+        std::fs::write(&shown, "").unwrap();
+        let Some(root) = crate::lsp::explorer_entry_spelling(&workspace) else { return };
+        let shown = root.join("Nested/Note.txt");
+        let alias = root.with_file_name("workspacecase").join("nested/NOTE.TXT");
+        if !alias.is_file() { return; } // A case-sensitive fixture is not an alias.
+        assert!(!alias.starts_with(&root));
+        let mut tree = Explorer::default();
+        tree.set_root(root.clone());
+        tree.follow_active(&root, Some(&alias));
+        assert_eq!(tree.selected, Some((shown.clone(), false)));
+        assert_eq!(tree.scroll_to.as_ref(), Some(&shown));
+        assert!(tree.expanded.contains(&root.join("Nested")));
+        tree.reveal_while_editing(alias.parent().unwrap(), true, Some(&alias));
+        tree.follow_active(&root, Some(&alias));
+        assert_eq!(tree.selected, Some((root.join("Nested"), true)));
+        let outside = fixture.file("WorkspaceCase-other/Note.txt", "");
+        tree.reveal_while_editing(&outside, false, Some(&alias));
+        assert_eq!(tree.selected, Some((root.join("Nested"), true)));
     }
 
     #[test]

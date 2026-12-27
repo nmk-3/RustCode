@@ -440,6 +440,8 @@ fn dialog_answers_reach_the_callback_and_stop_with_the_plugin() {
 
     host.run_command("plugin.p.act", &ctx());
     host.load(&temp.plugins(), &BTreeSet::new());
+    assert!(!host.scan_retry_pending(), "reload unexpectedly deferred on the scan lease");
+    assert_eq!(host.take_scan_error(), None, "reload failed");
     assert!(!host.has_dialog());
     assert!(host.next_delivery().is_none());
     assert_eq!(host.services.borrow().tasks.running(), 0);

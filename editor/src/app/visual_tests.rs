@@ -277,13 +277,18 @@ fn long_and_japanese_names_are_shortened_with_an_ellipsis_not_cut() {
     h.app.explorer.reveal(&ws.0.join("a/b/c/d/e/f/g/h/i/j/deep_file_with_a_name_that_is_also_long_enough.ts"));
     let ctx = h.ctx.clone();
     h.app.run_command("view.explorer", Some(&ctx));
+    // Independent directory loads can finish in any order. Wait for all
+    // expected rows, not just the deepest one, under a bounded deadline.
     let mut shot = audit::settle(&mut h, NORMAL, 1.0);
-    // 一覧の読み込みは別スレッド。負荷が高いと間に合わないことがあるので、現れるまで少し待つ。
-    for _ in 0..50 {
-        if shot.find("deep_file_with_a_name_that_is_also_long_enough.ts").is_some() {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        let names_visible = [LONG_ASCII, LONG_JAPANESE].iter().all(|name|
+            shot.items.iter().filter(|i| i.text == *name
+                && (i.rect.right() < 330.0 || (40.0..66.0).contains(&i.rect.center().y))).count() >= 2);
+        if names_visible && shot.find("deep_file_with_a_name_that_is_also_long_enough.ts").is_some() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(20));
         shot = audit::settle(&mut h, NORMAL, 1.0);
     }
     for name in [LONG_ASCII, LONG_JAPANESE] {
@@ -599,9 +604,12 @@ fn a_big_explorer_and_many_tabs_stay_cheap_to_draw() {
     let (base, base_shapes) = frame_cost(&mut h, 30, pos2(100.0, 200.0), vec2(3.0, 5.0), 0.0);
 
     h.app.explorer.reveal(&ws.0.join("many/file_04999.txt"));
-    for _ in 0..100 {
-        h.idle();
-        std::thread::sleep(Duration::from_millis(10));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let shot = audit::settle(&mut h, NORMAL, 1.0);
+        if shot.find("file_04999.txt").is_some_and(|item| item.visible().is_positive()) { break; }
+        assert!(std::time::Instant::now() < deadline, "Explorer did not reveal the last file");
+        std::thread::sleep(Duration::from_millis(20));
     }
     let (explorer, explorer_shapes) = frame_cost(&mut h, 30, pos2(100.0, 150.0), vec2(0.0, 12.0), -40.0);
     let shot = audit::settle(&mut h, NORMAL, 1.0);
