@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-Ubuntu Desktop 24.04、Debian 13、または glibc 2.39 以上を備えたその他の Linux デスクトップ向けポータブル x86-64 版です。v0.3.3 の次のリリースから Linux は正式版とします。Ubuntu Desktop 24.04 x86_64（X11 と Wayland）が検証済みの基準です。Debian 13 やその他のディストリビューションのすべてについて実機検証したわけではなく、検証 VM での日本語 IME の実変換は未確認です。Rust の導入や管理者権限は不要です。
+Ubuntu Desktop 24.04、Debian 13、または glibc 2.39 以上を備えたその他の Linux デスクトップ向けポータブル x86-64 版です。v0.3.4 から Linux は正式版です。Ubuntu Desktop 24.04 x86_64（X11 と Wayland）が検証済みの基準です。Debian 13 やその他のディストリビューションのすべてについて実機検証したわけではなく、検証 VM での日本語 IME の実変換は未確認です。Rust の導入や管理者権限は不要です。
 
 ## インストールと起動
 

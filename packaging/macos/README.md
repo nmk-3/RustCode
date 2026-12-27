@@ -4,7 +4,7 @@ From v0.3.2, [GitHub Releases](https://github.com/nmk-3/RustCode/releases) provi
 
 | About This Mac | Download |
 | --- | --- |
-| Apple Silicon (M-series chip) | `RustCode-v0.3.3-macos-arm64-preview.zip` |
+| Apple Silicon (M-series chip) | `RustCode-v0.3.4-macos-arm64-preview.zip` |
 
 Download the `.sha256` file with the same name as your ZIP. This is a native arm64 package, not a Universal binary. It retains the historical `-preview.zip` filename for compatibility with existing automatic updates; this does not indicate preview status for Apple Silicon. Intel cannot run this archive. Existing Intel releases through v0.3.3 remain available unchanged; there are no future official Intel updates. Old Intel clients may report an update verification failure once the exact Intel asset is absent.
 
@@ -19,7 +19,7 @@ bash packaging/macos/package.sh
 This creates the Apple Silicon ZIP and `.sha256` sidecar in `dist/`. The official script rejects Intel hosts. An Intel user may still try compiling the source directly with Cargo, but such a build is unsupported, untested and not an official distribution. From the download directory, verify the digest before extracting:
 
 ```sh
-shasum -a 256 -c RustCode-v0.3.3-macos-arm64-preview.zip.sha256
+shasum -a 256 -c RustCode-v0.3.4-macos-arm64-preview.zip.sha256
 ```
 
 (Adjust the version for later releases.) Extract the full bundle and test `RustCode.app` on macOS 14 or newer. The minimum deployment target is a build choice, not a verified claim of support on every macOS 14+ system. The bundle is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may prevent launching a downloaded copy. Leave Gatekeeper enabled; a trusted local build is an alternative to the prebuilt distribution.

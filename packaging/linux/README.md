@@ -2,7 +2,7 @@
 
 [日本語](https://github.com/nmk-3/RustCode/blob/main/packaging/linux/README.ja.md)
 
-Portable x86-64 build for Ubuntu Desktop 24.04, Debian 13, or other Linux desktops with glibc 2.39 or later. Linux moves out of preview with the release after v0.3.3. Ubuntu Desktop 24.04 x86-64 is the tested baseline (X11 and Wayland); Debian 13 and other distributions are not all individually verified. Actual Japanese IME conversion was not confirmed in the validation VM. Rust and administrator privileges are not required.
+Portable x86-64 build for Ubuntu Desktop 24.04, Debian 13, or other Linux desktops with glibc 2.39 or later. Linux is stable from v0.3.4. Ubuntu Desktop 24.04 x86-64 is the tested baseline (X11 and Wayland); Debian 13 and other distributions are not all individually verified. Actual Japanese IME conversion was not confirmed in the validation VM. Rust and administrator privileges are not required.
 
 ## Install and launch
 

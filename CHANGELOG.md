@@ -1,5 +1,63 @@
 # Changelog
 
+## v0.3.4
+
+**RustCode 0.3.4 improves update and file-saving safety across platforms, makes terminal resizing more reliable, and brings Linux x86-64 out of preview.**
+
+### Update summary (en)
+
+- **Updates**: Fix Windows ZIP recovery and macOS archive verification while preserving existing safety checks.
+- **File safety**: Preserve supported metadata, detect concurrent edits, and avoid overwriting files during Explorer renames.
+- **Terminal & dialogs**: Improve terminal history reflow, line drawing and selection; attach Wayland dialogs to the editor window.
+- **Platforms & plugins**: Linux becomes stable; Intel Mac distribution ends. Official plugins can find exact compatible releases in history.
+
+### Update summary (ja)
+
+- **更新**: Windows ZIPの復旧処理とMacのアーカイブ検証を修正し、安全性を維持。
+- **ファイルの安全性**: 対応する属性を保持し、同時編集を検出。名前変更時の上書きも防止。
+- **ターミナル・ダイアログ**: 履歴の再整形、罫線、選択を改善。Waylandのファイル選択を親ウィンドウに関連付け。
+- **対応OS・プラグイン**: Linuxを正式版に。Intel Macの配布を終了し、公式プラグインは互換リリースを履歴から検索。
+
+### What's changed
+
+- **Archive updates**: Correct macOS tar archive-listing compatibility and align Windows ZIP recovery's ancestor checks with the updater's existing ownership policy. Safe, OS-owned profile ancestors no longer fail solely because they are not owned by the current user. Verification of the managed installation, protected paths, archive contents and signatures remains in place. Already-published affected clients may reject a valid package and need a manual update to get these fixes.
+- **File preservation**: Linux saves preserve and verify supported ordinary user extended attributes. macOS saves preserve compatible UTF-8 TextEncoding declarations when saving UTF-8, including UTF-8 BOM. Existing Unix document saves recheck file identity, metadata and content; Windows rechecks native file identity and change data immediately before replacement. Unsupported metadata, unsafe permissions or detected concurrent changes cause refusal rather than silently discarding data. These checks do not promise an atomic compare-and-swap against every external writer.
+- **Path handling and renames**: Distinguish actual case-sensitive Windows entries in language server and Git handling; ordinary local aliases are recognized when verified. Plugin diagnostics and decorations do not guess aliases for arbitrary unknown paths. Explorer uses exclusive, non-overwriting renames on Windows and Linux, matching macOS's existing safety approach. Unsupported filesystems or ambiguous names can still refuse operations safely.
+- **Integrated terminal**: Reflow primary-screen history when the terminal width changes; improve DEC line drawing, wide-character copying, selection, alternate-screen cursor clamping and pending-wrap handling. History remains bounded and very large resizes can evict older lines. Alternate-screen applications still control their own redraw.
+- **Linux Wayland**: Associate native file/folder chooser dialogs with the actual editor window and keep its parent handle alive for the dialog. X11 behavior is unchanged.
+- **Official plugin distribution**: Check up to 32 recent official stable releases for the exact running core and requested plugin, instead of relying only on GitHub's latest-release designation. New official plugin releases target one core version rather than republishing older payloads; historical releases stay available. Only the active eligible language pack and installed eligible executable plugins are checked; existing verification and executable-plugin confirmation remain required. v0.3.3 and earlier clients may miss compatible plugin releases that are no longer the latest and may need a core upgrade or manual plugin installation.
+- **Official platforms**: Linux x86-64 is now a stable distribution, with Ubuntu Desktop 24.04 as the tested X11/Wayland baseline. Apple Silicon remains stable and retains the historical `-preview.zip` asset name for updater compatibility. v0.3.3 was the final official Intel Mac preview; existing releases remain available, but no new Intel packages or official updates are provided.
+- **Developer workflow**: Organize local launcher, build and environment helpers under `scripts/` and Windows packaging under `packaging/windows/`. The distribution archive layout and public guide paths are unchanged.
+
+### Install or update on Windows 10 or 11 (x64)
+
+Use **Help → Check for Updates** or automatic updates. For a manual update, close RustCode and run **`RustCode-v0.3.4-windows-x64-setup.exe`** over the existing installation. The portable package is **`RustCode-v0.3.4-windows-x64.zip`**. Verify its matching .sha256 before extracting the complete archive into a writable folder. If an earlier Windows ZIP client rejects a safe profile-owned installation during recovery or verification, back up settings and personal plugins and update manually. Automatic archive updates do not require administrator privileges and are restricted to eligible safe locations. Unsigned Windows builds may trigger a SmartScreen warning.
+
+### Install on Linux (x86-64)
+
+On Ubuntu Desktop 24.04, Debian 13 or another x86-64 desktop with glibc 2.39+, verify and extract **`RustCode-v0.3.4-linux-x86_64.tar.xz`**, then run `./rustcode`. X11 requires `libxkbcommon-x11-0` on Ubuntu/Debian. File dialogs need a working desktop portal with a file chooser backend or `zenity`. Wayland clipboard and input-method support depend on the desktop environment. Ubuntu Desktop 24.04 (X11 and Wayland) is the tested baseline; actual Japanese IME conversion in the audit VM and all other distribution/compositor combinations have not been verified.
+
+### Install on macOS (Apple Silicon)
+
+In **Apple menu → About This Mac**, check that the Mac has an Apple chip. Verify **`RustCode-v0.3.4-macos-arm64-preview.zip`** with `shasum -a 256 -c RustCode-v0.3.4-macos-arm64-preview.zip.sha256`, then extract the full RustCode.app bundle. Apple Silicon targets macOS 14.0 and later; not every version or hardware configuration has been tested. The historical `-preview.zip` filename does not indicate preview status. The bundle is ad-hoc signed, not Developer ID signed or notarized; Gatekeeper may block launch. Intel Macs can use the historical [v0.3.3](https://github.com/nmk-3/RustCode/releases/tag/v0.3.3) preview, but the ARM build cannot run on Intel and official Intel updates have ended.
+
+If v0.3.2 or v0.3.3 on macOS rejects an otherwise valid archive, quit RustCode, verify the downloaded Apple Silicon ZIP, back up personal data and install the new bundle manually. Leave Gatekeeper enabled. Automatic archive updates require an eligible safe user-owned location below the home directory; `/Applications` is not eligible.
+
+### Verification and limitations
+
+The changes were checked with strict source tests on Windows, Ubuntu and an Apple Silicon macOS VM, as well as targeted native file, terminal and Wayland dialog checks. In an isolated Mac test, a patched client identifying as v0.3.2 accepted and installed the official v0.3.3 package at the same path while preserving its previous bundle and personal data. The operating system did not complete the subsequent app relaunch, so the post-update restart and release-notes display were not verified in that test. This was not a live v0.3.3-to-v0.3.4 update. Full release package CI, target-platform smoke tests, Japanese IME conversion across desktop environments, and other update/restart paths must not be inferred from these checks.
+
+### 日本語での更新方法
+
+Windows ZIP版の復旧処理とmacOSのアーカイブ検証を修正し、既存の安全性検証を維持しました。保存時の対応属性の保持や同時編集の検出、Windowsの大文字・小文字を区別するファイルの扱い、Windows/Linuxの上書きしない名前変更を改善しました。ターミナルの履歴再整形・罫線・選択、Waylandの親ウィンドウ付きファイル選択に対応しました。公式プラグインは本体と完全一致する互換リリースを最大32件の履歴から探し、新しい配布は対象本体1バージョンにまとめます。v0.3.3以前は最新リリースのみを参照するため、互換パックの手動導入または本体更新が必要になる場合があります。
+
+- **Windows**：Setup版は自動更新または新しいSetupの上書き実行が可能です。ZIP版はSHA-256を照合して展開します。旧ZIP版で安全なプロファイル祖先の検証・復旧が拒否される場合は、個人データを控えて手動更新してください。
+- **Linux**：v0.3.4から正式版です。x86-64・glibc 2.39以上が対象で、検証済みの基準はUbuntu Desktop 24.04（X11・Wayland）です。他の全環境や監査VMでの日本語IMEの実変換までは確認できていません。
+- **macOS**：Apple Silicon用 `arm64` ZIPと同名の .sha256 を照合し、アプリ全体を展開してください。旧自動更新との互換性のため `-preview.zip` の名前を維持しています。Intelの最後の公式プレビュー版はv0.3.3で、過去の配布は残しますが、新しいIntel版・公式更新はありません。旧Mac版で正常なアーカイブが拒否される場合は、終了して個人データをバックアップし、検証済みZIPから手動更新してください。Gatekeeperは無効にしないでください。
+- **確認範囲**：三OSでの厳格なソーステスト、対象機能の実機検証を行いました。修正済みの隔離Macクライアントで公式v0.3.3を同じ場所に適用し旧バンドル・個人データを保持しましたが、その後のアプリ再起動はOS側の起動処理で止まり、起動後の変更履歴表示は未確認です。公開v0.3.3からv0.3.4への実更新や全環境の動作を保証するものではありません。
+
+[Full changelog](https://github.com/nmk-3/RustCode/compare/v0.3.3...v0.3.4) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v0.3.4/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
+
 ## v0.3.3
 
 **RustCode 0.3.3 improves source control readability, accurately displays independent language-pack updates, and separates English and Japanese documentation.**
