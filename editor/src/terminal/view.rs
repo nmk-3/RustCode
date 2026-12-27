@@ -120,8 +120,30 @@ pub fn selection_text(screen: &mut vt100::Screen, selection: Selection) -> Strin
         let row = row as u16;
         let from = if line == start.line { start.col.min(cols) } else { 0 };
         let to = if line == end.line { end.col.min(cols) } else { cols };
+        let wrapped = screen.row_wrapped(row);
+        // Reflow leaves one unwritten default cell when the next wide glyph
+        // cannot fit. Do not copy that packing gap as a space. A printed
+        // space or styled blank is real content and must remain selectable.
+        let default_gap = wrapped && to == cols && cols > 0
+            && screen.cell(row, cols - 1).is_some_and(|cell| {
+                !cell.has_contents() && !cell.is_wide() && !cell.is_wide_continuation()
+                    && cell.fgcolor() == vt100::Color::Default && cell.bgcolor() == vt100::Color::Default
+                    && !cell.bold() && !cell.dim() && !cell.italic() && !cell.underline() && !cell.inverse()
+            });
+        let packing_gap = default_gap && if row + 1 < rows {
+            screen.cell(row + 1, 0).is_some_and(vt100::Cell::is_wide)
+        } else if line < history {
+            // A one-row history viewport has the next row just out of view.
+            let offset = screen.scrollback();
+            screen.set_scrollback(history - line - 1);
+            let wide = screen.cell(0, 0).is_some_and(vt100::Cell::is_wide);
+            screen.set_scrollback(offset);
+            wide
+        } else {
+            false
+        };
         let mut part = String::new();
-        for col in from..to {
+        for col in from..to.saturating_sub(u16::from(packing_gap)) {
             let Some(cell) = screen.cell(row, col) else { continue };
             if cell.is_wide_continuation() {
                 // 全角文字の右半分から選び始めた場合は、その文字を含める。
@@ -136,7 +158,6 @@ pub fn selection_text(screen: &mut vt100::Screen, selection: Selection) -> Strin
                 part.push(' ');
             }
         }
-        let wrapped = screen.row_wrapped(row);
         if !wrapped && to == cols {
             part.truncate(part.trim_end_matches(' ').len());
         }
@@ -394,14 +415,47 @@ mod tests {
     }
 
     #[test]
-    fn narrow_history_rows_do_not_shift_the_grid() {
+    fn reflowed_history_rows_keep_snapshot_columns_and_selection() {
         let mut parser = vt100::Parser::new(2, 3, 10);
         parser.process(b"ab\r\ncd\r\nef");
         parser.screen_mut().set_size(2, 6);
         parser.screen_mut().set_scrollback(1);
         let snap = snapshot(parser.screen_mut());
-        assert!(snap.cell(0, 4).is_none());
-        assert_eq!(snap.cell(1, 0).map(vt100::Cell::contents), Some("c"));
+        assert_eq!((snap.rows, snap.cols, snap.top_line, snap.offset), (2, 6, 0, 1));
+        assert_eq!(snap.cells.len(), 12);
+        for (row, expected) in [(0, ["a", "b"]), (1, ["c", "d"])] {
+            for (col, ch) in expected.into_iter().enumerate() {
+                assert_eq!(snap.cell(row, col as u16).map(vt100::Cell::contents), Some(ch));
+            }
+            for col in 2..6 {
+                let cell = snap.cell(row, col).unwrap();
+                assert!(!cell.has_contents());
+                assert_eq!(cell.bgcolor(), vt100::Color::Default);
+            }
+        }
+        let screen = parser.screen_mut();
+        let all = Selection { anchor: point(0, 0), head: point(2, 2) };
+        assert_eq!(selection_text(screen, all), "ab\ncd\nef");
+        assert_eq!(screen.scrollback(), 1);
+    }
+
+    #[test]
+    fn reflow_selection_omits_only_wide_packing_gap() {
+        for (input, expected) in [
+            ("abcd日本", "abcd日本"),
+            ("abcd 日本", "abcd 日本"),
+        ] {
+            let mut parser = vt100::Parser::new(4, 10, 100);
+            parser.process(input.as_bytes());
+            parser.screen_mut().set_size(4, 5);
+            let screen = parser.screen_mut();
+            assert!(screen.row_wrapped(0));
+            let all = Selection { anchor: point(0, 0), head: point(1, 4) };
+            assert_eq!(selection_text(screen, all), expected);
+            // A real printed space is kept; only the artificial gap vanishes.
+            let suffix = Selection { anchor: point(0, 4), head: point(1, 4) };
+            assert_eq!(selection_text(screen, suffix), &expected[4..]);
+        }
     }
 
     #[test]

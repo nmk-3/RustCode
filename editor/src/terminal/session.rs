@@ -69,57 +69,10 @@ pub fn feed(parser: &mut Parser, bytes: &[u8]) -> Vec<u8> {
 /// 画面の大きさを変える。行が減るときは、カーソル行が残るように上へ送る
 /// (ConPTY は自分では描き直さないので、同じ動きをする必要がある)。
 pub fn resize_screen(parser: &mut Parser, rows: u16, cols: u16) {
-    let screen = parser.screen();
-    let old_rows = screen.size().0;
-    let (row, col) = screen.cursor_position();
-    if !screen.alternate_screen() && rows < old_rows && row >= rows {
-        let excess = row + 1 - rows;
-        let sequence = format!(
-            "\x1b[{old_rows};1H{}\x1b[{};{}H",
-            "\n".repeat(usize::from(excess)),
-            row - excess + 1,
-            col + 1
-        );
-        feed_plain(parser, &sequence);
-    }
-    let offset = parser.screen().scrollback();
-    parser.screen_mut().set_scrollback(0);
-    clear_split_wide(parser, cols);
-    if parser.screen().alternate_screen() {
-        // 裏にある通常画面も同じように直す。
-        feed(parser, b"\x1b[?47l");
-        clear_split_wide(parser, cols);
-        feed(parser, b"\x1b[?47h");
-    }
+    // Reflow the rendered grid directly, with no replay or injected control
+    // sequences (a PTY escape/UTF-8 sequence may be in flight).
     parser.screen_mut().set_size(rows, cols);
-    parser.screen_mut().set_scrollback(offset);
 }
-
-/// vt100 は幅を縮めると全角文字を半分に切ることがあり、後でそこへ書くと panic する。
-/// 新しい右端をまたぐ文字は、先に空白にしておく。
-fn clear_split_wide(parser: &mut Parser, new_cols: u16) {
-    let screen = parser.screen();
-    let (rows, cols) = screen.size();
-    if new_cols >= cols || new_cols == 0 {
-        return;
-    }
-    let mut sequence: String = (0..rows)
-        .filter(|&row| screen.cell(row, new_cols - 1).is_some_and(vt100::Cell::is_wide))
-        .map(|row| format!("\x1b[{};{new_cols}H ", row + 1))
-        .collect();
-    if !sequence.is_empty() {
-        let (row, col) = screen.cursor_position();
-        sequence.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
-        feed_plain(parser, &sequence);
-    }
-}
-
-/// 色や下線を外した状態で送って、元の指定に戻す(空白や新しい行に色が付かないように)。
-fn feed_plain(parser: &mut Parser, sequence: &str) {
-    let attributes = parser.screen().attributes_formatted();
-    feed(parser, &[b"\x1b[m", sequence.as_bytes(), &attributes].concat());
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -410,7 +363,7 @@ mod tests {
         assert_eq!(parser.screen().cell(0, 4).unwrap().bgcolor(), vt100::Color::Default);
         // 指定していた色は残る。
         feed(&mut parser, b"\r\nx");
-        assert_eq!(parser.screen().cell(1, 0).unwrap().bgcolor(), vt100::Color::Idx(1));
+        assert_eq!(parser.screen().cell(2, 0).unwrap().bgcolor(), vt100::Color::Idx(1));
     }
 
     #[test]
@@ -427,10 +380,132 @@ mod tests {
             }
             // 切れた位置へ書いても画面が作り直されない(= panic していない)。
             feed(&mut parser, b"\x1b[1;5Hx");
-            assert_eq!(parser.screen().contents(), "abcdx\nkeep");
+            assert!(parser.screen().contents().contains("abcdx"));
+            assert!(parser.screen().contents().contains("keep"));
         }
     }
 
+
+    #[test]
+    fn width_resize_reflows_history_without_replaying_output() {
+        let mut parser = new_parser(4, 12);
+        feed(&mut parser, b"prefix-1234567890-suffix\r\nprompt>");
+        resize_screen(&mut parser, 4, 6);
+        // The long logical line can span the live/scrollback boundary.
+        feed(&mut parser, b"new");
+        resize_screen(&mut parser, 6, 20);
+        let screen = parser.screen_mut();
+        screen.set_scrollback(usize::MAX);
+        let text = screen.contents();
+        assert!(text.contains("prefix-1234567890-suffix"), "{text:?}");
+        screen.set_scrollback(0);
+        assert!(screen.contents().contains("prompt>new"), "{:?}", screen.contents());
+    }
+
+    #[test]
+    fn repeated_reflow_preserves_wide_combining_attributes_and_wrap() {
+        let mut parser = new_parser(12, 14);
+        feed(&mut parser, "head\r\n\x1b[31mabcdef日本e\u{301}XYZ\x1b[m\r\nlast>".as_bytes());
+        let expected = "head\nabcdef日本e\u{301}XYZ\nlast>";
+        assert_eq!(parser.screen().contents(), expected);
+        for width in [7, 5, 18, 9, 14] {
+            resize_screen(&mut parser, 12, width);
+            assert_eq!(parser.screen().contents(), expected, "width={width}");
+            let screen = parser.screen();
+            let (rows, cols) = screen.size();
+            for row in 0..rows {
+                for col in 0..cols {
+                    let cell = screen.cell(row, col).unwrap();
+                    if cell.is_wide() {
+                        assert!(col + 1 < cols);
+                        assert!(screen.cell(row, col + 1).unwrap().is_wide_continuation());
+                        assert_eq!(cell.fgcolor(), vt100::Color::Idx(1));
+                    }
+                    if cell.is_wide_continuation() {
+                        assert!(col > 0);
+                        assert!(screen.cell(row, col - 1).unwrap().is_wide());
+                    }
+                }
+            }
+        }
+        feed(&mut parser, b"next");
+        assert!(parser.screen().contents().ends_with("last>next"));
+    }
+    #[test]
+    fn resize_preserves_utf8_and_pending_escape_sequences() {
+        let mut parser = new_parser(5, 12);
+        feed(&mut parser, b"abc\x1b[3");
+        resize_screen(&mut parser, 5, 8);
+        feed(&mut parser, b"1m");
+        let bytes = "日本".as_bytes();
+        feed(&mut parser, &bytes[..2]);
+        resize_screen(&mut parser, 5, 12);
+        feed(&mut parser, &bytes[2..]);
+        assert_eq!(parser.screen().contents(), "abc日本");
+        assert_eq!(parser.screen().cell(0, 3).unwrap().fgcolor(), vt100::Color::Idx(1));
+        assert!(parser.screen().cell(0, 4).unwrap().is_wide_continuation());
+    }
+
+    #[test]
+    fn dec_graphics_designation_shift_reset_and_chunk_boundaries() {
+        let mut parser = new_parser(6, 40);
+        for byte in b"\x1b(0lqqqk\x1b(B ascii\r\n\x1b)0\x0exq\x0f abc" {
+            feed(&mut parser, &[*byte]);
+        }
+        assert_eq!(parser.screen().contents(), "┌───┐ ascii\n│─ abc");
+        feed(&mut parser, b"\r\n\x1b(0\x1b7\x1b(B\x1b8x");
+        assert!(parser.screen().contents().ends_with('│'));
+        feed(&mut parser, b"\x1bcq");
+        assert_eq!(parser.screen().contents(), "q");
+        feed(&mut parser, b"\r\n\x1b(0\x1b[!pq");
+        assert!(parser.screen().contents().ends_with('q'));
+    }
+
+    #[test]
+    fn scrollback_reflow_is_bounded_and_keeps_tail() {
+        let mut parser = new_parser(8, 50);
+        for i in 0..3400 {
+            feed(&mut parser, format!("line-{i:04}-0123456789abcdefghijklmnop\r\n").as_bytes());
+        }
+        resize_screen(&mut parser, 8, 10);
+        parser.screen_mut().set_scrollback(usize::MAX);
+        assert!(parser.screen().scrollback() <= SCROLLBACK_LINES);
+        parser.screen_mut().set_scrollback(0);
+        resize_screen(&mut parser, 8, 80);
+        assert!(parser.screen().contents().contains("line-3399"), "{:?}", parser.screen().contents());
+    }
+
+    #[test]
+    fn alternate_width_resize_clamps_cursor_and_saved_cursor_at_visible_edge() {
+        let mut parser = new_parser(5, 10);
+        feed(&mut parser, b"\x1b[?1049h\x1b[1;10H\x1b7");
+        resize_screen(&mut parser, 5, 5);
+        assert_eq!(parser.screen().cursor_position(), (0, 4));
+        feed(&mut parser, b"X\x1b[2;1H\x1b8Y");
+        assert_eq!(parser.screen().cell(0, 4).unwrap().contents(), "Y");
+        assert!(!parser.screen().cell(1, 0).unwrap().has_contents());
+        // After actually filling the right edge, height-only resize must
+        // retain delayed autowrap, rather than creating a fresh clamp.
+        assert_eq!(parser.screen().cursor_position(), (0, 5));
+        resize_screen(&mut parser, 6, 5);
+        assert_eq!(parser.screen().cursor_position(), (0, 5));
+        feed(&mut parser, b"Z");
+        assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "Z");
+    }
+    #[test]
+    fn alternate_resize_does_not_destroy_primary_history_or_modes() {
+        let mut parser = new_parser(6, 16);
+        feed(&mut parser, b"primary-1234567890\r\n\x1b[?1049h\x1b[?25lalt");
+        resize_screen(&mut parser, 6, 8);
+        assert!(parser.screen().alternate_screen());
+        assert!(parser.screen().hide_cursor());
+        feed(&mut parser, b"\x1b[?1049l");
+        resize_screen(&mut parser, 8, 20);
+        assert!(!parser.screen().alternate_screen());
+        let s = parser.screen_mut();
+        s.set_scrollback(usize::MAX);
+        assert!(s.contents().contains("primary-1234567890"), "{:?}", s.contents());
+    }
     fn wait_for(session: &Session, what: &str, mut done: impl FnMut(&Session) -> bool) {
         let start = Instant::now();
         while !done(session) {

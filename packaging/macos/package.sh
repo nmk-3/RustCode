@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# Produce a native, ad-hoc-signed preview bundle on the matching Mac.
+# Produce the official native, ad-hoc-signed Apple Silicon bundle.
 set -euo pipefail
 # Match the archive updater's stock permissions, independently of login umask.
 umask 022
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$root"
 if [[ $(uname -s) != Darwin ]]; then
-    echo 'Build the macOS preview on macOS.' >&2
+    echo 'Build the macOS bundle on macOS.' >&2
     exit 1
 fi
-case "$(uname -m)" in
-    arm64) arch=arm64; target=aarch64-apple-darwin ;;
-    x86_64) arch=x86_64; target=x86_64-apple-darwin ;;
-    *) echo 'Unsupported Mac architecture.' >&2; exit 1 ;;
-esac
+if [[ $(uname -m) != arm64 ]]; then
+    echo 'Official macOS packages require native Apple Silicon (arm64). v0.3.3 was the last Intel release.' >&2
+    exit 1
+fi
+arch=arm64
+target=aarch64-apple-darwin
 version=$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' editor/Cargo.toml)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected one stable Cargo version.' >&2; exit 1; }
 if [[ -n ${RUSTCODE_RELEASE_TAG:-} && $RUSTCODE_RELEASE_TAG != "v$version" ]]; then

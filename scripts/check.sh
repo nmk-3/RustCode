@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Git Bash 用: D ドライブ内のツールチェーンで cargo を実行する。  例: ../check.sh build
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -W)"
+# Git Bash 用: D ドライブ内のツールチェーンで cargo を実行する。  例: bash scripts/check.sh build
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -W)"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 # このフォルダーに rustup/ があればそれを、なければインストール済みの Rust を使う
 if [ -d "$ROOT/rustup/toolchains" ]; then

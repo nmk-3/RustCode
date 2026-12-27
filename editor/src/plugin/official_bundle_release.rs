@@ -9,10 +9,8 @@ use ring::digest::{SHA256, digest};
 
 use super::official_bundle::{self, Bundle, MAX_PAYLOAD, MAX_RECEIPT, Receipt};
 use super::official_release::{
-    self as release, APP_VERSION, DOWNLOAD, Failure, LATEST, MAX_JSON, Published,
+    self as release, APP_VERSION, DOWNLOAD, Failure, Published, tag_version,
 };
-
-const TAGS: &str = "https://api.github.com/repos/nmk-3/RustCode-Plugins/releases/tags";
 
 /// The host must recheck the exact installed receipt and tree at the point of
 /// apply, and perform the existing plugin permission review independently.
@@ -69,9 +67,6 @@ fn asset_url(tag: &str, name: &str) -> String {
     format!("{DOWNLOAD}/{tag}/{name}")
 }
 
-fn tag_version(tag: &str) -> Result<[u16; 3], Failure> {
-    release::numbers(tag.strip_prefix('v').ok_or(Failure::Invalid)?).ok_or(Failure::Invalid)
-}
 
 fn runtime_id(id: &str) -> Result<(), Failure> {
     super::manifest::validate_id(id).map_err(|_| Failure::Invalid)?;
@@ -201,27 +196,17 @@ fn next_assets(
     }
 }
 
-enum Metadata<'a> {
-    Prior(&'a str),
-    Latest,
-}
-
 fn read_limited(
     reader: impl Read,
     limit: u64,
-    exact: bool,
     stop: &AtomicBool,
 ) -> Result<Vec<u8>, Failure> {
-    if !(1..=MAX_PAYLOAD.max(MAX_JSON).max(MAX_RECEIPT)).contains(&limit) {
+    if !(1..=MAX_PAYLOAD.max(MAX_RECEIPT)).contains(&limit) {
         return Err(Failure::Invalid);
     }
     release::running(stop)?;
     let mut reader = reader.take(limit + 1);
-    let mut output = if exact {
-        Vec::with_capacity(limit as usize)
-    } else {
-        Vec::new()
-    };
+    let mut output = Vec::with_capacity(limit as usize);
     let mut remaining = limit;
     let mut buffer = [0; 8192];
     loop {
@@ -234,46 +219,14 @@ fn read_limited(
         output.extend_from_slice(&buffer[..n]);
     }
     release::running(stop)?;
-    if exact && remaining != 0 {
+    if remaining != 0 {
         return Err(Failure::Invalid);
     }
     Ok(output)
 }
 
-fn parse_metadata(bytes: &[u8]) -> Result<Published, Failure> {
-    if bytes.len() as u64 > MAX_JSON {
-        return Err(Failure::Invalid);
-    }
-    serde_json::from_slice(bytes).map_err(|_| Failure::Invalid)
-}
-
-fn metadata(which: Metadata<'_>, stop: &AtomicBool) -> Result<Option<Published>, Failure> {
-    release::running(stop)?;
-    let url = match which {
-        Metadata::Prior(tag) => {
-            tag_version(tag)?;
-            format!("{TAGS}/{tag}")
-        }
-        Metadata::Latest => LATEST.to_owned(),
-    };
-    let mut response = release::agent(20)
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .header("Accept-Encoding", "identity")
-        .call()
-        .map_err(|_| Failure::Network)?;
-    if response.status() == 404 {
-        return Ok(None);
-    }
-    if response.status() != 200 {
-        return Err(Failure::Network);
-    }
-    let bytes = read_limited(response.body_mut().as_reader(), MAX_JSON, false, stop)?;
-    Ok(Some(parse_metadata(&bytes)?))
-}
-
 fn verified_bytes(reader: impl Read, asset: &Asset, stop: &AtomicBool) -> Result<Vec<u8>, Failure> {
-    let bytes = read_limited(reader, asset.size, true, stop)?;
+    let bytes = read_limited(reader, asset.size, stop)?;
     if !asset.matches(&bytes) {
         return Err(Failure::Invalid);
     }
@@ -325,19 +278,23 @@ pub(super) fn check(
     release::numbers(loaded_version).ok_or(Failure::Invalid)?;
     let (installed, raw) = official_bundle::local_receipt(dir).map_err(|_| Failure::Invalid)?;
     installed_identity(&installed, id, loaded_version)?;
-    let prior = metadata(Metadata::Prior(&installed.release_tag), stop)?.ok_or(Failure::Invalid)?;
+    let prior = release::prior(&installed.release_tag, stop)?.ok_or(Failure::Invalid)?;
     prior_authenticated(&installed, &raw, &prior)?;
     drop(prior);
     release::running(stop)?;
     official_bundle::verify_tree(dir, &installed, &raw).map_err(|_| Failure::Invalid)?;
     release::running(stop)?;
-    let Some(latest) = metadata(Metadata::Latest, stop)? else {
+    let current = installed.release_tag.strip_prefix('v').ok_or(Failure::Invalid)?;
+    let receipt_name = Part::Receipt.filename(APP_VERSION, &installed.id);
+    let payload_name = Part::Payload.filename(APP_VERSION, &installed.id);
+    let Some((receipt_asset, payload_asset)) = release::latest_compatible(
+        current,
+        &[&receipt_name, &payload_name],
+        stop,
+        |published, _| next_assets(published, &installed)?.ok_or(Failure::Invalid),
+    )? else {
         return Ok(None);
     };
-    let Some((receipt_asset, payload_asset)) = next_assets(&latest, &installed)? else {
-        return Ok(None);
-    };
-    drop(latest);
     let receipt_bytes = fetch(&receipt_asset, stop)?;
     let next = official_bundle::parse_receipt(&receipt_bytes).map_err(|_| Failure::Invalid)?;
     if !replacement_identity(&next, &installed, &receipt_asset.tag)? {
@@ -397,7 +354,7 @@ mod tests {
     }
 
     fn published(tag: &str, assets: Vec<Value>) -> Published {
-        parse_metadata(
+        release::parse_metadata(
             &serde_json::to_vec(&json!({
                 "tag_name": tag, "draft": false, "prerelease": false, "assets": assets
             }))
@@ -469,6 +426,49 @@ mod tests {
         ));
         // Inert built-in language packs must never enter the runtime download policy.
         assert!(runtime_id("japanese-language-pack").is_err());
+    }
+
+    fn runtime_history(installed: &Receipt, releases: Vec<Published>) -> Result<Option<(Asset, Asset)>, Failure> {
+        let receipt = Part::Receipt.filename(APP_VERSION, &installed.id);
+        let payload = Part::Payload.filename(APP_VERSION, &installed.id);
+        let mut releases = Some(releases);
+        release::scan_compatible(
+            installed.release_tag.strip_prefix('v').unwrap(),
+            &[&receipt, &payload],
+            &AtomicBool::new(false),
+            |_, _| Ok(releases.take().unwrap_or_default()),
+            |published, _| next_assets(published, installed)?.ok_or(Failure::Invalid),
+        )
+    }
+
+    #[test]
+    fn runtime_history_skips_omitted_plugin_and_core_but_not_partial_pair() {
+        let old = receipt("0.0.1", OLD_TAG, "1.0.0");
+        let make_pair = |core, id, tag| vec![
+            asset(core, id, tag, Part::Receipt, RAW),
+            asset(core, id, tag, Part::Payload, b"payload"),
+        ];
+        let latest_other = || published("v2.0.0", make_pair(APP_VERSION, "other-code", "v2.0.0"));
+        let wrong_core = || published("v1.20.0", make_pair("0.0.1", ID, "v1.20.0"));
+        let older = || published("v1.9.0", make_pair(APP_VERSION, ID, "v1.9.0"));
+        let compatible = || published(NEXT_TAG, make_pair(APP_VERSION, ID, NEXT_TAG));
+        let selected = runtime_history(&old, vec![latest_other(), older(), wrong_core(), compatible()])
+            .unwrap().unwrap();
+        assert_eq!(selected.0.tag, NEXT_TAG);
+        assert_eq!(selected.1.tag, NEXT_TAG);
+        // A later malformed/half-published pair is not "missing", so a valid
+        // older pair cannot be substituted or combined with another release.
+        let partial = published("v1.11.0", vec![asset(APP_VERSION, ID, "v1.11.0", Part::Receipt, RAW)]);
+        assert_eq!(runtime_history(&old, vec![compatible(), partial]), Err(Failure::Invalid));
+        let split_receipt = published("v1.12.0", vec![asset(APP_VERSION, ID, "v1.12.0", Part::Receipt, RAW)]);
+        let split_payload = published("v1.13.0", vec![asset(APP_VERSION, ID, "v1.13.0", Part::Payload, RAW)]);
+        assert_eq!(runtime_history(&old, vec![split_receipt, split_payload]), Err(Failure::Invalid));
+        // Unchanged or lower plugin versions in the chosen release never
+        // trigger a payload fetch; neither is a reason to fall back in tags.
+        assert!(!replacement_identity(&receipt(APP_VERSION, NEXT_TAG, "1.0.0"), &old, NEXT_TAG).unwrap());
+        assert!(!replacement_identity(&receipt(APP_VERSION, NEXT_TAG, "0.9.0"), &old, NEXT_TAG).unwrap());
+        let installed_latest = receipt(APP_VERSION, NEXT_TAG, "1.1.0");
+        assert_eq!(runtime_history(&installed_latest, vec![compatible(), older(), latest_other()]), Ok(None));
     }
 
     #[test]
@@ -587,7 +587,7 @@ mod tests {
             verified_bytes(wrong.as_slice(), &offer, &stop),
             Err(Failure::Invalid)
         );
-        assert!(parse_metadata(&vec![b' '; MAX_JSON as usize + 1]).is_err());
+        assert!(release::parse_metadata(&vec![b' '; release::MAX_JSON as usize + 1]).is_err());
         let stopped = AtomicBool::new(true);
         assert_eq!(fetch(&offer, &stopped), Err(Failure::Cancelled));
     }

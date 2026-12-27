@@ -46,7 +46,11 @@ fn main() {
             continue;
         }
         let license = package["license"].as_str().unwrap_or("See license text below");
-        writeln!(listing, "{name} {version} | {license} | https://crates.io/crates/{name}/{version}").unwrap();
+        if name == "vt100" && package["source"].is_null() {
+            writeln!(listing, "{name} {version} (locally modified) | {license} | https://github.com/nmk-3/RustCode/tree/main/editor/vendor/vt100 | upstream https://crates.io/crates/{name}/{version}").unwrap();
+        } else {
+            writeln!(listing, "{name} {version} | {license} | https://crates.io/crates/{name}/{version}").unwrap();
+        }
         let dir = Path::new(package["manifest_path"].as_str().unwrap()).parent().unwrap();
         let mut files: Vec<_> = std::fs::read_dir(dir)
             .unwrap()

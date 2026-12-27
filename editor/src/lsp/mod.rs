@@ -41,7 +41,16 @@ pub use types::*;
 pub(crate) fn language_id(path: &Path) -> Option<&'static str> {
     language_of(path).map(|(_, id)| id)
 }
+#[cfg(not(windows))]
 pub(crate) use text::key as path_key;
+// Cross-module UI/plugin path keys must be pure: plugins may name unopened,
+// inaccessible, or remote paths without requesting filesystem access.
+#[cfg(windows)]
+pub(crate) use text::lexical_key as path_key;
+#[cfg(windows)]
+pub(crate) use text::key as resolved_path_key;
+#[cfg(windows)]
+pub(crate) use text::current_document_alias;
 pub(crate) use text::normalize as normalize_path;
 
 use crate::trust::{self, Trust};

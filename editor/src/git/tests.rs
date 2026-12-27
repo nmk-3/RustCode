@@ -1166,12 +1166,12 @@ fn selected_git_entries_prefer_exact_spelling_even_when_filtered() {
     let entries = [entry("File.rs", None), entry("file.rs", Some(FileStatus::Modified)), entry("folder/", Some(FileStatus::Added))];
     let select = |names: &[&str]| {
         let wanted = names.iter().map(|p| p.to_string()).collect();
-        chosen_entries(&entries, &wanted, |e| e.work.is_some()).into_iter().map(|e| e.rel.as_str()).collect::<Vec<_>>()
+        chosen_entries(Path::new("."), &entries, &wanted, |e| e.work.is_some()).into_iter().map(|e| e.rel.as_str()).collect::<Vec<_>>()
     };
     assert_eq!(select(&["File.rs", "folder"]), vec!["folder/"]);
     assert_eq!(select(&["file.rs", "file.rs"]), vec!["file.rs"]);
     if cfg!(windows) {
-        assert_eq!(select(&["FILE.RS"]), vec!["file.rs"]);
+        assert!(select(&["FILE.RS"]).is_empty(), "unknown/ambiguous alias must not select another entry");
     }
 }
 

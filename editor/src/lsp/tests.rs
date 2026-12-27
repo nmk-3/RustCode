@@ -101,7 +101,72 @@ fn paths_round_trip_through_uris() {
     assert_eq!(path_to_uri(Path::new(r"\\?\c:\a.rs")), "file:///C:/a.rs");
     assert!(uri_to_path("untitled:1").is_none());
     assert_eq!(uri_to_path("file://localhost/C:/a.rs").unwrap(), PathBuf::from(r"C:\a.rs"));
-    assert_eq!(key(Path::new(r"C:\A\B.rs")), key(Path::new(r"c:/a/b.rs")));
+    assert_eq!(key(Path::new(r"C:\A\B.rs")), key(Path::new(r"c:/A/B.rs")));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_keys_follow_actual_entry_spelling_without_unicode_folding() {
+    let dir = crate::paths::TempDir::new("win-path-keys");
+    let mixed = dir.file("Mixed.rs", "original");
+    let alternate = dir.0.join("MIXED.RS");
+    if alternate.exists() { assert_eq!(key(&mixed), key(&alternate)); }
+    else { assert_ne!(key(&mixed), key(&alternate)); }
+    let ordinary = dir.file("k.rs", "ordinary");
+    let kelvin = dir.0.join("\u{212a}.rs");
+    if !kelvin.exists() {
+        std::fs::write(&kelvin, "distinct").unwrap();
+        assert_ne!(key(&ordinary), key(&kelvin));
+    }
+    let hard = dir.0.join("another.rs");
+    std::fs::hard_link(&ordinary, &hard).unwrap();
+    assert_ne!(key(&ordinary), key(&hard));
+    assert_ne!(key(&dir.0.join("Absent.rs")), key(&dir.0.join("absent.rs")));
+    assert_eq!(key(&mixed), key(&uri_to_path(&path_to_uri(&mixed)).unwrap()));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_verbatim_keys_do_not_merge_win32_trimmed_or_device_names() {
+    for (plain, verbatim) in [
+        (r"C:\dir\name.", r"\\?\C:\dir\name."),
+        (r"C:\dir\name ", r"\\?\C:\dir\name "),
+        (r"C:\dir\.\name", r"\\?\C:\dir\.\name"),
+        (r"C:\dir\..\name", r"\\?\C:\dir\..\name"),
+        (r"C:\dir\NUL.txt", r"\\?\C:\dir\NUL.txt"),
+    ] { assert_ne!(key(Path::new(plain)), key(Path::new(verbatim))); }
+    assert_eq!(key(Path::new(r"\\server\share\name.rs")), key(Path::new(r"\\?\UNC\server\share\name.rs")));
+    assert_ne!(key(Path::new(r"\\server\share\Name.rs")), key(Path::new(r"\\server\share\name.rs")));
+    assert_ne!(key(Path::new(r"\\?\GLOBALROOT\Device\HarddiskVolume1\name.rs")), key(Path::new(r"GLOBALROOT\Device\HarddiskVolume1\name.rs")));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_case_sensitive_directory_keys_do_not_merge_case_twins() {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_CASE_SENSITIVE_INFO,
+        FileCaseSensitiveInfo, SetFileInformationByHandle};
+    let dir = crate::paths::TempDir::new("win-case-sensitive-keys");
+    let handle = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&dir.0).unwrap();
+    let info = FILE_CASE_SENSITIVE_INFO { Flags: 1 };
+    // SAFETY: valid owned handle and a live, correctly sized FILE_CASE_SENSITIVE_INFO.
+    let ok = unsafe { SetFileInformationByHandle(handle.as_raw_handle(), FileCaseSensitiveInfo,
+        (&info as *const FILE_CASE_SENSITIVE_INFO).cast(), std::mem::size_of_val(&info) as u32) };
+    drop(handle);
+    if ok == 0 {
+        eprintln!("case-sensitive fixture unsupported: {}", std::io::Error::last_os_error());
+        return;
+    }
+    let upper = dir.file("Twin.rs", "upper");
+    let lower = dir.0.join("twin.rs");
+    let mut other = std::fs::OpenOptions::new().write(true).create_new(true).open(&lower).unwrap();
+    std::io::Write::write_all(&mut other, b"lower").unwrap();
+    drop(other);
+    assert_ne!(key(&upper), key(&lower));
+    assert_eq!(std::fs::read(&upper).unwrap(), b"upper");
+    assert_eq!(std::fs::read(&lower).unwrap(), b"lower");
+    assert_eq!(key(&upper), key(&uri_to_path(&path_to_uri(&upper)).unwrap()));
+    assert_eq!(key(&lower), key(&uri_to_path(&path_to_uri(&lower)).unwrap()));
 }
 
 #[test]

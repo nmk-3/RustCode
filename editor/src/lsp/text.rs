@@ -116,10 +116,146 @@ pub fn normalize(path: &Path) -> PathBuf {
     }
 }
 
-/// 同じファイルかを調べるための鍵。Windows は大文字と小文字を区別しない。
+/// Win32 can normalize trailing dots/spaces, dot segments, and device names
+/// differently from the verbatim namespace. Never erase that distinction.
+#[cfg(windows)]
+fn plain_windows_spelling(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let Some(text) = path.to_str() else { return false };
+    let mut parts = path.components();
+    if let Some(Component::Prefix(prefix)) = parts.next()
+        && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
+    {
+        return false;
+    }
+    // Examine raw segments too: ordinary Path components may remove `.` segments.
+    let literal = text.strip_prefix(r"\\?\").unwrap_or(text);
+    if text.starts_with(r"\\?\") && literal.contains('/') { return false; }
+    literal.split(['\\', '/']).filter(|part| !part.is_empty()).enumerate().all(|(i, part)| {
+        if i == 0 && part.len() == 2 && part.as_bytes()[0].is_ascii_alphabetic() && part.ends_with(':') { return true; }
+        if part.ends_with(['.', ' ']) || part.contains([':', '"', '<', '>', '|', '?', '*']) { return false; }
+        let stem = part.split('.').next().unwrap_or(part).trim_end().to_ascii_uppercase();
+        let numbered = |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| matches!(n, "1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"));
+        !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") && !numbered("COM") && !numbered("LPT")
+    })
+}
+
+/// Exact lexical spelling, escaping otherwise lossy Windows UTF-16 units.
+#[cfg(windows)]
+pub(crate) fn lexical_key(path: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    let normalized = if plain_windows_spelling(path) { normalize(path) } else { path.to_path_buf() };
+    let mut out = String::new();
+    for c in char::decode_utf16(normalized.as_os_str().encode_wide()) {
+        match c {
+            Ok('\\' | '/') => out.push('/'),
+            Ok('%') => out.push_str("%25"),
+            Ok(c) => out.push(c),
+            Err(e) => out.push_str(&format!("%u{:04X}", e.unpaired_surrogate())),
+        }
+    }
+    out
+}
+
+/// Resolve an existing directory entry's stored spelling, not its file ID.
+/// Opening a reparse point itself keeps leaf links and sibling hard links distinct.
+#[cfg(windows)]
+fn entry_spelling(path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    use std::os::windows::{ffi::OsStringExt, fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_NAME_NORMALIZED, GetDriveTypeW, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+    // A key lookup must not connect to an arbitrary UNC or mapped network drive.
+    // Unsupported/nonlocal namespaces retain the exact spelling instead.
+    let Component::Prefix(prefix) = path.components().next()? else { return None };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else { return None };
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: root is a valid terminated drive path. FIXED, REMOVABLE, RAMDISK only.
+    if !matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 6) { return None; }
+    // Avoid traversing observable parent reparse points (such as junctions to
+    // remote storage). Check from drive root outwards, never leaf-first.
+    // This is an observational precaution, not race-free authorization.
+    let parents: Vec<_> = path.ancestors().skip(1).filter(|p| p.is_absolute()).collect();
+    for parent in parents.into_iter().rev() {
+        if std::fs::symlink_metadata(parent).ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return None; }
+    }
+    let file = std::fs::OpenOptions::new().access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path).ok()?;
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: the file keeps the handle alive; buf is writable for its declared length.
+        let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(),
+            buf.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) } as usize;
+        if len == 0 || len > 32768 { return None; }
+        if len < buf.len() {
+            return Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])));
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+/// Permit an ASCII case alias of the already-open document only when every
+/// actual parent directory proves case-insensitive. Never open the requested
+/// (plugin-controlled) spelling; case-sensitive/unknown directories fail closed.
+#[cfg(windows)]
+pub(crate) fn current_document_alias(current: &Path, requested: &Path) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FileCaseSensitiveInfo, GetFileInformationByHandleEx};
+    use std::os::windows::fs::MetadataExt;
+    let current_key = lexical_key(current);
+    let requested_key = lexical_key(requested);
+    if current_key == requested_key { return true; }
+    if !current_key.eq_ignore_ascii_case(&requested_key) || !current.is_absolute()
+        || !plain_windows_spelling(current) || !plain_windows_spelling(requested) { return false; }
+    let Some(actual) = entry_spelling(current) else { return false };
+    let parents: Vec<_> = actual.ancestors().skip(1).filter(|parent| parent.is_absolute()).collect();
+    if parents.is_empty() { return false; }
+    for parent in parents.into_iter().rev() {
+        let Ok(dir) = std::fs::OpenOptions::new().access_mode(0x80)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(parent) else { return false };
+        if !dir.metadata().is_ok_and(|meta| meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0) { return false; }
+        let mut info = FILE_CASE_SENSITIVE_INFO::default();
+        // SAFETY: the directory handle and correctly sized mutable buffer remain live.
+        let ok = unsafe { GetFileInformationByHandleEx(dir.as_raw_handle(), FileCaseSensitiveInfo,
+            (&raw mut info).cast(), std::mem::size_of_val(&info) as u32) };
+        if ok == 0 || info.Flags != 0 { return false; }
+    }
+    true
+}
+
+/// Never assume that a Windows path is case-insensitive. NTFS can have
+/// case-sensitive directories, and Rust Unicode folding is not NTFS collation.
+/// Cache only exact spellings briefly (never aliases), avoiding repeated file
+/// opens in Explorer painting without ever caching a potentially stale merge.
+/// Missing/inaccessible entries fall back to their exact lexical spelling.
 #[cfg(windows)]
 pub fn key(path: &Path) -> String {
-    normalize(path).to_string_lossy().replace('/', "\\").to_lowercase()
+    use std::{cell::RefCell, collections::HashSet, time::{Duration, Instant}};
+    thread_local! {
+        static EXACT: RefCell<(Instant, HashSet<String>)> = RefCell::new((Instant::now(), HashSet::new()));
+    }
+    let lexical = lexical_key(path);
+    if !path.is_absolute() || !plain_windows_spelling(path) { return lexical; }
+    let cached = EXACT.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0.elapsed() >= Duration::from_secs(1) || cache.1.len() >= 4096 {
+            cache.0 = Instant::now();
+            cache.1.clear();
+        }
+        cache.1.contains(&lexical)
+    });
+    if cached { return lexical; }
+    let Some(stored) = entry_spelling(path) else { return lexical; };
+    let actual = lexical_key(&stored);
+    if actual == lexical && lexical.len() <= 4096 {
+        EXACT.with(|cache| { cache.borrow_mut().1.insert(lexical.clone()); });
+    }
+    actual
 }
 
 #[cfg(unix)]

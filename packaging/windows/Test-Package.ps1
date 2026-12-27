@@ -1,7 +1,7 @@
 ﻿# 自分でビルドした配布物を検査する。-Launch は画面のある PC でだけ指定する。
 param([switch] $Launch, [string] $UpgradeFrom, [switch] $AllLanguages)
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $dist = (Resolve-Path -LiteralPath "$root\dist").Path
 $version = (Get-Item -LiteralPath "$dist\rustcode.exe").VersionInfo.ProductVersion
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing or invalid product version.' }

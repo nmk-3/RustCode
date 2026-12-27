@@ -11,6 +11,15 @@ use encoding_rs::SHIFT_JIS;
 use crate::editor::UndoState;
 use crate::i18n::t;
 
+#[cfg(target_os = "linux")]
+#[path = "document/linux_metadata.rs"]
+mod linux_metadata;
+#[cfg(windows)]
+#[path = "document/windows_save.rs"]
+mod windows_save;
+#[cfg(windows)]
+use windows_save::{SaveTarget, verify_temp_identity};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Encoding {
     Utf8,
@@ -73,8 +82,12 @@ fn read_limited(mut input: impl Read, limit: u64, mut cancel: impl FnMut() -> bo
 
 /// Fingerprint a bounded regular file without allocating a second copy of its contents.
 pub(crate) fn disk_content_digest(path: &Path) -> io::Result<[u8; 32]> {
-    let mut file = open_regular(path)?;
+    let file = open_regular(path)?;
     if file.metadata()?.len() > MAX_FILE_BYTES { return Err(size_error()); }
+    bounded_content_digest(file)
+}
+
+fn bounded_content_digest(mut file: impl Read) -> io::Result<[u8; 32]> {
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = [0u8; 16 * 1024];
     let mut total = 0u64;
@@ -280,7 +293,7 @@ impl Document {
             return Err(io::Error::new(io::ErrorKind::FileTooLarge,
                 t("The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.").into_owned()));
         }
-        write_file(path, &bytes)?;
+        write_file_with_encoding(path, &bytes, Some(self.encoding), create_temp, replace_file)?;
         let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
         // 保存に失敗したときは元の対応を残す。別の文字コードに変えたら引き継がない。
         if self.encoding != Encoding::ShiftJis {
@@ -470,14 +483,28 @@ fn irregular_lines(bytes: &[u8]) -> HashMap<usize, Vec<u8>> {
 /// 書き込みの途中で失敗(ディスク不足など)しても元の内容が残るように、
 /// 同じフォルダーの別ファイルに書いてから入れ替える。
 pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_file_with(path, bytes, create_temp, replace_file)
+    write_file_with_encoding(path, bytes, None, create_temp, replace_file)
 }
 
+#[cfg(test)]
 fn write_file_with(
     requested: &Path,
     bytes: &[u8],
     create: impl FnOnce(&Path) -> io::Result<(PathBuf, std::fs::File)>,
     replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    write_file_with_encoding(requested, bytes, None, create, |target, temp, verify| {
+        verify()?;
+        replace(target, temp)
+    })
+}
+
+fn write_file_with_encoding(
+    requested: &Path,
+    bytes: &[u8],
+    _encoding: Option<Encoding>,
+    create: impl FnOnce(&Path) -> io::Result<(PathBuf, std::fs::File)>,
+    replace: impl FnOnce(&Path, &Path, &dyn Fn() -> io::Result<()>) -> io::Result<()>,
 ) -> io::Result<()> {
     // Resolve an existing symlink to its target. Merely failing to resolve a path does not
     // establish that it is safe to open that path with truncate(true).
@@ -488,10 +515,16 @@ fn write_file_with(
     };
     let path = existing.as_deref().unwrap_or(requested);
     #[cfg(unix)]
+    let original = existing.as_deref().map(|p| SaveTarget::open(p, _encoding.is_some())).transpose()?;
+    #[cfg(windows)]
     let original = existing.as_deref().map(SaveTarget::open).transpose()?;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     if existing.is_some() && std::fs::metadata(path)?.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(original) = &original {
+        original.mac_metadata.validate_text_encoding(_encoding)?;
     }
     let (temp, mut file) = create(path)?;
     #[cfg(target_os = "macos")]
@@ -509,25 +542,28 @@ fn write_file_with(
         #[cfg(unix)]
         if let Some(original) = &original {
             #[cfg(target_os = "macos")]
-            { added_provenance = original.mac_metadata.apply_to(&file)?; }
+            {
+                added_provenance = original.mac_metadata.apply_to(&file, _encoding)?;
+            }
+            #[cfg(target_os = "linux")]
+            original.linux_metadata.apply_to(&file)?;
             original.copy_mode(&file)?;
         }
         file.sync_all()
     })();
-    #[cfg(not(target_os = "macos"))]
-    drop(file);
     if let Err(error) = written {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(unix, windows))]
         remove_our_temp(&temp, &file);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(unix, windows)))]
         let _ = std::fs::remove_file(&temp);
         return Err(error);
     }
 
     if existing.is_none() {
         // Check the temp name before handing ownership of it to TempPath (including cleanup).
-        #[cfg(target_os = "macos")]
+        #[cfg(any(unix, windows))]
         verify_temp_identity(&temp, &file)?;
+        drop(file);
         // If another writer created the destination meanwhile, it must win.
         return tempfile::TempPath::try_from_path(temp)?.persist_noclobber(path).map_err(|e| e.error);
     }
@@ -543,14 +579,31 @@ fn write_file_with(
             return Err(error);
         }
     }
-    let replace_target = || {
-        #[cfg(all(unix, not(target_os = "macos")))]
-        if let Some(original) = &original {
-            original.verify(requested, path)?;
-        }
-        replace(path, &temp)
+    #[cfg(target_os = "linux")]
+    if let Some(original) = &original
+        && let Err(error) = original.verify_linux_pair(requested, path, &temp, &file)
+    {
+        remove_our_temp(&temp, &file);
+        return Err(error);
+    }
+    #[cfg(windows)]
+    if let Some(original) = &original
+        && let Err(error) = verify_temp_identity(&temp, &file).and_then(|()| original.verify(requested, path))
+    {
+        remove_our_temp(&temp, &file);
+        return Err(error);
+    }
+    #[cfg(not(target_os = "macos"))]
+    drop(file);
+    // Windows repeats the original descriptor/path check inside its backup callback,
+    // immediately before the OS replacement. This narrows but cannot remove the
+    // remaining path-based check/replace race (not an atomic compare-and-swap).
+    let verify = || {
+        #[cfg(windows)]
+        if let Some(original) = &original { original.verify(requested, path)?; }
+        Ok(())
     };
-    replace_target().map_err(|error| {
+    replace(path, &temp, &verify).map_err(|error| {
         if temp.is_file() {
             io::Error::new(error.kind(), format!("{error} → {}", temp.display()))
         } else {
@@ -564,11 +617,15 @@ fn write_file_with(
 struct SaveTarget {
     handle: std::fs::File,
     initial: std::fs::Metadata,
+    // Only document saves check content; generic writes keep their existing permissions.
+    content_digest: Option<[u8; 32]>,
     #[cfg(target_os = "macos")]
     mac_metadata: crate::platform::file_metadata::SaveMetadata,
+    #[cfg(target_os = "linux")]
+    linux_metadata: linux_metadata::SaveMetadata,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn verify_temp_identity(path: &Path, file: &std::fs::File) -> io::Result<()> {
     if SaveTarget::same_file(&path.symlink_metadata()?, &file.metadata()?) {
         Ok(())
@@ -577,7 +634,7 @@ fn verify_temp_identity(path: &Path, file: &std::fs::File) -> io::Result<()> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(unix, windows))]
 fn remove_our_temp(path: &Path, file: &std::fs::File) {
     if verify_temp_identity(path, file).is_ok() {
         let _ = std::fs::remove_file(path);
@@ -586,14 +643,14 @@ fn remove_our_temp(path: &Path, file: &std::fs::File) {
 
 #[cfg(unix)]
 impl SaveTarget {
-    fn open(path: &Path) -> io::Result<Self> {
+    fn open(path: &Path, check_content: bool) -> io::Result<Self> {
         let before = path.symlink_metadata()?;
         if !before.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         // 書き込み用に開いて OS のアクセスチェックを通すが、中身は変更しない。
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).truncate(false);
+        options.read(check_content).write(true).truncate(false);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -608,16 +665,40 @@ impl SaveTarget {
         if !Self::same_file(&before, &initial) {
             return Err(Self::changed_error());
         }
+        let content_digest = if check_content {
+            if initial.len() > MAX_FILE_BYTES { return Err(size_error()); }
+            Some(bounded_content_digest(&handle)?)
+        } else { None };
         #[cfg(target_os = "linux")]
-        reject_access_acl(&handle)?;
+        let linux_metadata = {
+            use std::os::unix::fs::MetadataExt;
+            // Special mode bits cannot be safely copied onto newly encoded content.
+            if initial.mode() & 0o7000 != 0 { return Err(io::ErrorKind::PermissionDenied.into()); }
+            reject_access_acl(&handle)?;
+            linux_metadata::SaveMetadata::read(&handle)?
+        };
         #[cfg(target_os = "macos")]
         let mac_metadata = crate::platform::file_metadata::SaveMetadata::read(&handle)?;
-        Ok(Self { handle, initial, #[cfg(target_os = "macos")] mac_metadata })
+        if !Self::unchanged(&initial, &handle.metadata()?) { return Err(Self::changed_error()); }
+        Ok(Self {
+            handle, initial, content_digest,
+            #[cfg(target_os = "macos")]
+            mac_metadata,
+            #[cfg(target_os = "linux")]
+            linux_metadata,
+        })
     }
 
     fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+    }
+
+    fn unchanged(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        Self::same_file(a, b)
+            && (a.uid(), a.gid(), a.mode(), a.len()) == (b.uid(), b.gid(), b.mode(), b.len())
+            && (a.mtime(), a.mtime_nsec(), a.ctime(), a.ctime_nsec()) == (b.mtime(), b.mtime_nsec(), b.ctime(), b.ctime_nsec())
     }
 
     fn check_owner(&self, replacement: &std::fs::File) -> io::Result<()> {
@@ -657,20 +738,40 @@ impl SaveTarget {
         Ok(())
     }
 
-    fn verify(&self, requested: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    fn verify_linux_pair(&self, requested: &Path, path: &Path, temp: &Path, replacement: &std::fs::File) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
+        let before = replacement.metadata()?;
+        reject_access_acl(replacement)?;
+        self.linux_metadata.verify(replacement)?;
+        self.linux_metadata.verify(&self.handle)?;
+        self.verify(requested, path)?;
+        let held = replacement.metadata()?;
+        if !Self::same_file(&temp.symlink_metadata()?, &held)
+            || (held.uid(), held.gid(), held.mode()) != (self.initial.uid(), self.initial.gid(), self.initial.mode())
+            || (held.ctime(), held.ctime_nsec()) != (before.ctime(), before.ctime_nsec())
+        {
+            return Err(Self::changed_error());
+        }
+        Ok(())
+    }
+
+    fn verify(&self, requested: &Path, path: &Path) -> io::Result<()> {
+        use std::io::Seek;
         #[cfg(target_os = "linux")]
         reject_access_acl(&self.handle)?;
+        if !Self::unchanged(&self.initial, &self.handle.metadata()?) { return Err(Self::changed_error()); }
+        // Timestamp resolution can hide an immediate same-size edit. Re-read document
+        // bytes from the same open descriptor (bounded, without allocating a copy).
+        if let Some(expected) = self.content_digest {
+            let mut reader = &self.handle;
+            reader.rewind()?;
+            if bounded_content_digest(reader)? != expected { return Err(Self::changed_error()); }
+        }
         if requested.canonicalize()? != path { return Err(Self::changed_error()); }
         let visible = path.symlink_metadata()?;
         let held = self.handle.metadata()?;
-        #[cfg(target_os = "macos")]
-        if (held.ctime(), held.ctime_nsec()) != (self.initial.ctime(), self.initial.ctime_nsec()) {
-            return Err(Self::changed_error());
-        }
-        if !Self::same_file(&visible, &held)
-            || (held.uid(), held.gid(), held.mode()) != (self.initial.uid(), self.initial.gid(), self.initial.mode())
-        {
+        if !Self::unchanged(&self.initial, &held) || !Self::same_file(&visible, &held) {
             return Err(Self::changed_error());
         }
         Ok(())
@@ -725,7 +826,7 @@ fn create_temp(target: &Path) -> io::Result<(PathBuf, std::fs::File)> {
 
 /// 属性やアクセス権を引き継いで、`target` の中身を `temp` に入れ替える。
 #[cfg(windows)]
-fn replace_file(target: &Path, temp: &Path) -> io::Result<()> {
+fn replace_file(target: &Path, temp: &Path, verify: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     replace_with_backup(target, temp, |target, temp, backup| {
         use std::ffi::c_void;
         #[link(name = "kernel32")]
@@ -741,6 +842,7 @@ fn replace_file(target: &Path, temp: &Path) -> io::Result<()> {
         }
         let (target, temp, backup) = (wide_path(target), wide_path(temp), wide_path(backup));
         let none = std::ptr::null_mut();
+        verify()?;
         // SAFETY: All three paths are live NUL-terminated UTF-16, reserved parameters are NULL.
         let ok = unsafe { ReplaceFileW(target.as_ptr(), temp.as_ptr(), backup.as_ptr(), 0, none, none) };
         if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -800,7 +902,8 @@ fn replace_with_backup(
 }
 
 #[cfg(not(windows))]
-fn replace_file(target: &Path, temp: &Path) -> io::Result<()> {
+fn replace_file(target: &Path, temp: &Path, verify: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    verify()?;
     std::fs::rename(temp, target)
 }
 
@@ -1096,7 +1199,7 @@ mod tests {
         assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_newer_atomic_replacement_is_not_overwritten() {
         let dir = TempDir::new("doc-concurrent-edit");
@@ -1109,6 +1212,58 @@ mod tests {
         }, |_, _| panic!("the original is no longer at the destination"));
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "newer version");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn in_place_edit_during_staging_is_not_overwritten() {
+        let dir = TempDir::new("doc-in-place");
+        let path = dir.file("memo.txt", "original");
+        let result = write_file_with(&path, b"my version", |target| {
+            let temp = create_temp(target)?;
+            std::fs::write(target, "new external edit")?;
+            Ok(temp)
+        }, |_, _| panic!("a changed original must not be replaced"));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "new external edit");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_size_document_edit_with_original_mtime_is_not_overwritten() {
+        let dir = TempDir::new("doc-same-size");
+        let path = dir.file("memo.txt", "original");
+        let previous = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let result = write_file_with_encoding(&path, b"my version", Some(Encoding::Utf8), |target| {
+            let temp = create_temp(target)?;
+            std::fs::write(target, "changed!")?;
+            let handle = std::fs::OpenOptions::new().write(true).open(target)?;
+            handle.set_times(std::fs::FileTimes::new().set_modified(previous))?;
+            Ok(temp)
+        }, |_, _, _| panic!("a same-size external document edit must not be replaced"));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed!");
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), previous);
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn late_linux_attribute_change_prevents_replacement() {
+        use std::os::fd::AsRawFd;
+        let dir = TempDir::new("doc-linux-xattr");
+        let path = dir.file("memo.txt", "original");
+        let result = write_file_with(&path, b"edited", |target| {
+            let file = std::fs::File::open(target)?;
+            // SAFETY: live test descriptor, NUL-terminated name, readable value.
+            let rc = unsafe { libc::fsetxattr(file.as_raw_fd(), c"user.rustcode.changed".as_ptr(), b"x".as_ptr().cast(), 1, 0) };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            create_temp(target)
+        }, |_, _| panic!("an independently changed attribute must not be discarded"));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
     #[cfg(target_os = "macos")]
@@ -1194,6 +1349,25 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn final_windows_check_runs_inside_backup_callback() {
+        let dir = TempDir::new("doc-final-windows-check");
+        let target = dir.file("memo.txt", "original").canonicalize().unwrap();
+        let staged = dir.file("pending", "new");
+        let original = SaveTarget::open(&target).unwrap();
+        let result = replace_file(&target, &staged, &|| {
+            // A normal independent edit after the backup directory was reserved.
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 3);
+            std::fs::write(&target, "external edit")?;
+            original.verify(&target, &target)
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "external edit");
+        assert_eq!(std::fs::read_to_string(staged).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
     }
 
     #[test]

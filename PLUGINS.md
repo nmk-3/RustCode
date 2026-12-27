@@ -953,8 +953,8 @@ uses (**extra**) and the **placeholder mismatches**. Regenerate the list of all 
 
 ```
 unset NO_COLOR
-RUSTCODE_DUMP_I18N=1 bash check.sh test dump_i18n_keys     # writes docs/i18n-keys.json
-bash check.sh test every_bundled_pack                  # audits every plugins/*-language-pack: missing, extra, placeholder mismatches and layout (overlap, off-screen text) all fail
+RUSTCODE_DUMP_I18N=1 bash scripts/check.sh test dump_i18n_keys     # writes docs/i18n-keys.json
+bash scripts/check.sh test every_bundled_pack                  # audits every plugins/*-language-pack: missing, extra, placeholder mismatches and layout (overlap, off-screen text) all fail
 ```
 
 ### For RustCode developers (Rust API)

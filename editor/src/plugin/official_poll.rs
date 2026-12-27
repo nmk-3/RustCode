@@ -153,7 +153,7 @@ impl Updater {
                         return Ok(None);
                     }
                     let current = official_packs::current_version(&data, &target);
-                    let Some(offer) = official_release::latest(target.id, &current)? else {
+                    let Some(offer) = official_release::latest(target.id, &current, &cancelled)? else {
                         return Ok(None);
                     };
                     if !official_packs::is_current(&target) {

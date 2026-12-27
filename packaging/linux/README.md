@@ -1,8 +1,8 @@
-# RustCode for Linux (preview)
+# RustCode for Linux
 
 [日本語](https://github.com/nmk-3/RustCode/blob/main/packaging/linux/README.ja.md)
 
-Portable x86-64 preview build for Ubuntu Desktop 24.04, Debian 13, or other Linux desktops with glibc 2.39 or later. Rust and administrator privileges are not required.
+Portable x86-64 build for Ubuntu Desktop 24.04, Debian 13, or other Linux desktops with glibc 2.39 or later. Linux moves out of preview with the release after v0.3.3. Ubuntu Desktop 24.04 x86-64 is the tested baseline (X11 and Wayland); Debian 13 and other distributions are not all individually verified. Actual Japanese IME conversion was not confirmed in the validation VM. Rust and administrator privileges are not required.
 
 ## Install and launch
 
@@ -25,6 +25,7 @@ Extract the entire archive into a directory you own and run `./rustcode` from th
 - A graphical X11 or Wayland session and working graphics libraries are required.
 - **X11:** Install `libxkbcommon-x11-0`.
 - **File dialogs:** Opening a file/folder or using Save As requires a working `xdg-desktop-portal` file chooser backend or `zenity`.
+- **File metadata on save:** The editor copies and verifies visible ordinary `user.*` extended attributes (up to 256 attributes and 1 MiB of values) when replacing a file. It refuses a replacement if visible protected or unsupported attributes, a non-plain ACL, or special mode bits cannot be safely preserved. This is not a guarantee for privileged attributes hidden by the filesystem.
 - **Fonts:** Install a CJK font (for example `fonts-noto-cjk`) for Japanese, Chinese, or Korean text.
 - **VM graphics fallback:** If a VM hits graphics errors, try:
   ```sh

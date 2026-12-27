@@ -572,18 +572,10 @@ fn root_from_ticket(cache: &Path, ticket: &Ticket) -> Result<PathBuf> {
     if archive_apply::cache_path(&root)? != cache {
         return Err(Failure::Invalid);
     }
-    archive_apply::plain_chain(parent)?;
-    let home = std::env::home_dir().ok_or(Failure::Invalid)?;
-    let home = fs::canonicalize(home).map_err(|_| Failure::Invalid)?;
-    if !parent.starts_with(&home) {
-        return Err(Failure::Invalid);
-    }
-    for path in parent
-        .ancestors()
-        .take_while(|path| path.starts_with(&home))
-    {
-        archive_apply::protected(path)?;
-    }
+    // Use the same non-elevated, home-bound ancestor policy as detection.
+    // OS-owned profile ancestors can be trusted without granting that ownership
+    // exception to the cache, root, or any managed payload/receipt.
+    archive_apply::verify_parent(&root)?;
     Ok(root)
 }
 
@@ -1060,6 +1052,47 @@ mod tests {
         ] {
             assert!(!valid_root_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn recovery_ticket_uses_the_same_profile_ancestor_policy_as_detection() {
+        let Some(home) = std::env::home_dir().and_then(|home| home.canonicalize().ok()) else {
+            eprintln!("No canonical home available for recovery ticket test");
+            return;
+        };
+        // No files or ACLs are created or changed by this test. In a normal
+        // non-elevated process with an OS-owned profile directory, this exercises
+        // the real regression; an elevated runner must still reject the entry.
+        let mut ticket = Ticket {
+            parent_pid: 1,
+            parent_created: 1,
+            nonce: [1; 32],
+            old_sha256: [2; 32],
+            stage: "archive-stage-a1B2c3".into(),
+            root_name: "RustCode-recovery-test".into(),
+            version: "1.2.3".into(),
+            size: 1,
+            sha256: [3; 32],
+        };
+        let root = home.join(&ticket.root_name);
+        let cache = archive_apply::cache_path(&root).unwrap();
+        if archive_apply::verify_parent(&root).is_ok() {
+            assert_eq!(root_from_ticket(&cache, &ticket).unwrap(), root);
+            if archive_apply::protected(&home).is_err() {
+                eprintln!("Exercised trusted OS-owned profile ancestor");
+            }
+        } else {
+            assert!(root_from_ticket(&cache, &ticket).is_err());
+        }
+        let wrong_cache = home.join(".rustcode-updates-wrong");
+        assert!(root_from_ticket(&wrong_cache, &ticket).is_err());
+        if let Some(outside) = home.parent() {
+            let outside_root = outside.join(&ticket.root_name);
+            let outside_cache = archive_apply::cache_path(&outside_root).unwrap();
+            assert!(root_from_ticket(&outside_cache, &ticket).is_err());
+        }
+        ticket.root_name = "..".into();
+        assert!(root_from_ticket(&cache, &ticket).is_err());
     }
 
     #[test]

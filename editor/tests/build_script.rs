@@ -21,7 +21,8 @@ fn the_build_fails_if_the_distribution_exe_cannot_be_replaced() {
     fs::create_dir(&root).unwrap();
     let _fixture = Fixture(root.clone());
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    for script in ["build.ps1", "env.ps1"] {
+    fs::create_dir(root.join("scripts")).unwrap();
+    for script in ["scripts/build.ps1", "scripts/env.ps1"] {
         fs::copy(repo.join(script), root.join(script)).unwrap();
     }
     fs::create_dir(root.join("editor")).unwrap();
@@ -42,7 +43,7 @@ fn the_build_fails_if_the_distribution_exe_cannot_be_replaced() {
             .env_remove("PSModulePath")
             .env("PATH", &path)
             .env("CARGO_TARGET_DIR", root.join("target"))
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "build.ps1"])
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "scripts/build.ps1"])
             .output()
             .unwrap()
     };

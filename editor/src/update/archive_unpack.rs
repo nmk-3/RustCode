@@ -338,7 +338,11 @@ fn snapshot(
 fn tar(verb: &str, archive: &Path) -> Result<Command, Failure> {
     let mut cmd = tool("tar")?;
     #[cfg(target_os = "macos")]
-    cmd.arg("--no-mac-metadata");
+    if verb == "-xOf" {
+        // Darwin bsdtar rejects this extraction-only option in listing mode.
+        // Listings never write files; extraction still suppresses Mac metadata.
+        cmd.arg("--no-mac-metadata");
+    }
     cmd.arg("--numeric-owner").arg(verb).arg(archive);
     Ok(cmd)
 }
@@ -952,6 +956,63 @@ mod tests {
         ] {
             assert!(parse_payload(&layout, bad.as_bytes()).is_err());
         }
+    }
+
+    // Exercise the same native list and extract-to-stdout calls against a real
+    // ZIP on macOS. The fixture contains inert text, not executable code.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_mac_zip_listing_and_member_read_use_compatible_tar_options() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = Layout::for_release("1.2.3", ArchiveKind::MacArm64).unwrap();
+        let source = temp.path().join("input");
+        for member in layout.files.keys() {
+            let path = source.join(member);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, member).unwrap();
+        }
+        let archive = temp.path().join("fixture.zip");
+        let mut zip = tool("zip").unwrap();
+        assert!(
+            zip.current_dir(&source)
+                .args(["-X", "-q", "-r"])
+                .arg(&archive)
+                .arg(&layout.root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        check_zip_attributes(&archive, &layout).unwrap();
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut names = Vec::new();
+        let mut details = Vec::new();
+        decode(
+            &mut tar("-tf", &archive).unwrap(),
+            &mut names,
+            MAX_LIST,
+            &stop,
+            deadline,
+        )
+        .unwrap();
+        decode(
+            &mut tar("-tvf", &archive).unwrap(),
+            &mut details,
+            MAX_LIST,
+            &stop,
+            deadline,
+        )
+        .unwrap();
+        layout.check_listing(&names, &details).unwrap();
+        let member = format!("{}/{}", layout.root, layout.marker);
+        let mut cmd = tar("-xOf", &archive).unwrap();
+        assert!(cmd.get_args().any(|arg| arg == "--no-mac-metadata"));
+        cmd.arg("--").arg(&member);
+        let mut bytes = Vec::new();
+        decode(&mut cmd, &mut bytes, 1024, &stop, deadline).unwrap();
+        assert_eq!(bytes, member.as_bytes());
+        // Listing/extract-to-stdout must not create a destination tree.
+        assert!(!temp.path().join(&layout.root).exists());
     }
 
     // Exercise platform tools and actual extraction, without installing or launching

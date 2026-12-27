@@ -3,18 +3,37 @@ use std::path::PathBuf;
 use super::App;
 
 impl App {
+    // Keep only a weak reference: eframe owns the native window and can replace it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn remember_picker_window(&mut self, window: Option<&std::sync::Arc<winit::window::Window>>) {
+        self.picker_window = window.map(std::sync::Arc::downgrade).unwrap_or_default();
+    }
+
     /// rfd returns None both for Cancel and when it cannot display any chooser.
-    pub(super) fn choose_path(&mut self, pick: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    pub(super) fn choose_path(
+        &mut self,
+        dialog: rfd::FileDialog,
+        pick: impl FnOnce(rfd::FileDialog) -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
         #[cfg(target_os = "linux")]
         {
-            let (path, failed) = linux::observe(pick);
+            // rfd stores raw handles internally. Keep the real Wayland window alive
+            // until the synchronous portal request and xdg-foreign export are finished.
+            // X11 and headless/fallback behavior remain unchanged.
+            let parent = self.picker_window.upgrade().filter(|window| linux::is_wayland(window));
+            let dialog = match &parent {
+                Some(window) => dialog.set_parent(window.as_ref()),
+                None => dialog,
+            };
+            let (path, failed) = linux::observe(|| pick(dialog));
+            drop(parent);
             if path.is_none() && failed {
                 self.notify(linux::HELP);
             }
             path
         }
         #[cfg(not(target_os = "linux"))]
-        pick()
+        pick(dialog)
     }
 }
 
@@ -22,6 +41,12 @@ impl App {
 mod linux {
     use std::cell::Cell;
     use std::sync::Once;
+    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+
+    pub(super) fn is_wayland(window: &winit::window::Window) -> bool {
+        matches!(window.window_handle().map(|handle| handle.as_raw()), Ok(RawWindowHandle::Wayland(_)))
+            && matches!(window.display_handle().map(|handle| handle.as_raw()), Ok(RawDisplayHandle::Wayland(_)))
+    }
 
     pub(super) const HELP: &str = "Cannot open the file chooser. Set up xdg-desktop-portal with a file chooser backend, or install zenity.";
     // rfd 0.17.2: portal errors are logged in child modules; this exact module logs

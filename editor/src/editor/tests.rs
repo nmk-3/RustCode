@@ -566,7 +566,7 @@ fn tabs_are_widened_without_breaking_sections() {
     assert_eq!(widened, ["\t\tあ", "\t", "\ty"]);
 }
 
-/// `check.sh test --release typing_speed -- --ignored --nocapture` で入力 1 回の時間を確認する。
+/// `bash scripts/check.sh test --release typing_speed -- --ignored --nocapture` で入力 1 回の時間を確認する。
 #[test]
 #[ignore]
 fn typing_speed_in_a_large_file() {

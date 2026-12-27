@@ -112,7 +112,7 @@ pub fn target_path(dir: &Path, name: &str, renaming: Option<&Path>) -> Result<Pa
     let source = renaming.and_then(Path::file_name);
     #[cfg(windows)]
     let same_file = renaming.is_some_and(|from| {
-        from.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase()
+        crate::lsp::resolved_path_key(from) == crate::lsp::resolved_path_key(&target)
             // 小文字化が同じでも別のファイルのことがある(区別するフォルダーや K と U+212A)。
             // 改名は上書きするので、指定どおりの名前が他にないことを確かめる。
             && (source == Some(name.as_ref()) || !has_exact_name(dir, name))
@@ -151,8 +151,38 @@ pub(super) fn rename_entry(from: &Path, to: &Path) -> std::io::Result<()> {
     if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(super) use std::fs::rename as rename_entry;
+#[cfg(windows)]
+pub(super) fn rename_entry(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |p: &Path| -> std::io::Result<Vec<u16>> {
+        let mut name: Vec<u16> = p.as_os_str().encode_wide().collect();
+        if name.is_empty() || name.contains(&0) || name.len() >= 32768 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        name.push(0);
+        Ok(name)
+    };
+    let from = wide(from)?;
+    let to = wide(to)?;
+    // SAFETY: terminated, live UTF-16 strings. Flags=0: no replace or cross-volume copy.
+    // Native case-only rename may succeed on case-insensitive filesystems; otherwise fail closed.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 { Ok(()) }
+    else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn rename_entry(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both strings are live and NUL-terminated. No replacing fallback on
+    // an older kernel/filesystem that cannot honor RENAME_NOREPLACE.
+    let rc = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD,
+        to.as_ptr(), libc::RENAME_NOREPLACE) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
 
 #[cfg(windows)]
 fn has_exact_name(dir: &Path, name: &str) -> bool {
@@ -247,6 +277,38 @@ mod tests {
         assert_eq!(target_path(&dir.0, "README.", Some(&source)).is_ok(), alias);
         assert_eq!(target_path(&dir.0, "readme ", Some(&source)).unwrap(), dir.0.join("readme "));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), if alias { "first" } else { "second" });
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn exclusive_rename_never_replaces_a_destination_appearing_after_preflight() {
+        let dir = crate::paths::TempDir::new("exclusive-rename");
+        let source = dir.file("source.txt", "source contents");
+        let target = target_path(&dir.0, "target.txt", Some(&source)).unwrap();
+        std::fs::write(&target, "destination contents").unwrap();
+        assert!(rename_entry(&source, &target).is_err());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "source contents");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "destination contents");
+        let free = target_path(&dir.0, "free.txt", Some(&source)).unwrap();
+        rename_entry(&source, &free).unwrap();
+        assert_eq!(std::fs::read_to_string(&free).unwrap(), "source contents");
+        assert!(!source.exists());
+        let upper = target_path(&dir.0, "FREE.TXT", Some(&free)).unwrap();
+        match rename_entry(&free, &upper) {
+            Ok(()) => assert!(std::fs::read_dir(&dir.0).unwrap().any(|e| e.unwrap().file_name() == "FREE.TXT")),
+            Err(e) => {
+                // Some case-insensitive mounts reject a case-only exclusive rename.
+                assert!(upper.exists() && free.exists(), "unexpected failure: {e}");
+                assert_eq!(std::fs::read_to_string(&free).unwrap(), "source contents");
+            }
+        }
+        let a = dir.0.join("folder-a");
+        let b = dir.0.join("folder-b");
+        std::fs::create_dir(&a).unwrap();
+        let pending = target_path(&dir.0, "folder-b", Some(&a)).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        assert!(rename_entry(&a, &pending).is_err());
+        assert!(a.is_dir() && b.is_dir());
     }
 
     #[cfg(target_os = "macos")]

@@ -75,6 +75,7 @@ impl PanelState {
 struct File<'a> {
     path: &'a Path,
     shown: String,
+    key: String,
     worst: Severity,
     list: Vec<&'a Diagnostic>,
     first_row: usize,
@@ -122,7 +123,7 @@ fn collect<'a>(
                 });
             }
             let worst = list.iter().map(|d| d.severity).min()?;
-            Some(File { path, shown, worst, list, first_row: 0 })
+            Some(File { path, shown, key: super::path_key(path), worst, list, first_row: 0 })
         })
         .collect();
     files.sort_by(|a, b| (a.worst, &a.shown).cmp(&(b.worst, &b.shown)));
@@ -134,7 +135,7 @@ fn collect<'a>(
 fn index_rows(files: &mut [File<'_>], collapsed: &BTreeSet<String>) -> usize {
     crate::ui::grouped_rows::index_rows(files, |file, row| {
         file.first_row = row;
-        if collapsed.contains(&file.shown) { 0 } else { file.list.len() }
+        if collapsed.contains(&file.key) { 0 } else { file.list.len() }
     })
 }
 
@@ -250,10 +251,10 @@ pub fn problems_ui(
                 match row {
                     Row::File(i) => {
                         let file = &files[i];
-                        let open = !state.collapsed.contains(&file.shown);
+                        let open = !state.collapsed.contains(&file.key);
                         file_row(&painter, theme, rect, file, open);
                         if response.clicked() {
-                            toggled = Some(file.shown.clone());
+                            toggled = Some(file.key.clone());
                         }
                     }
                     Row::Item(i, j) => {

@@ -662,7 +662,7 @@ impl GitState {
         let chosen = |paths: Option<&[PathBuf]>, pick: fn(&Entry) -> bool| -> Vec<&Entry> {
             let Some(paths) = paths else { return snapshot.entries.iter().filter(|e| pick(e)).collect() };
             let wanted = paths.iter().filter_map(|p| snapshot.relative(p)).collect();
-            chosen_entries(&snapshot.entries, &wanted, pick)
+            chosen_entries(&snapshot.top, &snapshot.entries, &wanted, pick)
         };
         let conflicted = |e: &Entry| e.work == Some(FileStatus::Conflicted);
         match action {
@@ -854,15 +854,12 @@ fn branch_label(snapshot: &Snapshot) -> String {
     label
 }
 
-/// `top` からの "/" 区切りのパス。外なら None。Windows では大文字と小文字を区別しない。
+/// Slash-separated path relative to the repository, checking the complete prefix.
 fn relative(top: &Path, path: &Path) -> Option<String> {
     let mut parts = path.components();
-    for expected in top.components() {
-        let part = parts.next()?;
-        if status::key(part.as_ref()) != status::key(expected.as_ref()) {
-            return None;
-        }
-    }
+    let mut prefix = PathBuf::new();
+    for _ in top.components() { prefix.push(parts.next()?); }
+    if status::key(&prefix) != status::key(top) { return None; }
     let rest: Vec<&str> = parts.map(|p| match p {
         std::path::Component::Normal(name) => name.to_str(),
         _ => None,
@@ -870,37 +867,54 @@ fn relative(top: &Path, path: &Path) -> Option<String> {
     (!rest.is_empty()).then(|| rest.join("/"))
 }
 
-fn same_rel(a: &str, b: &str) -> bool {
-    let b = b.trim_end_matches('/');
-    // 一覧が大きくても毎フレーム調べられるように、文字列を作らずに比べる。
-    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+#[cfg(windows)]
+fn windows_entry_alias(top: &Path, rel: &str, key: &str, candidate: &str) -> bool {
+    let path = top.join(candidate);
+    // The exact stored spelling handles short-name aliases without touching each
+    // entry on disk. The fold is only a cheap hint, never proof of identity.
+    if crate::lsp::path_key(&path) == key { return true; }
+    let possible = rel.eq_ignore_ascii_case(candidate)
+        || (!rel.is_ascii() || !candidate.is_ascii()) && rel.to_lowercase() == candidate.to_lowercase();
+    possible && status::key(&path) == key
 }
 
 fn entry_of<'a>(snapshot: &'a Snapshot, rel: &str) -> Option<&'a Entry> {
-    snapshot.entries.iter().find(|e| e.rel.trim_end_matches('/') == rel)
-        .or_else(|| if cfg!(windows) { snapshot.entries.iter().find(|e| same_rel(rel, &e.rel)) } else { None })
+    if let Some(exact) = snapshot.entries.iter().find(|e| e.rel.trim_end_matches('/') == rel) {
+        return Some(exact);
+    }
+    #[cfg(windows)]
+    {
+        let key = status::key(&snapshot.top.join(rel));
+        let mut candidates = snapshot.entries.iter().filter(|e| {
+            // Only paths that resolve to the same stored entry spelling are aliases.
+            windows_entry_alias(&snapshot.top, rel, &key, e.rel.trim_end_matches('/'))
+        });
+        let entry = candidates.next()?;
+        if candidates.next().is_none() { return Some(entry); }
+    }
+    None
 }
 
 /// An exact spelling in the snapshot wins even if its entry is not eligible for this operation.
-fn chosen_entries<'a>(entries: &'a [Entry], wanted: &HashSet<String>, pick: fn(&Entry) -> bool) -> Vec<&'a Entry> {
-    if wanted.is_empty() {
-        return Vec::new();
-    }
-    let mut fallback = HashSet::new();
-    if cfg!(windows) {
-        let mut unmatched: HashSet<&str> = wanted.iter().map(String::as_str).collect();
-        for entry in entries {
-            unmatched.remove(entry.rel.trim_end_matches('/'));
-            if unmatched.is_empty() {
-                break;
+fn chosen_entries<'a>(_top: &Path, entries: &'a [Entry], wanted: &HashSet<String>, pick: fn(&Entry) -> bool) -> Vec<&'a Entry> {
+    if wanted.is_empty() { return Vec::new(); }
+    #[cfg(windows)]
+    let mut selected = wanted.clone();
+    #[cfg(not(windows))]
+    let selected = wanted;
+    #[cfg(windows)]
+    {
+        let available: HashSet<&str> = entries.iter().map(|e| e.rel.trim_end_matches('/')).collect();
+        let unmatched = wanted.iter().filter(|rel| !available.contains(rel.as_str()));
+        for rel in unmatched {
+            let key = status::key(&_top.join(rel));
+            let mut candidates = entries.iter().filter(|e| windows_entry_alias(_top, rel, &key, e.rel.trim_end_matches('/')));
+            if let Some(entry) = candidates.next() && candidates.next().is_none() {
+                selected.insert(entry.rel.trim_end_matches('/').to_owned());
             }
         }
-        fallback.extend(unmatched.into_iter().map(str::to_ascii_lowercase));
     }
-    entries.iter().filter(|e| {
-        let rel = e.rel.trim_end_matches('/');
-        pick(e) && (wanted.contains(rel) || !fallback.is_empty() && fallback.contains(&rel.to_ascii_lowercase()))
-    }).collect()
+    entries.iter().filter(|e| pick(e) && selected.contains(e.rel.trim_end_matches('/'))).collect()
 }
 
 /// ステージの解除は、名前を変えた場合は元の名前も必要。

@@ -28,10 +28,6 @@ jobs:
         with:
           name: RustCode-macos-arm64-preview
           path: dist/macos-arm64
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: RustCode-macos-x86_64-preview
-          path: dist/macos-x86_64
       - name: Create draft release
         shell: pwsh
         env:
@@ -39,10 +35,7 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           $name = "dist/RustCode-$tag-windows-x64"
-          $packages = @("$name-setup.exe", "$name.zip", "dist/RustCode-$tag-linux-x86_64.tar.xz")
-          foreach ($arch in 'arm64', 'x86_64') {
-            $packages += "dist/macos-$arch/RustCode-$tag-macos-$arch-preview.zip"
-          }
+          $packages = @("$name-setup.exe", "$name.zip", "dist/RustCode-$tag-linux-x86_64.tar.xz", "dist/macos-arm64/RustCode-$tag-macos-arm64-preview.zip")
           $assets = foreach ($package in $packages) {
             $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256 -ErrorAction Stop).Hash
             $leaf = Split-Path -Leaf $package

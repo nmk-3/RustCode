@@ -1,6 +1,6 @@
 ﻿; package.ps1 で検証した配布用フォルダーだけを取り込む。AppId は更新時も変更しない。
 #ifndef AppVersion
-  #error Run package.ps1 to build RustCode Setup.
+  #error Run packaging/windows/package.ps1 to build RustCode Setup.
 #endif
 
 [Setup]
@@ -15,7 +15,7 @@ VersionInfoVersion={#AppVersion}.0
 VersionInfoProductName=RustCode
 VersionInfoDescription=RustCode Setup
 VersionInfoCompany=nmk-3
-SetupIconFile=..\editor\assets\rustcode.ico
+SetupIconFile=..\..\editor\assets\rustcode.ico
 SetupArchitecture=x64
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

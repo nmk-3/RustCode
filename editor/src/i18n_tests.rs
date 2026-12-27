@@ -250,7 +250,7 @@ fn the_scanner_finds_calls_and_decodes_literals() {
 }
 
 /// `RUSTCODE_DUMP_I18N=1` で実行すると、原文の一覧を `docs/i18n-keys.json` に書く。
-/// `bash check.sh test dump_i18n_keys`(先に `unset NO_COLOR`)。
+/// `bash scripts/check.sh test dump_i18n_keys`(先に `unset NO_COLOR`)。
 #[test]
 fn dump_i18n_keys() {
     if std::env::var_os("RUSTCODE_DUMP_I18N").is_none() {

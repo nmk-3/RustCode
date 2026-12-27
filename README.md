@@ -2,12 +2,12 @@
 
 # RustCode
 
-**A lightweight code editor built with Rust, for Windows, Linux and macOS.**<br>
+**A lightweight code editor built with Rust, for Windows, Linux and macOS (Apple Silicon).**<br>
 Edit side by side, run commands in the integrated terminal and review Git changes in one window.
 
 [![CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml/badge.svg)](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platforms: Windows, macOS, Linux preview](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20preview-lightgrey)
+![Platforms: Windows, macOS Apple Silicon, Linux](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20Apple%20Silicon%20%7C%20Linux-lightgrey)
 
 **[Download latest release](https://github.com/nmk-3/RustCode/releases)** · [Official website](https://rustcode.net/) · [Install](#install) · [Keyboard shortcuts](#keyboard-shortcuts) · [Plugins](#plugins) · [日本語](README.ja.md)
 
@@ -17,21 +17,20 @@ Edit side by side, run commands in the integrated terminal and review Git change
 
 ## Install
 
-Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a download under **Assets** for Windows 10/11 (x64), macOS Apple Silicon, macOS Intel (preview), or Linux x86-64 (preview).
+Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a download under **Assets** for Windows 10/11 (x64), macOS Apple Silicon, or Linux x86-64.
 
 | Download | First launch |
 | --- | --- |
 | **Windows Installer** · `RustCode-v…-windows-x64-setup.exe` | Run Setup and open **RustCode** from Start. Installs for your account without administrator access. The desktop shortcut is optional. |
 | **Windows Portable** · `RustCode-v…-windows-x64.zip` | Extract the entire ZIP to a writable folder and run `rustcode.exe`. Keep `plugins` next to the executable. |
-| **Linux x86-64 (preview)** · `RustCode-v…-linux-x86_64.tar.xz` | For Ubuntu Desktop 24.04 / Debian 13 (glibc 2.39+). Extract the archive and run `./rustcode`. No installer is needed. |
+| **Linux x86-64** · `RustCode-v…-linux-x86_64.tar.xz` | For Ubuntu Desktop 24.04 / Debian 13 (glibc 2.39+). Extract the archive and run `./rustcode`. No installer is needed. |
 | **macOS Apple Silicon** · `RustCode-v…-macos-arm64-preview.zip` | For Macs with an Apple M-series chip. Verify the ZIP, then extract the entire `RustCode.app` bundle. |
-| **macOS Intel (preview)** · `RustCode-v…-macos-x86_64-preview.zip` | For Macs with an Intel processor. Verify and extract the ZIP as above. |
 
 **Platform notes**
 
 - **Windows:** The installer and editor are unsigned, so Windows SmartScreen may show a warning. Compare downloads against their `.sha256` file in PowerShell with `Get-FileHash .\filename.exe -Algorithm SHA256`. GitHub’s **Source code** archives require [building from source](#building-from-source).
-- **Linux:** On X11, install `libxkbcommon-x11-0`. File dialogs require a working `xdg-desktop-portal` file chooser backend or `zenity`. See the [Linux preview notes](packaging/linux/README.md).
-- **macOS:** Check **Apple menu → About This Mac** for the chip or processor, then verify the ZIP with `shasum -a 256 -c RustCode-v0.3.3-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; adjust the version to match your download). Both builds target macOS 14.0 and later; not every version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may block launch. The historical -preview.zip filename is retained for compatibility with existing automatic updates; Apple Silicon is a stable distribution from v0.3.2, while Intel remains a preview. See the [macOS notes](packaging/macos/README.md).
+- **Linux:** On X11, install `libxkbcommon-x11-0`. File dialogs require a working `xdg-desktop-portal` file chooser backend or `zenity`. Linux moves out of preview with the release after v0.3.3; Ubuntu Desktop 24.04 x86-64 is the tested baseline. Other glibc 2.39+ distributions and desktop environments have not all been tested; actual Japanese IME conversion remains unverified in the audit VM. See the [Linux notes](packaging/linux/README.md).
+- **macOS:** Check **Apple menu → About This Mac** for an Apple chip, then verify the ZIP with `shasum -a 256 -c RustCode-v0.3.3-macos-arm64-preview.zip.sha256` (adjust the version to match your download). The Apple Silicon build targets macOS 14.0 and later; not every version or hardware combination has been tested. The app is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may block launch. The historical `-preview.zip` filename is retained for compatibility with existing automatic updates; Apple Silicon is a stable distribution from v0.3.2. **Intel Mac:** [v0.3.3](https://github.com/nmk-3/RustCode/releases/tag/v0.3.3) is the last official Intel preview release. From the next release onward, no new Intel packages or official Intel updates are provided. Existing releases remain available; the Apple Silicon ZIP cannot run on Intel. See the [macOS notes](packaging/macos/README.md).
 
 **First project** · Press `Ctrl+Shift+O` (`⌘⇧O` on Mac) to open a folder, `Ctrl+P` (`⌘P`) to find a file, or `Ctrl+Shift+P` (`⌘⇧P`) to browse commands. Only trust folders whose contents you know.
 
@@ -39,7 +38,8 @@ Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a downloa
 
 - **Windows installer:** Checks GitHub for stable updates automatically (SHA-256 verified) and applies them when you close the last RustCode window. After a successful version upgrade, the release notes appear once on the next launch (a fresh install does not show upgrade notes). Turn automatic updates off in **Settings → Updates** or check manually via **Help → Check for Updates**, or close RustCode and run a newer installer over the existing installation. Uninstall from **Settings → Apps**; settings in `data` and personal plugin folders in `plugins` stay in the installation folder (normally `%LOCALAPPDATA%\Programs\RustCode`).
 - **Archive builds (Windows ZIP, Linux, macOS):** Ask before **each** update; declining leaves your current copy unchanged. The updater verifies the new archive, updates in place at the same installation path, and retains at most one managed previous package for recovery. If an existing recovery backup cannot be verified, the update is refused without replacing your current package. Save your work and close RustCode to apply an approved update, then reopen it from its usual location to see that version’s release notes once.
-  - Requires a recognized package in a user-writable location (never requests administrator access). Older archives (including v0.3.0), custom builds, or locations that cannot be updated safely require a manual download and SHA-256 verification.
+  - Requires a recognized package in a safe, user-owned location (never requests administrator access). On Windows ZIP and macOS, automatic archive updates require a supported location below your user profile/home; other locations (such as a portable folder directly on D: or /Applications) require manual updates. Older archives (including v0.3.0), custom builds, or locations that cannot be updated safely require a manual download and SHA-256 verification.
+  - On affected macOS versions, v0.3.2 and v0.3.3 may reject a valid app update during archive verification. If the app reports an update verification failure, close RustCode, verify the matching Apple Silicon ZIP from Releases, back up personal data, and install the new bundle manually without disabling Gatekeeper. Affected Windows ZIP clients may also need a manual update when safe OS-owned profile ancestors are rejected.
   - Linux archive updates create private locks and staging directories even with `umask 0002`. Only a verified empty legacy lock in a private cache can be repaired automatically; shared or unverifiable installation and data locations are still refused, not re-permissioned.
   - Windows ZIP updates preserve `data` and separately added personal plugin folders; modified bundled files or unknown extra files may prevent an automatic update. Linux stores user data under XDG directories and macOS uses Application Support. Before updating manually, back up settings and personal plugins first. On Mac, Gatekeeper still applies.
 
@@ -156,7 +156,7 @@ For a Windows build, you need Rust (stable, MSVC toolchain), the Visual Studio C
 ```powershell
 git clone https://github.com/nmk-3/RustCode.git
 cd RustCode
-.\build.ps1      # release build → dist\rustcode.exe
+.\scripts\build.ps1      # release build → dist\rustcode.exe
 ```
 
 ```powershell
@@ -165,7 +165,9 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-From the repository root, `.\package.ps1` builds Setup, the portable ZIP and SHA-256 files. It downloads a pinned [Inno Setup](https://jrsoftware.org/inno-setup/downloads) compiler to a temporary folder. See the [release guide](docs/releasing.md) for offline compiler selection, testing and publishing. Source comments are written in Japanese.
+After building, double-click `scripts/RustCode.bat` or drop a file or folder onto it to launch the local build.
+
+From the repository root, `.\packaging\windows\package.ps1` builds Setup, the portable ZIP and SHA-256 files. It downloads a pinned [Inno Setup](https://jrsoftware.org/inno-setup/downloads) compiler to a temporary folder. See the [release guide](docs/releasing.md) for offline compiler selection, testing and publishing. Source comments are written in Japanese.
 
 ## Project layout
 
@@ -175,8 +177,8 @@ From the repository root, `.\package.ps1` builds Setup, the portable ZIP and SHA
 | `plugins/` | Bundled language packs |
 | `sdk/` | SDKs and examples for process plugins |
 | `docs/` | Plugin documentation, release/update guides, translation keys, images |
-| `installer/` | Windows setup definition and installation tests |
-| `packaging/` | Linux and macOS packaging scripts and guides |
+| `scripts/` | Windows launcher, development build and environment helpers |
+| `packaging/` | Windows, Linux and macOS packaging scripts and guides |
 
 ## Feedback
 

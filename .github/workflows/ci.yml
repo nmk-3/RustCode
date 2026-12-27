@@ -91,12 +91,12 @@ jobs:
         shell: pwsh
         run: |
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            ./package.ps1 -Tag $env:GITHUB_REF_NAME
+            ./packaging/windows/package.ps1 -Tag $env:GITHUB_REF_NAME
           } else {
-            ./package.ps1
+            ./packaging/windows/package.ps1
           }
       - name: Check installation, update, uninstall and portable ZIP
-        run: ./installer/Test-Package.ps1
+        run: ./packaging/windows/Test-Package.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: RustCode-windows-x64

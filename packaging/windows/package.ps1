@@ -5,24 +5,25 @@ param(
     [string] $Tag
 )
 $ErrorActionPreference = 'Stop'
-$version = (Select-String -LiteralPath "$PSScriptRoot\editor\Cargo.toml" -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"').Matches[0].Groups[1].Value
+$repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$version = (Select-String -LiteralPath "$repoRoot\editor\Cargo.toml" -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"').Matches[0].Groups[1].Value
 if ($Tag -and $Tag -cne "v$version") { throw "Tag $Tag does not match v$version in editor/Cargo.toml." }
 # 該当バージョンの節だけを下書きに使う。
-$changes = Get-Content -LiteralPath "$PSScriptRoot\CHANGELOG.md" -Raw -Encoding UTF8
+$changes = Get-Content -LiteralPath "$repoRoot\CHANGELOG.md" -Raw -Encoding UTF8
 $pattern = '(?ms)^## v' + [regex]::Escape($version) + '[ \t]*\r?\n(.*?)(?=^## |\z)'
 $notes = [regex]::Match($changes, $pattern).Groups[1].Value.Trim()
 if (!$notes) { throw "Missing release notes for v$version in CHANGELOG.md." }
 $name = "RustCode-v$version-windows-x64"
-$dist = (New-Item -ItemType Directory -Force -Path "$PSScriptRoot\dist").FullName
+$dist = (New-Item -ItemType Directory -Force -Path "$repoRoot\dist").FullName
 $tmp = (New-Item -ItemType Directory -Path (Join-Path $dist ("package-" + [guid]::NewGuid()))).FullName
 $stage = Join-Path $tmp $name
 $previousTarget = $env:CARGO_TARGET_DIR
 
 try {
     # 開発中に target\release\rustcode.exe を起動していても、配布ビルドと競合させない。
-    if (!$previousTarget) { $env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot 'target-dist-release' }
+    if (!$previousTarget) { $env:CARGO_TARGET_DIR = Join-Path $repoRoot 'target-dist-release' }
     New-Item -ItemType Directory -Path $stage | Out-Null
-    & "$PSScriptRoot\build.ps1" -Notices "$stage\THIRD-PARTY-NOTICES.txt"
+    & "$repoRoot\scripts\build.ps1" -Notices "$stage\THIRD-PARTY-NOTICES.txt"
     $exe = Get-Item -LiteralPath "$dist\rustcode.exe"
     if ($exe.VersionInfo.ProductVersion -cne $version) { throw 'Unexpected rustcode.exe version.' }
     Copy-Item -LiteralPath $exe.FullName -Destination $stage
@@ -53,7 +54,7 @@ try {
     foreach ($file in $files) {
         $destination = Join-Path $stage $file
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $destination
+        Copy-Item -LiteralPath (Join-Path $repoRoot $file) -Destination $destination
     }
 
     # Both Setup and the ZIP carry the same current release notes.
@@ -65,8 +66,8 @@ try {
 
     $products = @("$name.zip")
     if (!$PortableOnly) {
-        if (!$CompilerPath) { $CompilerPath = & "$PSScriptRoot\installer\Get-Compiler.ps1" -Directory $tmp }
-        & $CompilerPath '--quiet' '--no-ide-signtools' "--define=AppVersion=$version" "--define=Payload=$stage" "--output-dir=$tmp" "$PSScriptRoot\installer\RustCode.iss"
+        if (!$CompilerPath) { $CompilerPath = & "$PSScriptRoot\Get-Compiler.ps1" -Directory $tmp }
+        & $CompilerPath '--quiet' '--no-ide-signtools' "--define=AppVersion=$version" "--define=Payload=$stage" "--output-dir=$tmp" "$PSScriptRoot\RustCode.iss"
         if ($LASTEXITCODE -ne 0) { throw "ISCC failed (exit $LASTEXITCODE)." }
         $products += "$name-setup.exe"
     }

@@ -12,8 +12,10 @@ const LATEST: &str = "https://api.github.com/repos/nmk-3/RustCode/releases/lates
 const DOWNLOAD: &str = "https://github.com/nmk-3/RustCode/releases/download";
 const MAX_JSON: u64 = 1024 * 1024;
 const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
+// Intel bundles through v0.3.3 remain historical assets; later official releases are ARM-only.
+const LAST_INTEL: [u16; 3] = [0, 3, 3];
 
-/// Each release publishes all four archives; a given machine normally constructs only one.
+/// The three current archive kinds and the historical Intel Mac archive.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ArchiveKind {
@@ -32,6 +34,10 @@ impl ArchiveKind {
             Self::MacX64 => "macos-x86_64-preview.zip",
         };
         format!("RustCode-v{version}-{suffix}")
+    }
+
+    fn eligible_version(self, version: &str) -> bool {
+        numbers(version).is_some_and(|v| self != Self::MacX64 || v <= LAST_INTEL)
     }
 
     fn url(self, version: &str) -> String {
@@ -90,6 +96,9 @@ fn parse(
         .ok_or(Failure::Invalid)?;
     if numbers(version).ok_or(Failure::Invalid)? <= numbers(current).ok_or(Failure::Invalid)? {
         return Ok(None);
+    }
+    if !kind.eligible_version(version) {
+        return Ok(None); // Intel Mac has no official release after v0.3.3.
     }
     let name = kind.filename(version);
     let mut candidates = published.assets.iter().filter(|a| a.name == name);
@@ -199,7 +208,7 @@ pub(super) fn download_verified(
     stop: &AtomicBool,
 ) -> Result<(), Failure> {
     running(stop)?;
-    if numbers(&release.version).is_none() || !(1..=MAX_ARCHIVE).contains(&release.size) {
+    if !release.kind.eligible_version(&release.version) || !(1..=MAX_ARCHIVE).contains(&release.size) {
         return Err(Failure::Invalid);
     }
     let agent = agent(180);
@@ -256,10 +265,6 @@ mod tests {
                 ArchiveKind::MacArm64,
                 "RustCode-v0.10.0-macos-arm64-preview.zip",
             ),
-            (
-                ArchiveKind::MacX64,
-                "RustCode-v0.10.0-macos-x86_64-preview.zip",
-            ),
         ] {
             let data = metadata(kind);
             let offer = parse_json(&data, kind).unwrap().unwrap();
@@ -269,6 +274,29 @@ mod tests {
                 assert_eq!(parse_json(&data, KIND), Err(Failure::Invalid));
             }
         }
+    }
+
+    #[test]
+    fn intel_mac_is_historical_only_and_never_accepts_an_arm_asset() {
+        let kind = ArchiveKind::MacX64;
+        let last = "0.3.3";
+        let historical = json!({"tag_name": format!("v{last}"), "draft":false, "prerelease":false,
+            "assets":[{"name":kind.filename(last), "state":"uploaded", "size":3,
+                "digest":ABC_SHA,"browser_download_url":kind.url(last)}]});
+        let offer = parse(&serde_json::to_vec(&historical).unwrap(), "0.3.2", kind).unwrap().unwrap();
+        assert_eq!((offer.kind, offer.version.as_str()), (kind, last));
+        assert_eq!(kind.filename(last), "RustCode-v0.3.3-macos-x86_64-preview.zip");
+        assert_eq!(parse(&serde_json::to_vec(&historical).unwrap(), last, kind), Ok(None));
+
+        // A post-retirement release will normally contain only the ARM archive.
+        let arm = metadata(ArchiveKind::MacArm64);
+        assert_eq!(parse_json(&arm, kind), Ok(None));
+        assert_eq!(parse_json(&arm, ArchiveKind::MacArm64).unwrap().unwrap().kind, ArchiveKind::MacArm64);
+        // An accidentally published Intel asset after retirement is not eligible either.
+        assert_eq!(parse_json(&metadata(kind), kind), Ok(None));
+        let mut future = offer;
+        future.version = VERSION.to_owned();
+        assert_eq!(download_verified(&future, &mut Vec::new(), &AtomicBool::new(false)), Err(Failure::Invalid));
     }
 
     #[test]

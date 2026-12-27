@@ -82,7 +82,7 @@ fn copyable(name: &CStr) -> bool {
     !name.starts_with(b"com.apple.")
         || matches!(name, b"com.apple.quarantine" | b"com.apple.FinderInfo"
             | b"com.apple.lastuseddate#PS" | b"com.apple.ResourceFork"
-            | b"com.apple.metadata:_kMDItemUserTags")
+            | b"com.apple.metadata:_kMDItemUserTags" | b"com.apple.TextEncoding")
 }
 
 /// Darwin first reports the required byte count. A change between calls fails this save.
@@ -162,7 +162,22 @@ impl SaveMetadata {
         Ok(added)
     }
 
-    pub(crate) fn apply_to(&self, target: &File) -> io::Result<Option<Vec<u8>>> {
+    // TextEncoding is content-dependent. Accept only an exact known UTF-8 declaration
+    // when the editor is actually writing UTF-8 (with or without a BOM). Generic byte
+    // writes and other encodings cannot promise this attribute remains accurate.
+    pub(crate) fn validate_text_encoding(&self, encoding: Option<crate::document::Encoding>) -> io::Result<()> {
+        use crate::document::Encoding;
+        if let Some(value) = self.attrs.get(c"com.apple.TextEncoding")
+            && !(matches!(encoding, Some(Encoding::Utf8 | Encoding::Utf8Bom))
+                && (value.eq_ignore_ascii_case(b"UTF-8") || value.eq_ignore_ascii_case(b"UTF-8;134217984")))
+        {
+            return Err(denied("Cannot preserve macOS TextEncoding with this save encoding; use UTF-8 or Save As to a new file"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_to(&self, target: &File, encoding: Option<crate::document::Encoding>) -> io::Result<Option<Vec<u8>>> {
+        self.validate_text_encoding(encoding)?;
         let mut existing = Self::read(target)?;
         let added = self.take_added_provenance(&mut existing)?;
         if existing.flags & !self.flags != 0 || existing.attrs.iter().any(|(k, v)| self.attrs.get(k) != Some(v)) {
@@ -296,6 +311,25 @@ mod tests {
     }
 
     #[test]
+    fn text_encoding_survives_compatible_utf8_save_and_refuses_incompatible_conversion() {
+        let dir = crate::paths::TempDir::new("mac-text-encoding");
+        let path = dir.file("memo.txt", "original");
+        let file = File::open(&path).unwrap();
+        set_attr(&file, c"com.apple.TextEncoding", b"UTF-8;134217984");
+        let original = SaveMetadata::read(&file).unwrap();
+        let mut doc = crate::document::Document::open(1, &path).unwrap();
+        doc.text = "edited".to_owned();
+        doc.save_to(&path).unwrap();
+        original.verify(&File::open(&path).unwrap()).unwrap();
+        doc.set_encoding(crate::document::Encoding::ShiftJis);
+        doc.text = "different".to_owned();
+        assert!(doc.save_to(&path).is_err());
+        assert!(doc.is_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited");
+        original.verify(&File::open(&path).unwrap()).unwrap();
+    }
+
+    #[test]
     fn metadata_changes_of_the_same_size_are_not_equal() {
         let file = tempfile::tempfile().unwrap();
         set_attr(&file, c"com.rustcode.a", b"one");
@@ -334,9 +368,9 @@ mod tests {
         let original = tempfile::tempfile().unwrap();
         set_attr(&temp, c"com.rustcode.extra", b"restrict");
         let before = SaveMetadata::read(&temp).unwrap();
-        assert!(SaveMetadata::read(&original).unwrap().apply_to(&temp).is_err());
+        assert!(SaveMetadata::read(&original).unwrap().apply_to(&temp, None).is_err());
         set_attr(&original, c"com.rustcode.extra", b"different");
-        assert!(SaveMetadata::read(&original).unwrap().apply_to(&temp).is_err());
+        assert!(SaveMetadata::read(&original).unwrap().apply_to(&temp, None).is_err());
         assert_eq!(SaveMetadata::read(&temp).unwrap(), before);
     }
 

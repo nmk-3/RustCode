@@ -60,10 +60,17 @@ fn target_file(cx: &CallCx, path: Option<String>) -> Result<PathBuf, HostError> 
         Some(path) if path.len() > MAX_PATH_BYTES => Err(HostError::invalid(crate::tr!("The path is too long"))),
         Some(path) => {
             let path = Path::new(&path);
-            Ok(match &cx.call.workspace_root {
+            let target = match &cx.call.workspace_root {
                 Some(root) => root.join(path),
                 None => path.to_path_buf(),
-            })
+            };
+            // Only the currently open document can supply a verified case alias.
+            // Do not probe arbitrary plugin-provided decoration/diagnostic paths.
+            #[cfg(windows)]
+            if let Some(current) = &cx.call.file_path
+                && crate::lsp::current_document_alias(current, &target)
+            { return Ok(current.clone()); }
+            Ok(target)
         }
         None => cx.call.file_path.clone().ok_or_else(|| HostError::failed(crate::tr!("No file is open"))),
     }

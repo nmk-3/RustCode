@@ -111,9 +111,7 @@ pub type Load = Option<Box<Snapshot>>;
 
 /// Windows では大文字と小文字を区別せずに探す。
 #[cfg(windows)]
-pub fn key(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/").to_lowercase()
-}
+pub(crate) use crate::lsp::resolved_path_key as key;
 
 #[cfg(unix)]
 pub(crate) use crate::platform::vcs_lsp::native_path_key as key;
@@ -306,27 +304,16 @@ fn marks(top: &Path, entries: &[Entry]) -> HashMap<String, FileStatus> {
         FileStatus::Added => 1,
         FileStatus::Untracked => 0,
     };
-    let top_key = key(top);
-    let top_key = top_key.trim_end_matches('/');
     let mut marks = HashMap::new();
     for entry in entries {
         let Some(status) = entry.work.or(entry.index) else { continue };
-        // Lookups and inserted keys must use the same OS-specific encoding.
-        let rel_key = key(Path::new(entry.rel.trim_end_matches('/')));
-        let path = format!("{top_key}/{rel_key}");
+        let path = top.join(entry.rel.trim_end_matches('/'));
         let folder = if status == FileStatus::Deleted { FileStatus::Modified } else { status };
-        let mut parent = path.as_str();
-        while let Some((dir, _)) = parent.rsplit_once('/') {
-            if dir.len() <= top_key.len() {
-                break;
-            }
-            let mark = marks.entry(dir.to_owned()).or_insert(folder);
-            if rank(folder) > rank(*mark) {
-                *mark = folder;
-            }
-            parent = dir;
+        for dir in path.ancestors().skip(1).take_while(|dir| *dir != top && dir.starts_with(top)) {
+            let mark = marks.entry(key(dir)).or_insert(folder);
+            if rank(folder) > rank(*mark) { *mark = folder; }
         }
-        marks.insert(path, status);
+        marks.insert(key(&path), status);
     }
     marks
 }

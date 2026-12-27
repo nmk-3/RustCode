@@ -376,7 +376,7 @@ fn overwrites_ignored(dir: &Path) -> Result<bool, Failure> {
         match status {
             "A" => added.push(path),
             "D" => {
-                deleted.insert(path.to_lowercase());
+                deleted.insert(super::status::key(&dir.join(path)));
             }
             _ => {}
         }
@@ -384,7 +384,7 @@ fn overwrites_ignored(dir: &Path) -> Result<bool, Failure> {
     let tracked = |path: &str| exec::read(dir, &["ls-files", "--error-unmatch", "--", path]).is_ok();
     for path in added {
         // 大文字と小文字だけの名前の変更は、同じファイル。
-        if cfg!(windows) && deleted.contains(&path.to_lowercase()) {
+        if cfg!(windows) && deleted.contains(&super::status::key(&dir.join(path))) {
             continue;
         }
         if let Some(parent) = blocker(dir, path)? {

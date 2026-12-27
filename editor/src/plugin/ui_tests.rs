@@ -242,9 +242,11 @@ fn decorations_and_diagnostics_are_per_file_and_per_plugin() {
     let mut host = temp.host();
     host.run_command("plugin.p.act", &ctx());
 
-    let path = Path::new(if cfg!(windows) { r"c:\WORK\a.rs" } else { "/work/a.rs" });
+    let path = Path::new(if cfg!(windows) { r"c:\work\a.rs" } else { "/work/a.rs" });
     let decorations = host.decorations(path);
     assert_eq!(decorations.len(), 2);
+    #[cfg(windows)]
+    assert!(host.decorations(Path::new(r"c:\WORK\a.rs")).is_empty(), "unknown paths are not guessed aliases");
     #[cfg(unix)]
     assert!(host.decorations(Path::new("/WORK/a.rs")).is_empty());
     assert_eq!(decorations[0].kind, DecorationKind::Underline);
@@ -274,6 +276,58 @@ fn decorations_and_diagnostics_are_per_file_and_per_plugin() {
     assert!(host.decorations(path).is_empty());
     assert_eq!(host.diagnostic_counts(), (0, 0));
     assert!(host.all_file_diagnostics().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn current_document_plugin_marks_accept_verified_ascii_case_alias() {
+    let temp = TempDir::with_plugins();
+    let current = temp.file("Mixed.rs", "ordinary real file");
+    let alias = temp.0.join("MIXED.RS");
+    if !alias.exists() {
+        eprintln!("ordinary case-insensitive fixture unavailable");
+        return;
+    }
+    let script = MARKS.replace(r"C:\\work\\a.rs", &alias.to_string_lossy().replace('\\', "\\\\"));
+    temp.plugin("p", ACT, &script);
+    let mut host = temp.host();
+    host.run_command("plugin.p.act", &EditorContext { file_path: Some(current.clone()), ..ctx() });
+    assert_eq!(host.decorations(&current).len(), 2);
+    assert_eq!(host.file_diagnostics(&current).len(), 4);
+    assert!(host.decorations(&temp.0.join("unrelated.rs")).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn current_document_plugin_marks_keep_real_case_twins_separate() {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FileCaseSensitiveInfo, SetFileInformationByHandle};
+    let temp = TempDir::with_plugins();
+    let sensitive = temp.0.join("case-sensitive");
+    std::fs::create_dir(&sensitive).unwrap();
+    let dir = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&sensitive).unwrap();
+    let info = FILE_CASE_SENSITIVE_INFO { Flags: 1 };
+    // SAFETY: the owned directory handle and correctly sized buffer remain live.
+    let enabled = unsafe { SetFileInformationByHandle(dir.as_raw_handle(), FileCaseSensitiveInfo,
+        (&raw const info).cast(), std::mem::size_of_val(&info) as u32) };
+    drop(dir);
+    if enabled == 0 {
+        eprintln!("case-sensitive fixture unavailable: {}", std::io::Error::last_os_error());
+        return;
+    }
+    let current = sensitive.join("Twin.rs");
+    let other = sensitive.join("twin.rs");
+    std::fs::write(&current, "upper").unwrap();
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&other).unwrap();
+    let script = MARKS.replace(r"C:\\work\\a.rs", &other.to_string_lossy().replace('\\', "\\\\"));
+    temp.plugin("p", ACT, &script);
+    let mut host = temp.host();
+    host.run_command("plugin.p.act", &EditorContext { file_path: Some(current.clone()), ..ctx() });
+    assert!(host.decorations(&current).is_empty());
+    assert!(host.file_diagnostics(&current).is_empty());
+    assert_eq!(host.decorations(&other).len(), 2);
+    assert_eq!(host.file_diagnostics(&other).len(), 4);
 }
 
 #[test]

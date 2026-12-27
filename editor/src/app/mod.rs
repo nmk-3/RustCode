@@ -115,6 +115,8 @@ struct InlineSearchEdit {
 }
 
 pub struct App {
+    #[cfg(target_os = "linux")]
+    picker_window: std::sync::Weak<winit::window::Window>,
     #[cfg(target_os = "macos")]
     native_quit: Option<objc2::rc::Retained<crate::macos_quit::QuitTarget>>,
     #[cfg(target_os = "macos")]
@@ -318,6 +320,8 @@ impl App {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let (settings, broken) = Settings::load(cc.winit_window().and_then(|window| window.theme()));
         let mut app = Self::with_settings(settings);
+        #[cfg(target_os = "linux")]
+        { app.remember_picker_window(cc.winit_window()); }
         app.updates = crate::update::Updater::new();
         app.note_broken_settings(broken);
         app.start_plugins(ctx);
@@ -361,6 +365,8 @@ impl App {
         lsp.set_trust(trust.clone());
         let (file_manager_errors_tx, file_manager_errors_rx) = std::sync::mpsc::sync_channel(8);
         Self {
+            #[cfg(target_os = "linux")]
+            picker_window: Default::default(),
             #[cfg(target_os = "macos")]
             native_quit: None,
             #[cfg(target_os = "macos")]
@@ -1087,6 +1093,8 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        self.remember_picker_window(_frame.winit_window());
         // eframe calls only logic (not ui) for an occluded/minimized root window.
         #[cfg(target_os = "macos")]
         {
