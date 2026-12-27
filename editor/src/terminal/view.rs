@@ -33,6 +33,8 @@ pub struct Snapshot {
     cursor_hidden: bool,
     /// 表示の先頭行が、全体(スクロールバック込み)の何行目か。
     pub top_line: usize,
+    pub history_origin: usize,
+    pub selection_revision: u64,
     /// 何行さかのぼって表示しているか。
     pub offset: usize,
     pub history: usize,
@@ -75,7 +77,9 @@ pub fn snapshot(screen: &mut vt100::Screen) -> Snapshot {
         cells,
         cursor: (usize::from(cursor_row) + offset, cursor_col.min(cols.saturating_sub(1))),
         cursor_hidden: screen.hide_cursor(),
-        top_line: history - offset,
+        top_line: screen.history_origin() + history - offset,
+        history_origin: screen.history_origin(),
+        selection_revision: screen.selection_revision(),
         offset,
         history,
     }
@@ -92,6 +96,7 @@ pub struct Point {
 pub struct Selection {
     pub anchor: Point,
     pub head: Point,
+    pub revision: u64,
 }
 
 impl Selection {
@@ -102,11 +107,30 @@ impl Selection {
     pub fn is_empty(&self) -> bool {
         self.anchor == self.head
     }
+
+    fn valid_at(&self, revision: u64, origin: usize, lines: usize) -> bool {
+        let (start, end) = self.range();
+        self.revision == revision && start.line >= origin && end.line < origin.saturating_add(lines)
+    }
+
+    pub fn valid_for(&self, screen: &mut vt100::Screen) -> bool {
+        let lines = history_len(screen) + usize::from(screen.size().0);
+        self.valid_at(screen.selection_revision(), screen.history_origin(), lines)
+    }
+
+    pub fn valid_snapshot(&self, snapshot: &Snapshot) -> bool {
+        self.valid_at(snapshot.selection_revision, snapshot.history_origin,
+            snapshot.history + usize::from(snapshot.rows))
+    }
 }
 
 /// 選択された文字列。折り返された行はつなげる。
 pub fn selection_text(screen: &mut vt100::Screen, selection: Selection) -> String {
-    let (start, end) = selection.range();
+    if !selection.valid_for(screen) { return String::new(); }
+    let (mut start, mut end) = selection.range();
+    let origin = screen.history_origin();
+    start.line -= origin;
+    end.line -= origin;
     let history = history_len(screen);
     let original = screen.scrollback();
     let (rows, cols) = screen.size();
@@ -265,7 +289,7 @@ pub fn paint(painter: &egui::Painter, area: Rect, snap: &Snapshot, options: &Pai
             }
         }
 
-        if let Some(selection) = selection.filter(|s| !s.is_empty()) {
+        if let Some(selection) = selection.filter(|s| !s.is_empty() && s.valid_snapshot(snap)) {
             let (start, end) = selection.range();
             let line = snap.top_line + usize::from(row);
             if (start.line..=end.line).contains(&line) {
@@ -378,7 +402,7 @@ pub fn paint(painter: &egui::Painter, area: Rect, snap: &Snapshot, options: &Pai
     if snap.offset > 0 {
         let total = (snap.history + usize::from(snap.rows)) as f32;
         let height = (area.height() * f32::from(snap.rows) / total).max(12.0);
-        let top = area.top() + (area.height() - height) * (snap.top_line as f32 / snap.history.max(1) as f32);
+        let top = area.top() + (area.height() - height) * ((snap.top_line - snap.history_origin) as f32 / snap.history.max(1) as f32);
         let thumb = Rect::from_min_size(pos2(area.right() - 4.0, top), vec2(4.0, height));
         painter.rect_filled(thumb, 2.0, theme.text_dim.gamma_multiply(0.7));
         painter.text(
@@ -406,10 +430,10 @@ mod tests {
         parser.process("日本語abc\r\n0123456789WRAP\r\nlast\r\n".as_bytes());
         let screen = parser.screen_mut();
         assert_eq!(history_len(screen), 2);
-        let all = Selection { anchor: point(4, 10), head: point(0, 0) };
+        let all = Selection { anchor: point(4, 10), head: point(0, 0), revision: screen.selection_revision() };
         assert_eq!(selection_text(screen, all), "日本語abc\n0123456789WRAP\nlast\n");
         // 全角の右半分(列 1)から選んでも文字は欠けない。
-        let wide = Selection { anchor: point(0, 1), head: point(0, 4) };
+        let wide = Selection { anchor: point(0, 1), head: point(0, 4), revision: screen.selection_revision() };
         assert_eq!(selection_text(screen, wide), "日本");
         assert_eq!(screen.scrollback(), 0, "表示位置は変えない");
     }
@@ -434,7 +458,7 @@ mod tests {
             }
         }
         let screen = parser.screen_mut();
-        let all = Selection { anchor: point(0, 0), head: point(2, 2) };
+        let all = Selection { anchor: point(0, 0), head: point(2, 2), revision: screen.selection_revision() };
         assert_eq!(selection_text(screen, all), "ab\ncd\nef");
         assert_eq!(screen.scrollback(), 1);
     }
@@ -450,12 +474,56 @@ mod tests {
             parser.screen_mut().set_size(4, 5);
             let screen = parser.screen_mut();
             assert!(screen.row_wrapped(0));
-            let all = Selection { anchor: point(0, 0), head: point(1, 4) };
+            let all = Selection { anchor: point(0, 0), head: point(1, 4), revision: screen.selection_revision() };
             assert_eq!(selection_text(screen, all), expected);
             // A real printed space is kept; only the artificial gap vanishes.
-            let suffix = Selection { anchor: point(0, 4), head: point(1, 4) };
+            let suffix = Selection { anchor: point(0, 4), head: point(1, 4), revision: screen.selection_revision() };
             assert_eq!(selection_text(screen, suffix), &expected[4..]);
         }
+    }
+
+    #[test]
+    fn selects_original_rows_after_history_eviction_and_expires_when_removed() {
+        let mut parser = vt100::Parser::new(2, 10, 2);
+        parser.process(b"a\r\nb\r\nc\r\nd");
+        let screen = parser.screen_mut();
+        assert_eq!(history_len(screen), 2);
+        let selected = Selection {
+            anchor: point(1, 0), head: point(1, 1), revision: screen.selection_revision(),
+        };
+        assert_eq!(selection_text(screen, selected), "b");
+        parser.process(b"\r\ne");
+        assert_eq!(parser.screen().history_origin(), 1);
+        assert_eq!(selection_text(parser.screen_mut(), selected), "b");
+        parser.process(b"\r\nf");
+        assert!(!selected.valid_for(parser.screen_mut()));
+        assert_eq!(selection_text(parser.screen_mut(), selected), "");
+    }
+
+    #[test]
+    fn cell_insert_and_delete_invalidate_selection_coordinates() {
+        for operation in [b"\x1b[1@".as_slice(), b"\x1b[1P"] {
+            let mut parser = vt100::Parser::new(2, 10, 10);
+            parser.process(b"abcdefgh\x1b[1;2H");
+            let screen = parser.screen_mut();
+            let selection = Selection { anchor: point(0, 2), head: point(0, 4), revision: screen.selection_revision() };
+            assert_eq!(selection_text(screen, selection), "cd");
+            parser.process(operation);
+            assert!(!selection.valid_for(parser.screen_mut()));
+            assert_eq!(selection_text(parser.screen_mut(), selection), "");
+        }
+    }
+
+    #[test]
+    fn natural_wide_wrap_is_one_logical_line() {
+        let mut parser = vt100::Parser::new(4, 5, 10);
+        parser.process("abcd日本".as_bytes());
+        let screen = parser.screen_mut();
+        let selected = Selection { anchor: point(0, 0), head: point(1, 4), revision: screen.selection_revision() };
+        assert!(screen.row_wrapped(0));
+        assert_eq!(selection_text(screen, selected), "abcd日本");
+        screen.set_size(4, 10);
+        assert_eq!(screen.contents(), "abcd日本");
     }
 
     #[test]

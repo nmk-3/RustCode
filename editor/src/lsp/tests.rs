@@ -700,8 +700,30 @@ fn a_crashing_server_is_restarted_and_then_given_up() {
     assert!(messages.iter().any(|m| m.contains("Restart")), "{messages:?}");
     // 手動の再起動でやり直せる。
     service.restart();
-    service.poll(None);
+    // Do not launch a new generation until the previous child is safely retired.
+    assert!(poll_until(&mut service, 10, |s, _| s.generation == MAX_CRASHES as u64 + 1), "{:?}", service.status());
     assert_eq!(service.generation, MAX_CRASHES as u64 + 1);
+}
+
+#[test]
+fn initialization_timeout_stops_once_without_waiting_for_reader_eof() {
+    let temp = TempDir::new("init-timeout");
+    let mut service = LanguageService::default();
+    service.configure(true, Some(&temp.0), &egui::Context::default());
+    service.specs.found.insert(ServerKind::Rust, silent_server(ServerKind::Rust));
+    service.did_open(&temp.0.join("main.rs"), 1, "fn main() {}");
+    service.poll(None);
+    let generation = service.generation;
+    let server = service.servers.get_mut(&ServerKind::Rust).unwrap();
+    server.started = Instant::now() - START_TIMEOUT - Duration::from_secs(1);
+    service.poll(None);
+    assert!(service.slots[&ServerKind::Rust].failed);
+    assert!(!service.servers.contains_key(&ServerKind::Rust));
+    assert!(poll_until(&mut service, 10, |s, _| !s.retiring.contains_key(&ServerKind::Rust)));
+    assert_eq!(service.generation, generation);
+    service.restart();
+    service.poll(None);
+    assert_eq!(service.generation, generation + 1);
 }
 
 #[test]
@@ -1501,4 +1523,17 @@ fn pull_response_during_unsent_edit_recovers_once_after_revert() {
     service.update_status();
     assert!(service.status().unwrap().ends_with("Ready"));
     service.did_close(&file);
+}
+
+#[test]
+fn formatting_no_edits_is_distinct_from_invalid_utf16_or_overlapping_edits() {
+    let lines = LineIndex::new("a😀b\nxyz");
+    let edit = |a,b| json!({"range":{"start":{"line":0,"character":a},"end":{"line":0,"character":b}},"newText":"z"});
+    assert_eq!(protocol::text_changes(&json!([]), &lines), Some(Vec::new()));
+    assert_eq!(protocol::text_changes(&json!(null), &lines), Some(Vec::new()));
+    assert!(protocol::text_changes(&json!([edit(1,3)]), &lines).is_some());
+    assert!(protocol::text_changes(&json!([edit(1,2)]), &lines).is_none()); // inside emoji
+    assert!(protocol::text_changes(&json!([edit(1,3), edit(0,3)]), &lines).is_none());
+    assert!(protocol::text_changes(&json!([edit(1,99)]), &lines).is_none());
+    assert!(matches!(Request::Formatting.empty(42), LspEvent::Formatting { id: 42, success: false, .. }));
 }

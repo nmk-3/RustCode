@@ -42,6 +42,33 @@ impl Layout {
         self.heights.clear();
         self.code.clear();
     }
+
+    /// Moving an unchanged suffix to new indices does not change its layout.
+    /// Keep only blocks with exact structural equality; never reuse a cached
+    /// code job for a different language, body, quote or list depth.
+    pub(super) fn reconcile(&mut self, old: &[Block], new: &[Block]) {
+        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b).count();
+        let heights = std::mem::take(&mut self.heights);
+        let mut code = std::mem::take(&mut self.code);
+        self.heights = vec![None; new.len()];
+        for (i, block) in new.iter().enumerate() {
+            let previous = if i < prefix {
+                Some(i)
+            } else if i >= new.len() - suffix {
+                Some(old.len() - (new.len() - i))
+            } else if old.len() == new.len() && old.get(i) == Some(block) {
+                Some(i)
+            } else {
+                None
+            };
+            if let Some(j) = previous {
+                self.heights[i] = heights.get(j).copied().flatten();
+                if let Some(job) = code.remove(&j) { self.code.insert(i, job); }
+            }
+        }
+    }
 }
 
 struct Painter<'a> {
@@ -86,7 +113,7 @@ pub fn show(
         let mut painter = Painter { theme, size, actions, anchor: None };
         for (i, block) in blocks.iter().enumerate() {
             let top = ui.cursor().top();
-            if target.is_none()
+            if target != Some(i)
                 && let Some(height) = layout.heights[i]
                 && (top + height < visible.top() || top > visible.bottom())
             {
@@ -481,4 +508,17 @@ mod tests {
         let blocks = crate::preview::parse::parse("# Setup\n\n# Setup\n\n# Setup-1");
         assert_eq!(heading_index(&blocks, "setup-1-1"), Some(2));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_reuses_unchanged_block_caches_when_indices_shift() {
+    let old = super::parse::parse("before\n\n```rust\nfn a() {}\n```\n\nafter\n");
+    let new = super::parse::parse("before\n\ninserted\n\n```rust\nfn a() {}\n```\n\nafter\n");
+    let mut layout = Layout { heights: vec![Some(10.0), Some(20.0), Some(30.0)], ..Default::default() };
+    layout.code.insert(1, LayoutJob::default());
+    layout.reconcile(&old, &new);
+    assert_eq!(layout.heights, vec![Some(10.0), None, Some(20.0), Some(30.0)]);
+    assert!(layout.code.contains_key(&2));
+    assert!(!layout.code.contains_key(&1));
 }

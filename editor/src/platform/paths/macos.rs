@@ -9,7 +9,7 @@ pub(crate) fn roots() -> &'static Roots {
     ROOTS.get_or_init(|| {
         let portable = portable_root();
         let home = std::env::home_dir();
-        let exe = std::env::current_exe().ok();
+        let exe = std::env::current_exe().ok().map(|p| p.canonicalize().unwrap_or(p));
         layout(portable, home.as_deref(), exe.as_deref())
     })
 }

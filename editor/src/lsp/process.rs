@@ -163,6 +163,7 @@ pub struct Link {
     cancelled: Arc<AtomicBool>,
     /// 起動スレッドが child を記録し終えるか、起動を断念するまで送信側が残る。
     launch_done: Receiver<()>,
+    session_done: Receiver<()>,
     selected_edit: Arc<SelectedGate>,
 }
 
@@ -223,6 +224,16 @@ impl Link {
         }
         // まだ spawn に入っていた場合、その child の強制終了も確認してから戻る。
         let _ = self.launch_done.recv();
+        // Retire the idle writer too, even if a blocked reader still owns a sender.
+        let _ = self.tx.send(Value::Null);
+        // The reader owns the Java TempDir until it has fully finished.
+        // An escaped descendant may keep stdout open after the managed job
+        // and direct child have stopped. Do not fence new generations on
+        // that pipe forever or delete the private session cache early.
+        if matches!(self.session_done.recv_timeout(Duration::from_millis(750)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            eprintln!("LSP reader still active after retirement; Java session cache retained until reader exits. After all associated server processes stop, stale rustcode-jdtls-* directories may be removed from RustCode's private temporary session directory.");
+        }
     }
 
     /// 終了の手順を送る。このあと `wait_or_kill` を呼ぶ。
@@ -252,11 +263,25 @@ impl Link {
 pub(super) fn test_selected_link() -> (Link, Receiver<Value>) {
     let (tx, rx) = channel();
     let (_, launch_done) = channel();
+    let (_, session_done) = channel();
     (Link {
         tx, proc: Arc::new(Mutex::new(Proc::default())),
-        cancelled: Arc::new(AtomicBool::new(false)), launch_done,
+        cancelled: Arc::new(AtomicBool::new(false)), launch_done, session_done,
         selected_edit: Arc::new(SelectedGate::default()),
     }, rx)
+}
+
+#[cfg(test)]
+#[test]
+fn retirement_does_not_wait_forever_for_an_inherited_reader_pipe() {
+    let (mut link, _output) = test_selected_link();
+    let (reader_alive, reader_done) = channel();
+    link.session_done = reader_done;
+    let stop = link.stop_handle();
+    link.retire(false, Instant::now());
+    assert!(stop.cancellation_requested());
+    // The reader did not acknowledge or close, yet retirement returned.
+    assert!(reader_alive.send(()).is_err());
 }
 
 #[cfg(test)]
@@ -313,10 +338,11 @@ pub(super) fn launch(
 ) -> Link {
     let (tx, rx) = channel::<Value>();
     let (launching, launch_done) = channel();
+    let (finishing, session_done) = channel();
     let proc = Arc::new(Mutex::new(Proc::default()));
     let cancelled = Arc::new(AtomicBool::new(false));
     let selected_edit = Arc::new(SelectedGate::default());
-    let link = Link { tx: tx.clone(), proc: proc.clone(), cancelled: cancelled.clone(), launch_done,
+    let link = Link { tx: tx.clone(), proc: proc.clone(), cancelled: cancelled.clone(), launch_done, session_done,
         selected_edit: selected_edit.clone() };
     let folders = request.initialize["workspaceFolders"].clone();
     let settings = std::mem::take(&mut request.settings);
@@ -324,7 +350,10 @@ pub(super) fn launch(
         events: events.clone(), ctx: ctx.clone() };
     let spawned = thread::Builder::new()
         .name("lsp-read".into())
-        .spawn(move || session.run(request, rx, launching));
+        .spawn(move || {
+            session.run(request, rx, launching);
+            let _ = finishing.send(());
+        });
     if let Err(e) = spawned {
         let reason = crate::i18n::tf("Cannot create a thread: {error}", &[("error", &e)]);
         let _ = events.send((generation, Incoming::Exited { reason, started: false }));
@@ -448,7 +477,9 @@ impl Session {
         }));
         let mut reader = BufReader::new(stdout);
         let mut ready = false;
-        while let Ok(message) = read_message(&mut reader) {
+        while !self.cancelled.load(Ordering::Acquire) && let Ok(message) = read_message(&mut reader) {
+            // An inherited pipe may eventually supply another message after retirement.
+            if self.cancelled.load(Ordering::Acquire) { break; }
             if !ready && message.get("method").is_none() && message["id"] == json!(INITIALIZE_ID) {
                 if let Some(error) = message.get("error") {
                     let reason = crate::i18n::tf("Initialization failed: {error}", &[("error", &error["message"])]);
@@ -504,6 +535,9 @@ impl Session {
         if let Some(line) = errors.lock().unwrap_or_else(|e| e.into_inner()).back() {
             reason = format!("{reason}: {line}");
         }
+        // A process that actually spawned and crashed before initialization still
+        // gets the ordinary bounded crash retries. Initialization timeout is
+        // handled explicitly by LanguageService, independently of pipe EOF.
         self.emit(Incoming::Exited { reason, started: true });
     }
 
@@ -613,6 +647,7 @@ pub fn read_text(path: &Path) -> Option<String> {
 
 fn write_loop(mut stdin: ChildStdin, rx: Receiver<Value>, selected_edit: Arc<SelectedGate>) {
     for message in rx {
+        if message.is_null() { selected_edit.clear(); break; }
         let exit = message["method"] == "exit";
         if message["method"] == "workspace/executeCommand" {
             // Nothing else in the client issues command requests. Even a queued

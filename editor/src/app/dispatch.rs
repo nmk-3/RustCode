@@ -440,7 +440,7 @@ impl App {
     pub(crate) fn handle_action(&mut self, action: AppAction, ctx: &egui::Context) {
         // ファイルを開く操作は、広げたパネルを戻して見えるようにする。
         use AppAction as A;
-        if matches!(action, A::OpenFile(_) | A::OpenFileAt { .. } | A::OpenDiff { .. } | A::OpenCommitDiff { .. }) {
+        if matches!(action, A::OpenFile(_) | A::OpenFileAt { .. } | A::OpenPluginDiagnosticAt { .. } | A::OpenDiff { .. } | A::OpenCommitDiff { .. }) {
             self.chrome.panel_maximized = false;
         }
         match action {
@@ -449,6 +449,11 @@ impl App {
             }
             AppAction::OpenFileAt { path, line, col } => {
                 if self.open_file(&path) {
+                    self.request(EditorRequest::GotoPosition { line, col });
+                }
+            }
+            AppAction::OpenPluginDiagnosticAt { path, line, col } => {
+                if self.open_plugin_diagnostic(&path) {
                     self.request(EditorRequest::GotoPosition { line, col });
                 }
             }

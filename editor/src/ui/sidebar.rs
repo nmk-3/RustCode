@@ -54,16 +54,36 @@ impl App {
         use crate::lsp::Severity;
         let mut marks: std::collections::HashMap<String, (usize, usize)> = Default::default();
         let root = self.explorer.root();
+        let plugin_counts = self.plugins.file_diagnostic_counts();
+        // Avoid walking the Explorer's already-cached directory entries in the
+        // ordinary clean/no-diagnostics case.
+        if plugin_counts.is_empty() && self.lsp.all_diagnostics().next().is_none() {
+            return marks;
+        }
+        #[cfg(windows)]
+        let aliases = self.explorer.diagnostic_aliases();
+        #[cfg(windows)]
+        let known_path = |path: &std::path::Path| {
+            aliases.get(&crate::lsp::path_key(path).to_ascii_lowercase())
+                .and_then(|known| *known)
+                .filter(|known| crate::lsp::diagnostic_alias(known, path))
+        };
         let mut add = |path: &std::path::Path, list: &[crate::lsp::Diagnostic]| {
             let errors = list.iter().filter(|d| d.severity == Severity::Error).count();
             let warnings = list.iter().filter(|d| d.severity == Severity::Warning).count();
+            #[cfg(windows)]
+            let path = known_path(path).unwrap_or(path);
             add_marks(&mut marks, root, path, (errors, warnings));
         };
         for (path, list) in self.lsp.all_diagnostics() {
             add(path, list);
         }
-        for (path, counts) in self.plugins.file_diagnostic_counts() {
-            add_marks(&mut marks, root, &path, counts);
+        for (path, counts) in plugin_counts {
+            #[cfg(windows)]
+            let path = known_path(&path).unwrap_or(&path);
+            #[cfg(not(windows))]
+            let path = &path;
+            add_marks(&mut marks, root, path, counts);
         }
         marks
     }

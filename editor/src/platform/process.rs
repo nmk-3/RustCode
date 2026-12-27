@@ -33,6 +33,16 @@ impl Ownership {
 
 impl Job {
     pub fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+        Self::spawn_inner(command, false)
+    }
+
+    /// A Git worker must not inherit a controlling tty: interactive SSH must
+    /// fail or use an explicit askpass/agent rather than stop on SIGTTIN.
+    pub(crate) fn spawn_detached(command: &mut Command) -> io::Result<(Child, Self)> {
+        Self::spawn_inner(command, true)
+    }
+
+    fn spawn_inner(command: &mut Command, detached: bool) -> io::Result<(Child, Self)> {
         #[cfg(target_os = "linux")]
         let parent = std::process::id() as libc::pid_t;
         // 呼び出し元のスレッドは子を回収するまで生きていること。
@@ -40,7 +50,7 @@ impl Job {
         // SAFETY: fork 後の処理はシステム呼び出しと errno の取得だけで、ロックも確保もしない。
         unsafe {
             command.pre_exec(move || {
-                posix::start_group()?;
+                if detached { posix::start_session()?; } else { posix::start_group()?; }
                 #[cfg(target_os = "linux")]
                 linux::die_with_parent(parent)?;
                 Ok(())
@@ -186,6 +196,30 @@ mod tests {
         let (mut child, job) = Job::spawn(Command::new("/bin/sh").args(["-c", "exit 7"])).unwrap();
         assert_eq!(job.wait(&mut child).unwrap().code(), Some(7));
         assert_eq!(job.try_wait(&mut child).unwrap().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn detached_job_is_session_and_group_leader() {
+        // Start the test binary itself rather than depending on OS-specific ps.
+        const CHILD: &str = "RUSTCODE_TEST_DETACHED_JOB_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: these process identity queries take no pointers.
+            unsafe {
+                assert_eq!(libc::getsid(0), libc::getpid());
+                assert_eq!(libc::getpgrp(), libc::getpid());
+            }
+            println!("DETACHED_JOB_SESSION_OK");
+            return;
+        }
+        use std::io::Read;
+        use std::process::Stdio;
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(CHILD, "1").args(["detached_job_is_session_and_group_leader", "--nocapture"]).stdout(Stdio::piped());
+        let (mut child, job) = Job::spawn_detached(&mut command).unwrap();
+        assert!(job.wait(&mut child).unwrap().success());
+        let mut stdout = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+        assert!(stdout.contains("DETACHED_JOB_SESSION_OK"), "{stdout}");
     }
 
     #[test]

@@ -90,7 +90,9 @@ impl Updater {
     }
 
     fn start(&mut self, ctx: &egui::Context, manual: bool) -> Result<(), Failure> {
-        let cache = self.installation.as_ref().ok_or(Failure::Disk)?.cache.clone();
+        let installation = self.installation.as_ref().ok_or(Failure::Disk)?;
+        let cache = installation.cache.clone();
+        let worker_lease = installation.worker_lease()?;
         let (sender, inbox) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
@@ -110,6 +112,7 @@ impl Updater {
                     })
                     .map(Some)
                 });
+                drop(worker_lease);
                 let _ = sender.send(Message::Finished(result));
                 ctx.request_repaint();
             })

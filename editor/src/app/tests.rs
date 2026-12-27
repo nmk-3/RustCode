@@ -401,6 +401,48 @@ fn plugin_events_do_not_steal_focus() {
 }
 
 #[test]
+fn plugin_diagnostic_navigation_is_not_an_unrestricted_user_open() {
+    let temp = TempDir::new("diagnostic-open");
+    let workspace = temp.0.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let inside = workspace.join("candidate.rs");
+    let outside = temp.0.join("outside.rs");
+    std::fs::write(&inside, "fn main() {}").unwrap();
+    std::fs::write(&outside, "private data").unwrap();
+    let mut h = Harness::new();
+    h.app.explorer.set_root(workspace);
+    h.app.handle_action(crate::commands::AppAction::OpenPluginDiagnosticAt { path: outside.clone(), line: 1, col: 1 }, &h.ctx);
+    assert!(!h.app.docs.iter().any(|doc| doc.path.as_ref() == Some(&outside)));
+    h.app.handle_action(crate::commands::AppAction::OpenPluginDiagnosticAt { path: inside, line: 1, col: 1 }, &h.ctx);
+    assert!(h.app.editor_context().plugin_opened);
+    assert_eq!(h.app.editor_context().language, "Rust");
+    // Explicitly opening through the normal UI is an ordinary user open.
+    h.app.handle_action(crate::commands::AppAction::OpenFileAt { path: outside, line: 1, col: 1 }, &h.ctx);
+    assert!(!h.app.editor_context().plugin_opened);
+}
+
+#[test]
+fn a_change_handler_does_not_trigger_itself_on_the_following_frame() {
+    let temp = TempDir::new("change-handler-once");
+    let dir = temp.0.join("p");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"), "id = 'p'\nname = 'p'\nmain = 'main.rhai'\n").unwrap();
+    std::fs::write(dir.join("main.rhai"), r#"fn on_change() { insert("x"); }"#).unwrap();
+    let mut h = Harness::new();
+    h.app.plugins.load(&temp.0, &Default::default());
+    h.text("a");
+    std::thread::sleep(CHANGE_DEBOUNCE + Duration::from_millis(50));
+    h.idle();
+    h.idle();
+    let after = h.doc(0).to_owned();
+    assert!(after.contains('x'));
+    std::thread::sleep(CHANGE_DEBOUNCE + Duration::from_millis(50));
+    h.idle();
+    h.idle();
+    assert_eq!(h.doc(0), after);
+}
+
+#[test]
 fn queued_edits_stay_with_their_document() {
     let mut h = Harness::new();
     h.app.new_file();

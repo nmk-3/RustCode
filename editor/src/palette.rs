@@ -133,19 +133,30 @@ pub fn workspace_files(root: &Path) -> Vec<Item> {
 struct FuzzyQuery {
     letters: Vec<char>,
     buffer: Vec<char>,
+    paths: bool,
 }
 
 impl FuzzyQuery {
+    #[cfg(test)]
     fn new(query: &str) -> Self {
-        let query = query.chars().filter(|c| !c.is_whitespace()).map(fold).collect();
-        Self { letters: query, buffer: Vec::new() }
+        Self::with_paths(query, false)
+    }
+
+    fn with_paths(query: &str, paths: bool) -> Self {
+        let paths = cfg!(windows) && paths;
+        let letters = query.chars().filter(|c| !c.is_whitespace()).map(|c| path_fold(c, paths)).collect();
+        Self { letters, buffer: Vec::new(), paths }
     }
 
     fn find(&mut self, text: &str) -> Option<(usize, Vec<usize>)> {
         self.buffer.clear();
-        self.buffer.extend(text.chars().map(fold));
+        self.buffer.extend(text.chars().map(|c| path_fold(c, self.paths)));
         fuzzy(&self.letters, &self.buffer)
     }
+}
+
+fn path_fold(c: char, paths: bool) -> char {
+    if paths && c == '\\' { '/' } else { fold(c) }
 }
 
 /// 区切りの直後(単語の先頭)か。
@@ -248,6 +259,22 @@ impl Palette {
         self.query.strip_prefix(':')?.trim().parse().ok().filter(|&n| n > 0)
     }
 
+    // Reaching the scan cap does not prove that there are more files, so
+    // describe possible omissions rather than claiming a truncated count.
+    fn file_limit_notice(&self) -> Option<String> {
+        (self.mode == Some(Mode::Files) && self.loading.is_none()
+            && self.items.len() >= MAX_FILES && self.line_query().is_none())
+            .then(|| crate::i18n::tf("Search limit reached ({limit} files). Some files may be missing.", &[("limit", &MAX_FILES)]))
+    }
+
+    fn show_file_limit_notice(&self, ui: &mut egui::Ui, theme: &Theme) -> f32 {
+        let Some(notice) = self.file_limit_notice() else { return 0.0; };
+        let start = ui.cursor().top();
+        ui.add(egui::Label::new(egui::RichText::new(notice).size(12.0).color(theme.warning)).wrap());
+        ui.add_space(4.0);
+        (ui.cursor().top() - start).max(0.0)
+    }
+
     fn receive(&mut self) {
         let Some(receiver) = &self.loading else { return };
         match receiver.try_recv() {
@@ -267,8 +294,8 @@ impl Palette {
         }
         self.found_for = Some(self.query.clone());
         let rank = |value: &str| self.recent.iter().position(|r| r == value).unwrap_or(usize::MAX);
-        let mut query = FuzzyQuery::new(&self.query);
         let by_path = matches!(self.mode, Some(Mode::Files | Mode::Recent | Mode::Trusted));
+        let mut query = FuzzyQuery::with_paths(&self.query, by_path);
         let matches = self
             .items
             .iter()
@@ -418,6 +445,7 @@ impl Palette {
                     } else if self.loading.is_some() {
                         message(ui, theme, &t("Loading the file list…"));
                     } else if self.found.is_empty() {
+                        self.show_file_limit_notice(ui, theme);
                         message(ui, theme, &t("No matching items"));
                     } else if let Some(i) = self.list(ui, mode, theme, themes, moved || changed, colored_folders) {
                         chosen = Some(i);
@@ -467,7 +495,8 @@ impl Palette {
         follow: bool,
         colored_folders: bool,
     ) -> Option<usize> {
-        let height = palette_list_height(mode, ui.ctx().content_rect());
+        let notice_height = self.show_file_limit_notice(ui, theme);
+        let height = (palette_list_height(mode, ui.ctx().content_rect()) - notice_height).max(ROW * 3.0);
         let count = self.found.len();
         // Area は前のフレームの大きさに縮めるので、一覧が増えたときの高さを指定しておく。
         let mut area =
@@ -701,6 +730,74 @@ mod tests {
     }
 
     #[test]
+    fn file_limit_notice_is_only_shown_for_the_capped_file_list() {
+        let mut palette = Palette::default();
+        let item = || Item { label: "file.rs".into(), detail: "src/file.rs".into(), value: "file.rs".into() };
+        palette.open(Mode::Files, (0..MAX_FILES - 1).map(|_| item()).collect());
+        assert!(palette.file_limit_notice().is_none());
+        palette.items.push(item());
+        assert!(palette.file_limit_notice().unwrap().contains(&MAX_FILES.to_string()));
+        palette.query = "not-matching".into();
+        palette.update_matches();
+        assert!(palette.found.is_empty());
+        assert!(palette.file_limit_notice().is_some());
+        palette.query = ":42".into();
+        assert!(palette.file_limit_notice().is_none());
+        palette.open(Mode::Commands, (0..MAX_FILES).map(|_| item()).collect());
+        assert!(palette.file_limit_notice().is_none());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        palette.open_loading(Mode::Files, receiver);
+        assert!(palette.file_limit_notice().is_none());
+        sender.send((0..MAX_FILES).map(|_| item()).collect()).unwrap();
+        palette.receive();
+        assert!(palette.file_limit_notice().is_some());
+        palette.open(Mode::Files, vec![item()]);
+        assert!(palette.file_limit_notice().is_none());
+    }
+
+    #[test]
+    fn capped_file_notice_and_footer_fit_small_and_normal_windows() {
+        fn text_rect(shape: &egui::Shape, needle: &str) -> Option<Rect> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains(needle) => Some(text.visual_bounding_rect()),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| text_rect(s, needle)),
+                _ => None,
+            }
+        }
+        for size in [vec2(640.0, 400.0), vec2(800.0, 500.0), vec2(1280.0, 800.0)] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let ctx = egui::Context::default();
+            let theme = Theme::dark_modern();
+            let mut palette = Palette::default();
+            palette.open(Mode::Files, (0..MAX_FILES).map(|i| Item {
+                label: format!("file{i}.rs"), detail: format!("src/file{i}.rs"), value: i.to_string(),
+            }).collect());
+            let notice = palette.file_limit_notice().unwrap();
+            for query in ["", "missing-file"] {
+                palette.query = query.into();
+                let mut output = egui::FullOutput::default();
+                for frame in 0..5 {
+                    output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(f64::from(frame) * 0.1 + if query.is_empty() { 0.0 } else { 1.0 }),
+                        focused: true, ..Default::default()
+                    }, |ui| { palette.ui(ui.ctx(), &theme, &[], false); });
+                    output.textures_delta.clear();
+                }
+                let bounds = |needle: &str| output.shapes.iter().find_map(|s| text_rect(&s.shape, needle));
+                let limit_rect = bounds(&notice).expect("visible limit notice");
+                let count_rect = bounds(&format!("{MAX_FILES} items")).expect("visible item count");
+                assert!(screen.expand(1.0).contains_rect(limit_rect), "{size:?} {limit_rect:?}");
+                assert!(screen.expand(1.0).contains_rect(count_rect), "{size:?} {count_rect:?}");
+                assert!(limit_rect.bottom() < count_rect.top(), "{size:?}: notice overlaps footer");
+                if !query.is_empty() {
+                    let empty = bounds("No matching items").expect("empty results label");
+                    assert!(limit_rect.bottom() < empty.top());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fuzzy_prefers_contiguous_and_rejects_missing() {
         assert!(score("main", "main.rs") < score("main", "my_admin.rs"));
         assert!(score("term", "表示: ターミナル term") < score("term", "toggle every row map"));
@@ -862,4 +959,15 @@ mod tests {
         palette.query = ":42".into();
         assert_eq!(palette.line_query(), None);
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_palette_path_separator_matches_both_spellings() {
+    let mut a = FuzzyQuery::with_paths("src/main", true);
+    assert!(a.find(r"src\main.rs").is_some());
+    let mut b = FuzzyQuery::with_paths(r"src\main", true);
+    assert!(b.find("src/main.rs").is_some());
+    let mut command = FuzzyQuery::new("src/main");
+    assert!(command.find(r"src\main.rs").is_none());
 }

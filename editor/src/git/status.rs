@@ -178,7 +178,7 @@ pub fn load(root: &Path, trust: &Trust) -> Result<Load, String> {
     let branches = parse_branches(&exec::read(&top, &refs).unwrap_or_default());
     let mut history = Vec::new();
     if !head.unborn {
-        let log = ["log", "-n", "30", "-z", "--decorate=short", "--format=%h%x1f%H%x1f%an%x1f%at%x1f%D%x1f%s%x1f%B"];
+        let log = ["log", "-n", "30", "-z", "--encoding=UTF-8", "--decorate=short", "--format=%h%x1f%H%x1f%an%x1f%at%x1f%D%x1f%s%x1f%B"];
         history = parse_log(&exec::read(&top, &log).unwrap_or_default());
         if head.detached
             && let Some(commit) = history.first()

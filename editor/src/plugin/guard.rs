@@ -161,6 +161,268 @@ pub(crate) fn probe_is_safe(path: &Path, anchor: Option<&Path>) -> bool {
     is_local(path) && !on_other_network_drive(path, anchor)
 }
 
+/// Verify a plugin-provided child without looking up an outside name or
+/// following a link below a root already selected by the user. The root itself
+/// may be a deliberate symlink; its actual location becomes the boundary.
+pub(crate) fn verified_under(root: &Path, path: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    use std::io::{Error, ErrorKind};
+    let invalid = || Error::from(ErrorKind::PermissionDenied);
+    let relative = path.strip_prefix(root).map_err(|_| invalid())?;
+    if !root.is_absolute() || !probe_is_safe(root, Some(root))
+        || !probe_is_safe(path, Some(root))
+        || root.components().any(|c| matches!(c, Component::ParentDir))
+        || relative.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(invalid());
+    }
+    // Reject Windows device names and alternate streams before any child I/O.
+    #[cfg(windows)]
+    for component in relative.components() {
+        plain_name(&component.as_os_str().to_string_lossy()).map_err(|_| invalid())?;
+    }
+    let real_root = root.canonicalize()?;
+    if !probe_is_safe(&real_root, Some(root)) || !real_root.is_dir() {
+        return Err(invalid());
+    }
+    let mut current = real_root.clone();
+    let mut parts = relative.components().peekable();
+    while let Some(component) = parts.next() {
+        current.push(component.as_os_str());
+        let meta = std::fs::symlink_metadata(&current)?;
+        // Inspect the entry without following it. No further component is
+        // touched if this is a symlink, junction or any other reparse point.
+        if meta.is_symlink() || (parts.peek().is_some() && !meta.is_dir()) {
+            return Err(invalid());
+        }
+        #[cfg(windows)] {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { return Err(invalid()); }
+        }
+    }
+    let real = current.canonicalize()?;
+    if !real.starts_with(&real_root) || !probe_is_safe(&real, Some(&real_root)) {
+        return Err(invalid());
+    }
+    Ok((real_root, real))
+}
+
+/// Stable native entry identity for revalidation immediately before use.
+pub(crate) fn entry_id(path: &Path) -> std::io::Result<(u64, u128)> {
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.is_symlink() { return Err(std::io::ErrorKind::PermissionDenied.into()); }
+        Ok((meta.dev(), u128::from(meta.ino())))
+    }
+    #[cfg(windows)] {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE, FILE_ID_INFO, FileIdInfo,
+            GetFileInformationByHandleEx,
+        };
+        let file = std::fs::File::options().access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        use std::os::windows::fs::MetadataExt;
+        if file.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let mut id = FILE_ID_INFO::default();
+        // SAFETY: live metadata-only handle; native output size matches FileIdInfo.
+        let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo, (&raw mut id).cast(), std::mem::size_of::<FILE_ID_INFO>() as u32) };
+        if ok == 0 { return Err(std::io::Error::last_os_error()); }
+        if id.FileId.Identifier == [0; 16] { return Err(std::io::ErrorKind::InvalidData.into()); }
+        Ok((id.VolumeSerialNumber, u128::from_le_bytes(id.FileId.Identifier)))
+    }
+    #[cfg(not(any(unix, windows)))] {
+        let _ = path;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Normalize only the documented macOS system aliases. Ordinary links or
+/// reparse point parents are not accepted for state transactions.
+fn state_parent_path(path: &Path) -> std::io::Result<PathBuf> {
+    let parent = std::path::absolute(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    #[cfg(target_os = "macos")]
+    let parent = if !parent.starts_with("/private") {
+        crate::paths::mac_system_alias(&parent).unwrap_or(parent)
+    } else { parent };
+    Ok(parent)
+}
+
+/// Inspect from the root outwards before looking below any entry. The return
+/// value is the deepest already-existing ordinary directory.
+fn plain_state_chain(parent: &Path) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+    if !probe_is_safe(parent, None) || parent.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let mut ancestors: Vec<_> = parent.ancestors().collect();
+    ancestors.reverse();
+    let mut existing = None;
+    for dir in ancestors {
+        let meta = match std::fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        };
+        if !meta.is_dir() || meta.is_symlink() { return Err(ErrorKind::PermissionDenied.into()); }
+        #[cfg(windows)] {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { return Err(ErrorKind::PermissionDenied.into()); }
+        }
+        existing = Some(dir.to_path_buf());
+    }
+    existing.ok_or(ErrorKind::NotFound.into())
+}
+
+pub(crate) fn private_state_parent(path: &Path) -> std::io::Result<PathBuf> {
+    let parent = state_parent_path(path)?;
+    if plain_state_chain(&parent)? != parent {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    #[cfg(not(windows))]
+    super::official_bundle::private_root(&parent).map_err(std::io::Error::other)?;
+    Ok(parent)
+}
+
+/// A lock domain is independent of the atomic JSON replacement. Windows
+/// portable installations can inherit broad drive ACLs, so a filesystem
+/// sidecar is not a safe lock there. Use a named kernel mutex instead: it
+/// cannot be replaced by unlinking a file or changing its ACL while held.
+pub(crate) struct PrivateWriteLock {
+    parent: PathBuf,
+    parent_id: (u64, u128),
+    #[cfg(unix)]
+    sidecar: PathBuf,
+    #[cfg(unix)]
+    sidecar_id: (u64, u128),
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(windows)]
+    mutex: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl PrivateWriteLock {
+    pub(crate) fn verify(&self, path: &Path) -> std::io::Result<()> {
+        let parent = private_state_parent(path)?;
+        if parent.canonicalize()? != self.parent || entry_id(&self.parent)? != self.parent_id {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(unix)]
+        if entry_id(&self.sidecar)? != self.sidecar_id || !crate::update::private_data_member(&self.sidecar) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PrivateWriteLock {
+    fn drop(&mut self) {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
+        // SAFETY: this guard owns a live mutex acquired on this thread.
+        unsafe { ReleaseMutex(self.mutex); CloseHandle(self.mutex); }
+    }
+}
+
+#[cfg(windows)]
+fn mutex_owned_by_user(mutex: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LocalFree},
+        Security::{Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT}, *,},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    // SAFETY: the token and security descriptor remain live during SID comparison.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut user_buffer = [0usize; 32];
+        let mut length = 0;
+        let mut owner = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        let valid = GetTokenInformation(token, TokenUser, user_buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&user_buffer) as u32, &mut length) != 0
+            && GetSecurityInfo(mutex, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                &mut owner, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut descriptor) == 0
+            && !owner.is_null()
+            && EqualSid(owner, (*user_buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) != 0;
+        if !descriptor.is_null() { LocalFree(descriptor); }
+        CloseHandle(token);
+        valid
+    }
+}
+
+pub(crate) fn private_write_lock(path: &Path) -> std::io::Result<PrivateWriteLock> {
+    use std::io::ErrorKind;
+    let parent = state_parent_path(path)?;
+    let existing = plain_state_chain(&parent)?;
+    #[cfg(not(windows))]
+    super::official_bundle::private_root(&existing).map_err(std::io::Error::other)?;
+    let _ = existing;
+    crate::update::create_private_dirs(&parent)?;
+    let parent = private_state_parent(path)?.canonicalize()?;
+    let parent_id = entry_id(&parent)?;
+    let sidecar_name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, WAIT_ABANDONED_0, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{CreateMutexW, WaitForSingleObject},
+        };
+        // Basenames are generated ASCII settings/storage IDs. Native identity
+        // merges case/spelling aliases of the same physical parent, without
+        // globally folding distinct case-sensitive directories.
+        let name = sidecar_name.to_str().ok_or(ErrorKind::InvalidInput)?;
+        let material = format!("{:016x}:{:032x}:{}", parent_id.0, parent_id.1, name.to_ascii_lowercase());
+        let hash = ring::digest::digest(&ring::digest::SHA256, material.as_bytes());
+        let name: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let wide: Vec<u16> = format!(r"Global\RustCode.State.{name}").encode_utf16().chain([0]).collect();
+        // SAFETY: NUL-terminated name, default security attributes, no initial ownership.
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        if mutex.is_null() { return Err(std::io::Error::last_os_error()); }
+        if !mutex_owned_by_user(mutex) {
+            // Reject a foreign precreated object, even if its DACL allowed us to open it.
+            unsafe { CloseHandle(mutex); }
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        // SAFETY: live kernel mutex. Acquisition is nonblocking; WAIT_ABANDONED
+        // is ownership after a previous process died, and JSON writes are atomic.
+        let result = unsafe { WaitForSingleObject(mutex, 0) };
+        if result != WAIT_OBJECT_0 && result != WAIT_ABANDONED_0 {
+            let err = if result == WAIT_TIMEOUT { std::io::Error::from(ErrorKind::WouldBlock) }
+                else { std::io::Error::last_os_error() };
+            unsafe { CloseHandle(mutex); }
+            return Err(err);
+        }
+        let guard = PrivateWriteLock { parent, parent_id, mutex };
+        guard.verify(path)?;
+        Ok(guard)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, MetadataExt};
+        let sidecar = parent.join(sidecar_name);
+        let file = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&sidecar)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() != 0 || meta.nlink() != 1
+            || !crate::update::private_data_member(&sidecar) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let sidecar_id = (meta.dev(), u128::from(meta.ino()));
+        file.try_lock().map_err(std::io::Error::other)?;
+        let guard = PrivateWriteLock { parent, parent_id, sidecar, sidecar_id, _file: file };
+        guard.verify(path)?;
+        Ok(guard)
+    }
+    #[cfg(not(any(windows, unix)))]
+    { let _ = (parent, parent_id, sidecar_name); Err(ErrorKind::Unsupported.into()) }
+}
+
 #[cfg(windows)]
 fn folded(path: &Path) -> Vec<String> {
     path.components()
@@ -482,6 +744,41 @@ impl PathGuard {
             return Err(crate::i18n::mark("Plugins cannot change the RustCode settings folder"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod state_lock_tests {
+    use super::*;
+
+    #[test]
+    fn independent_threads_contend_for_one_state_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json.write-lock");
+        let lock = private_write_lock(&path).unwrap();
+        let other = path.clone();
+        // Mutexes are reentrant on Windows, hence the independent thread.
+        assert!(std::thread::spawn(move || private_write_lock(&other).is_err()).join().unwrap());
+        lock.verify(&path).unwrap();
+        drop(lock);
+        assert!(private_write_lock(&path).is_ok());
+    }
+
+    #[test]
+    fn verified_children_refuse_outside_and_links_without_following() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let child = root.join("file");
+        std::fs::write(&child, "normal").unwrap();
+        assert!(verified_under(&root, &child).is_ok());
+        assert!(verified_under(&root, &root.join("../outside")).is_err());
+        assert!(verified_under(&root, &dir.path().join("outside")).is_err());
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink(dir.path(), root.join("link")).unwrap();
+            assert!(verified_under(&root, &root.join("link")).is_err());
+            assert!(verified_under(&root, &root.join("link/outside")).is_err());
+        }
     }
 }
 

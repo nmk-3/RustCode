@@ -59,6 +59,7 @@ pub(super) enum Failure {
     Invalid,
     Disk,
     Cancelled,
+    Busy,
 }
 
 #[derive(Deserialize)]

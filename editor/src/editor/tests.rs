@@ -65,6 +65,7 @@ impl Harness {
             line_markers: &[],
             diagnostics: &[],
             lsp: false,
+            hover_generation: None,
             focus_allowed: true,
             contributions: &self.contributions,
             decorations: &[],
@@ -806,4 +807,23 @@ fn drag_scroll_stays_in_originating_split_and_ignores_hover_from_outside() {
     assert!(other_view.position_of(other_doc.id).unwrap().sel.is_empty());
     assert_eq!(other_doc.text, text);
     h.frame(vec![drag_pointer_press(outside, false)]);
+}
+
+#[test]
+fn page_movement_uses_wrapped_rows_in_single_logical_line() {
+    let mut h = Harness::new("long.txt", &"abcdefghij ".repeat(400));
+    h.word_wrap = true;
+    h.screen = vec2(450.0, 300.0);
+    h.frame(Vec::new());
+    h.frame(Vec::new());
+    h.request(EditorRequest::GotoPosition { line: 1, col: 1 });
+    let down = h.key(Key::PageDown);
+    assert_eq!(down.line, 1);
+    assert!(down.col > 50 && down.col < 2000, "{}", down.col);
+    let up = h.key(Key::PageUp);
+    assert_eq!(up.line, 1);
+    assert_eq!(up.col, 1);
+    let selected = h.key_with(Key::PageDown, Modifiers::SHIFT);
+    assert_eq!(selected.selection.start, 0);
+    assert!(selected.selection.end > 50);
 }

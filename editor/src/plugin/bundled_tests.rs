@@ -83,6 +83,7 @@ impl Bench {
         host.load(&root.join("plugins"), &BTreeSet::new());
         let ctx = EditorContext {
             workspace_root: Some(root.join("work")),
+            workspace_trusted: true,
             file_path: Some(root.join("work/メモ.txt")),
             language: "Plain Text".into(),
             line: 1,

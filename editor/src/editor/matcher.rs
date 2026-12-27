@@ -1,7 +1,7 @@
 //! 検索と置換の一致判定(大文字小文字、単語単位、正規表現)。
 use regex::{Captures, Regex, RegexBuilder};
 
-use super::line_ops::continues_word;
+use super::line_ops::whole_word_at;
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Options {
@@ -38,9 +38,7 @@ impl Matcher {
         if !self.options.whole_word {
             return true;
         }
-        let found = &text[start..end];
-        !continues_word(text[..start].chars().next_back(), found.chars().next())
-            && !continues_word(text[end..].chars().next(), found.chars().next_back())
+        whole_word_at(text, start, end)
     }
 
     /// 重ならない一致箇所を文字インデックスの (開始, 終了) で返す。
@@ -70,20 +68,21 @@ impl Matcher {
     /// バイト位置 `at` で始まる一致を置き換える文字列。
     pub fn replacement_at(&self, text: &str, at: usize, replacement: &str) -> Option<String> {
         let captures = self.regex.captures_at(text, at)?;
-        if captures.get(0)?.start() != at {
+        let found = captures.get(0)?;
+        if found.start() != at || !self.accepts(text, found.start(), found.end()) {
             return None;
         }
         if !self.options.regex {
             return Some(replacement.to_owned());
         }
         let mut out = String::new();
-        captures.expand(&normalize(replacement), &mut out);
+        captures.expand(&normalize(replacement, &self.regex), &mut out);
         Some(out)
     }
 
     /// すべての一致を置き換える。一致がなければ None。
     pub fn replace_all(&self, text: &str, replacement: &str) -> Option<String> {
-        let normalized = self.options.regex.then(|| normalize(replacement));
+        let normalized = self.options.regex.then(|| normalize(replacement, &self.regex));
         let replacement = normalized.as_deref().unwrap_or(replacement);
         // A missing match (including whole-word rejections) needs no copy of the document.
         let mut output = None;
@@ -105,9 +104,15 @@ impl Matcher {
 }
 
 /// VS Code と同じ書き方(`$1abc`、`$&`、`\n`、`\t`)を regex クレートの書式にする。
-fn normalize(replacement: &str) -> String {
+fn normalize(replacement: &str, regex: &Regex) -> String {
+    let names: std::collections::HashSet<_> = regex.capture_names().flatten().collect();
+    let exists = |name: &str| name.parse::<usize>().map_or_else(
+        |_| names.contains(name),
+        |index| index < regex.captures_len(),
+    );
     let mut out = String::with_capacity(replacement.len());
     let mut chars = replacement.chars().peekable();
+    let mut brace_remaining = true;
     while let Some(c) = chars.next() {
         match c {
             '\\' => match chars.next() {
@@ -135,13 +140,53 @@ fn normalize(replacement: &str) -> String {
                     out.push_str("$$");
                 }
                 Some(d) if d.is_ascii_digit() => {
-                    out.push_str("${");
+                    let mut number = String::new();
                     while let Some(d) = chars.next_if(char::is_ascii_digit) {
-                        out.push(d);
+                        number.push(d);
                     }
-                    out.push('}');
+                    if exists(&number) {
+                        out.push_str("${");
+                        out.push_str(&number);
+                        out.push('}');
+                    } else {
+                        out.push_str("$$");
+                        out.push_str(&number);
+                    }
                 }
-                // `${name}` と `$name` はそのまま渡す。
+                Some('{') if brace_remaining => {
+                    let mut look = chars.clone();
+                    look.next();
+                    let name: String = look.by_ref().take_while(|&c| c != '}').collect();
+                    if chars.clone().nth(name.chars().count() + 1) == Some('}') {
+                        chars = look;
+                        if exists(&name) {
+                            out.push_str("${");
+                            out.push_str(&name);
+                            out.push('}');
+                        } else {
+                            out.push_str("$${");
+                            out.push_str(&name.replace('$', "$$"));
+                            out.push('}');
+                        }
+                    } else {
+                        brace_remaining = false;
+                        out.push_str("$$");
+                    }
+                }
+                Some(c) if c.is_ascii_alphanumeric() || *c == '_' => {
+                    let mut name = String::new();
+                    while let Some(c) = chars.next_if(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                        name.push(c);
+                    }
+                    if exists(&name) {
+                        out.push_str("${");
+                        out.push_str(&name);
+                        out.push('}');
+                    } else {
+                        out.push_str("$$");
+                        out.push_str(&name);
+                    }
+                }
                 _ => out.push('$'),
             },
             _ => out.push(c),
@@ -187,6 +232,16 @@ mod tests {
         assert_eq!(matcher("cat", false, true, false).find_all(text), [(0, 3), (18, 21), (23, 26)]);
         // 記号で始まる検索語は、前が文字でもよい。
         assert_eq!(matcher("(a", false, true, false).find_all("f(a) f(ab)"), [(1, 3)]);
+    }
+
+    #[test]
+    fn unknown_capture_refs_are_literal_but_known_optional_groups_expand() {
+        let m = matcher(r"(?P<word>a)(b)?", true, false, true);
+        let replacement = r"Hello ${missing} $HOME/bin $9 ${9} $word ${word} $2 $1x $$ $&";
+        let expected = "Hello ${missing} $HOME/bin $9 ${9} a a  ax $ a";
+        assert_eq!(m.replace_all("a", replacement).as_deref(), Some(expected));
+        assert_eq!(m.replacement_at("a", 0, replacement).as_deref(), Some(expected));
+        assert_eq!(m.replace_all("a", "${word").as_deref(), Some("${word"));
     }
 
     #[test]

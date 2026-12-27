@@ -168,7 +168,7 @@ impl State {
             lock.try_lock().map_err(std::io::Error::other)?;
             let mut folders = read_store(store)?;
             update(&mut folders);
-            crate::document::write_file(store, &serde_json::to_vec_pretty(&folders)?)?;
+            crate::document::write_encoded_file(store, &serde_json::to_vec_pretty(&folders)?, crate::document::Encoding::Utf8)?;
             Ok(folders)
         })();
         match result {

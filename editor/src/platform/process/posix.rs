@@ -9,6 +9,14 @@ pub(super) fn start_group() -> io::Result<()> {
     Ok(())
 }
 
+/// Create a new session with the child as its session/process-group leader.
+/// Group ownership remains the child's PID just as with start_group.
+pub(super) fn start_session() -> io::Result<()> {
+    // SAFETY: single syscall, no borrowed memory and async-signal-safe.
+    if unsafe { libc::setsid() } == -1 { return Err(io::Error::last_os_error()); }
+    Ok(())
+}
+
 pub(super) fn stop_owned_group(pid: libc::pid_t) {
     if pid <= 0 {
         return;

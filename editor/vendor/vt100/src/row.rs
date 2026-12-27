@@ -41,8 +41,19 @@ impl Row {
         self.cells.get_mut(usize::from(col))
     }
 
-    pub fn insert(&mut self, i: u16, cell: crate::Cell) {
-        self.cells.insert(usize::from(i), cell);
+    pub fn insert_blank_cells(&mut self, col: u16, count: u16) {
+        let start = usize::from(col);
+        let count = usize::from(count);
+        let cutoff = self.cells.len() - count;
+        // If either boundary cuts a wide character, erase both halves first.
+        if self.cells[start].is_wide_continuation() {
+            self.erase(col, crate::attrs::Attrs::default());
+        }
+        if cutoff > start && self.cells[cutoff - 1].is_wide() {
+            self.erase(u16::try_from(cutoff - 1).unwrap(), crate::attrs::Attrs::default());
+        }
+        self.cells[start..].rotate_right(count);
+        self.cells[start..start + count].fill(crate::Cell::new());
         self.wrapped = false;
     }
 

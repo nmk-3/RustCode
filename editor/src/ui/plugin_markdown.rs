@@ -325,12 +325,11 @@ pub(crate) fn show(ui: &mut egui::Ui, theme: &Theme, id: egui::Id, text: &str) {
     // 押されたリンクの確認。
     if let Some(url) = ui.data(|d| d.get_temp::<Arc<str>>(link_id)) {
         let mut close = false;
-        Frame::new()
-            .stroke(Stroke::new(1.0, theme.warning))
-            .corner_radius(4.0)
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+        let modal = egui::Modal::new(link_id.with("confirm"))
+            .frame(theme.popup_frame().inner_margin(16.0))
+            .backdrop_color(theme.modal_backdrop())
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 48.0).clamp(180.0, 480.0));
                 let usable = openable(&url);
                 let question =
                     if usable { t("Open this plugin link in your browser?") } else { t("This link cannot be opened.") };
@@ -344,7 +343,7 @@ pub(crate) fn show(ui: &mut egui::Ui, theme: &Theme, id: egui::Id, text: &str) {
                     close |= ui.button(t("Close")).clicked();
                 });
             });
-        if close {
+        if close || modal.should_close() {
             ui.data_mut(|d| d.remove::<Arc<str>>(link_id));
         }
     }

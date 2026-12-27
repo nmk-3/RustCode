@@ -13,6 +13,55 @@ pub(crate) use windows::installer_language;
 
 use eframe::egui;
 
+/// Create missing application-owned state directories with private permissions.
+/// Do not change the permissions of any pre-existing user or system directory.
+pub(crate) fn create_private_dirs(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+#[cfg(unix)]
+fn prepare_user_dirs() {
+    // Before settings and plugin owner locks create their parents under the
+    // caller's umask. Ordinary writes retain their established error handling.
+    let data = crate::paths::data_dir();
+    for path in [
+        crate::paths::config_dir(),
+        data.join("plugin-storage"),
+        crate::paths::plugins_dir(),
+    ] {
+        if let Err(error) = create_private_dirs(&path) {
+            eprintln!("RustCode: Could not prepare state directory {}: {error}", path.display());
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn new_state_dirs_are_private_under_common_umasks() {
+    if !isolated_umasks("update::new_state_dirs_are_private_under_common_umasks") {
+        return;
+    }
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let path = existing.join("new/data/plugin-storage");
+    create_private_dirs(&path).unwrap();
+    assert_eq!(std::fs::metadata(&existing).unwrap().mode() & 0o777, 0o775);
+    for path in [existing.join("new"), existing.join("new/data"), path] {
+        assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o777, 0o700);
+    }
+}
+
 // Shared checks for owner-controlled plugin update storage.
 pub(crate) fn trusted_data_ancestor(path: &std::path::Path) -> bool {
     archive_apply::trusted_data_ancestor(path).is_ok()
@@ -33,6 +82,11 @@ pub(crate) fn runtime_mutation_allowed() -> bool {
 }
 pub(crate) fn stock_data_member(path: &std::path::Path, directory: bool) -> bool {
     archive_apply::stock_metadata(path,directory).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn equal_stock_labels(a: &std::path::Path, b: &std::path::Path) -> bool {
+    archive_apply::same_linux_label(a, b).is_ok()
 }
 
 #[cfg(unix)]
@@ -88,6 +142,15 @@ pub(crate) fn isolated_umasks(test: &str) -> bool {
 static PREPARED: std::sync::Mutex<Option<archive_apply::Installation>> =
     std::sync::Mutex::new(None);
 
+static STARTUP_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+fn startup_notice(text: String) {
+    if let Ok(mut notice) = STARTUP_NOTICE.lock() {
+        *notice = Some(text);
+    }
+}
+
 pub(crate) fn preflight() -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -97,15 +160,30 @@ pub(crate) fn preflight() -> bool {
                     return false;
                 };
                 *prepared = installation;
+                #[cfg(unix)]
+                prepare_user_dirs();
                 return true;
             }
-            Err(_) if std::time::Instant::now() < deadline => {
+            Err(error) if error != archive_release::Failure::Invalid && std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            Err(_) => {
-                eprintln!(
-                    "RustCode: An update may be in progress. Try opening RustCode again in a moment."
-                );
+            Err(error) => {
+                let text = archive_apply::startup_error_message(error);
+                eprintln!("RustCode: {text}");
+                // Release builds on Windows have no console. Use the native
+                // error dialog also for desktop launches on macOS/Linux.
+                #[cfg(target_os = "linux")]
+                let desktop = std::env::var_os("DISPLAY").is_some()
+                    || std::env::var_os("WAYLAND_DISPLAY").is_some();
+                #[cfg(not(target_os = "linux"))]
+                let desktop = true;
+                if desktop {
+                    rfd::MessageDialog::new()
+                        .set_title("RustCode")
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_description(&text)
+                        .show();
+                }
                 return false;
             }
         }
@@ -156,6 +234,11 @@ impl Updater {
         }
     }
     pub fn poll(&mut self, ctx: &egui::Context, enabled: bool) -> Option<String> {
+        if let Ok(mut notice) = STARTUP_NOTICE.lock()
+            && let Some(text) = notice.take()
+        {
+            return Some(text);
+        }
         if let Some(updater) = &mut self.archive {
             return updater.poll(ctx, enabled);
         }

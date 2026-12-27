@@ -50,7 +50,7 @@ pub(crate) use text::lexical_key as path_key;
 #[cfg(windows)]
 pub(crate) use text::key as resolved_path_key;
 #[cfg(windows)]
-pub(crate) use text::current_document_alias;
+pub(crate) use text::{current_document_alias, diagnostic_alias, entry_spelling};
 pub(crate) use text::normalize as normalize_path;
 
 use crate::trust::{self, Trust};
@@ -197,7 +197,7 @@ impl Request {
             Self::Hover => LspEvent::Hover { id, hover: None },
             Self::Definition => LspEvent::Definition { id, locations: Vec::new() },
             Self::SignatureHelp => LspEvent::SignatureHelp { id, help: None },
-            Self::Formatting => LspEvent::Formatting { id, edits: Vec::new() },
+            Self::Formatting => LspEvent::Formatting { id, edits: Vec::new(), success: false },
         }
     }
 }
@@ -834,11 +834,15 @@ impl LanguageService {
             };
             self.receive(kind, incoming);
         }
-        for server in self.servers.values() {
-            if !server.ready && server.started.elapsed() > START_TIMEOUT {
+        let timed_out: Vec<_> = self.servers.iter().filter_map(|(&kind, server)|
+            (!server.ready && server.started.elapsed() > START_TIMEOUT).then_some(kind)).collect();
+        for kind in timed_out {
                 // 読み取り側が終了を知らせてくる。
-                server.link.kill();
-            }
+            // Do not rely on EOF from a possibly inherited stdout pipe. Fail
+            // initialization once and keep the normal retirement barrier until
+            // launch and the managed child have stopped. Restart is manual.
+            let reason = crate::i18n::tf("Initialization failed: {error}", &[("error", &"timeout (60 s)")]);
+            self.exited(kind, &reason, false);
         }
         self.ask_for_trust(prompt_theme);
         self.ensure_servers();
@@ -1105,6 +1109,7 @@ impl LanguageService {
             return;
         }
         let resolvable = server.capabilities.resolve;
+        let has_result = message.get("result").is_some();
         let result = message["result"].take();
         let lines = LineIndex::new(&pending.text);
         let event = match pending.request {
@@ -1135,7 +1140,9 @@ impl LanguageService {
                 LspEvent::SignatureHelp { id, help: protocol::signature_help(&result) }
             }
             Request::Formatting => {
-                LspEvent::Formatting { id, edits: protocol::text_changes(&result, &lines) }
+                let changes = if has_result { protocol::text_changes(&result, &lines) } else { None };
+                let success = changes.is_some();
+                LspEvent::Formatting { id, edits: changes.unwrap_or_default(), success }
             }
         };
         self.events.push(event);
@@ -1227,15 +1234,11 @@ impl LanguageService {
     }
 
     fn exited(&mut self, kind: ServerKind, reason: &str, started: bool) {
-        let Some(mut server) = self.servers.remove(&kind) else { return };
-        self.events.extend(server.kotlin.finish(&server.link));
-        server.link.kill();
-        for (id, pending) in server.pending {
-            self.events.push(pending.request.empty(id));
-        }
+        let Some(server) = self.servers.remove(&kind) else { return };
+        let name = server.name;
+        self.retire_server(kind, server);
         self.diagnostics.retain(|_, f| f.kind != kind);
         self.recount();
-        let name = server.name;
         let slot = self.slots.entry(kind).or_default();
         let now = Instant::now();
         slot.crashes.retain(|t| now.duration_since(*t) < CRASH_WINDOW);
@@ -1361,6 +1364,18 @@ impl LanguageService {
         Some(id)
     }
 
+    /// A serialized Kotlin completion/resolve rejection is temporary, not
+    /// an empty result. Ask only for the same checked document.
+    pub(crate) fn kotlin_completion_busy(&self, path: &Path) -> bool {
+        if !self.enabled || !self.scope.contains_now(path) { return false; }
+        self.docs.get(&text::key(path)).is_some_and(|doc| {
+            doc.kind == ServerKind::Kotlin && self.servers.get(&doc.kind).is_some_and(|server| {
+                server.ready && (server.kotlin.active() ||
+                    server.pending.values().any(|p| matches!(p.request, Request::Completion | Request::Resolve)))
+            })
+        })
+    }
+
     fn send_at(&mut self, path: &Path, request: Request, pos: Pos, context: Option<Value>) -> Option<RequestId> {
         self.send(path, request, |_, uri, lines| {
             let (line, character) = lines.lsp(pos);
@@ -1390,6 +1405,14 @@ impl LanguageService {
                 "context": context,
             })
         })
+    }
+
+    /// Hover cache identity changes when a ready server opens this document or is retired.
+    pub fn hover_generation(&self, path: &Path) -> Option<u64> {
+        let doc = self.docs.get(&text::key(path))?;
+        let server = self.servers.get(&doc.kind)?;
+        (server.ready && server.capabilities.hover && doc.opened == Some(server.generation))
+            .then_some(server.generation)
     }
 
     pub fn hover(&mut self, path: &Path, pos: Pos) -> Option<RequestId> {
@@ -1475,8 +1498,11 @@ impl Drop for LanguageService {
         for (kind, server) in std::mem::take(&mut self.servers) {
             self.retire_server(kind, server);
         }
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let force_at = deadline - Duration::from_millis(100);
+        // Bound app shutdown while allowing the killed reader to finish
+        // and drop its Java TempDir. Do not wait to signal until the deadline.
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(4);
+        let force_at = start + Duration::from_millis(800);
         loop {
             self.retiring.retain(|_, retirement| retirement.done.try_recv().is_err());
             if self.retiring.is_empty() { break; }

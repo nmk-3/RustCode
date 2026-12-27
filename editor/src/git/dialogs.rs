@@ -50,6 +50,15 @@ pub struct Picker {
     focused_once: bool,
 }
 
+fn matching_branches<'a>(branches: &'a [Branch], typed: &str) -> Vec<&'a Branch> {
+    let wanted = typed.to_lowercase();
+    let mut shown: Vec<_> = branches.iter().filter(|b| b.name.to_lowercase().contains(&wanted)).collect();
+    // Stable sort keeps the existing recency ordering among equal matches.
+    // Exact names (including a full remote name) take precedence over substrings.
+    shown.sort_by_key(|b| (b.name != typed, b.remote));
+    shown
+}
+
 /// ブランチの選択で決まったこと。
 enum Picked {
     Switch { name: String, remote: bool },
@@ -503,16 +512,12 @@ impl Picker {
         ui.add_space(tokens::space::SM);
 
         let typed = self.filter.trim();
-        let wanted = typed.to_lowercase();
         let exists = branches.iter().any(|b| !b.remote && b.name == typed);
         let create = (!typed.is_empty() && !exists).then(|| typed.to_owned());
         let shown: Vec<&Branch> = if self.from.is_some() {
             Vec::new()
         } else {
-            let found = |remote: bool| {
-                branches.iter().filter(move |b| b.remote == remote).filter(|b| b.name.to_lowercase().contains(&wanted))
-            };
-            found(false).chain(found(true)).collect()
+            matching_branches(branches, typed)
         };
         // 作成の行は、絞り込みの結果があるときは後ろに置く(打ち間違いで作らないように)。
         let rows = shown.len() + usize::from(create.is_some());
@@ -753,5 +758,23 @@ mod dialog_design_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod matching_tests {
+    use super::*;
+
+    #[test]
+    fn exact_branch_names_rank_before_newer_partial_matches() {
+        let branches = [
+            Branch { name: "main-old".into(), remote: false, current: false },
+            Branch { name: "other".into(), remote: false, current: true },
+            Branch { name: "main".into(), remote: false, current: false },
+            Branch { name: "origin/main".into(), remote: true, current: false },
+        ];
+        assert_eq!(matching_branches(&branches, "main")[0].name, "main");
+        assert_eq!(matching_branches(&branches, "origin/main")[0].name, "origin/main");
+        assert_eq!(matching_branches(&branches, "mai")[0].name, "main-old");
     }
 }

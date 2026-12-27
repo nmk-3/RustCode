@@ -48,6 +48,7 @@ const MAX_MARKER_BYTES: usize = 2 * 1024 * 1024;
 /// 監視で気づいてから読み直すまでと、読み直しの最短の間隔。
 const WATCH_DELAY: Duration = Duration::from_millis(400);
 const WATCH_INTERVAL: Duration = Duration::from_millis(1500);
+const WATCH_FALLBACK_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileStatus {
@@ -315,7 +316,10 @@ impl GitState {
                     self.refresh(ctx);
                 }
             }
-            Msg::Watching(generation, watch) if generation == self.generation => self.watch = watch,
+            Msg::Watching(generation, watch) if generation == self.generation => {
+                self.watch = watch;
+                ctx.request_repaint();
+            }
             Msg::CommitFiles(generation, id, files) if generation == self.generation => {
                 self.commit_files.insert(id, Some(files.map(Arc::from).map_err(|e| exec::describe(&e))));
             }
@@ -372,7 +376,9 @@ impl GitState {
                 ) {
                     self.panel.set_amend(None);
                 }
-                if let Some(message) = done.message {
+                if let Some(message) = done.message
+                    && self.panel.message.is_empty()
+                {
                     self.panel.message = message;
                 }
                 if !done.toast.is_empty() {
@@ -478,6 +484,16 @@ impl GitState {
 
     /// ターミナルなど、アプリの外での操作を反映する。
     fn poll_watch(&mut self, ctx: &egui::Context) {
+        // If any subscription failed, keep a slow refresh as a safety net.
+        // Normal fully watched repositories pay no polling cost.
+        if self.watch_tried && self.watch.as_ref().is_none_or(|watch| watch.degraded()) {
+            let wait = self.last_read.map_or(Duration::ZERO, |last| WATCH_FALLBACK_INTERVAL.saturating_sub(last.elapsed()));
+            if wait.is_zero() && !self.reading && self.busy == 0 {
+                self.refresh(ctx);
+                return;
+            }
+            if !wait.is_zero() { ctx.request_repaint_after(wait); }
+        }
         let Some(watch) = &self.watch else { return };
         let Some(first) = watch.changed_at() else { return };
         // 読み込み中なら、終わったときにもう一度調べる。

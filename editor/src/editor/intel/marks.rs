@@ -38,6 +38,13 @@ impl Lines {
         self.starts[line - 1].saturating_add(pos.col.saturating_sub(1)).min(self.end(line))
     }
 
+    /// Exact character index for an edit, never clamp an invalid position.
+    pub fn exact_index(&self, pos: Pos) -> Option<usize> {
+        let start = *self.starts.get(pos.line.checked_sub(1)?)?;
+        let index = start.checked_add(pos.col.checked_sub(1)?)?;
+        (index <= self.end(pos.line)).then_some(index)
+    }
+
     /// 診断の文字範囲。空なら 1 文字分に広げる。
     pub fn range(&self, diagnostic: &Diagnostic) -> (usize, usize) {
         let start = self.index(diagnostic.span.start);

@@ -170,15 +170,15 @@ impl TerminalPanel {
         self.terminal_view(ui, theme, cwd, area, grid, cells, &metrics);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn send_to_runner(&mut self, line: String, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
-        // Never submit a command as keystrokes into an existing shell or foreground program.
-        let mut command = session::shell_command(cwd, true);
-        command.arg("-c");
-        command.arg(line);
+        // Execute each Run/Build/Test in a fresh PTY process. Never inject a
+        // command into a running program or the user's unfinished shell input.
+        let command = session::runner_command(cwd, line);
         let ctx = ctx.clone();
         let session = Session::spawn(command, cells.0, cells.1, move || ctx.request_repaint());
-        if let Some(index) = self.tabs.iter().position(|t| t.runner && !t.alive()) {
+        if let Some(index) = self.tabs.iter().position(|t| {
+            t.runner && t.session.as_ref().ok().is_none_or(Session::can_reuse)
+        }) {
             self.tabs[index].session = session;
             self.active = index;
         } else {
@@ -187,26 +187,6 @@ impl TerminalPanel {
             self.active = self.tabs.len() - 1;
         }
         self.reset_view();
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn send_to_runner(&mut self, line: String, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
-        match self.tabs.iter().position(|t| t.runner && t.alive()) {
-            Some(index) => {
-                self.active = index;
-                self.reset_view();
-                // さかのぼって見ていても、実行の出力が見えるようにする。
-                if let Ok(session) = &self.tabs[index].session {
-                    session.parser().screen_mut().set_scrollback(0);
-                }
-            }
-            None => {
-                self.open_tab(cwd, cells, ctx, true);
-            }
-        }
-        if let Some(Ok(session)) = self.tabs.get(self.active).map(|t| &t.session) {
-            session.send(format!("{line}\r").into_bytes());
-        }
     }
 
     fn open_tab(&mut self, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context, runner: bool) {
@@ -385,6 +365,10 @@ impl TerminalPanel {
             if session.exit_code().is_none() {
                 keyboard(&ctx, session, &mut self.selection, &mut self.preedit);
             } else {
+                // Keep the output selectable after exit, without sending
+                // keystrokes, paste or IME input to a dead process.
+                self.preedit.clear();
+                read_only_keyboard(&ctx, session, &mut self.selection);
                 restart = ui.input(|i| i.key_pressed(Key::Enter));
             }
         } else {
@@ -396,6 +380,7 @@ impl TerminalPanel {
         mouse(ui, &response, session, &mut self.selection, grid, metrics);
 
         let snapshot = view::snapshot(session.parser().screen_mut());
+        self.selection = self.selection.filter(|s| s.valid_snapshot(&snapshot));
         let options = PaintOptions {
             theme,
             metrics,
@@ -410,7 +395,7 @@ impl TerminalPanel {
         }
 
         // IME を有効にして、候補ウィンドウをカーソル位置に出す。
-        if focused {
+        if focused && session.exit_code().is_none() {
             let to_global = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or_default();
             ctx.output_mut(|o| {
                 o.ime = Some(egui::output::IMEOutput {
@@ -431,8 +416,13 @@ impl TerminalPanel {
 
 fn copy_selection(ctx: &egui::Context, session: &Session, selection: &mut Option<Selection>) -> bool {
     let Some(current) = selection.filter(|s| !s.is_empty()) else { return false };
-    let text = view::selection_text(session.parser().screen_mut(), current);
-    ctx.copy_text(text);
+    let mut parser = session.parser();
+    let screen = parser.screen_mut();
+    // An expired selection must not silently copy another line, or turn
+    // a user's copy shortcut into an interrupt of a live process.
+    if current.valid_for(screen) {
+        ctx.copy_text(view::selection_text(screen, current));
+    }
     *selection = None;
     true
 }
@@ -519,6 +509,23 @@ fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selec
     }
 }
 
+/// A terminated session still exposes output and history, but not PTY input.
+fn read_only_keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selection>) {
+    for event in ctx.input(|i| i.events.clone()) {
+        match event {
+            Event::Copy | Event::Cut => { copy_selection(ctx, session, selection); }
+            Event::Key { key: Key::C, pressed: true, modifiers, .. }
+                if modifiers.ctrl || modifiers.command => { copy_selection(ctx, session, selection); }
+            Event::Key { key, pressed: true, modifiers, .. }
+                if modifiers.shift_only() && matches!(key, Key::PageUp | Key::PageDown) => {
+                let page = isize::from(session.size().0.saturating_sub(1) as i16);
+                scroll(session, if key == Key::PageUp { page } else { -page });
+            }
+            _ => {}
+        }
+    }
+}
+
 /// 正の値で過去の出力へさかのぼる。
 fn scroll(session: &Session, lines: isize) {
     let mut parser = session.parser();
@@ -544,7 +551,7 @@ fn wheel(ui: &egui::Ui, session: &Session, metrics: &Metrics, rest: &mut f32) {
     if alternate {
         // 全画面のアプリ(less など)にはスクロールバックがないので、矢印キーを送る。
         let key = if lines > 0.0 { Key::ArrowUp } else { Key::ArrowDown };
-        if let Some(bytes) = keys::encode_key(key, egui::Modifiers::NONE, app_cursor) {
+        if session.exit_code().is_none() && let Some(bytes) = keys::encode_key(key, egui::Modifiers::NONE, app_cursor) {
             session.send(bytes.repeat((lines.abs() as usize).min(20)));
         }
     } else {
@@ -563,7 +570,7 @@ fn mouse(
 ) {
     let ctx = ui.ctx();
     if response.secondary_clicked() {
-        if !copy_selection(ctx, session, selection) {
+        if !copy_selection(ctx, session, selection) && session.exit_code().is_none() {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
         }
         return;
@@ -574,17 +581,19 @@ fn mouse(
     // 画面内の行と、文字の境目の列。
     let row_at = |y: f32| (((y - grid.top()) / metrics.cell.y).max(0.0) as u16).min(rows - 1);
     let col_at = |x: f32| (((x - grid.left()) / metrics.cell.x).round().max(0.0) as u16).min(cols);
-    let point_at = |pos: egui::Pos2| {
-        let mut parser = session.parser();
-        let screen = parser.screen_mut();
-        let line = view::history_len(screen) - screen.scrollback() + usize::from(row_at(pos.y));
+    let point_at = |screen: &mut vt100::Screen, pos: egui::Pos2| {
+        let line = screen.history_origin() + view::history_len(screen) - screen.scrollback()
+            + usize::from(row_at(pos.y));
         Point { line, col: col_at(pos.x) }
     };
 
     if response.drag_started_by(PointerButton::Primary) {
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
-        let anchor = point_at(origin);
-        *selection = Some(Selection { anchor, head: point_at(pointer) });
+        let mut parser = session.parser();
+        let screen = parser.screen_mut();
+        let anchor = point_at(screen, origin);
+        let head = point_at(screen, pointer);
+        *selection = Some(Selection { anchor, head, revision: screen.selection_revision() });
     } else if response.dragged_by(PointerButton::Primary) {
         // 画面の外へドラッグしたら、そちらへスクロールする。
         if pointer.y < grid.top() {
@@ -594,13 +603,20 @@ fn mouse(
             scroll(session, -1);
             ctx.request_repaint();
         }
-        let head = point_at(pointer);
-        if let Some(selection) = selection {
-            selection.head = head;
+        let mut parser = session.parser();
+        let screen = parser.screen_mut();
+        let head = point_at(screen, pointer);
+        if let Some(current) = selection.as_mut().filter(|s| s.valid_for(screen)) {
+            current.head = head;
+        } else {
+            *selection = None;
         }
     } else if response.triple_clicked() {
-        let line = point_at(pointer).line;
-        *selection = Some(Selection { anchor: Point { line, col: 0 }, head: Point { line, col: cols } });
+        let mut parser = session.parser();
+        let screen = parser.screen_mut();
+        let line = point_at(screen, pointer).line;
+        *selection = Some(Selection { anchor: Point { line, col: 0 }, head: Point { line, col: cols },
+            revision: screen.selection_revision() });
     } else if response.double_clicked() {
         let row = row_at(pointer.y);
         let col = (((pointer.x - grid.left()) / metrics.cell.x).max(0.0) as u16).min(cols - 1);
@@ -608,7 +624,7 @@ fn mouse(
         let (start, end) = view::word_at(&snapshot, row, col);
         let line = snapshot.top_line + usize::from(row);
         *selection =
-            Some(Selection { anchor: Point { line, col: start }, head: Point { line, col: end } });
+            Some(Selection { anchor: Point { line, col: start }, head: Point { line, col: end }, revision: snapshot.selection_revision });
     } else if response.clicked_by(PointerButton::Primary) {
         *selection = None;
     }
@@ -651,6 +667,22 @@ mod tests {
         clipboard_input(Key::Copy, egui::Modifiers::CTRL, false, false, || false, &mut output);
         clipboard_input(Key::Cut, egui::Modifiers::CTRL, false, false, || false, &mut output);
         assert_eq!(output, [3, 24]);
+    }
+
+    #[test]
+    fn ended_terminal_keeps_keyboard_copy_without_shell_input() {
+        let ctx = egui::Context::default();
+        let session = Session::idle_for_test();
+        let revision = session.parser().screen().selection_revision();
+        let mut selection = Some(Selection {
+            anchor: Point { line: 0, col: 0 }, head: Point { line: 0, col: 2 }, revision,
+        });
+        let input = egui::RawInput { events: vec![Event::Copy], ..Default::default() };
+        let mut output = ctx.run_ui(input, |_| read_only_keyboard(&ctx, &session, &mut selection));
+        output.textures_delta.clear();
+        assert!(selection.is_none());
+        assert!(output.platform_output.commands.iter().any(|command|
+            matches!(command, egui::output::OutputCommand::CopyText(text) if text == "PS")));
     }
 
     #[test]

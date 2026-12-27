@@ -166,6 +166,7 @@ struct Driver {
     text: String,
     sel: Sel,
     diagnostics: Vec<Diagnostic>,
+    hover_generation: Option<u64>,
     time: f64,
 }
 
@@ -178,6 +179,7 @@ impl Driver {
             text: text.into(),
             sel,
             diagnostics: Vec::new(),
+            hover_generation: Some(1),
             time: 0.0,
         };
         driver.frame(Vec::new(), false);
@@ -197,6 +199,7 @@ impl Driver {
         let mut made = None;
         let mut left = Vec::new();
         let (state, text, sel, diagnostics) = (&mut self.state, &mut self.text, &mut self.sel, &self.diagnostics);
+        let hover_generation = self.hover_generation;
         let mut output = self.ctx.run_ui(input, |ui| {
             if made.is_some() {
                 return;
@@ -227,6 +230,7 @@ impl Driver {
                 focused: true,
                 changed,
                 enabled: true,
+                hover_generation,
                 composing: false,
             };
             let late = state.after_layout(ui, &frame);
@@ -571,4 +575,123 @@ fn a_completion_is_not_applied_after_earlier_lines_changed() {
     d.text = d.text.replacen("x = 1", "y = 2", 1);
     d.press(Key::Enter);
     assert_eq!(d.text, "y = 2\nH");
+}
+
+#[test]
+fn kotlin_busy_completion_preserves_candidates_and_retries_latest_caret() {
+    let mut d = Driver::new("g");
+    d.state.command(IntelCommand::TriggerSuggest, &d.text, d.sel);
+    let at = position(&d.text, d.sel.head);
+    d.state.command(IntelCommand::Completion { at, items: vec![item("greet")], incomplete: true, source: None }, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    d.state.take_requests();
+    d.type_char('r');
+    let busy = position(&d.text, d.sel.head);
+    d.state.take_requests();
+    d.state.command(IntelCommand::CompletionBusy { at: busy }, &d.text, d.sel);
+    d.type_char('e');
+    assert_eq!(d.shown(), ["greet"]);
+    let mut requests = d.state.take_requests();
+    for _ in 0..5 {
+        d.frame(Vec::new(), false);
+        requests.extend(d.state.take_requests());
+    }
+    let latest = position(&d.text, d.sel.head);
+    let count = requests.iter().filter(|r| matches!(r, IntelRequest::Completion { at, .. } if *at == latest)).count();
+    assert_eq!(count, 1, "{requests:?}");
+    d.press(Key::Escape);
+    d.state.take_requests();
+    for _ in 0..6 { d.frame(Vec::new(), false); }
+    assert!(d.state.take_requests().is_empty());
+}
+
+#[test]
+fn busy_completion_retry_budget_stops_stale_suggestions() {
+    let mut d = Driver::new("g");
+    d.state.command(IntelCommand::TriggerSuggest, &d.text, d.sel);
+    let at = position(&d.text, d.sel.head);
+    d.state.command(IntelCommand::Completion { at, items: vec![item("greet")], incomplete: true, source: None }, &d.text, d.sel);
+    d.state.take_requests();
+    for _ in 0..MAX_BUSY_RETRIES {
+        d.state.command(IntelCommand::CompletionBusy { at }, &d.text, d.sel);
+        for _ in 0..5 { d.frame(Vec::new(), false); }
+        assert!(d.state.take_requests().iter().any(|r| matches!(r, IntelRequest::Completion { .. })));
+    }
+    d.state.command(IntelCommand::CompletionBusy { at }, &d.text, d.sel);
+    for _ in 0..20 { d.frame(Vec::new(), false); }
+    assert!(d.state.take_requests().is_empty());
+    assert!(d.shown().is_empty());
+    assert!(d.state.completion.as_ref().is_some_and(|c| !c.waiting));
+    d.state.command(IntelCommand::TriggerSuggest, &d.text, d.sel);
+    assert!(d.state.take_requests().iter().any(|r| matches!(r, IntelRequest::Completion { .. })));
+}
+
+#[test]
+fn busy_resolve_retries_without_discarding_selected_candidate() {
+    let mut d = Driver::new("H");
+    d.state.command(IntelCommand::TriggerSuggest, &d.text, d.sel);
+    let at = position(&d.text, d.sel.head);
+    let mut wanted = item("HashMap");
+    wanted.data = Some(Default::default());
+    d.state.command(IntelCommand::Completion { at, items: vec![wanted], incomplete: false, source: None }, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    let token = d.state.take_requests().into_iter().find_map(|r| match r {
+        IntelRequest::Resolve { token, .. } => Some(token), _ => None,
+    }).unwrap();
+    d.state.command(IntelCommand::ResolveBusy { token }, &d.text, d.sel);
+    let mut requests = Vec::new();
+    for _ in 0..6 {
+        d.frame(Vec::new(), false);
+        requests.extend(d.state.take_requests());
+    }
+    assert_eq!(d.shown(), ["HashMap"]);
+    assert_eq!(requests.iter().filter(|r| matches!(r, IntelRequest::Resolve { token: next, .. } if *next == token)).count(), 1);
+}
+
+#[test]
+fn negative_pointer_hover_is_cached_until_target_changes() {
+    let mut d = Driver::new("alpha beta");
+    let pointer = Pos2::new(12.0, 12.0);
+    d.frame(vec![Event::PointerMoved(pointer)], false);
+    let mut requests = Vec::new();
+    for _ in 0..15 {
+        d.frame(Vec::new(), false);
+        requests.extend(d.state.take_requests());
+    }
+    let asked = requests.into_iter().find_map(|r| match r {
+        IntelRequest::Hover { at } => Some(at), _ => None,
+    }).expect("pointer hover request");
+    d.state.command(IntelCommand::Hover { at: asked, hover: None }, &d.text, d.sel);
+    for _ in 0..20 { d.frame(Vec::new(), false); }
+    assert!(!d.state.take_requests().iter().any(|r| matches!(r, IntelRequest::Hover { .. })));
+    assert!(d.state.hover.as_ref().is_some_and(|h| !h.waiting && h.empty() && h.rect.is_none()));
+    d.hover_generation = None;
+    for _ in 0..15 { d.frame(Vec::new(), false); }
+    assert!(!d.state.take_requests().iter().any(|r| matches!(r, IntelRequest::Hover { .. })));
+    d.hover_generation = Some(2);
+    for _ in 0..15 { d.frame(Vec::new(), false); }
+    assert!(d.state.take_requests().iter().any(|r| matches!(r, IntelRequest::Hover { .. })));
+}
+
+#[test]
+fn formatting_changes_use_index_and_reject_invalid_batch() {
+    let text = "a😀\n日本\nb";
+    let edits = vec![
+        TextChange { span: span((2, 1), (2, 3)), new_text: "ok".into() },
+        TextChange { span: span((1, 2), (1, 3)), new_text: "X".into() },
+    ];
+    let changes = completion::char_changes(text, edits.clone()).unwrap();
+    assert_eq!(apply_changes(text, changes).0, "aX\nok\nb");
+    let mut bad = edits;
+    bad.push(TextChange { span: span((8, 1), (8, 1)), new_text: "N".into() });
+    assert!(completion::char_changes(text, bad).is_none());
+    assert!(completion::char_changes(text, vec![
+        TextChange { span: span((1, 1), (1, 3)), new_text: "X".into() },
+        TextChange { span: span((1, 2), (1, 3)), new_text: "Y".into() },
+    ]).is_none());
+    let text = "x\n".repeat(10_000);
+    let edits: Vec<_> = (1..=10_000).map(|line| TextChange {
+        span: span((line, 1), (line, 2)), new_text: "y".into(),
+    }).collect();
+    assert_eq!(completion::char_changes(&text, edits).unwrap().len(), 10_000);
 }

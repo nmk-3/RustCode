@@ -1,4 +1,11 @@
 use crate::term::BufWrite as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_SELECTION_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_selection_revision() -> u64 {
+    NEXT_SELECTION_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug)]
 pub struct Grid {
@@ -13,6 +20,10 @@ pub struct Grid {
     scrollback: std::collections::VecDeque<crate::row::Row>,
     scrollback_len: usize,
     scrollback_offset: usize,
+    // Numbering is stable when full-screen output moves into history.
+    // Coordinate-invalidating edits instead change the selection revision.
+    history_origin: usize,
+    selection_revision: u64,
 }
 
 // Bounded streaming reflow accumulator. Rows are numbered absolutely even
@@ -62,6 +73,8 @@ impl Grid {
             scrollback: std::collections::VecDeque::new(),
             scrollback_len,
             scrollback_offset: 0,
+            history_origin: 0,
+            selection_revision: next_selection_revision(),
         }
     }
 
@@ -81,6 +94,7 @@ impl Grid {
     }
 
     pub fn clear(&mut self) {
+        self.invalidate_selection();
         self.pos = Pos::default();
         self.saved_pos = Pos::default();
         for row in self.drawing_rows_mut() {
@@ -100,6 +114,7 @@ impl Grid {
         if self.size == size {
             return;
         }
+        self.invalidate_selection();
         // The primary grid holds shell output. Reflow its scrollback and
         // active rows together; never replay PTY bytes or synthesize escapes.
         // Full-screen alternate buffers are cursor-addressed and resize by
@@ -115,6 +130,7 @@ impl Grid {
                 }
                 while self.scrollback.len() > self.scrollback_len {
                     self.scrollback.pop_front();
+                    self.history_origin = self.history_origin.saturating_add(1);
                 }
                 self.pos.row -= u16::try_from(shift).unwrap();
                 self.saved_pos.row = self.saved_pos.row.saturating_sub(u16::try_from(shift).unwrap());
@@ -378,6 +394,25 @@ impl Grid {
         self.scrollback_offset = rows.min(self.scrollback.len());
     }
 
+    pub fn history_origin(&self) -> usize {
+        self.history_origin
+    }
+
+    pub fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
+
+    pub fn invalidate_selection(&mut self) {
+        self.selection_revision = next_selection_revision();
+    }
+
+    pub fn clear_scrollback(&mut self) {
+        self.history_origin = self.history_origin.saturating_add(self.scrollback.len());
+        self.scrollback.clear();
+        self.scrollback_offset = 0;
+        self.invalidate_selection();
+    }
+
     pub fn write_contents(&self, contents: &mut String) {
         let mut wrapping = false;
         for row in self.visible_rows() {
@@ -632,6 +667,7 @@ impl Grid {
     }
 
     pub fn erase_all(&mut self, attrs: crate::attrs::Attrs) {
+        self.invalidate_selection();
         for row in self.drawing_rows_mut() {
             row.clear(attrs);
         }
@@ -678,34 +714,23 @@ impl Grid {
     }
 
     pub fn insert_cells(&mut self, count: u16) {
-        let size = self.size;
         let pos = self.pos;
-        let wide = pos.col < size.cols
-            && self
-                .drawing_cell(pos)
-                // we assume self.pos.row is always valid, and we know we are
-                // not off the end of a row because we just checked pos.col <
-                // size.cols
-                .unwrap()
-                .is_wide_continuation();
-        let row = self.current_row_mut();
-        for _ in 0..count {
-            if wide {
-                row.get_mut(pos.col).unwrap().set_wide_continuation(false);
-            }
-            row.insert(pos.col, crate::Cell::new());
-            if wide {
-                row.get_mut(pos.col).unwrap().set_wide_continuation(true);
-            }
+        // Rotate within the existing row instead of inserting unbounded cells.
+        let count = count.min(self.size.cols.saturating_sub(pos.col));
+        if count != 0 {
+            self.invalidate_selection();
+            self.current_row_mut().insert_blank_cells(pos.col, count);
         }
-        row.truncate(size.cols);
     }
 
     pub fn delete_cells(&mut self, count: u16) {
         let size = self.size;
         let pos = self.pos;
+        let count = count.min(size.cols.saturating_sub(pos.col));
+        if count == 0 { return; }
+        self.invalidate_selection();
         let row = self.current_row_mut();
-        for _ in 0..(count.min(size.cols - pos.col)) {
+        for _ in 0..count {
             row.remove(pos.col);
         }
         row.resize(size.cols, crate::Cell::new());
@@ -721,6 +746,9 @@ impl Grid {
     }
 
     pub fn insert_lines(&mut self, count: u16) {
+        if !self.in_scroll_region() { return; }
+        let count = count.min(self.scroll_bottom - self.pos.row + 1);
+        if count != 0 { self.invalidate_selection(); }
         for _ in 0..count {
             self.rows.remove(usize::from(self.scroll_bottom));
             self.rows.insert(usize::from(self.pos.row), self.new_row());
@@ -730,7 +758,10 @@ impl Grid {
     }
 
     pub fn delete_lines(&mut self, count: u16) {
-        for _ in 0..(count.min(self.size.rows - self.pos.row)) {
+        if !self.in_scroll_region() { return; }
+        let count = count.min(self.scroll_bottom - self.pos.row + 1);
+        if count != 0 { self.invalidate_selection(); }
+        for _ in 0..count {
             self.rows
                 .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
             self.rows.remove(usize::from(self.pos.row));
@@ -738,7 +769,11 @@ impl Grid {
     }
 
     pub fn scroll_up(&mut self, count: u16) {
-        for _ in 0..(count.min(self.size.rows - self.scroll_top)) {
+        let count = count.min(self.scroll_bottom - self.scroll_top + 1);
+        if count != 0 && (self.scrollback_len == 0 || self.scroll_region_active()) {
+            self.invalidate_selection();
+        }
+        for _ in 0..count {
             self.rows
                 .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
             let removed = self.rows.remove(usize::from(self.scroll_top));
@@ -746,6 +781,7 @@ impl Grid {
                 self.scrollback.push_back(removed);
                 while self.scrollback.len() > self.scrollback_len {
                     self.scrollback.pop_front();
+                    self.history_origin = self.history_origin.saturating_add(1);
                 }
                 if self.scrollback_offset > 0 {
                     self.scrollback_offset =
@@ -756,6 +792,8 @@ impl Grid {
     }
 
     pub fn scroll_down(&mut self, count: u16) {
+        let count = count.min(self.scroll_bottom - self.scroll_top + 1);
+        if count != 0 { self.invalidate_selection(); }
         for _ in 0..count {
             self.rows.remove(usize::from(self.scroll_bottom));
             self.rows
@@ -822,7 +860,9 @@ impl Grid {
         let extra_lines = count.saturating_sub(self.pos.row);
         self.pos.row = self.pos.row.saturating_sub(count);
         let lines = self.row_clamp_top(in_scroll_region);
-        self.scroll_down(lines + extra_lines);
+        if in_scroll_region {
+            self.scroll_down(lines.saturating_add(extra_lines));
+        }
     }
 
     pub fn row_set(&mut self, i: u16) {
@@ -856,17 +896,18 @@ impl Grid {
 
     pub fn col_wrap(&mut self, width: u16, wrap: bool) {
         if self.pos.col > self.size.cols - width {
-            let mut prev_pos = self.pos;
+            let prev_pos = self.pos;
             self.pos.col = 0;
             let scrolled = self.row_inc_scroll(1);
-            prev_pos.row -= scrolled;
             let new_pos = self.pos;
-            self.drawing_row_mut(prev_pos.row)
-                // we assume self.pos.row is always valid, and so prev_pos.row
-                // must be valid because it is always less than or equal to
-                // self.pos.row
-                .unwrap()
-                .wrap(wrap && prev_pos.row + 1 == new_pos.row);
+            if let Some(row) = prev_pos.row.checked_sub(scrolled) {
+                self.drawing_row_mut(row)
+                    .unwrap()
+                    .wrap(wrap && row + 1 == new_pos.row);
+            } else if scrolled != 0 && self.scrollback_len > 0 && !self.scroll_region_active() {
+                // The old row in a one-row primary viewport has moved into history.
+                if let Some(row) = self.scrollback.back_mut() { row.wrap(wrap); }
+            }
         }
     }
 

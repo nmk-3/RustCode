@@ -43,6 +43,7 @@ fn context(text: &str, selection: &str, line: usize, col: usize) -> EditorContex
         language: "Plain Text".into(),
         text: text.into(),
         selection: selection.into(),
+        selection_range: None,
         line,
         col,
         workspace_root: Some(root),
@@ -389,10 +390,10 @@ fn failing_handlers_are_logged_and_on_change_is_disabled() {
     for i in 1..=3 {
         let effects = host.emit(PluginEvent::Change, &ctx);
         // 失敗したプラグインの編集は捨て、ほかのプラグインの編集は残る。
-        assert_eq!(effects[0], PluginEffect::ReplaceSelection("y".into()));
-        assert_eq!(effects.len(), if i == 3 { 2 } else { 1 });
+        assert_eq!(effects[0], PluginEffect::SetText("y".into()));
+        assert_eq!(effects.len(), if i == 3 { 3 } else { 2 });
     }
-    assert_eq!(host.emit(PluginEvent::Change, &ctx).len(), 1);
+    assert_eq!(host.emit(PluginEvent::Change, &ctx).len(), 2);
     assert!(host.log_lines().iter().any(|l| l.contains("失敗")));
     assert!(host.plugins[0].runtime_error.is_some());
 }
@@ -983,6 +984,7 @@ fn scripts_run_programs_without_blocking_and_get_their_output() {
         fn chunk(r) { if r.value.type == "exit" { notify(`exit:${r.value.code}:${r.done}`); } else { notify(`out:${r.value.data.len}`); } }
     "#;
     let mut rig = Rig::new(&["process"], script);
+    rig.ctx.workspace_trusted = true;
     std::fs::write(rig.workspace().join("output.txt"), "出力\r\n").unwrap();
     let began = Instant::now();
     let notes = Rig::notes(&rig.act());

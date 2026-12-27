@@ -223,7 +223,8 @@ pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
         }
         Op::UndoCommit(expected) => {
             check_head(dir, expected)?;
-            let message = exec::read(dir, &["log", "-1", "--format=%B"])?;
+            let message = exec::read(dir, &["log", "-1", "--encoding=UTF-8", "--format=%B"])?;
+            let message = std::str::from_utf8(&message).map_err(|_| Failure::Blocked)?;
             if exec::read(dir, &["rev-parse", "-q", "--verify", "HEAD~1"]).is_ok() {
                 exec::write(dir, &["reset", "--quiet", "--soft", "HEAD~1"], None)?;
             } else {
@@ -241,7 +242,7 @@ pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
             }
             Ok(Done {
                 toast: t("Undid the last commit (its changes remain staged)").into_owned(),
-                message: Some(String::from_utf8_lossy(&message).trim_end().to_owned()),
+                message: Some(message.trim_end().to_owned()),
             })
         }
         Op::Identity { name, email, then } => {
@@ -302,22 +303,53 @@ fn has_upstream(dir: &Path) -> bool {
     exec::read(dir, &["rev-parse", "-q", "--verify", "@{upstream}"]).is_ok()
 }
 
+fn oid(raw: &[u8]) -> Result<String, Failure> {
+    let value = std::str::from_utf8(raw).map_err(|_| Failure::Blocked)?.trim();
+    if !matches!(value.len(), 40 | 64) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Failure::Blocked);
+    }
+    Ok(value.to_owned())
+}
+
+fn commit_oid(dir: &Path, reference: &str) -> Result<String, Failure> {
+    oid(&exec::read(dir, &["rev-parse", "--verify", reference])?)
+}
+
+fn verify_pull_refs(dir: &Path, branch: &str, head: &str, upstream: &str) -> Result<(), Failure> {
+    if current_branch(dir)? != branch
+        || commit_oid(dir, "HEAD^{commit}")? != head
+        || commit_oid(dir, "@{upstream}^{commit}")? != upstream
+    {
+        return Err(fail(&t("Operation cancelled")));
+    }
+    Ok(())
+}
+
 /// 取得してから、取り込む。無視しているファイルは上書きしない。
 fn pull(dir: &Path, merge: bool) -> Result<Done, Failure> {
-    current_branch(dir)?;
+    let branch = current_branch(dir)?;
     if !has_upstream(dir) {
         return Err(fail(&t("This branch has no upstream. Push (publish) it first")));
     }
     network(dir, &["fetch", "--quiet"])?;
-    let counts = exec::read(dir, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])?;
-    let counts = String::from_utf8_lossy(&counts);
-    let mut counts = counts.split_whitespace().map(|n| n.parse::<u32>().unwrap_or(0));
-    let (ahead, behind) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
+    // Never preflight one remote ref and merge a different tip. Pin concrete
+    // immutable commits and recheck the current branch immediately before use.
+    let head = commit_oid(dir, "HEAD^{commit}")?;
+    let upstream = commit_oid(dir, "@{upstream}^{commit}")?;
+    let range = format!("{head}...{upstream}");
+    let counts = exec::read(dir, &["rev-list", "--left-right", "--count", &range])?;
+    let counts = std::str::from_utf8(&counts).map_err(|_| Failure::Blocked)?;
+    let mut counts = counts.split_whitespace().map(str::parse::<u32>);
+    let (Some(Ok(ahead)), Some(Ok(behind)), None) = (counts.next(), counts.next(), counts.next()) else {
+        return Err(Failure::Blocked);
+    };
     if behind == 0 {
         return said(t("There are no commits to pull"));
     }
     if ahead == 0 {
-        exec::write(dir, &["merge", "--quiet", "--ff-only", NO_CLOBBER, "@{upstream}"], None).map_err(blocked)?;
+        if overwrites_ignored(dir, &head, &upstream, false, false)? { return Err(Failure::Blocked); }
+        verify_pull_refs(dir, &branch, &head, &upstream)?;
+        exec::write(dir, &["merge", "--quiet", "--ff-only", NO_CLOBBER, &upstream], None).map_err(blocked)?;
         return said(tf("Pulled {count} commits", &[("count", &behind)]));
     }
     let rebase = exec::read(dir, &["config", "--get", "pull.rebase"])
@@ -331,10 +363,11 @@ fn pull(dir: &Path, merge: bool) -> Result<Done, Failure> {
             return Err(fail(&t("A rebase is already in progress. Finish or abort it in a terminal")));
         }
         // リベースには `--no-overwrite-ignore` がないので、先に調べる。
-        if overwrites_ignored(dir)? {
+        if overwrites_ignored(dir, &head, &upstream, true, true)? {
             return Err(Failure::Blocked);
         }
-        if let Err(stderr) = exec::write(dir, &["rebase", "--quiet", "@{upstream}"], None) {
+        verify_pull_refs(dir, &branch, &head, &upstream)?;
+        if let Err(stderr) = exec::write(dir, &["rebase", "--quiet", &upstream], None) {
             // 途中の状態は扱えないので、元に戻す。ここで残っていれば、今の操作が作ったもの。
             // (`REBASE_HEAD` は終わった後にも残ることがあるので、見ない。)
             let cancelled = stderr == exec::cancelled();
@@ -354,7 +387,11 @@ fn pull(dir: &Path, merge: bool) -> Result<Done, Failure> {
     if !merge {
         return Err(Failure::Diverged);
     }
-    match exec::write(dir, &["merge", "--quiet", "--no-edit", NO_CLOBBER, "@{upstream}"], None) {
+    // Some merge strategies do not honor --no-overwrite-ignore for a divergent
+    // history. Use the same conservative preflight as rebase before merging.
+    if overwrites_ignored(dir, &head, &upstream, true, false)? { return Err(Failure::Blocked); }
+    verify_pull_refs(dir, &branch, &head, &upstream)?;
+    match exec::write(dir, &["merge", "--quiet", "--no-edit", NO_CLOBBER, &upstream], None) {
         Ok(_) => said(tf("Merged {count} commits", &[("count", &behind)])),
         Err(stderr)
             if stderr != exec::cancelled()
@@ -366,49 +403,259 @@ fn pull(dir: &Path, merge: bool) -> Result<Done, Failure> {
     }
 }
 
-/// 取り込み先で増えるファイルの場所に、git が管理していないファイルがあるか。
-fn overwrites_ignored(dir: &Path) -> Result<bool, Failure> {
-    let out = exec::read(dir, &["diff", "--name-status", "-z", "--no-renames", "HEAD", "@{upstream}"])?;
-    let out = String::from_utf8_lossy(&out);
-    let mut fields = out.split('\0');
-    let (mut added, mut deleted) = (Vec::new(), HashSet::new());
-    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+#[derive(Default)]
+struct TreeChanges {
+    added: HashSet<String>,
+    removed: HashSet<String>,
+    written: HashSet<String>,
+}
+
+fn changes(raw: &[u8]) -> Result<TreeChanges, Failure> {
+    // A lossy path could miss the actual file being protected.
+    let out = std::str::from_utf8(raw).map_err(|_| Failure::Blocked)?;
+    let mut fields = out.split_terminator('\0');
+    let mut changed = TreeChanges::default();
+    while let Some(status) = fields.next() {
+        if status.is_empty() { continue; }
+        let path = fields.next().ok_or(Failure::Blocked)?;
+        if path.is_empty() || (cfg!(windows) && path.contains('\\'))
+            || !Path::new(path).components().all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(Failure::Blocked);
+        }
         match status {
-            "A" => added.push(path),
-            "D" => {
-                deleted.insert(super::status::key(&dir.join(path)));
-            }
-            _ => {}
+            "A" => { changed.added.insert(path.to_owned()); }
+            "D" => { changed.removed.insert(path.to_owned()); continue; }
+            "M" | "T" => {}
+            _ => return Err(Failure::Blocked),
+        }
+        changed.written.insert(path.to_owned());
+    }
+    Ok(changed)
+}
+
+fn tree_changes(dir: &Path, from: &str, to: &str) -> Result<TreeChanges, Failure> {
+    changes(&exec::read(dir, &["diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", from, to])?)
+}
+
+fn history_changes(dir: &Path, head: &str, upstream: &str) -> Result<TreeChanges, Failure> {
+    // Rebase may add an ignored path in an intermediate commit and remove it
+    // before the final HEAD tree. Include every replay candidate, along all
+    // parents of merge commits. No working tree, hooks or merge drivers run.
+    changes(&exec::read(dir, &["log", "--format=", "--name-status", "-m", "-z", "--no-renames",
+        "--no-ext-diff", "--no-textconv", head, "--not", upstream])?)
+}
+
+fn parents(path: &str) -> impl Iterator<Item = (&str, &str)> {
+    path.match_indices('/').map(move |(i, _)| (&path[..i], &path[i + 1..]))
+}
+
+/// Git ort can infer directory renames from file renames, and move a file
+/// added on the opposite side into the inferred directory (even on conflict).
+/// Do not run a speculative merge-tree: repository custom merge drivers and
+/// normalization filters can have side effects. Overapproximate potential
+/// mappings by pairing parent prefixes of removed and added filenames.
+/// Only existing untracked obstructions at a possible destination block.
+fn relocation_candidates(dir: &Path, source: &TreeChanges, other: &TreeChanges, candidates: &mut HashSet<String>) -> Result<bool, Failure> {
+    if source.removed.is_empty() || source.added.is_empty() { return Ok(true); }
+    let removed: HashSet<_> = source.removed.iter().flat_map(|p| parents(p).map(|(dir, _)| dir)).collect();
+    let mut destinations: HashSet<_> = source.added.iter().flat_map(|p| parents(p).map(|(dir, _)| dir)).collect();
+    // A renamed directory may also be merged into the repository root.
+    destinations.insert("");
+    let mut suffixes = HashSet::new();
+    for path in &other.written {
+        for (dir, suffix) in parents(path) {
+            if removed.contains(dir) { suffixes.insert(suffix); }
         }
     }
-    let tracked = |path: &str| exec::read(dir, &["ls-files", "--error-unmatch", "--", path]).is_ok();
-    for path in added {
-        // 大文字と小文字だけの名前の変更は、同じファイル。
-        if cfg!(windows) && deleted.contains(&super::status::key(&dir.join(path))) {
-            continue;
+    const MAX_PREDICTION: usize = 100_000;
+    if suffixes.len().saturating_mul(destinations.len()).saturating_add(candidates.len()) > MAX_PREDICTION {
+        return Ok(!ambiguous_relocation_collision(dir, &destinations, &suffixes)?);
+    }
+    for suffix in suffixes {
+        for dest in &destinations {
+            let path = if dest.is_empty() { suffix.to_owned() } else { format!("{dest}/{suffix}") };
+            candidates.insert(path);
         }
+    }
+    Ok(true)
+}
+
+/// A huge potential Cartesian product must not force us to visit every path.
+/// Ask Git for collapsed untracked directories (including ignored entries).
+/// Compare the possible prefix/suffix sets instead; unrelated ignored data
+/// outside the candidate destinations/suffixes does not block a pull.
+fn ambiguous_relocation_collision(dir: &Path, destinations: &HashSet<&str>, suffixes: &HashSet<&str>) -> Result<bool, Failure> {
+    let raw = exec::read(dir, &["ls-files", "--others", "--directory", "--no-empty-directory", "-z"])?;
+    if raw.is_empty() || suffixes.is_empty() { return Ok(false); }
+    let untracked = std::str::from_utf8(&raw).map_err(|_| Failure::Blocked)?;
+    let aliases = cfg!(any(windows, target_os = "macos"));
+    // Never claim ASCII folding resolves arbitrary Unicode filesystem
+    // collation. This unusual, oversized prediction remains conservative.
+    if aliases && (!untracked.is_ascii() || destinations.iter().chain(suffixes.iter()).any(|p| !p.is_ascii())) {
+        return Ok(true);
+    }
+    let spelling = |p: &str| if aliases { p.to_ascii_lowercase() } else { p.to_owned() };
+    let dests: HashSet<String> = destinations.iter().map(|p| spelling(p)).collect();
+    let tails: HashSet<String> = suffixes.iter().map(|p| spelling(p)).collect();
+    let dest_parents: HashSet<_> = dests.iter().flat_map(|p| parents(p).map(|(parent, _)| parent)).collect();
+    let tail_parents: HashSet<_> = tails.iter().flat_map(|p| parents(p).map(|(parent, _)| parent)).collect();
+    let tail_collision = |path: &str| {
+        tails.contains(path) || tail_parents.contains(path)
+            || parents(path).any(|(parent, _)| tails.contains(parent))
+    };
+    for raw in untracked.split_terminator('\0') {
+        let path = spelling(raw.trim_end_matches('/'));
+        let path = path.as_str();
+        if dests.contains(path) || dest_parents.contains(path)
+            || dests.contains("") && tail_collision(path)
+            || parents(path).any(|(parent, tail)| dests.contains(parent) && tail_collision(tail))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 取り込み先で増えるファイルの場所に、git が管理していないファイルがあるか。
+fn overwrites_ignored(dir: &Path, head: &str, upstream: &str, divergent: bool, rebase: bool) -> Result<bool, Failure> {
+    let direct = tree_changes(dir, head, upstream)?;
+    let mut candidates = direct.written;
+    if divergent {
+        let bases = exec::read(dir, &["merge-base", "--all", head, upstream])?;
+        let history = if rebase { Some(history_changes(dir, head, upstream)?) } else { None };
+        if let Some(history) = &history { candidates.extend(history.written.iter().cloned()); }
+        for base in std::str::from_utf8(&bases).map_err(|_| Failure::Blocked)?.lines() {
+            let base = oid(base.as_bytes())?;
+            let local = tree_changes(dir, &base, head)?;
+            let remote = tree_changes(dir, &base, upstream)?;
+            if !relocation_candidates(dir, &local, &remote, &mut candidates)?
+                || !relocation_candidates(dir, &remote, &local, &mut candidates)?
+                || if let Some(history) = &history {
+                    !relocation_candidates(dir, &remote, history, &mut candidates)?
+                        || !relocation_candidates(dir, history, &remote, &mut candidates)?
+                } else { false }
+            {
+                return Ok(true);
+            }
+        }
+        if bases.is_empty() { return Err(Failure::Blocked); }
+    }
+
+    if candidates.is_empty() { return Ok(false); }
+    // Use exact index entries; a directory pathspec matching its descendants
+    // is not evidence that an obstructing file or symlink is tracked.
+    let index = exec::read(dir, &["ls-files", "-z"])?;
+    let index: HashSet<&[u8]> = index.split(|byte| *byte == 0).collect();
+    let tracked = |path: &str| index.contains(path.as_bytes());
+    let mut deleted = HashSet::new();
+    for path in direct.removed.iter().filter(|path| tracked(path)) {
+        if let Some(key) = rename_alias(dir, path)? { deleted.insert(key); }
+    }
+    for path in candidates {
+        let path = path.as_str();
         if let Some(parent) = blocker(dir, path)? {
             let parent = parent.strip_prefix(dir).unwrap_or(&parent).to_string_lossy();
             #[cfg(windows)]
             let parent = parent.replace('\\', "/");
-            if !tracked(&parent) {
-                return Ok(true);
-            }
+            if !tracked(&parent) { return Ok(true); }
+            continue;
+        }
+        if tracked(path) { continue; }
+        // A case-only name change on a case-insensitive filesystem can resolve
+        // to a tracked entry being deleted. Distinct entries must not be exempt.
+        if rename_alias(dir, path)?.is_some_and(|key| deleted.contains(&key)) {
             continue;
         }
         match std::fs::symlink_metadata(dir.join(path)) {
             // フォルダーがファイルに変わる場合は、中に管理していないファイルがなければよい。
-            Ok(meta) if meta.is_dir() => {
+            Ok(meta) if plain_directory(&meta) => {
                 if !exec::read(dir, &["ls-files", "--others", "-z", "--", path])?.is_empty() {
                     return Ok(true);
                 }
             }
             Ok(_) => return Ok(true),
-            Err(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Failure::Other(tf("Cannot read {path}: {error}", &[("path", &path), ("error", &e)]))),
         }
     }
     Ok(false)
 }
+
+#[cfg(windows)]
+type WinEntryKey = ((u64, [u8; 16]), (u64, [u8; 16]), std::ffi::OsString);
+
+#[cfg(windows)]
+fn rename_alias(dir: &Path, rel: &str) -> Result<Option<WinEntryKey>, Failure> {
+    use std::os::windows::{ffi::OsStringExt, fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FileIdInfo,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+    if blocker(dir, rel)?.is_some() { return Ok(None); }
+    fn open(path: &Path) -> Option<std::fs::File> {
+        let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+        if file.metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return None; }
+        Some(file)
+    }
+    fn id(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: live handle and exact native output buffer.
+        let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
+            (&raw mut info).cast(), std::mem::size_of_val(&info) as u32) };
+        if ok == 0 || info.FileId.Identifier == [0; 16] { return None; }
+        Some((info.VolumeSerialNumber, info.FileId.Identifier))
+    }
+    fn stored_name(file: &std::fs::File) -> Option<std::ffi::OsString> {
+        let mut buf = vec![0u16; 512];
+        loop {
+            // SAFETY: live handle and buffer; only use the returned length.
+            let length = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(),
+                buf.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) } as usize;
+            if length == 0 || length > 32768 { return None; }
+            if length < buf.len() {
+                return std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..length]))
+                    .file_name().map(std::ffi::OsStr::to_owned);
+            }
+            buf.resize(length + 1, 0);
+        }
+    }
+    let path = dir.join(rel);
+    Ok((|| {
+        let parent = open(path.parent()?)?;
+        if !parent.metadata().ok()?.is_dir() { return None; }
+        let file = open(&path)?;
+        // No cached path key; verify both real object identity and actual
+        // basename from the very same open descriptor. Sibling hardlinks
+        // and case-sensitive sibling names never share this key.
+        Some((id(&parent)?, id(&file)?, stored_name(&file)?))
+    })())
+}
+
+#[cfg(target_os = "macos")]
+type MacEntryKey = (u64, u64, u64, u64, std::ffi::OsString);
+
+#[cfg(target_os = "macos")]
+fn rename_alias(dir: &Path, rel: &str) -> Result<Option<MacEntryKey>, Failure> {
+    use std::os::unix::fs::MetadataExt;
+    if blocker(dir, rel)?.is_some() { return Ok(None); }
+    let path = dir.join(rel);
+    let Some((meta, parent, name)) = (|| {
+        let meta = path.symlink_metadata().ok()?;
+        let parent = path.parent()?.symlink_metadata().ok()?;
+        if !parent.is_dir() { return None; }
+        let name = crate::paths::mac_entry_name(&path, &meta)?;
+        Some((meta, parent, name))
+    })() else { return Ok(None) };
+    // Include the stored basename and parent identity; hard links with
+    // different names are not the same directory entry.
+    Ok(Some((parent.dev(), parent.ino(), meta.dev(), meta.ino(), name)))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn rename_alias(_: &Path, _: &str) -> Result<Option<String>, Failure> { Ok(None) }
 
 /// リベースの途中か。
 fn rebasing(dir: &Path) -> Result<bool, Failure> {
@@ -626,6 +873,17 @@ fn discard_files(
     Ok(())
 }
 
+fn plain_directory(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir()
+}
+
 /// 親がファイルやリンクに置き換わった場合は、最初の一つを返す。その先は調べない。
 fn blocker(dir: &Path, rel: &str) -> Result<Option<std::path::PathBuf>, Failure> {
     let mut path = dir.to_path_buf();
@@ -633,7 +891,7 @@ fn blocker(dir: &Path, rel: &str) -> Result<Option<std::path::PathBuf>, Failure>
     for part in parents.split('/') {
         path.push(part);
         match std::fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.is_dir() => return Ok(Some(path)),
+            Ok(meta) if !plain_directory(&meta) => return Ok(Some(path)),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(e) => return Err(Failure::Other(tf("Cannot read {path}: {error}", &[("path", &rel), ("error", &e)]))),

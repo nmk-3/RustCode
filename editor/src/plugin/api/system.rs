@@ -1,5 +1,6 @@
 //! 設定、保存領域、タイマー、処理の中止、クリップボード。
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::io::{self, Read};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
@@ -30,19 +31,62 @@ fn storage_file(cx: &CallCx) -> Option<PathBuf> {
     Some(storage_path(dir, &cx.info.id))
 }
 
-/// このプラグインの保存領域。初めて使うときに読み込む。
-fn store<'a>(cx: &'a mut CallCx) -> Result<&'a mut Map<String, Value>, HostError> {
+/// Cache only an unchanged durable file; atomic replacements change identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StorageStamp {
+    identity: (u64, u128),
+    modified: std::time::SystemTime,
+    len: u64,
+}
+impl StorageStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.is_symlink() || meta.len() > MAX_STORE_BYTES as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self { identity: crate::plugin::guard::entry_id(path)?, modified: meta.modified()?, len: meta.len() })
+    }
+}
+
+fn store<'a>(cx: &'a mut CallCx, fresh: bool) -> Result<&'a mut Map<String, Value>, HostError> {
     let id = cx.info.id.clone();
-    if !cx.services.storage.contains_key(&id) {
-        let loaded = match storage_file(cx).map(std::fs::read) {
-            None => Map::new(),
-            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
-            Some(Err(e)) => return Err(HostError::io(crate::tr!("Cannot read the saved value: {error}", error = e))),
-            // 壊れている場合に空で上書きしてしまわないように、失敗にする。
-            Some(Ok(bytes)) => serde_json::from_slice(&bytes)
-                .map_err(|e| HostError::io(crate::tr!("The saved value is corrupted: {error}", error = e)))?,
-        };
+    let Some(path) = storage_file(cx) else { return Ok(cx.services.storage.entry(id).or_default()) };
+    let io_error = |e| HostError::io(crate::tr!("Cannot read the saved value: {error}", error = e));
+    match crate::plugin::guard::private_state_parent(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            cx.services.storage_stamps.remove(&id);
+            cx.services.storage.insert(id.clone(), Map::new());
+            return Ok(cx.services.storage.entry(id).or_default());
+        }
+        Err(e) => return Err(io_error(e)),
+    }
+    let stamp = match StorageStamp::read(&path) {
+        Ok(stamp) => stamp,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            cx.services.storage_stamps.remove(&id);
+            cx.services.storage.insert(id.clone(), Map::new());
+            return Ok(cx.services.storage.entry(id).or_default());
+        }
+        Err(e) => return Err(io_error(e)),
+    };
+    if fresh || cx.services.storage_stamps.get(&id) != Some(&stamp)
+        || !cx.services.storage.contains_key(&id)
+    {
+        #[cfg(not(windows))]
+        if !crate::update::private_data_member(&path) {
+            return Err(io_error(io::ErrorKind::PermissionDenied.into()));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path).and_then(|file| file.take((MAX_STORE_BYTES + 1) as u64).read_to_end(&mut bytes))
+            .map_err(io_error)?;
+        if bytes.len() > MAX_STORE_BYTES || StorageStamp::read(&path).map_err(io_error)? != stamp {
+            return Err(io_error(io::ErrorKind::InvalidData.into()));
+        }
+        let loaded: Map<String, Value> = serde_json::from_slice(&bytes)
+            .map_err(|e| HostError::io(crate::tr!("The saved value is corrupted: {error}", error = e)))?;
         cx.services.storage.insert(id.clone(), loaded);
+        cx.services.storage_stamps.insert(id.clone(), stamp);
     }
     Ok(cx.services.storage.entry(id).or_default())
 }
@@ -55,6 +99,11 @@ fn too_deep(value: &Value, depth: usize) -> bool {
     }
 }
 
+/// The owner lease prevents ID transfer, not concurrent writes by the same owner.
+fn storage_lock(path: &Path) -> io::Result<crate::plugin::guard::PrivateWriteLock> {
+    crate::plugin::private_write_lock(&path.with_extension("write-lock"))
+}
+
 fn storage_set(cx: &mut CallCx, key: String, value: Value) -> Result<(), HostError> {
     if key.is_empty() || key.len() > MAX_KEY_BYTES {
         return Err(HostError::invalid(crate::tr!("The key must be 1 to 256 bytes")));
@@ -62,8 +111,16 @@ fn storage_set(cx: &mut CallCx, key: String, value: Value) -> Result<(), HostErr
     if too_deep(&value, 0) {
         return Err(HostError::limit(crate::tr!("Saved values can be nested up to 32 levels")));
     }
+    // 毎回ファイル全体を書くので、大きな値を続けて保存させない(UI とディスクが占領される)。
+    let now = Instant::now();
+    if cx.services.storage_next.get(&cx.info.id).is_some_and(|next_time| now < *next_time) {
+        return Err(HostError::limit(crate::tr!("Saving too often. Wait a moment and save again")));
+    }
     let file = storage_file(cx);
-    let mut next = store(cx)?.clone();
+    let lock = file.as_deref().map(storage_lock).transpose()
+        .map_err(|e| HostError::io(crate::tr!("Cannot save the value: {error}", error = e)))?;
+    // Read the latest durable data while holding the lock, not a stale process cache.
+    let mut next = store(cx, true)?.clone();
     if value.is_null() {
         next.remove(&key);
     } else {
@@ -73,24 +130,18 @@ fn storage_set(cx: &mut CallCx, key: String, value: Value) -> Result<(), HostErr
     if next.len() > MAX_KEYS || bytes.len() > MAX_STORE_BYTES {
         return Err(HostError::limit(crate::tr!("You can save up to 1000 keys and 5 MB in total")));
     }
-    // 毎回ファイル全体を書くので、大きな値を続けて保存させない(UI とディスクが占領される)。
-    let now = Instant::now();
-    if cx.services.storage_next.get(&cx.info.id).is_some_and(|next_time| now < *next_time) {
-        return Err(HostError::limit(crate::tr!("Saving too often. Wait a moment and save again")));
-    }
     if let Some(file) = file {
         let write = || -> std::io::Result<()> {
-            if let Some(dir) = file.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            // 原子的入れ替えと所有者のみの権限(Unix では 0o600)で保存する。
-            crate::document::write_file(&file, &bytes)
+            // The stable lock already created the state directory.
+            lock.as_ref().ok_or(io::ErrorKind::InvalidData)?.verify(&file)?;
+            crate::document::write_encoded_file(&file, &bytes, crate::document::Encoding::Utf8)
         };
         write().map_err(|e| HostError::io(crate::tr!("Cannot save the value: {error}", error = e)))?;
     }
     let wait = Duration::from_secs_f64(bytes.len() as f64 / MAX_STORAGE_RATE as f64);
     cx.services.storage_next.insert(cx.info.id.clone(), Instant::now() + wait);
-    *store(cx)? = next;
+    cx.services.storage_stamps.remove(&cx.info.id);
+    cx.services.storage.insert(cx.info.id.clone(), next);
     Ok(())
 }
 
@@ -141,12 +192,12 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
             }
             Value::from(cancelled)
         }
-        C::StorageGet { key } => store(cx)?.get(&key).cloned().unwrap_or_default(),
+        C::StorageGet { key } => store(cx, false)?.get(&key).cloned().unwrap_or_default(),
         C::StorageSet { key, value } => {
             storage_set(cx, key, value)?;
             Value::Null
         }
-        C::StorageKeys {} => Value::from(store(cx)?.keys().cloned().collect::<Vec<_>>()),
+        C::StorageKeys {} => Value::from(store(cx, false)?.keys().cloned().collect::<Vec<_>>()),
         C::TimerStart { delay_ms, repeat } => return timer(cx, delay_ms, repeat),
         // 同じ呼び出しで書いた内容は、まだクリップボードに反映されていない。
         C::ClipboardRead {} => match cx.call.pending_copy() {

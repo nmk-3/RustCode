@@ -41,7 +41,7 @@ impl SaveMetadata {
         let mut remaining = MAX_VALUES;
         for raw in list.split_inclusive(|&b| b == 0) {
             let name = CStr::from_bytes_with_nul(raw).map_err(|_| denied())?;
-            if !ordinary(name) || attrs.len() >= MAX_ATTRS { return Err(denied()); }
+            if (!ordinary(name) && name != c"security.selinux") || attrs.len() >= MAX_ATTRS { return Err(denied()); }
             let value = read_bounded(remaining, |buf, len| {
                 // SAFETY: valid descriptor and NUL-terminated name; buffer is writable for len.
                 unsafe { libc::fgetxattr(file.as_raw_fd(), name.as_ptr(), buf.cast(), len) }
@@ -52,11 +52,23 @@ impl SaveMetadata {
         Ok(Self(attrs))
     }
 
+    fn validate_target(&self, existing: &Self) -> io::Result<()> {
+        if existing.0.iter().any(|(k, v)| self.0.get(k) != Some(v))
+            || self.0.get(c"security.selinux") != existing.0.get(c"security.selinux")
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_to(&self, target: &File) -> io::Result<()> {
         let existing = Self::read(target)?;
-        if existing.0.iter().any(|(k, v)| self.0.get(k) != Some(v)) { return Err(denied()); }
+        self.validate_target(&existing)?;
         for (name, value) in &self.0 {
             if existing.0.contains_key(name) { continue; }
+            // SELinux labels are established by the OS for this location. Never
+            // synthesize, copy or relabel them; refuse if the new file differs.
+            if name.as_c_str() == c"security.selinux" { return Err(denied()); }
             // SAFETY: valid descriptor, name and readable value, including empty values.
             if unsafe { libc::fsetxattr(target.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), libc::XATTR_CREATE) } != 0 {
                 return Err(io::Error::last_os_error());
@@ -83,6 +95,17 @@ mod tests {
         assert!(!ordinary(c"security.selinux"));
         assert!(!ordinary(c"trusted.test"));
         assert!(read_bounded(1, |_, _| 2).is_err());
+    }
+
+    #[test]
+    fn selinux_label_must_be_the_os_generated_matching_value() {
+        let label = c"security.selinux".to_owned();
+        let original = SaveMetadata(BTreeMap::from([(label.clone(), b"original context".to_vec())]));
+        let matching = SaveMetadata(BTreeMap::from([(label.clone(), b"original context".to_vec())]));
+        let wrong = SaveMetadata(BTreeMap::from([(label, b"other context".to_vec())]));
+        assert!(original.validate_target(&matching).is_ok());
+        assert!(original.validate_target(&wrong).is_err());
+        assert!(original.validate_target(&SaveMetadata(BTreeMap::new())).is_err());
     }
 
     #[test]

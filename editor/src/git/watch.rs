@@ -1,6 +1,6 @@
 //! 作業ツリーと `.git` の変更の監視(ターミナルでの操作などを反映する)。
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::Instant;
 
 use eframe::egui;
@@ -12,6 +12,7 @@ pub struct Watch {
     _watcher: notify::RecommendedWatcher,
     /// まだ反映していない変更のうち、最初に気づいた時刻。
     changed: Arc<Mutex<Option<Instant>>>,
+    degraded: Arc<AtomicBool>,
 }
 
 impl Watch {
@@ -26,14 +27,17 @@ impl Watch {
             });
             (own, common)
         });
-        let mut git_dirs = vec![dot];
+        let mut git_dirs = vec![dot.clone()];
         if let Some((own, common)) = &linked {
             // 専用のフォルダーは共有のフォルダーの中にあるので、先に調べる。
             git_dirs.push(own.clone());
             git_dirs.extend(common.clone());
         }
         let shared = changed.clone();
-        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let degraded = Arc::new(AtomicBool::new(false));
+        let event_degraded = degraded.clone();
+        let mut watcher = notify::RecommendedWatcher::new(move |event: notify::Result<notify::Event>| {
+            if event.is_err() { event_degraded.store(true, Ordering::Release); }
             let relevant = match &event {
                 Ok(event) => {
                     !matches!(event.kind, EventKind::Access(_))
@@ -48,18 +52,30 @@ impl Watch {
                 *changed = Some(Instant::now());
                 ctx.request_repaint();
             }
-        })
-        .ok()?;
-        watcher.watch(top, RecursiveMode::Recursive).ok()?;
-        // 監視できなくても、作業ツリーの監視は使う。
+        }, notify::Config::default().with_follow_symlinks(false)).ok()?;
+        let mut watch = |path: &Path, mode| {
+            if watcher.watch(path, mode).is_err() { degraded.store(true, Ordering::Release); }
+        };
+        watch(top, RecursiveMode::Recursive);
+        // A failed worktree traversal need not also lose the important Git
+        // metadata monitors. Periodic status refresh covers any missing paths.
         if let Some((own, common)) = linked {
-            let _ = watcher.watch(&own, RecursiveMode::NonRecursive);
+            watch(&own, RecursiveMode::NonRecursive);
             if let Some(common) = common {
-                let _ = watcher.watch(&common, RecursiveMode::NonRecursive);
-                let _ = watcher.watch(&common.join("refs"), RecursiveMode::Recursive);
+                watch(&common, RecursiveMode::NonRecursive);
+                watch(&common.join("refs"), RecursiveMode::Recursive);
+            }
+        } else if degraded.load(Ordering::Acquire) && dot.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            watch(&dot, RecursiveMode::NonRecursive);
+            if dot.join("refs").symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                watch(&dot.join("refs"), RecursiveMode::Recursive);
             }
         }
-        Some(Self { _watcher: watcher, changed })
+        Some(Self { _watcher: watcher, changed, degraded })
+    }
+
+    pub fn degraded(&self) -> bool {
+        self.degraded.load(Ordering::Acquire)
     }
 
     pub fn changed_at(&self) -> Option<Instant> {

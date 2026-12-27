@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::{CallCx, HostCall, HostError, Outcome};
 use crate::job::Job;
-use crate::plugin::guard::{probe_is_safe, within};
+use crate::plugin::guard::{entry_id, probe_is_safe, verified_under};
 #[cfg(windows)]
 use crate::plugin::guard::python_launcher;
 use crate::plugin::tasks::{RELOAD_DOCUMENTS, TaskSink};
@@ -38,6 +39,26 @@ struct Spec {
     cwd: PathBuf,
     /// 開いているフォルダーを信頼しているか(していなければ git の環境を固める)。
     trusted_workspace: bool,
+    requested_root: PathBuf,
+    requested_cwd: PathBuf,
+    canonical_root: PathBuf,
+    root_id: (u64, u128),
+    cwd_id: (u64, u128),
+    trust: Option<crate::trust::Trust>,
+    workspace_epoch: Arc<AtomicU64>,
+    epoch: u64,
+}
+
+impl Spec {
+    fn authorized(&self) -> bool {
+        if self.workspace_epoch.load(Ordering::Acquire) != self.epoch { return false; }
+        let Ok((root, cwd)) = verified_under(&self.requested_root, &self.requested_cwd) else { return false };
+        root == self.canonical_root && cwd == self.cwd
+            && entry_id(&root).is_ok_and(|id| id == self.root_id)
+            && entry_id(&cwd).is_ok_and(|id| id == self.cwd_id)
+            && (!self.trusted_workspace || self.trust.as_ref().is_some_and(|trust| trust.trusted_now(&root)))
+            && self.workspace_epoch.load(Ordering::Acquire) == self.epoch
+    }
 }
 
 /// パス区切りがあればプラグインのフォルダーが基準。名前だけなら PATH から探す
@@ -58,7 +79,11 @@ fn find_program(name: &str, plugin_dir: &Path, path: Option<std::ffi::OsString>)
     if name.contains(':') {
         return None;
     }
-    let extensions: &[&str] = if Path::new(name).extension().is_some() { &[""] } else { &[".exe", ".cmd", ".bat"] };
+    let known_extension = Path::new(name).extension().and_then(|s| s.to_str())
+        .is_some_and(|ext| ["exe", "cmd", "bat", "com"].iter().any(|known| ext.eq_ignore_ascii_case(known)));
+    let extensions: &[&str] = if known_extension { &[""] }
+        else if Path::new(name).extension().is_some() { &["", ".exe", ".cmd", ".bat"] }
+        else { &[".exe", ".cmd", ".bat"] };
     let path = path?;
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute() && probe_is_safe(dir, None))
@@ -92,16 +117,35 @@ fn spec(cx: &CallCx, command: Vec<String>, cwd: Option<String>) -> Result<Spec, 
         Some(cwd) => base.join(cwd),
         None => base,
     };
-    // ネットワークの場所は、調べるだけで UI スレッドが何十秒も止まる(起動も、ほかの起動を巻き込んで待たせる)ので、
-    // 作業フォルダーにもプログラムの場所にもできない。開いているフォルダー自体がネットワークドライブなら、同じドライブは使える。
     let anchor = cx.call.workspace_root.as_deref();
-    let in_workspace = anchor.is_some_and(|root| cwd.starts_with(root) && !cwd.components().any(|c| matches!(c, std::path::Component::ParentDir)));
-    if !probe_is_safe(&cwd, anchor) && !in_workspace {
-        return Err(HostError::failed(crate::tr!("A network location cannot be the working folder: {path}", path = cwd.display())));
+    let trusted_workspace = anchor.is_some();
+    let trust = if trusted_workspace {
+        // The UI flag is only a hint. Recheck the actual shared trust store.
+        if !cx.call.workspace_trusted {
+            return Err(HostError::failed("External programs require a trusted working folder."));
+        }
+        let trust = cx.services.env.workspace_trust.clone();
+        #[cfg(test)]
+        let trust = trust.or_else(|| Some(crate::trust::Trust::default()));
+        let Some(trust) = trust else {
+            return Err(HostError::failed("External programs require a trusted working folder."));
+        };
+        Some(trust)
+    } else { None };
+    let requested_root = anchor.unwrap_or(&cx.info.dir).to_path_buf();
+    let requested_cwd = cwd;
+    // Without a workspace, only the approved plugin directory is a valid root.
+    // Reject lexical outsiders before inspecting any path components.
+    let (canonical_root, cwd) = verified_under(&requested_root, &requested_cwd)
+        .map_err(|_| HostError::failed("External programs require a trusted working folder."))?;
+    if !cwd.is_dir()
+        || trust.as_ref().is_some_and(|trust| !trust.trusted_now(&canonical_root)) {
+        return Err(HostError::failed("External programs require a trusted working folder."));
     }
-    if !cwd.is_dir() {
-        return Err(missing_folder(&cwd));
-    }
+    let root_id = entry_id(&canonical_root).map_err(|_| missing_folder(&cwd))?;
+    let cwd_id = entry_id(&cwd).map_err(|_| missing_folder(&cwd))?;
+    let workspace_epoch = cx.services.env.workspace_epoch.clone();
+    let epoch = workspace_epoch.load(Ordering::Acquire);
     let path = crate::platform::vcs_lsp::tool_path_env();
     #[cfg(windows)]
     let found = find_program(&program, &cx.info.dir, path);
@@ -112,13 +156,8 @@ fn spec(cx: &CallCx, command: Vec<String>, cwd: Option<String>) -> Result<Spec, 
     if !probe_is_safe(&found, Some(&cx.info.dir)) && !in_plugin {
         return Err(HostError::failed(crate::tr!("Programs on network locations cannot be started: {path}", path = found.display())));
     }
-    #[cfg(not(windows))]
-    let cwd = cwd.canonicalize().ok().filter(|path| probe_is_safe(path, anchor))
-        .ok_or_else(|| missing_folder(&cwd))?;
-    // 信頼は、開いているフォルダーの中だけのもの。外のリポジトリで git を動かすときは固める。
-    let trusted_workspace = cx.call.workspace_trusted
-        && anchor.is_some_and(|root| within(root, &cwd.to_string_lossy()).is_ok());
-    Ok(Spec { program: found, args, cwd, trusted_workspace })
+    Ok(Spec { program: found, args, cwd, trusted_workspace, requested_root, requested_cwd,
+        canonical_root, root_id, cwd_id, trust, workspace_epoch, epoch })
 }
 
 /// 起動した子プロセス。破棄すると、子や孫まで止める。
@@ -178,8 +217,8 @@ pub(crate) fn harden_environment(command: &mut Command, trusted_workspace: bool)
 impl Running {
     fn start(spec: &Spec, stdin: bool, sink: &TaskSink) -> Result<Self, HostError> {
         // 別のスレッドなので、ネットワークの場所でも UI は止まらない。
-        if !spec.cwd.is_dir() {
-            return Err(missing_folder(&spec.cwd));
+        if sink.cancelled() || !spec.authorized() {
+            return Err(HostError::failed("External programs require a trusted working folder."));
         }
         let mut command = Command::new(&spec.program);
         command
@@ -189,6 +228,18 @@ impl Running {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         harden_environment(&mut command, spec.trusted_workspace);
+        if !spec.trusted_workspace {
+            // Do not inherit an unrelated repository context when running
+            // without a workspace. This is not an OS sandbox for the program.
+            for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_NAMESPACE"] {
+                command.env_remove(key);
+            }
+            command.env("GIT_CEILING_DIRECTORIES", spec.canonical_root.parent().and_then(|parent|
+                std::env::join_paths([parent]).ok()).ok_or_else(|| missing_folder(&spec.cwd))?);
+        }
+        if sink.cancelled() || !spec.authorized() {
+            return Err(HostError::failed("External programs require a trusted working folder."));
+        }
         // 止めた状態で作ってジョブに入れてから動かすので、孫のプロセスも必ず止められる。
         // コンソールの窓も出さない。ジョブに入れられなければ起動しない。
         let (child, job) = Job::spawn(&mut command)
@@ -460,6 +511,44 @@ pub(super) fn handle(cx: &mut CallCx, request: HostCall) -> Result<Outcome, Host
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_process_authorization_is_bound_to_trust_and_workspace_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        std::fs::create_dir(&root).unwrap();
+        let (real, cwd) = verified_under(&root, &root).unwrap();
+        let trust = crate::trust::Trust::load(None);
+        trust.grant(&root).unwrap();
+        let id = entry_id(&real).unwrap();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let spec = Spec { program: PathBuf::new(), args: Vec::new(), cwd,
+            trusted_workspace: true, requested_root: root.clone(), requested_cwd: root.clone(),
+            canonical_root: real, root_id: id, cwd_id: id, trust: Some(trust.clone()),
+            workspace_epoch: epoch.clone(), epoch: 0,
+        };
+        assert!(spec.authorized());
+        trust.revoke(&root).unwrap();
+        assert!(!spec.authorized());
+        trust.grant(&root).unwrap();
+        assert!(spec.authorized());
+        // Path spelling alone does not identify the directory.
+        std::fs::rename(&root, dir.path().join("old")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert!(!spec.authorized());
+        epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(!spec.authorized());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dotted_program_name_can_resolve_an_executable_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = dir.path().join("audit-tool.11.exe");
+        std::fs::write(&expected, b"fixture, not executed").unwrap();
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        assert_eq!(find_program("audit-tool.11", dir.path(), Some(path)), Some(expected));
+    }
 
     #[test]
     fn output_split_in_the_middle_of_a_character_is_joined() {

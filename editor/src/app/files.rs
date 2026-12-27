@@ -9,7 +9,7 @@ use eframe::egui;
 use super::{App, Dialog, TabContent};
 use crate::document::Document;
 use crate::plugin::PluginEvent;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 use crate::plugin::inside;
 use crate::ui::View;
 
@@ -51,18 +51,18 @@ pub(crate) struct FileState {
     auto_save: HashMap<u64, AutoSave>,
     // Some = different on-disk spelling; None = deleted, refresh after an explicit re-save.
     // Ordinary paths use no map entry and do not need to be re-probed on each save.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     spellings: HashMap<u64, Option<PathBuf>>,
 }
 
 impl FileState {
     pub(super) fn forget_auto_save(&mut self, id: u64) {
         self.auto_save.remove(&id);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         self.spellings.remove(&id);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn remember_spelling(&mut self, id: u64, path: &Path) {
         let spelling = disk_spelling(path);
         if spelling != path {
@@ -94,7 +94,13 @@ fn disk_spelling(path: &Path) -> PathBuf {
 
 // The old entry itself may no longer exist. Its name was taken from read_dir;
 // only its still-existing parent may need its spelling resolved.
-#[cfg(target_os = "macos")]
+#[cfg(windows)]
+fn disk_spelling(path: &Path) -> PathBuf {
+    crate::lsp::entry_spelling(path)
+        .map_or_else(|| path.to_owned(), |p| crate::lsp::normalize_path(&p))
+}
+
+#[cfg(any(target_os = "macos", windows))]
 fn explorer_key(path: &Path) -> PathBuf {
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => disk_spelling(parent).join(name),
@@ -118,6 +124,9 @@ pub(super) fn same_file(a: &Path, b: &Path) -> bool {
 
 impl App {
     pub(crate) fn open_folder(&mut self, folder: PathBuf) {
+        #[cfg(windows)]
+        let folder = disk_spelling(&folder);
+        self.plugins.workspace_changed();
         self.explorer.set_root(folder.clone());
         self.settings.remember_folder(&folder);
         self.sidebar = Some(View::Explorer);
@@ -139,7 +148,8 @@ impl App {
     }
 
     pub(crate) fn close_folder(&mut self) {
-        self.explorer = Default::default();
+        self.plugins.workspace_changed();
+        self.explorer.clear_root();
         self.settings.last_folder = None;
         self.save_settings();
         self.git_root_changed();
@@ -159,7 +169,7 @@ impl App {
                 // on_open が本文を変えても undo で戻せるように、変わる前を覚えておく。
                 doc.undo.begin(&doc.text);
                 let id = doc.id;
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 self.files.remember_spelling(id, &path);
                 if self.plugin_opening {
                     self.plugin_opened.insert(id);
@@ -254,12 +264,12 @@ impl App {
             }
             return false;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let refresh_spelling = doc.path.as_deref() != Some(path.as_path())
             || self.files.spellings.get(&id).is_some_and(Option::is_none);
         match self.docs[index].save_to(&path) {
             Ok(()) => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 if refresh_spelling { self.files.remember_spelling(id, &path); }
                 self.close_replaced(id);
                 if same_file(&path, &self.settings_file) {
@@ -330,42 +340,61 @@ impl App {
     }
 
     pub(crate) fn file_renamed(&mut self, from: &Path, to: &Path) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let from = explorer_key(from);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let from = from.as_path();
         for doc in &mut self.docs {
             let Some(path) = doc.path.as_deref() else { continue };
-            #[cfg(target_os = "macos")]
-            let path = self.files.spellings.get(&doc.id).and_then(Option::as_deref).unwrap_or(path);
+            #[cfg(any(target_os = "macos", windows))]
+            let path = match self.files.spellings.get(&doc.id) {
+                Some(Some(spelling)) => spelling.as_path(),
+                Some(None) => continue, // a different, later entry must not reclaim a deleted tab
+                None => path,
+            };
             #[cfg(target_os = "macos")]
             let Some(rest) = crate::paths::explorer_relative(path, from) else { continue };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            let Ok(rest) = path.strip_prefix(from).map(Path::to_path_buf) else { continue };
+            #[cfg(not(any(target_os = "macos", windows)))]
             let rest: PathBuf = if inside(path, from) {
                 path.components().skip(from.components().count()).collect()
             } else { continue };
             let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             self.files.remember_spelling(doc.id, &new);
             doc.path = Some(new);
         }
     }
 
     pub(crate) fn file_deleted(&mut self, deleted: &Path) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let deleted = explorer_key(deleted);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let deleted = deleted.as_path();
         for doc in &mut self.docs {
             let Some(path) = doc.path.as_deref() else { continue };
-            #[cfg(target_os = "macos")]
-            let path = self.files.spellings.get(&doc.id).and_then(Option::as_deref).unwrap_or(path);
+            #[cfg(any(target_os = "macos", windows))]
+            let path = match self.files.spellings.get(&doc.id) {
+                Some(Some(spelling)) => spelling.as_path(),
+                Some(None) => continue, // a different, later entry must not reclaim a deleted tab
+                None => path,
+            };
             #[cfg(target_os = "macos")]
             let affected = crate::paths::explorer_relative(path, deleted).is_some();
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            let affected = path.starts_with(deleted);
+            #[cfg(not(any(target_os = "macos", windows)))]
             let affected = inside(path, deleted);
             if affected {
-                #[cfg(target_os = "macos")]
+                // A delayed worker result may arrive after a new regular file was
+                // created and opened at the same path. Retain old dirty/conflicting
+                // buffers, but never mark a document already matching current disk.
+                if doc.path.as_deref().is_some_and(Path::is_file)
+                    && !doc.conflict_before_save()
+                    && doc.path.as_deref().is_some_and(Path::is_file)
+                { continue; }
+                #[cfg(any(target_os = "macos", windows))]
                 self.files.spellings.insert(doc.id, None);
                 doc.mark_unsaved();
             }
@@ -566,21 +595,57 @@ mod case_tests {
         assert!(h.app.toasts.iter().any(|(notice, _)| notice.message.contains("destination.txt")));
     }
 
+    #[test]
+    fn delayed_delete_does_not_mark_a_newly_opened_replacement_dirty() {
+        let dir = crate::paths::TempDir::new("late-delete");
+        let path = dir.file("a.txt", "recreated");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&path));
+        let i = h.app.active_text_doc().unwrap();
+        h.app.file_deleted(&path);
+        assert!(!h.app.docs[i].is_dirty());
+        std::fs::remove_file(&path).unwrap();
+        h.app.file_deleted(&path);
+        assert!(h.app.docs[i].is_dirty());
+    }
+
     #[cfg(windows)]
     #[test]
-    fn renaming_and_deleting_ignore_the_case_of_paths() {
-        let dir = std::env::temp_dir().join(format!("rustcode-case-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("Sub")).unwrap();
-        let file = dir.join("Sub").join("a.txt");
+    fn renaming_and_deleting_follow_the_stored_case_of_paths() {
+        let dir = crate::paths::TempDir::new("win-case");
+        let original = dir.0.join("Sub");
+        std::fs::create_dir(&original).unwrap();
+        let file = original.join("a.txt");
         std::fs::write(&file, "a").unwrap();
+        // Real Explorer notifications use the actual directory-entry spelling.
+        let alias = dir.0.join("SUB").join("a.txt");
         let mut h = Harness::new();
-        assert!(h.app.open_file(&file));
+        assert!(h.app.open_file(if alias.exists() { &alias } else { &file }));
         let i = h.app.active_text_doc().unwrap();
-        h.app.file_renamed(&dir.join("SUB"), &dir.join("new"));
-        assert_eq!(h.app.docs[i].path, Some(dir.join("new").join("a.txt")));
-        h.app.file_deleted(&dir.join("NEW"));
+        let new = dir.0.join("new");
+        std::fs::rename(&original, &new).unwrap();
+        h.app.file_renamed(&original, &new);
+        assert_eq!(h.app.docs[i].path, Some(new.join("a.txt")));
+        std::fs::remove_dir_all(&new).unwrap();
+        h.app.file_deleted(&new);
         assert!(h.app.docs[i].is_dirty());
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_event_for_a_differently_cased_entry_cannot_retarget_a_tab() {
+        let dir = crate::paths::TempDir::new("win-distinct-entry");
+        let original = dir.file("A.txt", "first");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&original));
+        let i = h.app.active_text_doc().unwrap();
+        // Model a native event for another exact entry on a case-sensitive volume.
+        // It must not matter whether this test volume itself is case-sensitive.
+        let different = dir.0.join("a.txt");
+        h.app.file_renamed(&different, &dir.0.join("b.txt"));
+        h.app.file_deleted(&different);
+        assert_eq!(h.app.docs[i].path.as_deref(), Some(original.as_path()));
+        assert!(!h.app.docs[i].is_dirty());
     }
 
     #[cfg(target_os = "macos")]

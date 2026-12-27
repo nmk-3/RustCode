@@ -12,6 +12,8 @@ pub enum AppAction {
     OpenFile(PathBuf),
     /// line / col は 1 始まり。col は文字数。
     OpenFileAt { path: PathBuf, line: usize, col: usize },
+    /// A path published by a plugin is not an ordinary user/LSP open request.
+    OpenPluginDiagnosticAt { path: PathBuf, line: usize, col: usize },
     FileRenamed { from: PathBuf, to: PathBuf },
     FileDeleted(PathBuf),
     /// コマンドパレットと同じ ID。プラグインは "plugin.<plugin>.<command>"。

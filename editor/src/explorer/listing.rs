@@ -116,6 +116,10 @@ pub fn target_path(dir: &Path, name: &str, renaming: Option<&Path>) -> Result<Pa
             // 小文字化が同じでも別のファイルのことがある(区別するフォルダーや K と U+212A)。
             // 改名は上書きするので、指定どおりの名前が他にないことを確かめる。
             && (source == Some(name.as_ref()) || !has_exact_name(dir, name))
+            // When a remote filesystem cannot resolve the stored spelling,
+            // allow the case-only attempt; native rename is still no-replace.
+            || source.is_some_and(|old| old.eq_ignore_ascii_case(std::ffi::OsStr::new(name)))
+                && !has_exact_name(dir, name)
     });
     #[cfg(target_os = "macos")]
     let same_file = renaming.is_some_and(|from| from == target || same_directory_entry(from, &target));
@@ -156,7 +160,22 @@ pub(super) fn rename_entry(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let wide = |p: &Path| -> std::io::Result<Vec<u16>> {
-        let mut name: Vec<u16> = p.as_os_str().encode_wide().collect();
+        let absolute = std::path::absolute(p)?;
+        if windows_would_trim(&absolute) { return Err(std::io::ErrorKind::InvalidInput.into()); }
+        let mut name: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+        // For long normal paths, use Win32 verbatim spelling. Absolute() has
+        // normalized path separators and dot components before this conversion.
+        if name.len() >= 248 && !name.starts_with(&[92, 92, 63, 92]) {
+            use std::path::{Component, Prefix};
+            let Some(Component::Prefix(prefix)) = absolute.components().next() else {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            };
+            match prefix.kind() {
+                Prefix::Disk(_) => { drop(name.splice(..0, [92, 92, 63, 92])); }
+                Prefix::UNC(_, _) => { drop(name.splice(..2, [92, 92, 63, 92, 85, 78, 67, 92])); }
+                _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+            };
+        }
         if name.is_empty() || name.contains(&0) || name.len() >= 32768 {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -180,7 +199,15 @@ pub(super) fn rename_entry(from: &Path, to: &Path) -> std::io::Result<()> {
     // an older kernel/filesystem that cannot honor RENAME_NOREPLACE.
     let rc = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD,
         to.as_ptr(), libc::RENAME_NOREPLACE) };
-    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    if rc == 0 { return Ok(()); }
+    let error = std::io::Error::last_os_error();
+    // NFS/SSHFS and older kernels may not implement the exclusive primitive.
+    // Never fall back to a rename that could silently replace another file.
+    if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+            "This filesystem does not support a safe no-overwrite rename"));
+    }
+    Err(error)
 }
 
 

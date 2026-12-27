@@ -14,7 +14,7 @@ use ignore::overrides::{Override, OverrideBuilder};
 use serde_json::{Value, json};
 
 use super::{CallCx, HostCall, HostError, Outcome};
-use crate::document::{Encoding, decode, decode_lf, encode, uses_crlf, write_file};
+use crate::document::{Encoding, decode, decode_lf, encode, uses_crlf, write_encoded_file_with_content_limit};
 use crate::plugin::guard::{inside, on_other_network_drive, within};
 use crate::plugin::log::truncate;
 use crate::plugin::tasks::{RELOAD_EVERYTHING, TaskSink};
@@ -167,7 +167,7 @@ fn write_text(path: &Path, text: &str) -> Result<(), HostError> {
         })?,
     };
     // 途中で失敗しても元の内容が残るように書く。
-    write_file(path, &bytes).map_err(|e| io_error("write", path, &e))
+    write_encoded_file_with_content_limit(path, &bytes, encoding, MAX_WRITE_BYTES as u64).map_err(|e| io_error("write", path, &e))
 }
 
 fn stat(path: &Path) -> Value {

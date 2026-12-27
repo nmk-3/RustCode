@@ -270,7 +270,7 @@ fn assert_other_instances_closed(old: &Path) -> Result<()> {
         })?;
         let path = image_path(raw(&process))?;
         if path == old || file_identity(&path)? == own_identity {
-            Err(Failure::Cancelled)
+            Err(Failure::Busy)
         } else {
             Ok(())
         }
@@ -603,12 +603,19 @@ fn clear_stale_pending(install: &Installation, old: &Path) -> Result<()> {
         // was able to clear the ticket. Bind its preserved old executable too.
         install.cache.join("previous/rustcode.exe")
     } else {
-        return Err(Failure::Invalid);
+        // A manual installation of a later version deliberately supersedes
+        // this ticket. The private helper's digest was already checked by
+        // ticket_from_cache, no swap is pending and all old processes exited.
+        // Verify actual current stock and retire only the exact ticket.
+        archive_apply::verify_current_stock(&install.root, install.kind)?;
+        old.to_owned()
     };
-    archive_apply::checked(&source, false)?;
-    archive_apply::protected(&source)?;
-    if image_hash(&pinned_file(&source)?)? != ticket.old_sha256 {
-        return Err(Failure::Invalid);
+    if stale_version >= current {
+        archive_apply::checked(&source, false)?;
+        archive_apply::protected(&source)?;
+        if image_hash(&pinned_file(&source)?)? != ticket.old_sha256 {
+            return Err(Failure::Invalid);
+        }
     }
     remove_ticket(&install.cache, &bytes);
     if !absent(&install.cache.join(PENDING))? {
@@ -870,7 +877,9 @@ fn after_exit_lock(approved: &Approved, parent: &OwnedHandle) -> Result<File> {
         .custom_flags(0x0020_0000)
         .open(lease_path)
         .map_err(|_| Failure::Disk)?;
-    lease.try_lock().map_err(|_| Failure::Cancelled)?;
+    lease.try_lock().map_err(|error| {
+        if matches!(error, fs::TryLockError::WouldBlock) { Failure::Busy } else { Failure::Disk }
+    })?;
     Ok(lease)
 }
 
@@ -959,8 +968,15 @@ fn run(handles: [usize; 4]) -> Result<()> {
         Ok(_) => apply(&approved, &bytes),
         Err(failure) => Err(*failure),
     };
-    let _ =
-        super::archive::record_outcome(&approved.cache, &approved.release.version, result.is_ok());
+    match result {
+        Err(Failure::Busy) => {
+            let _ = super::archive::record_deferred(&approved.cache, &approved.release.version);
+        }
+        Err(Failure::Cancelled) => {}
+        _ => {
+            let _ = super::archive::record_outcome(&approved.cache, &approved.release.version, result.is_ok());
+        }
+    }
     // Only the direct, previously validated owner-private temp directory referenced by
     // the inherited approval may be cleaned. No user workspace or install paths here.
     if archive_apply::plain_chain(&approved.stage).is_ok()

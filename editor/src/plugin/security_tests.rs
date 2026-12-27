@@ -107,10 +107,9 @@ fn a_repository_cannot_run_its_own_programs_through_a_plugins_git() {
     let mut host = temp.host();
     approve(&mut host, "g");
     let context = EditorContext { workspace_root: Some(work.clone()), ..ctx() };
-    let started = host.run_command("plugin.g.act", &context);
-    pump(&mut host, &context, started, |e| {
-        e.iter().any(|e| matches!(e, PluginEffect::Notify(m) if m.starts_with("status")))
-    });
+    let effects = host.run_command("plugin.g.act", &context);
+    assert!(effects.iter().any(|effect| matches!(effect, PluginEffect::Notify(message)
+        if message.contains("trusted working folder"))), "{effects:?}");
     assert!(!work.join("fsm-marker.txt").exists(), "リポジトリの設定のプログラムが動いた");
 }
 
@@ -131,11 +130,10 @@ fn started_programs_do_not_search_the_working_folder_for_executables_and_git_is_
     let mut host = temp.host();
     approve(&mut host, "e");
     let context = EditorContext { workspace_root: Some(temp.0.clone()), ..ctx() };
-    let started = host.run_command("plugin.e.act", &context);
-    let effects = pump(&mut host, &context, started, |e| e.iter().any(|e| matches!(e, PluginEffect::Notify(_))));
-    let text = effects.iter().find_map(|e| if let PluginEffect::Notify(m) = e { Some(m.clone()) } else { None });
-    // 信頼していないフォルダーでは、git の設定も固められている。
-    assert!(text.is_some_and(|t| t.contains("[1][core.fsmonitor][false]")), "{effects:?}");
+    let effects = host.run_command("plugin.e.act", &context);
+    // A command can launch Git indirectly, so untrusted workspaces cannot run it.
+    assert!(effects.iter().any(|effect| matches!(effect, PluginEffect::Notify(message)
+        if message.contains("trusted working folder"))), "{effects:?}");
 
     // 信頼したフォルダーでは、git の設定には触れない。
     let trusted = EditorContext { workspace_trusted: true, ..context.clone() };
@@ -257,7 +255,7 @@ fn an_on_change_handler_that_is_always_slow_is_stopped_like_a_failing_one() {
     temp.plugin("slow", "", "fn on_change() { insert(\"x\"); let t = timestamp(); while t.elapsed < 0.2 {} }");
     let mut host = temp.host();
     for _ in 0..3 {
-        assert_eq!(host.emit(PluginEvent::Change, &ctx())[0], PluginEffect::ReplaceSelection("x".into()));
+        assert_eq!(host.emit(PluginEvent::Change, &ctx())[0], PluginEffect::SetText("x".into()));
     }
     assert!(!host.wants_change_events(), "遅い on_change を呼び続けている");
 }
@@ -971,6 +969,7 @@ fn a_file_the_plugin_opened_cannot_be_read_back_without_a_read_permission() {
     }
     let opened = EditorContext {
         file_path: Some(temp.0.join("secret.txt")),
+        workspace_root: Some(temp.0.clone()),
         text: "秘密の本文".into(),
         selection: "秘密".into(),
         plugin_opened: true,
@@ -983,6 +982,8 @@ fn a_file_the_plugin_opened_cannot_be_read_back_without_a_read_permission() {
     assert_eq!(seen(&mut host, "plain", &opened), "text=|sel=", "権限のないプラグインに、開いたファイルの本文が見える");
     assert!(seen(&mut host, "reader", &opened).contains("秘密の本文"));
     assert!(seen(&mut host, "anywhere", &opened).contains("秘密の本文"));
+    let outside = EditorContext { workspace_root: None, ..opened.clone() };
+    assert_eq!(seen(&mut host, "reader", &outside), "text=|sel=");
     // 利用者が開いたファイルは、これまでどおり、どのプラグインにも見える。
     let users = EditorContext { plugin_opened: false, ..opened };
     assert!(seen(&mut host, "plain", &users).contains("秘密の本文"));

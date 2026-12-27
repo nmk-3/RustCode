@@ -146,7 +146,7 @@ impl PluginHost {
             }
         }
         self.drain_log();
-        let mut effects = call.finish();
+        let mut effects = if event == PluginEvent::Change { call.finish_change() } else { call.finish() };
         effects.extend(notices);
         effects
     }

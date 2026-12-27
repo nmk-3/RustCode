@@ -17,7 +17,7 @@ cd ..
 .\packaging\windows\Test-Package.ps1 -Launch
 ```
 
-The packaging script reads the version from `editor/Cargo.toml` and the matching section in `CHANGELOG.md`. Keep `editor/Cargo.lock` in sync. Use a stable three-part version, for example `0.3.4` and `## v0.3.4`.
+The packaging script reads the version from `editor/Cargo.toml` and the matching section in `CHANGELOG.md`. Keep `editor/Cargo.lock` in sync. Use a stable three-part version, for example `1.0.0` and `## v1.0.0`.
 
 - The default build downloads the pinned [Inno Setup 7 compiler](https://github.com/jrsoftware/issrc/releases/tag/is-7_1_1), checks its SHA-256 before running it and extracts it in portable mode. The compiler is removed with the staging folder.
 - Packaging uses `target-dist-release` unless `CARGO_TARGET_DIR` is already set. The output files are in `dist`. Close any running copy of `dist\rustcode.exe` before rebuilding.
@@ -115,7 +115,7 @@ cargo run --manifest-path editor/Cargo.toml --locked
 
 - Settings are stored in `$XDG_CONFIG_HOME/rustcode` (default: `~/.config/rustcode`). Runtime data and user plugins are stored separately in `$XDG_DATA_HOME/rustcode/data` and `$XDG_DATA_HOME/rustcode/plugins` (default data root: `~/.local/share`). A portable configuration specified by `RUSTCODE_HOME` takes precedence.
 - Headless CI verifies builds, regression tests and the SDK. Test the title bar, terminal, file dialogs and clipboard on X11 and Wayland desktops separately. Revealing files in the file manager requires `xdg-open` from `xdg-utils`. The plugin clipboard on Wayland depends on the protocols supported by the compositor.
-- To build the distribution archive, run `bash packaging/linux/package.sh` on Ubuntu 24.04 x86_64. The default output directory is `dist/`. For a tagged build, specify a tag such as `RUSTCODE_RELEASE_TAG=v0.3.4`.
+- To build the distribution archive, run `bash packaging/linux/package.sh` on Ubuntu 24.04 x86_64. The default output directory is `dist/`. For a tagged build, specify a tag such as `RUSTCODE_RELEASE_TAG=v1.0.0`.
 - Before publishing, verify the checksum with `sha256sum -c RustCode-v*-linux-x86_64.tar.xz.sha256` and run `./rustcode` after extracting the package. CI checks X11 window rendering. On an actual Ubuntu desktop or in VirtualBox, verify startup, editing, saving, the terminal, file dialogs and clipboard. Test Wayland in a separate session.
 
 ## macOS packages

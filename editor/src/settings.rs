@@ -210,13 +210,61 @@ impl Settings {
         (defaults(), backup_broken(path, &bytes))
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(crate::paths::config_dir())?;
-        self.save_to(&Self::path())
+    /// Persist only changes made in this editor since its last successful
+    /// save/load. Another editor's untouched settings must not be overwritten.
+    pub(crate) fn save_delta(&self, baseline: &Self, path: &Path) -> io::Result<()> {
+        let lock = crate::plugin::private_write_lock(&path.with_extension("json.write-lock"))?;
+        let live = match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse_with_default(&text, self.default_theme)
+                .ok_or(io::ErrorKind::InvalidData)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                lock.verify(path)?;
+                return self.save_to(path);
+            }
+            Err(e) => return Err(e),
+        };
+        let merged = self.merge_delta(baseline, &live)?;
+        lock.verify(path)?;
+        merged.save_to(path)
+    }
+
+    fn merge_delta(&self, baseline: &Self, live: &Self) -> io::Result<Self> {
+        let before = serde_json::to_value(baseline)?;
+        let after = serde_json::to_value(self)?;
+        let mut merged = serde_json::to_value(live)?;
+        let before = before.as_object().ok_or(io::ErrorKind::InvalidData)?;
+        let after = after.as_object().ok_or(io::ErrorKind::InvalidData)?;
+        let target = merged.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
+        for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+            if matches!(key.as_str(), "disabled_plugins" | "shortcut_overrides") || before.get(key) == after.get(key) { continue; }
+            match after.get(key) {
+                Some(value) => { target.insert(key.clone(), value.clone()); }
+                None => { target.remove(key); }
+            }
+        }
+        let mut merged: Self = serde_json::from_value(merged)?;
+        merged.default_theme = self.default_theme;
+        // Apply individual plugin toggles and shortcut differences; these are
+        // independent edits even though the serialized field is a collection.
+        for id in self.disabled_plugins.difference(&baseline.disabled_plugins) {
+            merged.disabled_plugins.insert(id.clone());
+        }
+        for id in baseline.disabled_plugins.difference(&self.disabled_plugins) {
+            merged.disabled_plugins.remove(id);
+        }
+        for key in baseline.shortcut_overrides.keys().chain(self.shortcut_overrides.keys()).collect::<BTreeSet<_>>() {
+            if baseline.shortcut_overrides.get(key) == self.shortcut_overrides.get(key) { continue; }
+            match self.shortcut_overrides.get(key) {
+                Some(value) => { merged.shortcut_overrides.insert(key.clone(), value.clone()); }
+                None => { merged.shortcut_overrides.remove(key); }
+            }
+        }
+        merged.sanitize();
+        Ok(merged)
     }
 
     fn save_to(&self, path: &Path) -> io::Result<()> {
-        crate::document::write_file(path, &serde_json::to_vec_pretty(self)?)
+        crate::document::write_encoded_file(path, &serde_json::to_vec_pretty(self)?, crate::document::Encoding::Utf8)
     }
 }
 
@@ -247,6 +295,26 @@ pub fn auto_language_label() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_from_two_editors_preserve_independent_settings() {
+        let dir = crate::paths::TempDir::new("settings-delta");
+        let path = dir.0.join("settings.json");
+        let base = Settings::default();
+        base.save_to(&path).unwrap();
+        let mut first = base.clone();
+        first.disabled_plugins.insert("first".into());
+        first.theme = "Light Modern".into();
+        first.save_delta(&base, &path).unwrap();
+        let mut second = base.clone();
+        second.disabled_plugins.insert("second".into());
+        second.font_size = 20.0;
+        second.save_delta(&base, &path).unwrap();
+        let saved = Settings::read(&path).unwrap();
+        assert_eq!(saved.theme, "Light Modern");
+        assert_eq!(saved.font_size, 20.0);
+        assert_eq!(saved.disabled_plugins, BTreeSet::from(["first".into(), "second".into()]));
+    }
 
     #[test]
     fn installer_language_is_only_the_initial_default() {

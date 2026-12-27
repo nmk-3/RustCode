@@ -1,5 +1,62 @@
 # Changelog
 
+## v1.0.0
+
+**RustCode 1.0.0 marks the first major stable release, focused on reliability, safety and bug fixes across Windows, macOS and Linux.**
+
+### Update summary (en)
+
+- **Files & updates**: Improve safe saving, FAT32 compatibility, file identity checks and interrupted-update recovery.
+- **Editor & LSP**: Fix completion, formatting, diagnostics, navigation and editing behavior; clarify the file search limit.
+- **Terminal & Git**: Improve terminal output and selection, Git operations and cross-platform file handling.
+- **Plugins & stability**: Strengthen permission checks, process and storage cleanup, and error handling.
+
+### Update summary (ja)
+
+- **保存・更新**: 安全な保存、FAT32互換性、ファイルの同一性確認、更新時の復旧を改善。
+- **エディター・LSP**: 補完、整形、診断、移動、編集を修正し、ファイル検索の上限を明示。
+- **ターミナル・Git**: 端末の出力と選択、Git操作、OS間のファイル処理を改善。
+- **プラグイン・安定性**: 権限検証、プロセスと保存データの管理、エラー処理を強化。
+
+### What's changed
+
+This version consolidates fixes from independent source and native-platform audits. It focuses on existing functionality rather than adding major new features.
+
+- **File and data safety**: Correct saving on verified local Windows FAT32 volumes, retain pending recovery files when their identity does not permit safe cleanup, and improve concurrent-change detection and metadata preservation. Preserve the existing 8 MiB editable-document limit and the plugin API's bounded 32 MiB existing-file format read. Unsupported or ambiguous filesystems and metadata can still be refused safely.
+- **Updates and lifecycle**: Improve Windows ZIP path handling and archive recovery, limit cleanup to verified owned update files, and strengthen update cancellation, settings and shutdown handling. Previously published clients that cannot apply a verified archive may need a manual update.
+- **Editor and language servers**: Improve completion acceptance, range validation, formatting, search, navigation, undo, diagnostics and language-server process retirement. Keep the Quick Open scan limit at 20,000 files and show a notice when results may be incomplete.
+- **Git, terminal and platform integration**: Improve repository operations and path validation, terminal output retention, scrolling and wide-character selection, and Linux/macOS native behavior.
+- **Plugins and configuration**: Strengthen permission and path checks, process confinement, storage and error handling. Update the nine bundled language packs and keep English as the built-in language. No new executable official plugins are included in this release.
+
+### Install or update
+
+Use Help → Check for Updates or the matching package from the official release. Save your work, back up settings and personal plugins before manual replacement, and verify the matching SHA-256 file.
+
+- Windows 10/11 x64: `RustCode-v1.0.0-windows-x64-setup.exe` or `RustCode-v1.0.0-windows-x64.zip`.
+- Linux x86-64: `RustCode-v1.0.0-linux-x86_64.tar.xz` (Ubuntu Desktop 24.04 is the tested baseline; glibc 2.39 or later).
+- macOS 14 or later, Apple Silicon: `RustCode-v1.0.0-macos-arm64-preview.zip`. The historical filename is retained for updater compatibility; the distribution is stable. The app is ad-hoc signed, not Developer ID signed or notarized. Gatekeeper may block launch; leave it enabled. Intel Mac distribution ended with v0.3.3.
+
+Automatic archive updates remain restricted to eligible protected installation locations; unsupported locations need manual updates. If the previous version cannot update automatically, use a verified full package. Keep recovery folders when troubleshooting an interrupted update.
+
+### 日本語での変更点・更新方法
+
+RustCode 1.0.0 は、独立した監査と三OSの検証で発見した不具合への対応をまとめた正式版です。大きな新機能の追加より既存機能の安定性・安全性を優先しています。
+
+- 保存・更新：WindowsのFAT32保存、実行パスの大文字・小文字によるZIP更新不良、更新中断からの復旧を改善。安全に確認できない復旧ファイルは保持します。通常エディターの8 MiB上限は維持し、プラグインの既存32 MiB範囲の書込みを修正しました。
+- エディター・言語サーバー：補完、整形、診断、移動、Undoなどを改善。Ctrl+Pのファイル検索は2万件の上限を維持し、上限に達すると案内を表示します。
+- Git・ターミナル・プラグイン：パス・権限・プロセス・端末出力や選択、設定と復旧処理の不具合を修正し、同梱9言語パックも更新しました。
+- 配布対象：Windows 10/11 x64、Linux x86-64、Apple SiliconのmacOS 14以降。Intel Macの新規配布はありません。Apple Silicon ZIPの歴史的な `-preview.zip` ファイル名は既存更新との互換性のため維持しています。
+
+ヘルプから更新を確認するか、対応する配布物とSHA-256を照合して手動更新してください。更新に失敗した場合は設定・個人用プラグインと復旧フォルダーを保持してから、検証済みのパッケージを使用してください。GatekeeperなどOSの保護は無効にしないでください。
+
+### Verification and limitations / 検証範囲
+
+The pre-release source passed 3,159 native regression tests across Windows, Apple Silicon macOS and Ubuntu Linux with zero failures and strict Clippy checks. Targeted native checks covered local FAT32 saves, macOS file metadata and terminal behavior, selected language servers, and Linux X11/Wayland file dialogs, saves and terminal output. Release package CI and actual upgrade/restart paths are separate checks. Native Japanese IME conversion, exFAT and SELinux enforcing were not verified in this final audit; not every supported OS configuration or language server has been individually tested.
+
+公開前のソース検証ではWindows・Apple Silicon macOS・Ubuntu Linuxの合計3,159件に成功し、失敗0件・厳格なClippy検証も成功しました。FAT32保存、Macの保存属性と端末、一部実言語サーバー、LinuxのX11/Waylandのファイル選択・保存・端末を確認済みです。今回の確認には正式配布物によるすべての更新・再起動経路、日本語IMEの実変換、exFAT、SELinux enforcing、全環境・全言語サーバーの実機検証は含まれません。
+
+[Full changelog](https://github.com/nmk-3/RustCode/compare/v0.3.4...v1.0.0) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v1.0.0/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
+
 ## v0.3.4
 
 **RustCode 0.3.4 improves update and file-saving safety across platforms, makes terminal resizing more reliable, and brings Linux x86-64 out of preview.**

@@ -5,6 +5,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use std::sync::Condvar;
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -116,10 +118,33 @@ pub fn shell_command(cwd: Option<&Path>, runner: bool) -> CommandBuilder {
     command
 }
 
+/// A runner invokes one command in a new shell, never as terminal input.
+pub fn runner_command(cwd: Option<&Path>, line: String) -> CommandBuilder {
+    let mut command = shell_command(cwd, true);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    command.arg("-c");
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    command.arg("-Command");
+    command.arg(line);
+    command
+}
+
 /// PATH に cargo がなければ、アプリと同じ場所にある Rust の環境を使えるようにする。
 #[cfg(windows)]
 fn add_bundled_toolchain(command: &mut CommandBuilder, app_root: &Path) {
-    let path = std::env::var_os("PATH").unwrap_or_default();
+    // portable-pty's Windows command builder reconstructs its environment
+    // from the registry. Preserve the launching shell's actual environment
+    // before looking for an optional bundled toolchain.
+    let inherited_path = std::env::var_os("PATH");
+    if let Some(path) = &inherited_path {
+        command.env("PATH", path);
+    }
+    for key in ["RUSTUP_HOME", "CARGO_HOME"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let path = inherited_path.unwrap_or_default();
     if std::env::split_paths(&path).any(|dir| dir.join("cargo.exe").is_file()) {
         return;
     }
@@ -144,7 +169,12 @@ pub fn shell_label() -> &'static str {
 pub struct Session {
     parser: Arc<Mutex<Parser>>,
     input: Sender<Vec<u8>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     master: Option<Box<dyn MasterPty + Send>>,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    drained: Arc<(Mutex<bool>, Condvar)>,
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     killer: Box<dyn ChildKiller + Send + Sync>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -194,6 +224,8 @@ impl Session {
         {
             let (mut reader, mut writer, mut child) = (reader, writer, child);
             let killer = child.clone_killer();
+            let master = Arc::new(Mutex::new(Some(pair.master)));
+            let drained = Arc::new((Mutex::new(false), Condvar::new()));
 
             // 書き込みはパイプが詰まると止まるので、専用のスレッドで行う。
             std::thread::spawn(move || {
@@ -205,6 +237,7 @@ impl Session {
             });
 
             let (shared, replies, notify) = (parser.clone(), input.clone(), wake.clone());
+            let reader_drained = drained.clone();
             std::thread::spawn(move || {
                 let mut buffer = [0u8; 8192];
                 loop {
@@ -219,16 +252,30 @@ impl Session {
                         }
                     }
                 }
+                // Parser updates precede completion publication.
+                *lock(&reader_drained.0) = true;
+                reader_drained.1.notify_all();
+                notify();
             });
 
             let status = exit.clone();
+            let exit_master = master.clone();
+            let exit_drained = drained.clone();
             std::thread::spawn(move || {
                 let code = child.wait().map_or(1, |s| s.exit_code());
+                // ConPTY may not close its output pipe until the master is
+                // closed. Close off-thread with the reader still draining.
+                // Never hold the master mutex while ClosePseudoConsole runs.
+                close_master(&exit_master);
+                // A descendant may keep the output pipe active indefinitely.
+                // Publish the exit within a bounded interval, but don't
+                // recycle the old tab until the reader has actually finished.
+                wait_for_drain(&exit_drained, std::time::Duration::from_secs(2));
                 *lock(&status) = Some(code);
                 wake();
             });
 
-            Ok(Self { parser, input, master: Some(pair.master), killer, exit, size: (rows, cols) })
+            Ok(Self { parser, input, master, drained, killer, exit, size: (rows, cols) })
         }
     }
 
@@ -254,15 +301,29 @@ impl Session {
         }
         self.size = (rows, cols);
         resize_screen(&mut lock(&self.parser), rows, cols);
+        // シェルの終了直後などは失敗するが、画面側の大きさは合わせてある。
+        let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(master) = &self.master {
-            // シェルの終了直後などは失敗するが、画面側の大きさは合わせてある。
-            let _ = master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+            let _ = master.resize(size);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if let Some(master) = lock(&self.master).as_ref() {
+            let _ = master.resize(size);
         }
     }
 
     /// シェルが終了していれば終了コード。
     pub fn exit_code(&self) -> Option<u32> {
         *lock(&self.exit)
+    }
+
+    /// Only recycle an exited runner after its parser no longer receives bytes.
+    pub fn can_reuse(&self) -> bool {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        { self.exit_code().is_some() && *lock(&self.drained.0) }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        { self.exit_code().is_some() }
     }
 }
 
@@ -281,10 +342,22 @@ impl Drop for Session {
         }
         // ClosePseudoConsole は出力が読み切られるまで戻らないことがあるので、UI では待たない。
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        if let Some(master) = self.master.take() {
-            std::thread::spawn(move || drop(master));
-        }
+        close_master(&self.master);
     }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn close_master(master: &Mutex<Option<Box<dyn MasterPty + Send>>>) {
+    let owned = lock(master).take();
+    if let Some(master) = owned {
+        std::thread::spawn(move || drop(master));
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn wait_for_drain(drained: &(Mutex<bool>, Condvar), timeout: std::time::Duration) {
+    drop(drained.1.wait_timeout_while(lock(&drained.0), timeout, |done| !*done)
+        .unwrap_or_else(PoisonError::into_inner));
 }
 
 #[cfg(test)]
@@ -311,7 +384,12 @@ impl Session {
         Self {
             parser: Arc::new(Mutex::new(parser)),
             input: channel().0,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             master: None,
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            master: Arc::new(Mutex::new(None)),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            drained: Arc::new((Mutex::new(true), Condvar::new())),
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             killer: Box::new(NoChild),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -327,6 +405,71 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn runner_is_a_single_command_argument() {
+        let line = "echo hello; echo world";
+        let command = runner_command(None, line.to_owned());
+        let args = command.get_argv();
+        assert_eq!(args[args.len() - 1], line);
+        assert_eq!(args[args.len() - 2], if cfg!(windows) { "-Command" } else { "-c" });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_keeps_parent_path_even_without_a_bundled_toolchain() {
+        if let Some(path) = std::env::var_os("PATH") {
+            let command = shell_command(None, false);
+            let actual: Vec<_> = std::env::split_paths(command.get_env("PATH").unwrap()).collect();
+            let inherited: Vec<_> = std::env::split_paths(&path).collect();
+            assert!(actual.ends_with(&inherited));
+        }
+    }
+
+    #[test]
+    fn insert_counts_respect_row_and_scroll_margins() {
+        let mut parser = vt100::Parser::new(4, 5, 10);
+        parser.process(b"top\r\nabc\r\nDEF\r\nend\x1b[2;3r\x1b[1;1H\x1b[100L");
+        assert_eq!(parser.screen().contents(), "top\nabc\nDEF\nend");
+        parser.process(b"\x1b[2;2H\x1b[100@");
+        assert_eq!(parser.screen().contents(), "top\na\nDEF\nend");
+        parser.process(b"\x1b[100L");
+        assert_eq!(parser.screen().contents(), "top\n\n\nend");
+        parser.process(b"\x1b[100T");
+        assert_eq!(parser.screen().contents(), "top\n\n\nend");
+    }
+
+    #[test]
+    fn insertion_does_not_leave_half_of_a_wide_cell() {
+        let mut parser = vt100::Parser::new(2, 5, 10);
+        parser.process("日ab\x1b[1;2H\x1b[2@".as_bytes());
+        for col in 0..5 {
+            let cell = parser.screen().cell(0, col).unwrap();
+            if cell.is_wide() {
+                assert!(col < 4 && parser.screen().cell(0, col + 1).unwrap().is_wide_continuation());
+            }
+            if cell.is_wide_continuation() {
+                assert!(col > 0 && parser.screen().cell(0, col - 1).unwrap().is_wide());
+            }
+        }
+    }
+
+    #[test]
+    fn ed3_clears_only_history_and_ed2_keeps_it() {
+        let mut parser = vt100::Parser::new(2, 10, 10);
+        parser.process(b"a\r\nb\r\nc\x1b[2J");
+        parser.screen_mut().set_scrollback(usize::MAX);
+        assert_eq!(parser.screen().scrollback(), 1);
+        parser.screen_mut().set_scrollback(0);
+        parser.process(b"\x1b[1;1Hlive");
+        let revision = parser.screen().selection_revision();
+        let before = parser.screen().contents();
+        parser.process(b"\x1b[3J");
+        parser.screen_mut().set_scrollback(usize::MAX);
+        assert_eq!(parser.screen().scrollback(), 0);
+        assert_eq!(parser.screen().contents(), before);
+        assert_ne!(parser.screen().selection_revision(), revision);
+    }
 
     #[test]
     fn replies_to_cursor_and_device_queries() {
@@ -541,6 +684,41 @@ mod tests {
         assert_eq!(session.exit_code(), None);
         session.send("exit 7\r".as_bytes());
         wait_for(&session, "終了", |s| s.exit_code().is_some());
+        assert_eq!(session.exit_code(), Some(7));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drain_timeout_does_not_mark_reader_complete() {
+        let drained = (Mutex::new(false), Condvar::new());
+        wait_for_drain(&drained, Duration::from_millis(10));
+        assert!(!*lock(&drained.0));
+        *lock(&drained.0) = true;
+        wait_for_drain(&drained, Duration::from_secs(2));
+        assert!(*lock(&drained.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_runner_drains_tail_before_reuse() {
+        let line = "1..200 | ForEach-Object { Write-Output ('line-' + $_) }; Write-Output 'TAIL-RECEIVED'; exit 9";
+        let mut command = runner_command(None, line.to_owned());
+        command.get_argv_mut().insert(1, "-NoProfile".into());
+        let session = Session::spawn(command, 10, 80, || {}).expect("start isolated runner");
+        wait_for(&session, "runner exit", |s| s.exit_code().is_some());
+        wait_for(&session, "reader drain", Session::can_reuse);
+        assert_eq!(session.exit_code(), Some(9));
+        assert!(screen_contains(&session, "TAIL-RECEIVED"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_runner_uses_a_fresh_pty_command_and_exits() {
+        let mut command = runner_command(None, "Write-Output ('RC-' + 'OWN-RUNNER'); exit 7".to_owned());
+        command.get_argv_mut().insert(1, "-NoProfile".into());
+        let session = Session::spawn(command, 10, 80, || {}).expect("start isolated runner");
+        wait_for(&session, "runner output", |s| screen_contains(s, "RC-OWN-RUNNER"));
+        wait_for(&session, "runner exit", |s| s.exit_code().is_some());
         assert_eq!(session.exit_code(), Some(7));
     }
 

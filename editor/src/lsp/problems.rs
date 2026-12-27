@@ -93,9 +93,25 @@ fn merged<'a>(
     plugin: &'a [(PathBuf, Vec<Diagnostic>)],
 ) -> Vec<(&'a Path, Vec<&'a Diagnostic>)> {
     let mut files: BTreeMap<String, (&Path, Vec<&Diagnostic>)> = BTreeMap::new();
-    let plugin = plugin.iter().map(|(path, list)| (path.as_path(), list.as_slice()));
-    for (path, list) in service.all_diagnostics().chain(plugin) {
-        files.entry(super::path_key(path)).or_insert_with(|| (path, Vec::new())).1.extend(list);
+    #[cfg(windows)]
+    let mut aliases: BTreeMap<String, Option<&Path>> = BTreeMap::new();
+    for (path, list) in service.all_diagnostics() {
+        let key = super::path_key(path);
+        #[cfg(windows)]
+        aliases.entry(key.to_ascii_lowercase()).and_modify(|known| {
+            if *known != Some(path) { *known = None; }
+        }).or_insert(Some(path));
+        files.entry(key).or_insert_with(|| (path, Vec::new())).1.extend(list);
+    }
+    for (path, list) in plugin {
+        let key = super::path_key(path);
+        #[cfg(windows)]
+        let key = if !files.contains_key(&key) {
+            aliases.get(&key.to_ascii_lowercase()).and_then(|known| *known)
+                .filter(|known| super::diagnostic_alias(known, path))
+                .map_or(key, super::path_key)
+        } else { key };
+        files.entry(key).or_insert_with(|| (path, Vec::new())).1.extend(list);
     }
     files.into_values().collect()
 }
@@ -263,10 +279,18 @@ pub fn problems_ui(
                         item_row(&painter, theme, rect, diagnostic);
                         let start = diagnostic.span.start;
                         if response.clicked() {
-                            actions.push(AppAction::OpenFileAt {
-                                path: file.path.to_path_buf(),
-                                line: start.line,
-                                col: start.col,
+                            // The merged UI may contain both LSP and plugin diagnostics for
+                            // the same file. Preserve origin, not the untrusted source label.
+                            let plugin_path = plugin.iter().find_map(|(path, list)| {
+                                list.iter().any(|d| std::ptr::eq(d, diagnostic)).then_some(path)
+                            });
+                            actions.push(match plugin_path {
+                                Some(path) => AppAction::OpenPluginDiagnosticAt {
+                                    path: path.clone(), line: start.line, col: start.col,
+                                },
+                                None => AppAction::OpenFileAt {
+                                    path: file.path.to_path_buf(), line: start.line, col: start.col,
+                                },
                             });
                         }
                         response.context_menu(|ui| {

@@ -66,6 +66,7 @@ pub struct Needle {
     folded: Vec<char>,
     /// 単語単位や正規表現の検索。Some のときはこちらで探す。
     pattern: Option<regex::Regex>,
+    whole_word: bool,
 }
 
 /// 文字数が変わらない簡易的な小文字化(列番号がずれないようにする)。
@@ -82,16 +83,17 @@ impl Needle {
         } else {
             text.to_owned()
         };
-        Self { case_sensitive, text, folded, pattern: None }
+        Self { case_sensitive, text, folded, pattern: None, whole_word: false }
     }
 
     /// 単語単位・正規表現の指定を反映する。正規表現が不正なら理由を返す。
     pub fn with_options(text: &str, case_sensitive: bool, whole_word: bool, is_regex: bool) -> Result<Self, String> {
         let mut needle = Self::new(text, case_sensitive);
+        needle.whole_word = whole_word;
         if text.is_empty() || (!whole_word && !is_regex) {
             return Ok(needle);
         }
-        let mut source = if is_regex { text.to_owned() } else { regex::escape(text) };
+        let source = if is_regex { text.to_owned() } else { regex::escape(text) };
         let build = |source: &str| {
             regex::RegexBuilder::new(source).case_insensitive(!case_sensitive).build().map_err(|e| {
                 // 説明の最後の行が、原因を 1 文で表している。
@@ -99,11 +101,6 @@ impl Needle {
                 message.lines().last().map(|l| l.trim_start_matches("error: ").to_owned()).unwrap_or_else(|| t("Invalid regular expression").into_owned())
             })
         };
-        if whole_word {
-            // 対にならない括弧は、囲むと正しい式になってしまうので、先に単独で調べる。
-            build(&source)?;
-            source = format!(r"\b(?:{source})\b");
-        }
         let pattern = build(&source)?;
         needle.pattern = Some(pattern);
         Ok(needle)
@@ -119,7 +116,13 @@ impl Needle {
         if let Some(pattern) = &self.pattern {
             let (mut byte, mut chars) = (0, 0);
             // 空の一致(`a*` など)は表示できないので数えない。
-            for m in pattern.find_iter(line).filter(|m| !m.is_empty()).take(limit) {
+            for (i, m) in pattern.find_iter(line).enumerate() {
+                if found.len() == limit || (i.is_multiple_of(4096) && cancel.load(Ordering::Relaxed)) {
+                    break;
+                }
+                if m.is_empty() || self.whole_word && !crate::editor::whole_word_at(line, m.start(), m.end()) {
+                    continue;
+                }
                 chars += line[byte..m.start()].chars().count();
                 byte = m.start();
                 found.push((chars, m.as_str().chars().count()));
@@ -281,6 +284,20 @@ mod tests {
             .into_iter()
             .map(|m| (m.line, m.col))
             .collect()
+    }
+
+    #[test]
+    fn whole_word_matches_punctuation_edges_like_editor() {
+        for (query, text, expected) in [
+            ("C++", "C++ AC++ C++X", vec![(1, 1), (1, 10)]),
+            (".env", ".env x.env .environment", vec![(1, 1), (1, 7)]),
+            ("foo()", "foo(); xfoo()", vec![(1, 1)]),
+        ] {
+            let needle = Needle::with_options(query, true, true, false).unwrap();
+            let found: Vec<_> = search_text(text, &needle, 10, &AtomicBool::new(false))
+                .into_iter().map(|m| (m.line, m.col)).collect();
+            assert_eq!(found, expected, "{query}");
+        }
     }
 
     #[test]

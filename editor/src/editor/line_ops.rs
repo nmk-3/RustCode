@@ -31,6 +31,15 @@ pub fn continues_word(left: Option<char>, right: Option<char>) -> bool {
     left.is_some_and(is_word) && right.is_some_and(is_word)
 }
 
+/// Check the actual edges of a nonempty match, rather than forcing regex
+/// word boundaries on punctuation such as C++ or .env.
+pub(crate) fn whole_word_at(text: &str, start: usize, end: usize) -> bool {
+    let found = &text[start..end];
+    !found.is_empty()
+        && !continues_word(text[..start].chars().next_back(), found.chars().next())
+        && !continues_word(text[end..].chars().next(), found.chars().next_back())
+}
+
 /// カーソルに接する単語。空白の中ならカーソル位置の空範囲を返す。
 pub fn word_around(text: &str, at: usize) -> (usize, usize) {
     let byte = byte_of(text, at);

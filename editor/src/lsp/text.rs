@@ -160,7 +160,8 @@ pub(crate) fn lexical_key(path: &Path) -> String {
 /// Resolve an existing directory entry's stored spelling, not its file ID.
 /// Opening a reparse point itself keeps leaf links and sibling hard links distinct.
 #[cfg(windows)]
-fn entry_spelling(path: &Path) -> Option<PathBuf> {
+pub(crate) fn entry_spelling(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() || !plain_windows_spelling(path) { return None; }
     use std::path::{Component, Prefix};
     use std::os::windows::{ffi::OsStringExt, fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -226,6 +227,55 @@ pub(crate) fn current_document_alias(current: &Path, requested: &Path) -> bool {
         if ok == 0 || info.Flags != 0 { return false; }
     }
     true
+}
+
+/// Bounded, short-lived *display-only* proof cache. Diagnostic rows retain their
+/// original path for any actual Open action; permission checks, write/rename
+/// targets, and current_document_alias itself never consult this cache.
+#[cfg(windows)]
+pub(crate) fn diagnostic_alias(known: &Path, requested: &Path) -> bool {
+    use std::{cell::RefCell, collections::HashMap, time::{Duration, Instant}};
+    const TTL: Duration = Duration::from_millis(500);
+    const WINDOW: Duration = Duration::from_millis(100);
+    const MAX_PROBES: usize = 32;
+    const MAX_ENTRIES: usize = 1024;
+    struct Cache {
+        at: Instant,
+        probes: usize,
+        results: HashMap<(String, String), (Instant, bool)>,
+    }
+    thread_local! {
+        static CACHE: RefCell<Cache> = RefCell::new(Cache {
+            at: Instant::now(), probes: 0, results: HashMap::new(),
+        });
+    }
+
+    let actual = lexical_key(known);
+    let alias = lexical_key(requested);
+    if actual == alias { return true; }
+    if actual.len() > 4096 || alias.len() > 4096 || !actual.eq_ignore_ascii_case(&alias) {
+        return false;
+    }
+    let pair = (actual, alias);
+    let now = Instant::now();
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((checked, matches)) = cache.results.get(&pair)
+            && now.duration_since(*checked) < TTL
+        { return *matches; }
+        if now.duration_since(cache.at) >= WINDOW {
+            cache.at = now;
+            cache.probes = 0;
+            cache.results.retain(|_, (checked, _)| now.duration_since(*checked) < TTL);
+        }
+        // Never issue unbounded filesystem probes in a paint pass. An unchecked
+        // or expired candidate is shown separately until a later proof succeeds.
+        if cache.probes >= MAX_PROBES || cache.results.len() >= MAX_ENTRIES { return false; }
+        cache.probes += 1;
+        let matches = current_document_alias(known, requested);
+        cache.results.insert(pair, (now, matches));
+        matches
+    })
 }
 
 /// Never assume that a Windows path is case-insensitive. NTFS can have

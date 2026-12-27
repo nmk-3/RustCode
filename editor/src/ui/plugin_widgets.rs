@@ -192,7 +192,12 @@ impl Cx<'_> {
                 let draft_id = self.id(id).with("draft");
                 let stored = self.values.get(id).and_then(Value::as_f64).unwrap_or(*min);
                 let mut value = ui.data(|d| d.get_temp::<f64>(draft_id)).unwrap_or(stored);
-                let mut slider = egui::Slider::new(&mut value, *min..=*max);
+                // Always-clamping also rounds a stored value while drawing,
+                // which must not trigger a plugin command. Commit typed values
+                // only when the numeric field finishes editing.
+                let mut slider = egui::Slider::new(&mut value, *min..=*max)
+                    .clamping(egui::SliderClamping::Edits)
+                    .update_while_editing(false);
                 if *step > 0.0 {
                     slider = slider.step_by(*step);
                 }
@@ -786,6 +791,16 @@ mod tests {
         // 描き直しても、利用者の開閉を保つ。
         page.frame(Vec::new());
         assert!(!page.has("内側") && page.has("隠れた"));
+    }
+
+    #[test]
+    fn untouched_slider_does_not_emit_a_change_for_unaligned_value() {
+        let mut page = Page::new(json!([
+            { "type": "slider", "id": "s", "min": 0, "max": 100, "step": 10, "value": 5, "command": "run" }
+        ]));
+        for _ in 0..3 {
+            assert!(page.frame(Vec::new()).is_empty());
+        }
     }
 
     #[test]

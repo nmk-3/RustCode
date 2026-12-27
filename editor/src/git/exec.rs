@@ -156,6 +156,11 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
             disable_repo_filters(dir, &mut command)?;
         }
     }
+    // The editor always supplies UTF-8 commit messages; do not label them with
+    // a different encoding inherited from the repository or global config.
+    if args.first() == Some(&"commit") {
+        command.args(["-c", "i18n.commitEncoding=UTF-8"]);
+    }
     command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
         command.stdin(Stdio::piped());
@@ -166,6 +171,9 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
     // `cmd\git.exe` はすぐに本体を起動するので、最初からジョブに入れて起動する。
     let (mut child, job): (_, Option<Arc<Job>>) = match &cancel {
         Some(cancel) => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let (child, job) = Job::spawn_detached(&mut command).map_err(failed)?;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let (child, job) = Job::spawn(&mut command).map_err(failed)?;
             let job = Arc::new(job);
             cancel.hold(Some(job.clone()));
@@ -174,13 +182,26 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
             }
             (child, Some(job))
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        None if write => {
+            let (child, job) = Job::spawn_detached(&mut command).map_err(failed)?;
+            (child, Some(Arc::new(job)))
+        }
+        #[cfg(windows)]
+        None if write => {
+            let (child, job) = Job::spawn(&mut command).map_err(failed)?;
+            (child, Some(Arc::new(job)))
+        }
         _ => (command.spawn().map_err(failed)?, None),
     };
     // 大きな入力と出力が互いに待ち合わないように、書き込みは別スレッドで行う。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let bounded = job.is_some();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let bounded = false;
+    #[cfg(windows)]
+    let writer = child.stdin.take().map(|stdin| WindowsInput::start(stdin, input.unwrap_or_default()));
+    #[cfg(not(windows))]
     let writer = (!bounded).then(|| child.stdin.take()).flatten().map(|mut stdin| {
         let input = input.unwrap_or_default().to_vec();
         std::thread::spawn(move || {
@@ -194,11 +215,17 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
         Some(job) => capture_job(&mut child, job),
         None => child.wait_with_output(),
     };
-    if let Some(cancel) = &cancel {
-        cancel.hold(None);
+    #[cfg(windows)]
+    if let Some(writer) = writer {
+        writer.finish(job.as_deref());
     }
+    #[cfg(not(windows))]
     if let Some(writer) = writer {
         let _ = writer.join();
+    }
+    // Cancellation must continue to own the job until all pipe work has stopped.
+    if let Some(cancel) = &cancel {
+        cancel.hold(None);
     }
     let output = output.map_err(failed)?;
     if let Some(cancel) = &cancel
@@ -223,8 +250,133 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
     Ok(Output { ok: output.status.success(), exit_code: output.status.code(), stdout: output.stdout, stderr })
 }
 
+/// A successful Git process can leave a descendant holding the read end of
+/// stdin. Stop synchronous writes after the direct process exits, just as
+/// stdout/stderr capture is bounded. Do not kill normal background children.
+#[cfg(windows)]
+struct WindowsInput {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+#[cfg(windows)]
+impl WindowsInput {
+    fn start(mut stdin: std::process::ChildStdin, input: &[u8]) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let input = input.to_vec();
+        let thread = std::thread::spawn(move || {
+            let mut rest = input.as_slice();
+            while !rest.is_empty() && !worker_stop.load(Ordering::Acquire) {
+                let chunk = &rest[..rest.len().min(16 * 1024)];
+                match stdin.write(chunk) {
+                    Ok(0) => break,
+                    Ok(n) => rest = &rest[n..],
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { stop, thread }
+    }
+
+    fn finish(self, job: Option<&Job>) {
+        use std::os::windows::io::AsRawHandle;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::HANDLE;
+        // Using the owned JoinHandle keeps the native thread handle alive for
+        // every call, including a race in which the worker has just exited.
+        #[link(name = "kernel32")]
+        unsafe extern "system" { fn CancelSynchronousIo(thread: HANDLE) -> i32; }
+        self.stop.store(true, Ordering::Release);
+        let cancel_for = |duration| {
+            let until = Instant::now() + duration;
+            while !self.thread.is_finished() && Instant::now() < until {
+                // SAFETY: the handle still belongs to this JoinHandle. Retry
+                // because the worker may have passed its stop check but not
+                // yet entered the kernel write when the first cancellation ran.
+                unsafe { CancelSynchronousIo(self.thread.as_raw_handle()); }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.thread.is_finished()
+        };
+        if !cancel_for(Duration::from_millis(250)) {
+            // Rare driver/cancellation failure: close the job's inherited
+            // read ends rather than blocking the UI. The normal successful
+            // path never terminates background descendants.
+            if let Some(job) = job { job.terminate(); }
+            let _ = cancel_for(Duration::from_secs(1));
+        }
+        if self.thread.is_finished() {
+            let _ = self.thread.join();
+        }
+        // Last resort: dropping a JoinHandle is nonblocking. The stop flag
+        // remains set and the thread owns its pipe and bytes, so it can never
+        // reference freed state or start another write after cancellation.
+    }
+}
+
 /// ジョブで回収する間に、標準出力と標準エラーを並行して読み取る。
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
+    use std::os::windows::io::AsRawHandle;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    fn drain(mut pipe: impl Read + AsRawHandle, finished: &AtomicBool) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 16384];
+        let mut ended = None;
+        loop {
+            let done = finished.load(Ordering::Acquire);
+            if done && ended.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(250) { break; }
+            let mut available = 0u32;
+            // Peek does not consume bytes. This is the sole reader, so reading
+            // at most the reported bytes cannot wait on an idle descendant.
+            let rc = unsafe {
+                PeekNamedPipe(pipe.as_raw_handle(), std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut available, std::ptr::null_mut())
+            };
+            if rc == 0 {
+                let err = io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(109 | 232 | 233)) { break; }
+                return Err(err);
+            }
+            if available == 0 {
+                if done { break; }
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let limit = (available as usize).min(buffer.len());
+            match pipe.read(&mut buffer[..limit]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let take = n.min((16 * 1024 * 1024usize).saturating_sub(bytes.len()));
+                    bytes.extend_from_slice(&buffer[..take]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(bytes)
+    }
+
+    let stdout = child.stdout.take().ok_or_else(|| io::Error::other("missing stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| io::Error::other("missing stderr"))?;
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let output = scope.spawn(|| drain(stdout, &finished));
+        let errors = scope.spawn(|| drain(stderr, &finished));
+        let status = job.wait_releasing_on_success(child);
+        finished.store(true, Ordering::Release);
+        if status.is_err() { job.terminate(); }
+        let stdout = output.join().map_err(|_| io::Error::other("git stdout reader stopped"))??;
+        let stderr = errors.join().map_err(|_| io::Error::other("git stderr reader stopped"))??;
+        Ok(ChildOutput { status: status?, stdout, stderr })
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
     fn read_all(pipe: Option<impl Read>) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -851,6 +1003,44 @@ mod tests {
         assert!(out.status.success());
         assert_eq!(out.stdout, data);
         assert!(out.stderr.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::zombie_processes)] // deliberately inherited descendant; isolated outer job reaps it
+    fn windows_job_capture_does_not_wait_for_inherited_output_handles() {
+        use std::time::{Duration, Instant};
+        const MODE: &str = "RUSTCODE_TEST_WINDOWS_GIT_CAPTURE_MODE";
+        const TEST: &str = "windows_job_capture_does_not_wait_for_inherited_output_handles";
+        match std::env::var(MODE).as_deref() {
+            Ok("descendant") => {
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            Ok("direct") => {
+                let _child = Command::new(std::env::current_exe().unwrap())
+                    .env(MODE, "descendant").args([TEST, "--nocapture"]).spawn().unwrap();
+                println!("DIRECT_GIT_CHILD_DONE");
+                return;
+            }
+            _ => {}
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(MODE, "direct").args([TEST, "--nocapture"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let started = Instant::now();
+        let (mut child, job) = Job::spawn(&mut command).unwrap();
+        // Neither direct child nor its descendant reads stdin; this is larger
+        // than a pipe buffer and forces the input writer to wait.
+        let writer = WindowsInput::start(child.stdin.take().unwrap(), &vec![b'x'; 512 * 1024]);
+        let result = capture_job(&mut child, &job);
+        writer.finish(Some(&job));
+        // This isolated test owns the descendant; always stop it afterward.
+        job.terminate();
+        let result = result.unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("DIRECT_GIT_CHILD_DONE"));
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 
     #[cfg(windows)]

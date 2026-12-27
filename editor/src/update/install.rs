@@ -140,6 +140,14 @@ pub(super) struct Installation {
 impl Installation {
     pub fn detect() -> Option<Self> {
         let installation = Self::open(registered_root()?).ok()?;
+        // Orphaned downloads are removed only with no other installed
+        // instance using this cache. Hold the same stable lease as apply.
+        installation.windows.unlock().ok()?;
+        if installation.windows.try_lock().is_ok() {
+            cleanup_partial_downloads(&installation.cache);
+            installation.windows.unlock().ok()?;
+        }
+        installation.windows.try_lock_shared().ok()?;
         // セットアップ自身の実行中には消せないため、更新後の初回起動で片付ける。
         cleanup_old(&installation.cache, CURRENT);
         Some(installation)
@@ -177,6 +185,13 @@ impl Installation {
         let pair = read_evidence();
         Notes::open_setup(&self.cache, &self.root.join("RELEASE_NOTES.md"),
             pair.as_ref().map(|(prior, target)| (prior.as_str(), target.as_str())))
+    }
+
+    pub(super) fn worker_lease(&self) -> Result<File, Failure> {
+        let lease = OpenOptions::new().read(true).write(true)
+            .open(self.cache.join("windows.lock")).map_err(|_| Failure::Disk)?;
+        lease.try_lock_shared().map_err(|_| Failure::Disk)?;
+        Ok(lease)
     }
 
     pub(super) fn last_window(&self) -> bool {
@@ -245,6 +260,220 @@ mod language_tests {
 }
 
 /// 適用済みや飛び越えた旧版のセットアップを片付ける。新しい版のキャッシュは残す。
+const DOWNLOAD_STAGE_PREFIX: &str = "rustcode-install-stage-";
+const DOWNLOAD_MARKER: &str = "download-v2.json";
+
+fn download_stage_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|tail| {
+        tail.len() == 6 && tail.bytes().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// The marker binds the exact existing cache, directory, marker inode and
+/// partial-download inode. A filename alone never authorizes removal.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadMarker {
+    schema: u8,
+    cache: [u32; 5],
+    stage: [u32; 5],
+    marker: [u32; 5],
+    partial: [u32; 5],
+    name: String,
+    version: String,
+    size: u64,
+}
+
+fn download_identity(file: &File, directory: bool) -> Result<[u32; 5], Failure> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: live file handle and exact aligned native output.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+        || (!directory && info.nNumberOfLinks != 1)
+        || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
+    {
+        return Err(Failure::Invalid);
+    }
+    Ok([info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+        info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime])
+}
+
+fn open_download_member(path: &Path, directory: bool, delete: bool) -> Result<File, Failure> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | if delete { DELETE } else { 0 })
+        // Prevent renaming/replacing this directory entry while pinned.
+        .share_mode(if delete && !directory { FILE_SHARE_READ } else { FILE_SHARE_READ | FILE_SHARE_WRITE })
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | if directory { FILE_FLAG_BACKUP_SEMANTICS } else { 0 })
+        .open(path).map_err(|_| Failure::Disk)?;
+    download_identity(&file, directory)?;
+    Ok(file)
+}
+
+fn remove_download_handle(file: File) -> Result<(), Failure> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: live DELETE-access handle, exact information class/output size.
+    // A nonempty directory cannot be removed; no traversal or path deletion.
+    if unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo,
+        (&raw const info).cast(), std::mem::size_of_val(&info) as u32) } == 0 {
+        return Err(Failure::Disk);
+    }
+    Ok(()) // Drop final handle and apply the disposition to this identity.
+}
+
+fn marked_download(cache: &Path, release: &Release) -> Result<(tempfile::TempDir, tempfile::NamedTempFile), Failure> {
+    use super::super::archive_apply as security;
+    security::plain_chain(cache).map_err(|_| Failure::Invalid)?;
+    security::protected(cache).map_err(|_| Failure::Invalid)?;
+    let cache_handle = open_download_member(cache, true, false)?;
+    let stage = tempfile::Builder::new().prefix(DOWNLOAD_STAGE_PREFIX)
+        .tempdir_in(cache).map_err(|_| Failure::Disk)?;
+    security::plain_chain(stage.path()).map_err(|_| Failure::Invalid)?;
+    security::acl_safe(stage.path(), true).map_err(|_| Failure::Invalid)?;
+    let stage_handle = open_download_member(stage.path(), true, false)?;
+    let partial = tempfile::Builder::new().prefix("partial-").tempfile_in(stage.path())
+        .map_err(|_| Failure::Disk)?;
+    let marker_path = stage.path().join(DOWNLOAD_MARKER);
+    let mut marker = OpenOptions::new().read(true).write(true).create_new(true).open(marker_path)
+        .map_err(|_| Failure::Disk)?;
+    let note = DownloadMarker {
+        schema: 2,
+        cache: download_identity(&cache_handle, true)?,
+        stage: download_identity(&stage_handle, true)?,
+        partial: download_identity(partial.as_file(), false)?,
+        marker: download_identity(&marker, false)?,
+        name: partial.path().file_name().and_then(|n| n.to_str()).ok_or(Failure::Invalid)?.to_owned(),
+        version: release.version.clone(),
+        size: release.size,
+    };
+    serde_json::to_writer(&mut marker, &note).map_err(|_| Failure::Disk)?;
+    marker.sync_all().map_err(|_| Failure::Disk)?;
+    Ok((stage, partial))
+}
+
+fn clean_marked_download(cache: &Path, stage: &Path) -> Result<(), Failure> {
+    use super::super::archive_apply as security;
+    use std::os::windows::fs::OpenOptionsExt;
+    if stage.parent() != Some(cache)
+        || !stage.file_name().and_then(|n| n.to_str()).is_some_and(|n| download_stage_name(n, DOWNLOAD_STAGE_PREFIX))
+    {
+        return Err(Failure::Invalid);
+    }
+    security::plain_chain(cache).map_err(|_| Failure::Invalid)?;
+    security::protected(cache).map_err(|_| Failure::Invalid)?;
+    security::plain_chain(stage).map_err(|_| Failure::Invalid)?;
+    security::acl_safe(stage, true).map_err(|_| Failure::Invalid)?;
+    security::stock_metadata(stage, true).map_err(|_| Failure::Invalid)?;
+    let cache_handle = open_download_member(cache, true, false)?;
+    let stage_handle = open_download_member(stage, true, true)?;
+    let marker = stage.join(DOWNLOAD_MARKER);
+    security::checked(&marker, false).map_err(|_| Failure::Invalid)?;
+    security::acl_safe(&marker, true).map_err(|_| Failure::Invalid)?;
+    security::stock_metadata(&marker, false).map_err(|_| Failure::Invalid)?;
+    let mut marker_file = OpenOptions::new().read(true).share_mode(1)
+        .custom_flags(0x0020_0000).open(&marker).map_err(|_| Failure::Disk)?;
+    let mut bytes = Vec::new();
+    (&mut marker_file).take(1025).read_to_end(&mut bytes).map_err(|_| Failure::Disk)?;
+    if bytes.len() > 1024 { return Err(Failure::Invalid); }
+    let note: DownloadMarker = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?;
+    if note.schema != 2 || !download_stage_name(&note.name, "partial-")
+        || release::numbers(&note.version).is_none() || !(1..=128 * 1024 * 1024).contains(&note.size)
+        || download_identity(&cache_handle, true)? != note.cache
+        || download_identity(&stage_handle, true)? != note.stage
+        || download_identity(&marker_file, false)? != note.marker
+    {
+        return Err(Failure::Invalid);
+    }
+    let partial = stage.join(&note.name);
+    let mut partial_exists = false;
+    for member in fs::read_dir(stage).map_err(|_| Failure::Disk)? {
+        let member = member.map_err(|_| Failure::Disk)?;
+        if member.file_name() == note.name.as_str() {
+            partial_exists = true;
+        } else if member.file_name() != DOWNLOAD_MARKER {
+            return Err(Failure::Invalid); // preserve every member of an unknown tree
+        }
+    }
+    let partial_handle = if partial_exists {
+        security::checked(&partial, false).map_err(|_| Failure::Invalid)?;
+        security::acl_safe(&partial, true).map_err(|_| Failure::Invalid)?;
+        security::stock_metadata(&partial, false).map_err(|_| Failure::Invalid)?;
+        let file = open_download_member(&partial, false, true)?;
+        if download_identity(&file, false)? != note.partial
+            || file.metadata().map_err(|_| Failure::Disk)?.len() > note.size {
+            return Err(Failure::Invalid);
+        }
+        Some(file)
+    } else { None };
+    drop(marker_file);
+    let marker_handle = open_download_member(&marker, false, true)?;
+    if download_identity(&marker_handle, false)? != note.marker { return Err(Failure::Invalid); }
+    // Exact object deletion, never remove_dir_all on an abandoned directory.
+    if let Some(file) = partial_handle { remove_download_handle(file)?; }
+    remove_download_handle(marker_handle)?;
+    remove_download_handle(stage_handle)
+}
+
+fn cleanup_partial_downloads(cache: &Path) {
+    let Ok(entries) = fs::read_dir(cache) else { return; };
+    for entry in entries.take(1024).flatten() {
+        if entry.file_name().to_str().is_some_and(|name| download_stage_name(name, DOWNLOAD_STAGE_PREFIX)) {
+            let _ = clean_marked_download(cache, &entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn installer_cleanup_requires_exact_marker_and_inode() {
+    if !crate::update::runtime_mutation_allowed() { return; }
+    let cache = tempfile::Builder::new().prefix("rustcode-install-cleanup-test-")
+        .tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let release = Release { version: "1.0.0".into(), size: 16, sha256: [0; 32] };
+    let Ok((stage, mut partial)) = marked_download(cache.path(), &release) else {
+        eprintln!("Skipping marked download fixture: private ACL/identity unavailable");
+        return;
+    };
+    partial.write_all(b"partial").unwrap();
+    let (retained, _) = partial.keep().unwrap();
+    drop(retained);
+    let clean = stage.keep();
+    let (stage, mut partial) = marked_download(cache.path(), &release).unwrap();
+    partial.write_all(b"original").unwrap();
+    let (retained, partial_path) = partial.keep().unwrap();
+    drop(retained);
+    let changed = stage.keep();
+    // Preserve the original inode elsewhere while putting a different file
+    // at its old name. A stale marker may not authorize deleting it.
+    fs::rename(&partial_path, cache.path().join("original-partial")).unwrap();
+    fs::write(&partial_path, b"user-file").unwrap();
+    let legacy = cache.path().join("rustcode-install-download-abcdef");
+    fs::write(&legacy, b"unmarked").unwrap();
+    let unmarked = cache.path().join("rustcode-install-stage-abcdef");
+    fs::create_dir(&unmarked).unwrap();
+    fs::write(unmarked.join("partial-abcdef"), b"unmarked").unwrap();
+    cleanup_partial_downloads(cache.path());
+    assert!(!clean.exists());
+    assert_eq!(fs::read(&partial_path).unwrap(), b"user-file");
+    assert!(changed.join(DOWNLOAD_MARKER).exists());
+    assert_eq!(fs::read(&legacy).unwrap(), b"unmarked");
+    assert_eq!(fs::read(unmarked.join("partial-abcdef")).unwrap(), b"unmarked");
+}
+
 pub(super) fn cleanup_old(cache: &Path, current: &str) {
     let Some(current) = release::numbers(current) else {
         return;
@@ -341,7 +570,12 @@ pub(super) fn prepare<R: Read>(
         return Ok(ready);
     }
     cancelled(stop)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(cache).map_err(|_| Failure::Disk)?;
+    // If a filesystem or ACL cannot support a durable identity marker, keep
+    // the old RAII-only download behavior; that file is never auto-reclaimed.
+    let (_stage, mut tmp) = match marked_download(cache, release) {
+        Ok((stage, tmp)) => (Some(stage), tmp),
+        Err(_) => (None, tempfile::NamedTempFile::new_in(cache).map_err(|_| Failure::Disk)?),
+    };
     verify(fetch()?, &mut tmp, release, stop)?;
     tmp.as_file().sync_all().map_err(|_| Failure::Disk)?;
     cancelled(stop)?;

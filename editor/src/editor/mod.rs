@@ -46,6 +46,8 @@ pub fn mapped_extensions() -> Vec<&'static str> {
 pub use self::history::UndoState;
 use self::intel::{IntelCommand, IntelFrame, IntelRequest, IntelState};
 pub use self::line_ops::EditCommand;
+pub(crate) use self::line_ops::whole_word_at;
+pub(crate) use self::ops::index_of_line_col;
 use self::matcher::Matcher;
 use self::ops::{Edit, Indent, Sel};
 use self::suggest::Suggest;
@@ -70,6 +72,7 @@ pub struct EditorOptions<'a> {
     pub diagnostics: &'a [Diagnostic],
     /// このファイルで言語サーバーが使える。
     pub lsp: bool,
+    pub hover_generation: Option<u64>,
     /// このエディターがフォーカスを取ってよい(分割時は操作中の側だけ)。
     pub focus_allowed: bool,
     /// プラグインが足した言語・スニペット・候補。
@@ -106,6 +109,13 @@ pub struct CursorInfo {
     /// このファイルで使っている字下げ: 1 段の幅と、空白かタブか。
     pub indent_size: usize,
     pub insert_spaces: bool,
+}
+
+/// Resolve a document's language before its first drawing pass, including plugin languages.
+pub(crate) fn document_language(doc: &Document, contributions: &crate::plugin::contrib::EditorContributions) -> String {
+    doc.language.as_deref().and_then(highlight::syntax_named)
+        .unwrap_or_else(|| plugin_lang::syntax_for(contributions, doc.path.as_deref(), doc.text.lines().next().unwrap_or("")))
+        .name.clone()
 }
 
 #[derive(Clone, Debug)]
@@ -196,6 +206,8 @@ struct DocView {
     detected: Option<(bool, Option<usize>)>,
     /// 画面に入る行数。
     page: usize,
+    // Last TextEdit wrap width together with the editor's total width.
+    page_wrap_width: Option<(f32, f32)>,
     /// 固定表示している見出しの数。
     sticky: usize,
     /// カーソルが固定表示に隠れないかを調べる残りのフレーム数と、前回の位置。
@@ -824,6 +836,49 @@ struct KeyContext<'a> {
     language: &'a str,
     indent: Indent,
     wrap: bool,
+    full: Rect,
+    minimap: bool,
+    style: Style<'a>,
+}
+
+/// A fresh wrapped galley is needed if editing/Undo happened earlier in the
+/// same frame. Egui caches the layout job; we only request this on a page key.
+fn wrapped_page_target(ui: &mut egui::Ui, view: &mut DocView, doc: &Document, head: usize, down: bool, how: &KeyContext) -> usize {
+    let key = view.layout_revision(doc);
+    let rows = layout_guard::visible_rows(how.full.height(), how.style.line_height);
+    if !view.layout_safety.check(&doc.text, rows, key) { return head; }
+    let width = how.full.width();
+    let char_width = ui.fonts_mut(|f| f.glyph_width(&how.style.font, '0'));
+    let digits = (doc.text.bytes().filter(|&b| b == b'\n').count() + 1).to_string().len().max(3);
+    let overhead = |w: f32| {
+        digits as f32 * char_width + 32.0
+            + if w > 320.0 { RULER_WIDTH } else { 0.0 }
+            + if how.minimap && w > 420.0 { MINIMAP_WIDTH } else { 0.0 }
+    };
+    let wrap_width = view.page_wrap_width.map_or(
+        width - overhead(width) - 36.0,
+        |(old_width, old_wrap)| old_wrap + width - overhead(width) - old_width + overhead(old_width),
+    ).max(1.0);
+    let mut job = view.layout.job(&doc.text, &how.style, Instant::now() + TYPING_BUDGET);
+    job.wrap.max_width = wrap_width;
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let rows = paint::Rows::new(&galley);
+    let row = rows.row_of(head);
+    // At a wrap boundary select the same visual row convention as Rows::row_of,
+    // not a cursor rectangle that may prefer the end of the preceding row.
+    let x = galley.rows.get(row).map_or(0.0, |r| {
+        let col = head.saturating_sub(rows.start_of(row)).min(r.char_count_excluding_newline().0);
+        r.pos.x + r.x_offset(egui::epaint::text::CharIndex(col))
+    });
+    let last = galley.rows.len().saturating_sub(1);
+    let page = if view.page == 0 { ((how.full.height() / how.style.line_height) as usize).saturating_sub(2).max(1) } else { view.page };
+    let destination = if down { row.saturating_add(page).min(last) } else { row.saturating_sub(page) };
+    if destination == row {
+        return if down { doc.text.chars().count() } else { 0 };
+    }
+    galley.rows.get(destination).map_or(head, |r| {
+        galley.cursor_from_pos(vec2(x, r.rect().center().y)).index.0
+    })
 }
 
 /// 字下げ・括弧の補完・undo などを TextEdit より先に処理し、そのイベントを取り除く。
@@ -898,10 +953,14 @@ fn handle_keys(ui: &mut egui::Ui, view: &mut DocView, id: Id, doc: &mut Document
                 view.select(&ctx, id, moved(target, shift));
             }
             Special::Page { down, shift } => {
-                let (line, col) = ops::line_col(&doc.text, sel.head);
-                let page = view.page.max(1);
-                let line = if down { line + page } else { line.saturating_sub(page).max(1) };
-                let target = ops::index_of_line_col(&doc.text, line, col);
+                let target = if how.wrap {
+                    wrapped_page_target(ui, view, doc, sel.head, down, how)
+                } else {
+                    let (line, col) = ops::line_col(&doc.text, sel.head);
+                    let page = view.page.max(1);
+                    let line = if down { line.saturating_add(page) } else { line.saturating_sub(page).max(1) };
+                    ops::index_of_line_col(&doc.text, line, col)
+                };
                 view.select(&ctx, id, moved(target, shift));
             }
             Special::Text(typed) => {
@@ -1096,6 +1155,12 @@ impl EditorView {
     /// ドキュメントの選択とスクロール位置。
     pub fn position_of(&self, doc_id: u64) -> Option<ViewPosition> {
         self.docs.get(&doc_id).map(|v| ViewPosition { sel: v.sel, offset: v.offset })
+    }
+
+    pub(crate) fn saved_cursor(&self, doc: &Document) -> (usize, usize, std::ops::Range<usize>) {
+        let sel = self.docs.get(&doc.id).map(|view| view.committed_sel).unwrap_or_default().clamp(doc.text.chars().count());
+        let (line, col) = ops::line_col(&doc.text, sel.head);
+        (line, col, sel.min()..sel.max())
     }
 
     /// 別の表示で使っていた位置を引き継ぐ。
@@ -1488,7 +1553,14 @@ impl EditorView {
                 self.find.open = false;
                 self.force_focus = true;
             }
-            let how = KeyContext { language: &syntax.name, indent, wrap: opts.word_wrap };
+            let font = FontId::monospace(opts.font_size);
+            let space_width = ui.fonts_mut(|f| f.glyph_width(&font, ' '));
+            let how = KeyContext { language: &syntax.name, indent, wrap: opts.word_wrap,
+                full, minimap: opts.minimap, style: Style {
+                    syntax, theme_name: opts.theme.syntax_key(), color: opts.theme.text,
+                    font, line_height, tab_spacing: (indent.size as f32 - 4.0) * space_width,
+                },
+            };
             handle_keys(ui, view, id, doc, &how);
         }
 
@@ -1563,7 +1635,9 @@ impl EditorView {
         let deadline = Instant::now() + if typing { TYPING_BUDGET } else { HIGHLIGHT_BUDGET };
         let wrap = opts.word_wrap;
         let cache = &mut view.layout;
+        let mut last_wrap_width = None;
         let mut layouter = |ui: &egui::Ui, buffer: &dyn TextBuffer, wrap_width: f32| {
+            if wrap && wrap_width.is_finite() { last_wrap_width = Some((full.width(), wrap_width)); }
             let mut job = cache.job(buffer.as_str(), &style, deadline);
             job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
             ui.fonts_mut(|f| f.layout_job(job))
@@ -1718,6 +1792,7 @@ impl EditorView {
         });
         let rejected = text.rejected();
         drop(text);
+        view.page_wrap_width = last_wrap_width;
         let notice = rejected.then(|| t("This edit was not applied because it would make the document too large to display safely.").into_owned());
         if rejected {
             if was_composing || ime_event || view.composing {
@@ -1937,6 +2012,7 @@ impl EditorView {
             focused,
             changed: doc.undo.version != version_before,
             enabled: opts.lsp,
+            hover_generation: opts.hover_generation,
             composing: view.busy(&doc.undo),
         };
         let changed = intel_frame.changed;

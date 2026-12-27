@@ -19,6 +19,22 @@ const MARKER: &str = "rustcode-archive.json";
 
 type Result<T> = std::result::Result<T, Failure>;
 
+fn lock_failure(error: fs::TryLockError) -> Failure {
+    if matches!(error, fs::TryLockError::WouldBlock) { Failure::Busy } else { Failure::Disk }
+}
+
+pub(super) fn startup_error_message(error: Failure) -> String {
+    let detail = if error == Failure::Busy {
+        "Another RustCode instance or updater is using this installation. Close other windows or wait for the update to finish, then reopen RustCode."
+    } else {
+        "RustCode could not safely verify or recover its update state. Keep the original installation, backups, and update recovery folder intact. Check ownership and permissions or contact RustCode support before attempting manual recovery."
+    };
+    match candidate().and_then(|candidate| candidate.map(|(root, _)| cache_path(&root)).transpose()) {
+        Ok(Some(cache)) => format!("{detail}\n\nRecovery folder: {}", super::archive::display_path(&cache)),
+        _ => detail.into(),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Marker {
@@ -152,8 +168,12 @@ fn candidate() -> Result<Option<(PathBuf, ArchiveKind)>> {
         return Ok(None);
     };
     let exe = std::env::current_exe().map_err(|_| Failure::Disk)?;
+    candidate_for_exe(&exe, kind)
+}
+
+fn candidate_for_exe(exe: &Path, kind: ArchiveKind) -> Result<Option<(PathBuf, ArchiveKind)>> {
     // A process mapped just before an exchange may now live in the old backup.
-    if recovery_path(&exe) {
+    if recovery_path(exe) {
         return Err(Failure::Disk);
     }
     let expected = if cfg!(windows) {
@@ -161,7 +181,12 @@ fn candidate() -> Result<Option<(PathBuf, ArchiveKind)>> {
     } else {
         "rustcode"
     };
-    if exe.file_name().and_then(|x| x.to_str()) != Some(expected) {
+    let Some(name) = exe.file_name().and_then(|x| x.to_str()) else {
+        return Ok(None);
+    };
+    // Case folding here identifies only a candidate executable, never an
+    // installation identity. The Windows branch below proves the stored name.
+    if !(if cfg!(windows) { name.eq_ignore_ascii_case(expected) } else { name == expected }) {
         return Ok(None);
     }
     let dir = exe.parent().ok_or(Failure::Invalid)?;
@@ -186,11 +211,165 @@ fn candidate() -> Result<Option<(PathBuf, ArchiveKind)>> {
     if recovery_path(&parent) {
         return Err(Failure::Disk);
     }
-    Ok(Some((
-        parent.join(root.file_name().ok_or(Failure::Invalid)?),
-        kind,
-    )))
+    let root = parent.join(root.file_name().ok_or(Failure::Invalid)?);
+    #[cfg(windows)]
+    let Some(root) = windows_candidate_root(&root, exe)? else {
+        return Ok(None);
+    };
+    Ok(Some((root, kind)))
 }
+#[cfg(windows)]
+fn windows_entry_identity(path: &Path, directory: bool) -> Result<(File, [u32; 5])> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    checked(path, directory)?;
+    // Pin the actual plain entry against rename/deletion while checking its
+    // final spelling; use only attribute access, not mutation privileges.
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|_| Failure::Disk)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: live handle and writable, correctly sized output structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+        || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
+        || (!directory && info.nNumberOfLinks != 1)
+    {
+        return Err(Failure::Invalid);
+    }
+    Ok((file, [
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        info.ftCreationTime.dwHighDateTime,
+        info.ftCreationTime.dwLowDateTime,
+    ]))
+}
+
+#[cfg(windows)]
+fn windows_in_transit(root: &Path) -> Result<PathBuf> {
+    // A cache alone cannot prove an exchange is in progress: older builds
+    // could have created an empty cache with a different spelling. Only
+    // the precise journal path permits the original recovery entry point.
+    // That entry point still validates all journal contents and its lease,
+    // root/owner/ACL/metadata before recovering anything.
+    if !exists(&cache_path(root)?.join("swap.json"))? {
+        return Err(Failure::Busy);
+    }
+    Ok(root.to_owned())
+}
+
+#[cfg(windows)]
+fn windows_candidate_root(root: &Path, exe: &Path) -> Result<Option<PathBuf>> {
+    // Keep the original exact cache-based recovery path when the live root
+    // is absent. Without a live entry, no alternate case spelling can be
+    // established safely (especially in case-sensitive NTFS directories).
+    if !exists(root)? {
+        return windows_in_transit(root).map(Some);
+    }
+    let exact_image_name = exe.file_name().is_some_and(|name| name == "rustcode.exe");
+    // Keep the legacy ordinary/manual path when canonicalization is not
+    // available. It still performs the original root, ACL and marker checks.
+    // A differently spelled image is not an installation without proof.
+    let stored_root = match fs::canonicalize(root) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return windows_in_transit(root).map(Some);
+        }
+        Err(_) if !exists(root)? => return windows_in_transit(root).map(Some),
+        Err(_) if exact_image_name => {
+            return if exists(exe)? {
+                Ok(Some(root.to_owned()))
+            } else {
+                windows_in_transit(root).map(Some)
+            };
+        }
+        Err(_) => return Err(Failure::Invalid),
+    };
+    if stored_root == root && exact_image_name {
+        return if exists(exe)? {
+            Ok(Some(root.to_owned()))
+        } else {
+            windows_in_transit(root).map(Some)
+        };
+    }
+    if stored_root.parent() != root.parent() || recovery_path(&stored_root) {
+        return if exact_image_name { Ok(Some(root.to_owned())) } else { Ok(None) };
+    }
+    // Ordinary source builds and non-eligible locations must retain manual
+    // startup. Never bypass a known genuine cache merely because its
+    // spelling differs; verify the original security boundary before
+    // acquiring additional handles on a candidate.
+    if verify_parent(&stored_root).is_err() {
+        return Ok(None);
+    }
+    match windows_resolve_case(root, exe, &stored_root) {
+        Ok(resolved) => {
+            if root != stored_root {
+                // Older builds could create a cache from the launch alias.
+                // Ignore an empty legacy cache, never move or delete it, and
+                // refuse any known alternate recovery/approval state.
+                let alias_cache = cache_path(root)?;
+                if exists(&alias_cache.join("swap.json"))?
+                    || exists(&alias_cache.join("pending-windows-update-v1"))?
+                {
+                    return Err(Failure::Busy);
+                }
+            }
+            Ok(Some(resolved))
+        }
+        Err(Failure::Busy) => Err(Failure::Busy),
+        Err(error) => {
+            // A deliberately renamed image, hard link, or otherwise
+            // ineligible copy may still run in manual mode. But never ignore
+            // an existing recovery folder under either exact spelling.
+            if exists(&cache_path(root)?)?
+                || exists(&cache_path(&stored_root)?)?
+                || exists(&marker_dir(&stored_root).join(MARKER))?
+            {
+                Err(error)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_resolve_case(root: &Path, exe: &Path, stored_root: &Path) -> Result<PathBuf> {
+    plain_chain(exe.parent().ok_or(Failure::Invalid)?)?;
+    plain_chain(root)?;
+    let (_root_pin, root_id) = windows_entry_identity(root, true)?;
+    plain_chain(stored_root)?;
+    let (_stored_root_pin, stored_root_id) = windows_entry_identity(stored_root, true)?;
+    if root_id != stored_root_id
+        || fs::canonicalize(root).map_err(|_| Failure::Disk)? != stored_root
+        || stored_root.parent() != root.parent()
+        || recovery_path(stored_root)
+    {
+        return Err(Failure::Invalid);
+    }
+    // The image may have disappeared during an existing transaction. Use
+    // its proven root spelling only to recover a preexisting exact cache.
+    if !exists(exe)? {
+        return windows_in_transit(stored_root);
+    }
+    let (_image_pin, image_id) = windows_entry_identity(exe, false)?;
+    let stored_exe = fs::canonicalize(exe).map_err(|_| Failure::Disk)?;
+    if stored_exe != stored_root.join("rustcode.exe") || recovery_path(&stored_exe) {
+        return Err(Failure::Invalid);
+    }
+    let (_stored_image_pin, stored_image_id) = windows_entry_identity(&stored_exe, false)?;
+    if image_id != stored_image_id {
+        return Err(Failure::Invalid);
+    }
+    Ok(stored_root.to_owned())
+}
+
 fn location() -> Result<(PathBuf, ArchiveKind)> {
     let (root, kind) = candidate()?.ok_or(Failure::Invalid)?;
     verify_root(&root, kind)?;
@@ -351,7 +530,7 @@ pub(super) fn posix_lease(cache: &Path, name: &std::ffi::CStr, shared: bool) -> 
         if created || before.mode() & 0o7777 != 0o664 {
             return Err(Failure::Invalid);
         }
-        file.try_lock().map_err(|_| Failure::Disk)?;
+        file.try_lock().map_err(lock_failure)?;
         let (parent, locked) = lease_metadata(cache, &dir, &path, &file)?;
         if parent.mode() & 0o077 != 0 || locked.mode() & 0o7777 != 0o664 {
             return Err(Failure::Invalid);
@@ -370,12 +549,12 @@ pub(super) fn posix_lease(cache: &Path, name: &std::ffi::CStr, shared: bool) -> 
             // Keep the inode in place. If another updater wins the conversion
             // gap, fail safely and let normal preflight retry the same lease.
             file.unlock().map_err(|_| Failure::Disk)?;
-            file.try_lock_shared().map_err(|_| Failure::Disk)?;
+            file.try_lock_shared().map_err(lock_failure)?;
         }
     } else if shared {
-        file.try_lock_shared().map_err(|_| Failure::Disk)?;
+        file.try_lock_shared().map_err(lock_failure)?;
     } else {
-        file.try_lock().map_err(|_| Failure::Disk)?;
+        file.try_lock().map_err(lock_failure)?;
     }
     let (_, locked) = lease_metadata(cache, &dir, &path, &file)?;
     if locked.mode() & 0o022 != 0 {
@@ -513,7 +692,7 @@ fn lease(cache: &Path) -> Result<File> {
         }
         Err(_) => return Err(Failure::Disk),
     };
-    file.try_lock_shared().map_err(|_| Failure::Disk)?;
+    file.try_lock_shared().map_err(lock_failure)?;
     Ok(file)
 }
 
@@ -543,6 +722,13 @@ pub(super) fn enabled_now() -> Result<()> {
 }
 
 impl Installation {
+    pub(super) fn worker_lease(&self) -> Result<File> {
+        // Separate shared lease for the background worker. Closing the app
+        // drops its own lease, but an in-flight cancelled worker still owns
+        // the staging directory until the worker actually stops.
+        lease(&self.cache)
+    }
+
     pub(super) fn detect_startup() -> Result<Option<Self>> {
         let Some((root, kind)) = candidate()? else {
             return Ok(None);
@@ -577,6 +763,26 @@ impl Installation {
         let cache = match cache_for(&root) {
             Ok(c) => c,
             Err(_) if !preexisting => return Ok(None),
+            #[cfg(unix)]
+            Err(Failure::Invalid) => {
+                // An existing cache whose permissions were widened to permit
+                // reading (but not writing) by others cannot safely host updates.
+                // Do not chmod it or ignore a pending swap. Hold the original
+                // shared lease even in manual mode; old instances still use it.
+                let lease = lease(&path)?;
+                #[cfg(unix)]
+                revalidate_posix_lease(&path, c"windows.lock", &lease, false)?;
+                if exists(&path.join("swap.json"))? || !exists(&marker_dir(&root).join(MARKER))? {
+                    return Err(Failure::Invalid);
+                }
+                verify_root_base(&root, kind)?;
+                super::startup_notice(format!(
+                    "Automatic archive updates are disabled because the recovery folder is not private. Keep its contents intact and review the permissions: {}",
+                    super::archive::display_path(&path)
+                ));
+                let _ = MANUAL_LEASE.set(lease);
+                return Ok(None);
+            }
             Err(e) => return Err(e),
         };
         let lease = lease(&cache)?; // before mutable-root access on every subsequent start
@@ -588,7 +794,7 @@ impl Installation {
         };
         if exists(&install.cache.join("swap.json"))? {
             install.lease.unlock().map_err(|_| Failure::Disk)?;
-            install.lease.try_lock().map_err(|_| Failure::Disk)?;
+            install.lease.try_lock().map_err(lock_failure)?;
             #[cfg(unix)]
             revalidate_posix_lease(&install.cache, c"windows.lock", &install.lease, true)?;
             let result = recover(&install.root, &install.cache);
@@ -597,7 +803,7 @@ impl Installation {
             }
             // A cleanup-only receipt never prevents the current valid app from opening.
             install.lease.unlock().map_err(|_| Failure::Disk)?;
-            install.lease.try_lock_shared().map_err(|_| Failure::Disk)?;
+            install.lease.try_lock_shared().map_err(lock_failure)?;
             #[cfg(unix)]
             revalidate_posix_lease(&install.cache, c"windows.lock", &install.lease, true)?;
         } else if exists(&install.cache.join("cleanup.json"))? {
@@ -610,7 +816,29 @@ impl Installation {
                 let _ = finish_cleanup(&install.cache, kind);
                 install.lease.unlock().map_err(|_| Failure::Disk)?;
             }
-            install.lease.try_lock_shared().map_err(|_| Failure::Disk)?;
+            install.lease.try_lock_shared().map_err(lock_failure)?;
+            #[cfg(unix)]
+            revalidate_posix_lease(&install.cache, c"windows.lock", &install.lease, true)?;
+        }
+        // A prepared download may have been abandoned by a process exit.
+        // Nobody may download/apply while this exclusive lease is held.
+        // Windows helpers can be between the approving parent's exit and
+        // acquiring a lease themselves, so a pending ticket always blocks cleanup.
+        if !exists(&install.cache.join("swap.json"))?
+            && !exists(&install.cache.join("pending-windows-update-v1"))?
+        {
+            install.lease.unlock().map_err(|_| Failure::Disk)?;
+            if install.lease.try_lock().is_ok() {
+                #[cfg(unix)]
+                revalidate_posix_lease(&install.cache, c"windows.lock", &install.lease, true)?;
+                if !exists(&install.cache.join("swap.json"))?
+                    && !exists(&install.cache.join("pending-windows-update-v1"))?
+                {
+                    super::archive::cleanup_stages(&install.cache, kind);
+                }
+                install.lease.unlock().map_err(|_| Failure::Disk)?;
+            }
+            install.lease.try_lock_shared().map_err(lock_failure)?;
             #[cfg(unix)]
             revalidate_posix_lease(&install.cache, c"windows.lock", &install.lease, true)?;
         }
@@ -637,7 +865,7 @@ impl Installation {
             return Err(Failure::Invalid);
         }
         self.lease.unlock().map_err(|_| Failure::Disk)?;
-        self.lease.try_lock().map_err(|_| Failure::Disk)?;
+        self.lease.try_lock().map_err(lock_failure)?;
         enabled_now()?;
         validate_stage(
             &self.cache,
@@ -1370,6 +1598,12 @@ struct Tree {
 /// entries and that all immutable bytes match their original release manifest.
 /// Portable personal directories are recognized only as whole roots; never
 /// follow, copy, erase, or enumerate their contents.
+#[cfg(windows)]
+pub(super) fn verify_current_stock(root: &Path, kind: ArchiveKind) -> Result<()> {
+    verify_root(root, kind)?;
+    stock(root, kind, CURRENT, true).map(|_| ())
+}
+
 fn stock(root: &Path, kind: ArchiveKind, version: &str, allow_personal: bool) -> Result<Tree> {
     plain_chain(root)?;
     protected(root)?;
@@ -1514,6 +1748,7 @@ fn finish_cleanup(cache: &Path, kind: ArchiveKind) -> Result<()> {
     if exists(&root)? {
         plain_chain(&root)?;
         protected(&root)?;
+        stock_metadata(&root, true)?;
         if saved.files.is_none() {
             let prior = stock(&root, kind, &saved.stamp.version, false)?;
             if prior.stamp != saved.stamp {
@@ -1584,11 +1819,15 @@ fn finish_cleanup(cache: &Path, kind: ArchiveKind) -> Result<()> {
             let file = root.join(key);
             plain_chain(file.parent().ok_or(Failure::Invalid)?)?;
             checked(&file, false)?;
+            stock_metadata(&file, false)?;
             fs::remove_file(file).map_err(|_| Failure::Disk)?;
         }
         for dir in subdirs.iter().rev() {
-            fs::remove_dir(root.join(dir)).map_err(|_| Failure::Disk)?;
+            let dir = root.join(dir);
+            stock_metadata(&dir, true)?;
+            fs::remove_dir(dir).map_err(|_| Failure::Disk)?;
         }
+        stock_metadata(&root, true)?;
         fs::remove_dir(root).map_err(|_| Failure::Disk)?;
     }
     fs::remove_file(receipt).map_err(|_| Failure::Disk)?;
@@ -1672,6 +1911,14 @@ fn apply_package_from(
     #[cfg(unix)]
     preserve_restrictions(root, product, &old)?;
     let new = stock(product, kind, &release.version, false)?;
+    #[cfg(target_os = "linux")]
+    {
+        // All stock entries must have exactly their parent's label (or no
+        // label on either). Moves retain labels, never relabel a package.
+        // Ensure old/start-stage/cache contexts agree across the exchange.
+        same_linux_label(root, product)?;
+        same_linux_label(root, cache)?;
+    }
     for name in &old.personal {
         if exists(&product.join(name))? {
             return Err(Failure::Invalid);
@@ -1875,6 +2122,48 @@ fn preserve_restrictions(old: &Path, staged: &Path, original: &Tree) -> Result<(
     Ok(())
 }
 
+/// Read the actual security label on a non-link inode. An unsupported xattr
+/// interface or absent label is distinguishable from an unreadable label.
+/// No security label or ACL is ever changed.
+#[cfg(target_os = "linux")]
+fn linux_label(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}};
+    let file = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path).map_err(|_| Failure::Disk)?;
+    let opened = file.metadata().map_err(|_| Failure::Disk)?;
+    if !opened.is_file() && !opened.is_dir() { return Err(Failure::Invalid); }
+    let mut value = [0u8; 4096];
+    let n = unsafe {
+        libc::fgetxattr(file.as_raw_fd(), c"security.selinux".as_ptr(), value.as_mut_ptr().cast(), value.len())
+    };
+    let label = if n < 0 {
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENODATA | libc::ENOTSUP) => None,
+            _ => return Err(Failure::Invalid),
+        }
+    } else if n == 0 || n as usize > value.len() {
+        return Err(Failure::Invalid);
+    } else {
+        Some(value[..n as usize].to_vec())
+    };
+    let named = path.symlink_metadata().map_err(|_| Failure::Disk)?;
+    if opened.dev() != named.dev() || opened.ino() != named.ino() || named.is_symlink() {
+        return Err(Failure::Invalid);
+    }
+    Ok(label)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn same_linux_label(a: &Path, b: &Path) -> Result<()> {
+    if linux_label(a)? == linux_label(b)? { Ok(()) } else { Err(Failure::Invalid) }
+}
+
+#[cfg(target_os = "linux")]
+fn ordinary_linux_attrs(attrs: &[u8]) -> bool {
+    matches!(attrs, b"" | b"security.selinux\0")
+}
+
 #[cfg(unix)]
 pub(super) fn stock_metadata(path: &Path, _: bool) -> Result<()> {
     use std::{
@@ -1889,14 +2178,14 @@ pub(super) fn stock_metadata(path: &Path, _: bool) -> Result<()> {
     {
         safe_mac_acl(path, true)?;
     }
-    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| Failure::Invalid)?;
+    let path_name = CString::new(path.as_os_str().as_bytes()).map_err(|_| Failure::Invalid)?;
     let mut attrs = [0u8; 8192];
     #[cfg(target_os = "linux")]
-    let n = unsafe { libc::llistxattr(path.as_ptr(), attrs.as_mut_ptr().cast(), attrs.len()) };
+    let n = unsafe { libc::llistxattr(path_name.as_ptr(), attrs.as_mut_ptr().cast(), attrs.len()) };
     #[cfg(target_os = "macos")]
     let n = unsafe {
         libc::listxattr(
-            path.as_ptr(),
+            path_name.as_ptr(),
             attrs.as_mut_ptr().cast(),
             attrs.len(),
             libc::XATTR_NOFOLLOW,
@@ -1904,18 +2193,20 @@ pub(super) fn stock_metadata(path: &Path, _: bool) -> Result<()> {
     };
     if n < 0 {
         let e = std::io::Error::last_os_error().raw_os_error();
-        return if e == Some(libc::ENOTSUP) {
-            Ok(())
-        } else {
-            Err(Failure::Invalid)
-        };
+        if e != Some(libc::ENOTSUP) { return Err(Failure::Invalid); }
     }
     #[cfg(target_os = "linux")]
-    if n != 0 {
-        return Err(Failure::Invalid);
-    } // A custom ACL or xattr would be discarded.
+    {
+        // The only permitted nonempty attribute list is the single kernel
+        // SELinux context, and its value must equal its actual parent label.
+        // Reject custom/transition labels rather than accepting or changing
+        // them merely by name. Reject all ACLs and other xattrs as before.
+        let attrs = &attrs[..n.max(0) as usize];
+        if !ordinary_linux_attrs(attrs) { return Err(Failure::Invalid); }
+        same_linux_label(path, path.parent().ok_or(Failure::Invalid)?)?;
+    }
     #[cfg(target_os = "macos")]
-    if attrs[..n as usize]
+    if attrs[..n.max(0) as usize]
         .split(|b| *b == 0)
         .filter(|a| !a.is_empty())
         .any(|a| {
@@ -2169,6 +2460,182 @@ mod tests {
             sha256: [0; 32],
         }
     }
+    #[test]
+    fn busy_lock_is_not_a_disk_failure() {
+        assert_eq!(lock_failure(fs::TryLockError::WouldBlock), Failure::Busy);
+        assert_eq!(lock_failure(fs::TryLockError::Error(std::io::ErrorKind::PermissionDenied.into())), Failure::Disk);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_stock_attributes_only_allow_a_single_inherited_label() {
+        assert!(ordinary_linux_attrs(b""));
+        assert!(ordinary_linux_attrs(b"security.selinux\0"));
+        for invalid in [
+            b"security.selinux".as_slice(),
+            b"security.selinux\0user.note\0",
+            b"security.capability\0",
+            b"system.posix_acl_access\0",
+            b"user.security.selinux\0",
+        ] {
+            assert!(!ordinary_linux_attrs(invalid));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("stock");
+        fs::write(&child, b"stock").unwrap();
+        let a = linux_label(dir.path()).unwrap();
+        let b = linux_label(&child).unwrap();
+        assert_eq!(same_linux_label(dir.path(), &child).is_ok(), a == b);
+        assert_eq!(stock_metadata(&child, false).is_ok(), a == b);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_archive_alias_uses_stored_spelling_and_cache_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let actual = base.join("RustCode");
+        fs::create_dir(&actual).unwrap();
+        fs::write(actual.join("rustcode.exe"), b"fixture").unwrap();
+        let expected_cache = cache_path(&actual).unwrap();
+        for (directory, image) in [
+            ("RustCode", "rustcode.exe"),
+            ("rustcode", "rustcode.exe"),
+            ("RUSTCODE", "rustcode.exe"),
+            ("RustCode", "RUSTCODE.EXE"),
+            ("rustcode", "RustCode.exe"),
+        ] {
+            let alias = base.join(directory);
+            let exe = alias.join(image);
+            if !exe.exists() {
+                // A case-sensitive filesystem cannot resolve absent aliases.
+                assert!(windows_resolve_case(&alias, &exe, &actual).is_err());
+                continue;
+            }
+            let result = windows_resolve_case(&alias, &exe, &actual).unwrap();
+            assert_eq!(result, actual);
+            assert_eq!(cache_path(&result).unwrap(), expected_cache);
+            assert_eq!(exe.canonicalize().unwrap().parent(), Some(result.as_path()));
+        }
+        let unrelated = base.join("Other");
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("rustcode.exe"), b"fixture").unwrap();
+        assert!(windows_resolve_case(&unrelated, &unrelated.join("rustcode.exe"), &actual).is_err());
+        let hard_link = base.join("Alias");
+        fs::create_dir(&hard_link).unwrap();
+        fs::hard_link(actual.join("rustcode.exe"), hard_link.join("rustcode.exe")).unwrap();
+        assert!(windows_resolve_case(&hard_link, &hard_link.join("rustcode.exe"), &hard_link).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_archive_candidate_real_entry_and_manual_rename() {
+        let home = std::env::home_dir().unwrap().canonicalize().unwrap();
+        let tmp = tempfile::tempdir_in(&home).unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let actual = base.join("RustCode");
+        fs::create_dir(&actual).unwrap();
+        fs::write(actual.join("rustcode.exe"), b"fixture").unwrap();
+        let kind = ArchiveKind::WindowsZip;
+        if verify_parent(&actual).is_err() {
+            // Hosted elevated test accounts are intentionally ineligible.
+            return;
+        }
+        for (dir, exe) in [
+            ("RustCode", "rustcode.exe"),
+            ("rustcode", "rustcode.exe"),
+            ("RUSTCODE", "rustcode.exe"),
+            ("RustCode", "RUSTCODE.EXE"),
+            ("rustcode", "RustCode.exe"),
+        ] {
+            let path = base.join(dir).join(exe);
+            if !path.exists() {
+                continue;
+            }
+            let (root, _) = candidate_for_exe(&path, kind).unwrap().unwrap();
+            assert_eq!(root, actual);
+            assert_eq!(cache_path(&root).unwrap(), cache_path(&actual).unwrap());
+        }
+        let alias = base.join("rustcode");
+        if alias.join("rustcode.exe").exists() {
+            let stale = cache_path(&alias).unwrap();
+            assert_ne!(stale, cache_path(&actual).unwrap());
+            fs::create_dir(&stale).unwrap();
+            let alias_exe = alias.join("rustcode.exe");
+            assert!(matches!(
+                candidate_for_exe(&alias_exe, kind),
+                Ok(Some((root, _))) if root == actual
+            ));
+            for name in ["swap.json", "pending-windows-update-v1"] {
+                let record = stale.join(name);
+                fs::write(&record, b"fixture only").unwrap();
+                assert!(matches!(
+                    candidate_for_exe(&alias_exe, kind),
+                    Err(Failure::Busy)
+                ));
+                assert_eq!(fs::read(&record).unwrap(), b"fixture only");
+                fs::remove_file(&record).unwrap();
+            }
+            assert!(stale.is_dir());
+        }
+        let renamed = base.join("Renamed");
+        fs::create_dir(&renamed).unwrap();
+        let image = renamed.join("RUSTCODE.EXE");
+        fs::write(&image, b"fixture").unwrap();
+        assert!(candidate_for_exe(&image, kind).unwrap().is_none());
+        let marker = renamed.join(MARKER);
+        fs::write(&marker, b"fixture only").unwrap();
+        assert!(candidate_for_exe(&image, kind).is_err());
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(cache_path(&renamed).unwrap()).unwrap();
+        assert!(candidate_for_exe(&image, kind).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_archive_absent_root_does_not_guess_recovery_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let stored = base.join("RustCode");
+        let alias = base.join("rustcode");
+        let recovery = cache_path(&stored).unwrap();
+        assert_ne!(recovery, cache_path(&alias).unwrap());
+        fs::create_dir(&recovery).unwrap();
+        fs::create_dir(cache_path(&alias).unwrap()).unwrap();
+        assert!(matches!(
+            windows_candidate_root(&stored, &stored.join("rustcode.exe")),
+            Err(Failure::Busy)
+        ));
+        // Journal presence selects recovery only; its contents are validated
+        // later by the existing recovery entry point, under the exact lease.
+        fs::write(recovery.join("swap.json"), b"fixture only").unwrap();
+        assert!(matches!(
+            windows_candidate_root(&stored, &stored.join("rustcode.exe")),
+            Ok(Some(root)) if root == stored
+        ));
+        assert!(matches!(
+            windows_candidate_root(&alias, &alias.join("rustcode.exe")),
+            Err(Failure::Busy)
+        ));
+        // Root exists but its payload is temporarily absent, so the same
+        // journal requirement applies after proving the stored directory name.
+        fs::create_dir(&stored).unwrap();
+        assert_eq!(windows_resolve_case(&stored, &stored.join("rustcode.exe"), &stored).unwrap(), stored);
+        assert!(matches!(
+            windows_candidate_root(&stored, &stored.join("rustcode.exe")),
+            Ok(Some(root)) if root == stored
+        ));
+        fs::remove_file(recovery.join("swap.json")).unwrap();
+        assert!(matches!(
+            windows_resolve_case(&stored, &stored.join("rustcode.exe"), &stored),
+            Err(Failure::Busy)
+        ));
+        assert!(matches!(
+            windows_candidate_root(&stored, &stored.join("rustcode.exe")),
+            Err(Failure::Busy)
+        ));
+    }
+
     #[cfg(windows)]
     #[test]
     fn trusted_os_owner_is_accepted_only_for_profile_ancestors() {

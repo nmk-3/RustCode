@@ -311,7 +311,7 @@ fn snapshot(
     if !meta.is_file() || meta.len() != release.size {
         return Err(Failure::Invalid);
     }
-    let mut dest = NamedTempFile::new_in(stage).map_err(|_| Failure::Disk)?;
+    let mut dest = tempfile::Builder::new().prefix("archive-snapshot-").tempfile_in(stage).map_err(|_| Failure::Disk)?;
     let mut digest = Context::new(&SHA256);
     let mut buf = [0u8; 32 * 1024];
     let mut left = release.size;
@@ -708,7 +708,7 @@ pub(super) fn unpack(
     let archive = if release.kind == ArchiveKind::LinuxX64 {
         // Decompress once, not once per file, and cap the xz dictionary.
         check_magic(archive.path(), b"\xfd7zXZ\0", 0)?;
-        let mut file = NamedTempFile::new_in(&stage).map_err(|_| Failure::Disk)?;
+        let mut file = tempfile::Builder::new().prefix("archive-expanded-").tempfile_in(&stage).map_err(|_| Failure::Disk)?;
         let mut cmd = tool("xz")?;
         cmd.args([
             "--format=xz",

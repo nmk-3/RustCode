@@ -262,18 +262,18 @@ pub fn file_key(path: Option<&Path>) -> String {
 
 /// コメントの形ごとの、対応している拡張子(小文字)かファイル名。
 const SLASH_KEYS: &[&str] = &[
-    "rs", "js", "mjs", "cjs", "jsx", "ts", "tsx", "c", "h", "cpp", "cc", "cxx", "hpp", "cs", "java", "go", "rhai", "kt",
+    "rs", "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts", "c", "h", "cpp", "cc", "cxx", "hpp", "cs", "java", "go", "rhai", "kt",
     "kts", "swift", "php", "scss", "less", "json", "jsonc", "json5", "dart", "scala", "groovy", "proto",
 ];
 const HASH_KEYS: &[&str] = &[
-    "py", "pyw", "sh", "bash", "zsh", "toml", "yaml", "yml", "rb", "pl", "r", "ps1", "psm1", "makefile", "dockerfile",
+    "py", "pyw", "sh", "bash", "zsh", "toml", "yaml", "yml", "rb", "pl", "r", "ps1", "psm1", "psd1", "makefile", "dockerfile",
     "gitignore", ".gitignore", ".env", "env", "conf", "cfg",
 ];
 const DASH_KEYS: &[&str] = &["sql", "lua", "hs"];
 const SEMICOLON_KEYS: &[&str] = &["ini", "lisp", "clj", "el", "asm"];
 const PERCENT_KEYS: &[&str] = &["tex", "erl"];
 const REM_KEYS: &[&str] = &["bat", "cmd"];
-const HTML_KEYS: &[&str] = &["html", "htm", "xml", "svg", "md", "markdown", "vue", "svelte", "xaml", "csproj"];
+const HTML_KEYS: &[&str] = &["html", "htm", "xml", "svg", "md", "markdown", "vue", "svelte", "xaml", "csproj", "vcxproj", "props", "targets", "plist"];
 const CSS_KEYS: &[&str] = &["css"];
 
 /// コメントの形を決める拡張子とファイル名の、すべての一覧。
@@ -325,7 +325,12 @@ fn line_comment(lines: &[(usize, &str)], token: &str) -> Vec<Patch> {
         lines.iter().copied().filter(|(_, l)| blank || !l.trim().is_empty()).collect();
     let width = token.chars().count();
     // 全角空白などは字下げに数えない(数え方を削除位置とそろえる)。
-    if !blank && targets.iter().all(|(_, l)| l[leading_whitespace(l).len()..].starts_with(token)) {
+    let commented = |line: &str| {
+        if token != "REM" { return line.starts_with(token); }
+        line.get(..token.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(token))
+            && line[token.len()..].chars().next().is_none_or(char::is_whitespace)
+    };
+    if !blank && targets.iter().all(|(_, l)| commented(&l[leading_whitespace(l).len()..])) {
         targets
             .iter()
             .map(|&(start, line)| {
@@ -614,4 +619,16 @@ mod block_comment_tests {
             assert_eq!(out.text, expected, "{text:?}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mapped_alias_comments_and_batch_case() {
+    for key in ["mts", "cts"] { assert_eq!(comment_for(key), Comment::Line("//")); }
+    assert_eq!(comment_for("psd1"), Comment::Line("#"));
+    for key in ["vcxproj", "props", "targets", "plist"] {
+        assert_eq!(comment_for(key), Comment::Block("<!--", "-->"));
+    }
+    assert_eq!(toggle_comment("  rem echo hi", Sel::caret(0), Comment::Line("REM")).unwrap().text, "  echo hi");
+    assert_eq!(toggle_comment("REMarker", Sel::caret(0), Comment::Line("REM")).unwrap().text, "REM REMarker");
 }

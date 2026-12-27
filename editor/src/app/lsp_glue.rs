@@ -98,9 +98,13 @@ impl App {
                 LspEvent::SignatureHelp { id, help } => {
                     self.lsp_reply(id, |p| IntelCommand::SignatureHelp { at: p.at, help });
                 }
-                LspEvent::Formatting { id, edits } => {
-                    if edits.is_empty() && self.server_ready(id) {
-                        self.notify(t("Nothing to format (the file cannot be formatted while it has syntax errors)"));
+                LspEvent::Formatting { id, edits, success } => {
+                    if self.server_ready(id) {
+                        if !success {
+                            self.notify(format!("{}: {}", t("Format Document"), t("Has problems")));
+                        } else if edits.is_empty() {
+                            self.notify(t("No changes"));
+                        }
                     }
                     self.lsp_reply(id, |_| IntelCommand::Formatted { edits });
                 }
@@ -230,6 +234,8 @@ impl App {
             }
             IntelRequest::Hover { at } => Some(IntelCommand::Hover { at, hover: None }),
             IntelRequest::SignatureHelp { at } => Some(IntelCommand::SignatureHelp { at, help: None }),
+            IntelRequest::Resolve { at, token, .. } => Some(IntelCommand::Resolved { token, item: None, at, source: None }),
+            IntelRequest::Format { .. } => Some(IntelCommand::Formatted { edits: Vec::new() }),
             _ => None,
         };
         // 利用者が自分で頼んだ操作は、できないときに理由を知らせる。
@@ -253,8 +259,16 @@ impl App {
             self.lsp_glue.pending.insert(id, Pending { salt, doc, at, token, kind, cancelled: false });
             return;
         }
-        // 送れなかった依頼には、ここで空の返事をして、エディター側の待ちを終わらせる。
+        // A busy Kotlin server serializes completion and resolve. Keep the
+        // live editor state and retry only from a still-open completion popup.
+        let busy = matches!(&empty, Some(IntelCommand::Completion { .. } | IntelCommand::Resolved { .. }))
+            && self.lsp.kotlin_completion_busy(&path);
         if let Some(command) = empty {
+            let command = match command {
+                IntelCommand::Completion { at, .. } if busy => IntelCommand::CompletionBusy { at },
+                IntelCommand::Resolved { token, .. } if busy => IntelCommand::ResolveBusy { token },
+                other => other,
+            };
             self.lsp_send(salt, doc, command);
         }
         if explicit {

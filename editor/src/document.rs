@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ mod linux_metadata;
 #[path = "document/windows_save.rs"]
 mod windows_save;
 #[cfg(windows)]
-use windows_save::{SaveTarget, verify_temp_identity};
+use windows_save::{RecoveryIdentity, SaveTarget, verify_temp_identity};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Encoding {
@@ -80,14 +81,55 @@ fn read_limited(mut input: impl Read, limit: u64, mut cancel: impl FnMut() -> bo
     }
 }
 
+fn same_read_metadata(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    let same = a.is_file() && b.is_file() && a.len() == b.len() && a.modified().ok() == b.modified().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        same && (a.dev(), a.ino(), a.ctime(), a.ctime_nsec()) == (b.dev(), b.ino(), b.ctime(), b.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        same
+    }
+}
+
+type DiskStamp = (SystemTime, u64);
+
+// Capture the stamp alongside the exact bytes, not after decoding. A racing
+// writer must not leave a partial snapshot bearing a later version's timestamp.
+fn read_document_snapshot(path: &Path) -> io::Result<(Vec<u8>, Option<DiskStamp>)> {
+    for _ in 0..3 {
+        let mut file = open_regular(path)?;
+        let before = file.metadata()?;
+        if before.len() > MAX_FILE_BYTES { return Err(size_error()); }
+        let stamp = before.modified().ok().map(|time| (time, before.len()));
+        #[cfg(windows)]
+        let identity = windows_save::read_identity(&file);
+        let bytes = read_limited(&mut file, MAX_FILE_BYTES, || false)?;
+        let after = file.metadata()?;
+        let Ok(current) = open_regular(path) else { continue };
+        let Ok(current_metadata) = current.metadata() else { continue };
+        #[cfg(windows)]
+        if identity.is_some() && (identity != windows_save::read_identity(&file)
+            || identity != windows_save::read_identity(&current)) { continue; }
+        if after.len() == bytes.len() as u64 && same_read_metadata(&before, &after)
+            && same_read_metadata(&after, &current_metadata)
+        {
+            return Ok((bytes, stamp));
+        }
+    }
+    Err(io::Error::other("File changed while it was being read"))
+}
+
 /// Fingerprint a bounded regular file without allocating a second copy of its contents.
 pub(crate) fn disk_content_digest(path: &Path) -> io::Result<[u8; 32]> {
     let file = open_regular(path)?;
     if file.metadata()?.len() > MAX_FILE_BYTES { return Err(size_error()); }
-    bounded_content_digest(file)
+    bounded_content_digest(file, MAX_FILE_BYTES)
 }
 
-fn bounded_content_digest(mut file: impl Read) -> io::Result<[u8; 32]> {
+fn bounded_content_digest(mut file: impl Read, limit: u64) -> io::Result<[u8; 32]> {
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = [0u8; 16 * 1024];
     let mut total = 0u64;
@@ -96,7 +138,7 @@ fn bounded_content_digest(mut file: impl Read) -> io::Result<[u8; 32]> {
             Ok(0) => break,
             Ok(n) => {
                 total += n as u64;
-                if total > MAX_FILE_BYTES { return Err(size_error()); }
+                if total > limit { return Err(size_error()); }
                 digest.update(&buffer[..n]);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -104,6 +146,17 @@ fn bounded_content_digest(mut file: impl Read) -> io::Result<[u8; 32]> {
         }
     }
     Ok(digest.finish().as_ref().try_into().expect("SHA-256 has 32 bytes"))
+}
+
+#[test]
+fn bounded_digest_preserves_document_and_larger_caller_limits() {
+    let read = |size| std::io::repeat(42).take(size);
+    let larger = 32 * 1024 * 1024;
+    assert!(bounded_content_digest(read(MAX_FILE_BYTES), MAX_FILE_BYTES).is_ok());
+    assert!(bounded_content_digest(read(MAX_FILE_BYTES + 1), MAX_FILE_BYTES).is_err());
+    assert!(bounded_content_digest(read(MAX_FILE_BYTES + 1), larger).is_ok());
+    assert!(bounded_content_digest(read(larger), larger).is_ok());
+    assert!(bounded_content_digest(read(larger + 1), larger).is_err());
 }
 
 pub(crate) fn read_regular(path: &Path, cancel: impl FnMut() -> bool) -> io::Result<Vec<u8>> {
@@ -137,9 +190,10 @@ pub struct Document {
     /// 利用者が選んだ言語(色分けとコメントの形)。None なら拡張子から判定する。
     pub language: Option<String>,
     /// 最後に読み書きした時点のディスク上の更新時刻。
-    disk_stamp: Option<(SystemTime, u64)>,
+    disk_stamp: Option<DiskStamp>,
     // Exact on-disk bytes before decoding or normalizing line endings. Compared only before a save.
     disk_digest: Option<ring::digest::Digest>,
+    failed_recoveries: RefCell<Vec<Recovery>>,
     pub undo: UndoState,
     /// 本文が変わるたびに大きくなる(`sync_revision` で更新)。言語サーバーや git の版として使う。
     pub revision: u64,
@@ -196,6 +250,7 @@ impl Document {
             language: None,
             disk_stamp: None,
             disk_digest: None,
+            failed_recoveries: RefCell::default(),
             original_lines: HashMap::new(),
             undo: UndoState::default(),
             revision: next_revision(),
@@ -206,7 +261,7 @@ impl Document {
     pub fn open(id: u64, path: &Path) -> io::Result<Self> {
         // Read the resolved target we record, not a second lookup of the user-facing alias.
         let lsp_source = path.canonicalize().ok();
-        let mut bytes = read_regular(lsp_source.as_deref().unwrap_or(path), || false)?;
+        let (mut bytes, stamp) = read_document_snapshot(lsp_source.as_deref().unwrap_or(path))?;
         // Keep the digest of the exact disk bytes, even if the buffer is reused below.
         let disk_digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
         let (raw, encoding) = decode(&bytes)
@@ -249,8 +304,9 @@ impl Document {
             saved_format: Some((encoding, crlf)),
             indent_override: None,
             language: None,
-            disk_stamp: disk_stamp(path),
+            disk_stamp: stamp,
             disk_digest: Some(disk_digest),
+            failed_recoveries: RefCell::default(),
         })
     }
 
@@ -293,7 +349,7 @@ impl Document {
             return Err(io::Error::new(io::ErrorKind::FileTooLarge,
                 t("The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.").into_owned()));
         }
-        write_file_with_encoding(path, &bytes, Some(self.encoding), create_temp, replace_file)?;
+        write_file_with_encoding(path, &bytes, Some(self.encoding), MAX_FILE_BYTES, Some(&self.failed_recoveries), create_temp, replace_file)?;
         let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
         // 保存に失敗したときは元の対応を残す。別の文字コードに変えたら引き継がない。
         if self.encoding != Encoding::ShiftJis {
@@ -482,8 +538,23 @@ fn irregular_lines(bytes: &[u8]) -> HashMap<usize, Vec<u8>> {
 
 /// 書き込みの途中で失敗(ディスク不足など)しても元の内容が残るように、
 /// 同じフォルダーの別ファイルに書いてから入れ替える。
+#[cfg(all(test, unix))]
 pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_file_with_encoding(path, bytes, None, create_temp, replace_file)
+    write_file_with_encoding(path, bytes, None, MAX_FILE_BYTES, None, create_temp, replace_file)
+}
+
+/// Text callers that already know the encoded bytes may preserve a matching
+/// macOS TextEncoding attribute. Unknown/binary data still uses write_file.
+pub(crate) fn write_encoded_file(path: &Path, bytes: &[u8], encoding: Encoding) -> io::Result<()> {
+    write_encoded_file_with_content_limit(path, bytes, encoding, MAX_FILE_BYTES)
+}
+
+/// The caller's bounded existing-file format read may permit more bytes than
+/// an editable Document. Keep that same bound through every save-time digest.
+pub(crate) fn write_encoded_file_with_content_limit(
+    path: &Path, bytes: &[u8], encoding: Encoding, content_limit: u64,
+) -> io::Result<()> {
+    write_file_with_encoding(path, bytes, Some(encoding), content_limit, None, create_temp, replace_file)
 }
 
 #[cfg(test)]
@@ -493,9 +564,11 @@ fn write_file_with(
     create: impl FnOnce(&Path) -> io::Result<(PathBuf, std::fs::File)>,
     replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    write_file_with_encoding(requested, bytes, None, create, |target, temp, verify| {
+    write_file_with_encoding(requested, bytes, None, MAX_FILE_BYTES, None, create, |target, temp, verify, release| {
         verify()?;
-        replace(target, temp)
+        let result = replace(target, temp);
+        if result.is_ok() { release(); }
+        result
     })
 }
 
@@ -503,8 +576,10 @@ fn write_file_with_encoding(
     requested: &Path,
     bytes: &[u8],
     _encoding: Option<Encoding>,
+    _content_limit: u64,
+    recoveries: Option<&RefCell<Vec<Recovery>>>,
     create: impl FnOnce(&Path) -> io::Result<(PathBuf, std::fs::File)>,
-    replace: impl FnOnce(&Path, &Path, &dyn Fn() -> io::Result<()>) -> io::Result<()>,
+    replace: impl FnOnce(&Path, &Path, &dyn Fn() -> io::Result<()>, &dyn Fn()) -> io::Result<()>,
 ) -> io::Result<()> {
     // Resolve an existing symlink to its target. Merely failing to resolve a path does not
     // establish that it is safe to open that path with truncate(true).
@@ -515,9 +590,9 @@ fn write_file_with_encoding(
     };
     let path = existing.as_deref().unwrap_or(requested);
     #[cfg(unix)]
-    let original = existing.as_deref().map(|p| SaveTarget::open(p, _encoding.is_some())).transpose()?;
+    let original = existing.as_deref().map(|p| SaveTarget::open(p, _encoding.map(|_| _content_limit))).transpose()?;
     #[cfg(windows)]
-    let original = existing.as_deref().map(SaveTarget::open).transpose()?;
+    let original = RefCell::new(existing.as_deref().map(|p| SaveTarget::open(p, _content_limit)).transpose()?);
     #[cfg(not(any(unix, windows)))]
     if existing.is_some() && std::fs::metadata(path)?.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -563,9 +638,20 @@ fn write_file_with_encoding(
         // Check the temp name before handing ownership of it to TempPath (including cleanup).
         #[cfg(any(unix, windows))]
         verify_temp_identity(&temp, &file)?;
+        #[cfg(windows)]
+        let allow_cleanup = windows_save::has_native_temp_identity(&file);
         drop(file);
         // If another writer created the destination meanwhile, it must win.
-        return tempfile::TempPath::try_from_path(temp)?.persist_noclobber(path).map_err(|e| e.error);
+        let pending = tempfile::TempPath::try_from_path(temp)?;
+        #[cfg(windows)]
+        let pending = {
+            let mut pending = pending;
+            // TempPath otherwise automatically unlinks by name on persist failure.
+            // Never authorize that cleanup with only a legacy FAT ID.
+            pending.disable_cleanup(!allow_cleanup);
+            pending
+        };
+        return pending.persist_noclobber(path).map_err(|e| e.error);
     }
     // Do not fall back to truncating the original, even if replacement fails because another
     // program has the file open. Keep the complete pending copy if the OS did not consume it.
@@ -587,12 +673,15 @@ fn write_file_with_encoding(
         return Err(error);
     }
     #[cfg(windows)]
-    if let Some(original) = &original
+    if let Some(original) = original.borrow().as_ref()
         && let Err(error) = verify_temp_identity(&temp, &file).and_then(|()| original.verify(requested, path))
     {
         remove_our_temp(&temp, &file);
         return Err(error);
     }
+    // Detach a stable identity before the rename. In particular do not keep a
+    // Windows replacement handle open merely to track a failed recovery.
+    let recovery_identity = recoveries.and_then(|_| RecoveryIdentity::read(&file).ok());
     #[cfg(not(target_os = "macos"))]
     drop(file);
     // Windows repeats the original descriptor/path check inside its backup callback,
@@ -600,11 +689,38 @@ fn write_file_with_encoding(
     // remaining path-based check/replace race (not an atomic compare-and-swap).
     let verify = || {
         #[cfg(windows)]
-        if let Some(original) = &original { original.verify(requested, path)?; }
+        if let Some(original) = original.borrow().as_ref() { original.verify(requested, path)?; }
         Ok(())
     };
-    replace(path, &temp, &verify).map_err(|error| {
+    // FAT32 (and some Windows filesystems) retain a delete-pending backup name
+    // until its last handle closes. Only release the verified original once
+    // ReplaceFileW succeeded; on error keep it held through recovery/restore.
+    let release = || {
+        #[cfg(windows)]
+        drop(original.borrow_mut().take());
+    };
+    replace(path, &temp, &verify, &release).map_err(|error| {
         if temp.is_file() {
+            if let (Some(recoveries), Some(identity)) = (recoveries, recovery_identity) {
+                let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+                let mut records = recoveries.borrow_mut();
+                let new = Recovery { target: path.to_owned(), copy: temp.clone(), identity,
+                    digest: digest.as_ref().try_into().expect("SHA-256 has 32 bytes") };
+                if let Some(new_file) = new.verified(true) {
+                    // Keep the older complete copy; only remove our newly created
+                    // identical duplicate. A changed/replaced old copy is never trusted.
+                    if let Some((previous, previous_file)) = records.iter()
+                        .filter(|old| old.target == new.target && old.digest == new.digest && old.copy != new.copy)
+                        .find_map(|old| old.verified(false).map(|file| (old, file)))
+                        && verify_recovery_name(&previous.copy, &previous_file)
+                        && remove_verified_duplicate(&new.copy, &new_file)
+                    {
+                        return io::Error::new(error.kind(), format!("{error} → {}", previous.copy.display()));
+                    }
+                    if records.len() >= 8 { records.remove(0); }
+                    records.push(new);
+                }
+            }
             io::Error::new(error.kind(), format!("{error} → {}", temp.display()))
         } else {
             error
@@ -612,13 +728,111 @@ fn write_file_with_encoding(
     })
 }
 
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+struct RecoveryIdentity {
+    dev: u64,
+    inode: u64,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+#[cfg(unix)]
+impl RecoveryIdentity {
+    fn read(file: &std::fs::File) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        if !m.is_file() || m.nlink() != 1 { return Err(io::ErrorKind::InvalidInput.into()); }
+        Ok(Self { dev: m.dev(), inode: m.ino(), uid: m.uid(), gid: m.gid(), mode: m.mode() })
+    }
+}
+#[cfg(not(any(unix, windows)))]
+#[derive(PartialEq, Eq)]
+struct RecoveryIdentity;
+#[cfg(not(any(unix, windows)))]
+impl RecoveryIdentity {
+    fn read(_: &std::fs::File) -> io::Result<Self> { Err(io::ErrorKind::Unsupported.into()) }
+}
+
+struct Recovery {
+    target: PathBuf,
+    copy: PathBuf,
+    identity: RecoveryIdentity,
+    digest: [u8; 32],
+}
+impl Recovery {
+    /// Reopen the exact ordinary file created by us, with no leaf link traversal.
+    /// Missing/modified files simply cause the next complete copy to be retained.
+    fn verified(&self, _allow_delete: bool) -> Option<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_DELETE,
+            };
+            // Hold the prior complete recovery against modification or deletion
+            // while the duplicate is removed. The new copy allows handle-delete,
+            // but not other writes between content verification and deletion.
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(FILE_SHARE_READ | if _allow_delete { FILE_SHARE_DELETE } else { 0 });
+        }
+        let file = options.open(&self.copy).ok()?;
+        let before = file.metadata().ok()?;
+        #[cfg(windows)]
+        let before_id = windows_save::read_identity(&file);
+        if RecoveryIdentity::read(&file).ok()? != self.identity
+           || bounded_content_digest(&file, MAX_FILE_BYTES).ok()? != self.digest
+           || RecoveryIdentity::read(&file).ok()? != self.identity
+           || !same_read_metadata(&before, &file.metadata().ok()?)
+        { return None; }
+        #[cfg(windows)]
+        if before_id != windows_save::read_identity(&file) { return None; }
+        if !verify_recovery_name(&self.copy, &file) { return None; }
+        Some(file)
+    }
+}
+
+fn verify_recovery_name(path: &Path, file: &std::fs::File) -> bool {
+    #[cfg(any(unix, windows))]
+    { verify_temp_identity(path, file).is_ok() }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = (path, file); false }
+}
+
+fn remove_verified_duplicate(path: &Path, file: &std::fs::File) -> bool {
+    #[cfg(windows)]
+    { windows_save::delete_verified_duplicate(path, file).is_ok() }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Unlink is pathname based on POSIX. Do not add a duplicate cleanup
+        // operation in shared writable directories or those not owned by us.
+        let Some(parent) = path.parent() else { return false };
+        let Ok(meta) = parent.symlink_metadata() else { return false };
+        // SAFETY: geteuid has no pointer inputs or side effects.
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return false;
+        }
+        verify_temp_identity(path, file).is_ok() && std::fs::remove_file(path).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = (path, file); false }
+}
+
 /// Linux では名前を入れ替える権限だけでなく、元のファイルを直接書けることも確かめる。
 #[cfg(unix)]
 struct SaveTarget {
     handle: std::fs::File,
     initial: std::fs::Metadata,
-    // Only document saves check content; generic writes keep their existing permissions.
-    content_digest: Option<[u8; 32]>,
+    // Keep the original digest paired with its caller-specific size bound.
+    content_digest: Option<([u8; 32], u64)>,
     #[cfg(target_os = "macos")]
     mac_metadata: crate::platform::file_metadata::SaveMetadata,
     #[cfg(target_os = "linux")]
@@ -636,6 +850,12 @@ fn verify_temp_identity(path: &Path, file: &std::fs::File) -> io::Result<()> {
 
 #[cfg(any(unix, windows))]
 fn remove_our_temp(path: &Path, file: &std::fs::File) {
+    #[cfg(windows)]
+    if !windows_save::has_native_temp_identity(file) {
+        // A legacy or unavailable identity cannot authorize deletion after a
+        // pathname race. Keep this recovery instead of falling back to unlink.
+        return;
+    }
     if verify_temp_identity(path, file).is_ok() {
         let _ = std::fs::remove_file(path);
     }
@@ -643,14 +863,14 @@ fn remove_our_temp(path: &Path, file: &std::fs::File) {
 
 #[cfg(unix)]
 impl SaveTarget {
-    fn open(path: &Path, check_content: bool) -> io::Result<Self> {
+    fn open(path: &Path, content_limit: Option<u64>) -> io::Result<Self> {
         let before = path.symlink_metadata()?;
         if !before.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         // 書き込み用に開いて OS のアクセスチェックを通すが、中身は変更しない。
         let mut options = std::fs::OpenOptions::new();
-        options.read(check_content).write(true).truncate(false);
+        options.read(content_limit.is_some()).write(true).truncate(false);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -665,9 +885,9 @@ impl SaveTarget {
         if !Self::same_file(&before, &initial) {
             return Err(Self::changed_error());
         }
-        let content_digest = if check_content {
-            if initial.len() > MAX_FILE_BYTES { return Err(size_error()); }
-            Some(bounded_content_digest(&handle)?)
+        let content_digest = if let Some(limit) = content_limit {
+            if initial.len() > limit { return Err(size_error()); }
+            Some((bounded_content_digest(&handle, limit)?, limit))
         } else { None };
         #[cfg(target_os = "linux")]
         let linux_metadata = {
@@ -763,10 +983,10 @@ impl SaveTarget {
         if !Self::unchanged(&self.initial, &self.handle.metadata()?) { return Err(Self::changed_error()); }
         // Timestamp resolution can hide an immediate same-size edit. Re-read document
         // bytes from the same open descriptor (bounded, without allocating a copy).
-        if let Some(expected) = self.content_digest {
+        if let Some((expected, limit)) = self.content_digest {
             let mut reader = &self.handle;
             reader.rewind()?;
-            if bounded_content_digest(reader)? != expected { return Err(Self::changed_error()); }
+            if bounded_content_digest(reader, limit)? != expected { return Err(Self::changed_error()); }
         }
         if requested.canonicalize()? != path { return Err(Self::changed_error()); }
         let visible = path.symlink_metadata()?;
@@ -802,31 +1022,19 @@ fn reject_access_acl(file: &std::fs::File) -> io::Result<()> {
 }
 
 fn create_temp(target: &Path) -> io::Result<(PathBuf, std::fs::File)> {
-    for n in 0..100 {
-        let temp = target.with_file_name(format!(".rustcode-recovery-{}-{n}", std::process::id()));
-        if temp == target {
-            continue;
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // 書き込み途中の文書は同じユーザーだけが読める。
-            options.mode(0o600);
-        }
-        match options.open(&temp) {
-            Ok(file) => return Ok((temp, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::ErrorKind::AlreadyExists.into())
+    // Use a random exclusive filename; earlier complete recovery copies are
+    // evidence and must not be overwritten or deleted to free a fixed slot.
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".rustcode-recovery-");
+    let pending = builder.tempfile_in(parent)?;
+    let (file, path) = pending.keep().map_err(|e| e.error)?;
+    Ok((path, file))
 }
 
 /// 属性やアクセス権を引き継いで、`target` の中身を `temp` に入れ替える。
 #[cfg(windows)]
-fn replace_file(target: &Path, temp: &Path, verify: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+fn replace_file(target: &Path, temp: &Path, verify: &dyn Fn() -> io::Result<()>, release: &dyn Fn()) -> io::Result<()> {
     replace_with_backup(target, temp, |target, temp, backup| {
         use std::ffi::c_void;
         #[link(name = "kernel32")]
@@ -845,7 +1053,12 @@ fn replace_file(target: &Path, temp: &Path, verify: &dyn Fn() -> io::Result<()>)
         verify()?;
         // SAFETY: All three paths are live NUL-terminated UTF-16, reserved parameters are NULL.
         let ok = unsafe { ReplaceFileW(target.as_ptr(), temp.as_ptr(), backup.as_ptr(), 0, none, none) };
-        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            release();
+            Ok(())
+        }
     })
 }
 
@@ -902,13 +1115,15 @@ fn replace_with_backup(
 }
 
 #[cfg(not(windows))]
-fn replace_file(target: &Path, temp: &Path, verify: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+fn replace_file(target: &Path, temp: &Path, verify: &dyn Fn() -> io::Result<()>, release: &dyn Fn()) -> io::Result<()> {
     verify()?;
-    std::fs::rename(temp, target)
+    std::fs::rename(temp, target)?;
+    release();
+    Ok(())
 }
 
 /// 更新時刻と大きさ。時刻の刻みが同じうちの書き換えは、大きさで気づく。
-fn disk_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+fn disk_stamp(path: &Path) -> Option<DiskStamp> {
     std::fs::metadata(path).and_then(|m| Ok((m.modified()?, m.len()))).ok()
 }
 
@@ -1235,13 +1450,13 @@ mod tests {
         let dir = TempDir::new("doc-same-size");
         let path = dir.file("memo.txt", "original");
         let previous = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let result = write_file_with_encoding(&path, b"my version", Some(Encoding::Utf8), |target| {
+        let result = write_file_with_encoding(&path, b"my version", Some(Encoding::Utf8), MAX_FILE_BYTES, None, |target| {
             let temp = create_temp(target)?;
             std::fs::write(target, "changed!")?;
             let handle = std::fs::OpenOptions::new().write(true).open(target)?;
             handle.set_times(std::fs::FileTimes::new().set_modified(previous))?;
             Ok(temp)
-        }, |_, _, _| panic!("a same-size external document edit must not be replaced"));
+        }, |_, _, _, _| panic!("a same-size external document edit must not be replaced"));
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed!");
         assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), previous);
@@ -1324,6 +1539,69 @@ mod tests {
     }
 
     #[test]
+    fn prior_recovery_copies_do_not_exhaust_a_fixed_slot_count() {
+        let dir = TempDir::new("doc-recovery-many");
+        let path = dir.file("a.txt", "original");
+        let mut copies = Vec::new();
+        for _ in 0..105 {
+            let (pending, file) = create_temp(&path).unwrap();
+            copies.push(pending);
+            drop(file);
+        }
+        copies.sort();
+        copies.dedup();
+        assert_eq!(copies.len(), 105);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_snapshot_detects_same_length_and_mtime_different_inode() {
+        let dir = TempDir::new("doc-read-inode");
+        let target = dir.file("a.txt", "old");
+        let other = dir.file("b.txt", "new");
+        let before = std::fs::metadata(&target).unwrap();
+        let replacement = std::fs::OpenOptions::new().write(true).open(&other).unwrap();
+        replacement.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap())).unwrap();
+        let new_meta = replacement.metadata().unwrap();
+        assert_eq!(before.len(), new_meta.len());
+        assert_eq!(before.modified().unwrap(), new_meta.modified().unwrap());
+        assert!(!same_read_metadata(&before, &new_meta));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn unchanged_failed_save_reuses_the_verified_recovery_but_changed_content_survives() {
+        let dir = TempDir::new("doc-recovery-retry");
+        let target = dir.file("a.txt", "original");
+        let other = dir.file("b.txt", "other");
+        let records = RefCell::new(Vec::new());
+        let fail = |target: &Path, bytes: &[u8]| {
+            write_file_with_encoding(target, bytes, Some(Encoding::Utf8), MAX_FILE_BYTES, Some(&records),
+                create_temp, |_, _, _, _| Err(io::Error::other("locked"))).unwrap_err()
+        };
+        let first = fail(&target, b"unsaved");
+        let first_copy = records.borrow()[0].copy.clone();
+        for _ in 0..5 {
+            let error = fail(&target, b"unsaved");
+            assert!(error.to_string().contains(first_copy.display().to_string().as_str()));
+            assert_eq!(records.borrow().len(), 1);
+        }
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 3);
+        fail(&target, b"different");
+        fail(&other, b"unsaved");
+        assert_eq!(records.borrow().len(), 3);
+        assert_eq!(std::fs::read(&first_copy).unwrap(), b"unsaved");
+        assert!(first.to_string().contains(first_copy.display().to_string().as_str()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        // A user-edited old recovery is not trusted, erased, or reused.
+        std::fs::write(&first_copy, b"user edit").unwrap();
+        fail(&target, b"unsaved");
+        assert_eq!(records.borrow().len(), 4);
+        assert_eq!(std::fs::read(&first_copy).unwrap(), b"user edit");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 6);
+    }
+
+    #[test]
     fn failed_replacement_keeps_both_original_and_complete_recovery() {
         let dir = TempDir::new("doc-recovery");
         let path = dir.file("a.txt", "original");
@@ -1357,13 +1635,13 @@ mod tests {
         let dir = TempDir::new("doc-final-windows-check");
         let target = dir.file("memo.txt", "original").canonicalize().unwrap();
         let staged = dir.file("pending", "new");
-        let original = SaveTarget::open(&target).unwrap();
+        let original = SaveTarget::open(&target, MAX_FILE_BYTES).unwrap();
         let result = replace_file(&target, &staged, &|| {
             // A normal independent edit after the backup directory was reserved.
             assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 3);
             std::fs::write(&target, "external edit")?;
             original.verify(&target, &target)
-        });
+        }, &|| {});
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(target).unwrap(), "external edit");
         assert_eq!(std::fs::read_to_string(staged).unwrap(), "new");

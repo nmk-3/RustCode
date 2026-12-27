@@ -34,6 +34,8 @@ use crate::theme::Theme;
 const HOVER_DELAY: f64 = 0.45;
 /// 候補の詳しい情報を待って確定するときの上限(秒)。
 const RESOLVE_WAIT: f64 = 0.4;
+// A serialized Kotlin request may never reply. Bound each popup's retry work.
+const MAX_BUSY_RETRIES: u8 = 10;
 
 /// 詳しい情報を聞いた候補: (一覧の番号, 候補の番号)。
 pub type ResolveToken = (u64, usize);
@@ -58,6 +60,8 @@ pub enum IntelCommand {
     GoToDefinition,
     FormatDocument,
     Completion { at: Pos, items: Vec<CompletionItem>, incomplete: bool, source: Option<Arc<String>> },
+    CompletionBusy { at: Pos },
+    ResolveBusy { token: ResolveToken },
     Hover { at: Pos, hover: Option<Hover> },
     SignatureHelp { at: Pos, help: Option<SignatureHelp> },
     Resolved { token: ResolveToken, item: Option<Box<CompletionItem>>, at: Pos, source: Option<Arc<String>> },
@@ -83,6 +87,7 @@ pub struct IntelFrame<'a> {
     pub changed: bool,
     /// このファイルで言語サーバーが使える。
     pub enabled: bool,
+    pub hover_generation: Option<u64>,
     /// プラグインが描いた行末の文字の範囲。
     pub after: &'a [Rect],
     /// IME の変換中。届いた編集は、確定するまで当てない。
@@ -105,6 +110,8 @@ pub struct IntelState {
     hover: Option<HoverPopup>,
     /// マウスが止まっている単語: (範囲, 止まり始めた時刻)。
     probe: Option<((usize, usize), f64)>,
+    hover_enabled: bool,
+    hover_generation: Option<u64>,
     /// 整形を頼んだときの本文。
     formatting: Option<u64>,
     /// 次の描画で適用する編集(整形の返事)。
@@ -199,8 +206,8 @@ impl IntelState {
             IntelCommand::TriggerSuggest => {
                 self.dismissed = None;
                 match &mut self.completion {
-                    Some(state) => state.explicit = true,
-                    None => {
+                    Some(state) if state.waiting || !state.filtered.is_empty() => state.explicit = true,
+                    _ => {
                         let start = self.completion_mode.anchor(text, sel.head);
                         self.start_completion(text, start, at, None, true);
                     }
@@ -226,6 +233,44 @@ impl IntelState {
             }
             IntelCommand::Completion { at: asked, items, incomplete, source } => {
                 self.receive_completion(text, sel, asked, items, incomplete, source);
+            }
+            IntelCommand::CompletionBusy { at } => {
+                if let Some(state) = self.completion.as_mut() {
+                    let anchor = position(text, state.anchor);
+                    if at.line == state.line && at.col >= anchor.col
+                        && sel.is_empty() && sel.head >= state.anchor
+                        && position(text, sel.head).line == state.line
+                        && state.mode.prefix_ok(slice(text, state.anchor, sel.head))
+                    {
+                        if state.busy_retries < MAX_BUSY_RETRIES {
+                            state.busy_retries += 1;
+                            state.waiting = true;
+                            state.retry_at = Some(-1.0);
+                        } else {
+                            // A live candidate list is useful only until the bounded retry expires.
+                            // Keep the explicit popup's existing No suggestions notice, and let
+                            // another manual trigger create a fresh session.
+                            self.tokens += 1;
+                            state.source = None;
+                            state.stale = false;
+                            state.receive(self.tokens, Vec::new(), false, text, sel.head);
+                            if !state.explicit { self.completion = None; }
+                        }
+                    }
+                }
+            }
+            IntelCommand::ResolveBusy { token } => {
+                if let Some(state) = self.completion.as_mut().filter(|c| c.token == token.0) {
+                    state.resolving.remove(&token.1);
+                    if state.busy_resolves < MAX_BUSY_RETRIES {
+                        state.busy_resolves += 1;
+                        state.resolve_retry_at = Some(-1.0);
+                    } else {
+                        // Resolve is optional; retain the original item and stop retrying it.
+                        state.resolve_retry_at = None;
+                        state.merge(token.1, None, None);
+                    }
+                }
             }
             IntelCommand::Hover { at: asked, hover } => {
                 if let Some(popup) = self.hover.as_mut().filter(|p| p.at == asked) {
@@ -288,6 +333,7 @@ impl IntelState {
         let anchor = position(text, state.anchor);
         // 確定を待っている間は、選んだ候補がある一覧を入れ替えない(Enter が失われないように)。
         if state.accepting.is_some() {
+            state.retry_at = None;
             state.waiting = false;
             return;
         }
@@ -403,7 +449,7 @@ impl IntelState {
         let state = self.completion.as_mut()?;
         if state.needs_resolve(index) {
             state.accepting = Some((index, time));
-            self.request_resolve(text, caret, index);
+            self.request_resolve(text, caret, index, time);
             return None;
         }
         self.finish_accept(text, caret, index)
@@ -437,8 +483,13 @@ impl IntelState {
         Some(edit)
     }
 
-    fn request_resolve(&mut self, text: &str, caret: usize, index: usize) {
+    fn request_resolve(&mut self, text: &str, caret: usize, index: usize, time: f64) {
         let Some(state) = &mut self.completion else { return };
+        if let Some(at) = &mut state.resolve_retry_at {
+            if *at < 0.0 { *at = time + 0.10; }
+            if time < *at { return; }
+            state.resolve_retry_at = None;
+        }
         if !state.needs_resolve(index) || !state.resolving.insert(index) {
             return;
         }
@@ -491,7 +542,7 @@ impl IntelState {
                     }
                 }
             }
-        } else if (self.hover.is_some() || self.signature.is_some() || self.completion.is_some())
+        } else if (self.hover.as_ref().is_some_and(|h| h.waiting || !h.empty()) || self.signature.is_some() || self.completion.is_some())
             && !take_keys(ui, &[Key::Escape]).is_empty()
         {
             self.dismiss();
@@ -516,7 +567,7 @@ impl IntelState {
         }
         if !self.queued.is_empty() && !frame.composing {
             let edits = std::mem::take(&mut self.queued);
-            let changes = completion::char_changes(frame.text, &edits);
+            let changes = completion::char_changes(frame.text, edits)?;
             let (text, applied) = completion::apply_changes(frame.text, changes);
             let caret = completion::map_position(frame.sel.head, &applied);
             self.dismiss();
@@ -540,6 +591,10 @@ impl IntelState {
         });
         if composing {
             self.dismiss();
+        }
+        if frame.changed && !frame.enabled {
+            self.hover = None;
+            self.probe = None;
         }
         if !frame.enabled {
             self.completion = None;
@@ -581,6 +636,12 @@ impl IntelState {
             (i.pointer.latest_pos(), i.modifiers.command, i.pointer.any_down(), i.time)
         });
         let scrolled = self.last_origin != frame.origin;
+        if self.hover_enabled != frame.enabled || self.hover_generation != frame.hover_generation {
+            self.hover_enabled = frame.enabled;
+            self.hover_generation = frame.hover_generation;
+            self.probe = None;
+            if self.hover.as_ref().is_some_and(|h| !h.keyboard) { self.hover = None; }
+        }
         self.last_origin = frame.origin;
         if scrolled && self.hover.as_ref().is_some_and(|h| !h.keyboard) {
             self.hover = None;
@@ -656,7 +717,7 @@ impl IntelState {
             return;
         }
         let at = position(frame.text, index.unwrap_or(target.0));
-        let ask = frame.enabled && word.is_some();
+        let ask = frame.enabled && frame.hover_generation.is_some() && word.is_some();
         self.hover = Some(HoverPopup {
             range: target,
             at,
@@ -689,6 +750,36 @@ impl IntelState {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(RESOLVE_WAIT));
         }
 
+        // Delay temporary Kotlin-busy replies; re-query the current caret only
+        // while this exact popup remains active. Never replay a stale command key.
+        if let Some(state) = &mut self.completion
+            && let Some(at) = &mut state.retry_at
+        {
+            if *at < 0.0 { *at = time + 0.10; }
+            if time >= *at && frame.focused && !frame.composing && state.accepting.is_none() {
+                state.retry_at = None;
+                let now = position(frame.text, caret);
+                if frame.sel.is_empty() && now.line == state.line && caret >= state.anchor
+                    && state.mode.prefix_ok(slice(frame.text, state.anchor, caret))
+                    && state.before == hash_before(frame.text, state.anchor)
+                {
+                    state.waiting = true;
+                    state.stale = false;
+                    self.requests.push(IntelRequest::Completion { at: now, trigger: None });
+                } else {
+                    state.waiting = false;
+                }
+            } else if state.accepting.is_none() && frame.focused && !frame.composing {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((*at - time).clamp(0.01, 0.25)));
+            }
+        }
+        if let Some(state) = &self.completion
+            && state.resolve_retry_at.is_some() && state.visible() && frame.focused && !frame.composing
+            && on_screen(marks::cursor_rect(frame, state.anchor))
+        {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
         let mut clicked = None;
         let mut select = None;
         if let Some(state) = &mut self.completion {
@@ -706,7 +797,7 @@ impl IntelState {
             }
         }
         if let Some(index) = select {
-            self.request_resolve(frame.text, caret, index);
+            self.request_resolve(frame.text, caret, index, time);
         }
         if let Some(index) = clicked {
             edit = self.accept(frame.text, caret, index, time);
@@ -738,7 +829,10 @@ impl IntelState {
             }
             if popup.empty() {
                 // 返事を待っている間は残す。
-                return popup.waiting;
+                // Keep a non-rendered negative pointer result until the word,
+                // text, viewport, or availability changes. A stationary mouse
+                // must not repeat an empty LSP request on every paint.
+                return popup.waiting || !popup.keyboard;
             }
             let anchor = marks::cursor_rect(frame, popup.range.0);
             if on_screen(anchor) {

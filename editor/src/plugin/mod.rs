@@ -13,7 +13,7 @@ mod datetime;
 #[cfg(test)]
 mod foundation_tests;
 mod guard;
-pub(crate) use guard::{inside, probe_is_safe};
+pub(crate) use guard::{inside, private_write_lock, probe_is_safe, verified_under};
 mod host;
 mod install;
 mod log;
@@ -91,6 +91,8 @@ pub struct EditorContext {
     pub language: String,
     pub text: String,
     pub selection: String,
+    /// Exact character-index range from the document view (not inferred from repeated text).
+    pub selection_range: Option<std::ops::Range<usize>>,
     /// 1 始まり。
     pub line: usize,
     pub col: usize,
@@ -303,6 +305,8 @@ pub struct PluginHost {
     official_updates: official_poll::Updater,
     runtime_updates: official_runtime_poll::Updater,
     scan_error: Option<String>,
+    scan_retry: Option<std::time::Instant>,
+    scan_retry_count: u8,
     views: Vec<ViewInfo>,
     menus: Menus,
     contributions: RefCell<Option<(u64, Rc<EditorContributions>)>>,
@@ -343,6 +347,8 @@ impl Default for PluginHost {
             official_updates: Default::default(),
             runtime_updates: Default::default(),
             scan_error: None,
+            scan_retry: None,
+            scan_retry_count: 0,
             views: Vec::new(),
             menus: Menus::default(),
             contributions: RefCell::new(None),
@@ -363,6 +369,14 @@ impl PluginHost {
         self.set_paths(dir, dir);
     }
 
+    pub(crate) fn set_workspace_trust(&mut self, trust: crate::trust::Trust) {
+        self.services.borrow_mut().env.workspace_trust = Some(trust);
+    }
+
+    pub(crate) fn workspace_changed(&self) {
+        self.services.borrow().env.workspace_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     pub fn set_paths(&mut self, config: &Path, data: &Path) {
         self.permissions = PermissionStore::load(config.join(PERMISSIONS_FILE));
         let mut services = self.services.borrow_mut();
@@ -376,12 +390,20 @@ impl PluginHost {
     /// プラグインが依頼した保存を、書き込む直前に確かめる。同じ呼び出しで開いたファイルは、
     /// 依頼を受けた時点ではまだ分からないので、実際の保存先をここで調べる。
     pub(crate) fn may_save(&self, path: &Path) -> Result<(), &'static str> {
+        self.path_guard().editable(path)
+    }
+
+    pub(crate) fn may_read(&self, path: &Path) -> Result<(), &'static str> {
+        self.path_guard().readable(path)
+    }
+
+    fn path_guard(&self) -> guard::PathGuard {
         let protected = self.services.borrow().env.protected.clone();
         let protected = protected.unwrap_or_else(|| {
             let env = &self.services.borrow().env;
             Rc::new(guard::Protected::resolve(&[&env.data_dir, &env.config_dir], &env.plugins_dir, &env.plugin_folders, &env.bundled_dirs))
         });
-        guard::PathGuard::with(protected, Path::new("")).editable(path)
+        guard::PathGuard::with(protected, Path::new(""))
     }
 
     /// 非同期の結果が届いたときに呼ぶ関数(描き直しを頼む)。
@@ -399,6 +421,7 @@ impl PluginHost {
         // Acquire the scan lease and finish any interrupted replacement before
         // stopping working plugins or pruning an apparently absent owner.
         let owner_scan = self.services.borrow_mut().settings.begin_scan();
+        let busy = owner_scan.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock);
         let recovery = match &owner_scan {
             Ok(_) => official_bundle_apply::recover_pending(plugins_dir, |id| {
                 let services = self.services.borrow();
@@ -408,8 +431,16 @@ impl PluginHost {
             Err(error) => Err(error.to_string()),
         };
         if let Err(error) = recovery {
-            self.scan_error = Some(error.clone());
-            self.log_line(&error);
+            if busy && self.scan_retry_count < 10 {
+                self.scan_retry_count += 1;
+                self.scan_retry = Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+                self.scan_error = None;
+            } else {
+                self.scan_retry = None;
+                self.scan_retry_count = 0;
+                self.scan_error = Some(error.clone());
+                self.log_line(&error);
+            }
             self.runtime_updates.replace_candidates(Vec::new());
             // A failed scan must not keep a plugin running after the user
             // explicitly disabled it, even though other loaded plugins remain.
@@ -424,6 +455,8 @@ impl PluginHost {
             return;
         }
         self.scan_error = None;
+        self.scan_retry = None;
+        self.scan_retry_count = 0;
         // store_value の内容は再読み込みしても残す。ID だけでなくフォルダーも同じものだけに引き継ぐ
         // (消したプラグインと同じ ID を名乗る別のフォルダーに、前の値を見せない)。
         let mut stores: BTreeMap<(String, String), _> = BTreeMap::new();
@@ -437,7 +470,9 @@ impl PluginHost {
         self.permissions.refresh();
         // Persistent values may have changed in a different running editor.
         if self.services.borrow().env.storage_dir.is_some() {
-            self.services.borrow_mut().storage.clear();
+            let mut services = self.services.borrow_mut();
+            services.storage.clear();
+            services.storage_stamps.clear();
         }
 
         let list = |root: &Path| {
@@ -770,6 +805,19 @@ impl PluginHost {
     }
 
     pub(crate) fn take_scan_error(&mut self) -> Option<String> { self.scan_error.take() }
+
+    pub(crate) fn scan_retry_pending(&self) -> bool { self.scan_retry.is_some() }
+
+    pub(crate) fn scan_retry_due(&mut self, ctx: &eframe::egui::Context) -> bool {
+        let Some(when) = self.scan_retry else { return false };
+        let now = std::time::Instant::now();
+        if when > now {
+            ctx.request_repaint_after(when - now);
+            return false;
+        }
+        self.scan_retry = None;
+        true
+    }
 
     pub(crate) fn poll_runtime_updates(&mut self, ctx: &eframe::egui::Context, enabled: bool) {
         self.runtime_updates.poll(ctx, enabled);

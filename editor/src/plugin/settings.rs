@@ -87,7 +87,10 @@ impl PluginSettings {
     pub(super) fn begin_scan(&mut self) -> io::Result<OwnerScan> {
         let Some(file) = &self.file else { return Ok(OwnerScan { _guard: None }) };
         let lock = open_lock(&file.with_extension("json.lock"))?;
-        lock.try_lock().map_err(io::Error::other)?;
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
+            std::fs::TryLockError::Error(error) => error,
+        })?;
         // Don't overwrite unreadable or malformed settings with an empty map.
         self.values = read_values(file)?;
         Ok(OwnerScan { _guard: Some(lock) })
@@ -168,7 +171,7 @@ impl PluginSettings {
 
     fn write(&self) -> io::Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
-        crate::document::write_file(file, &serde_json::to_vec_pretty(&self.values)?)
+        crate::document::write_encoded_file(file, &serde_json::to_vec_pretty(&self.values)?, crate::document::Encoding::Utf8)
     }
 
     pub fn get(&self, plugin: &str, spec: &SettingSpec) -> Value {

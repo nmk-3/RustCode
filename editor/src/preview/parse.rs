@@ -109,7 +109,13 @@ impl Builder {
     /// 段落の中の改行。日本語どうしの間には空白を入れない。
     fn soft_break(&mut self, next: Option<char>) {
         let previous = self.inlines.last().and_then(|s| s.text.chars().next_back());
-        let wide = |c: Option<char>| c.is_some_and(|c| c >= '\u{2E80}');
+        // Japanese and Chinese may break within words. Hangul uses word
+        // spacing; being a wide character is not enough to remove the space.
+        let wide = |c: Option<char>| c.is_some_and(|c| matches!(c,
+            '\u{2e80}'..='\u{312f}' | '\u{3190}'..='\u{31ff}' |
+            '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' |
+            '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ff9f}' |
+            '\u{20000}'..='\u{323af}'));
         if !(wide(previous) && wide(next)) {
             self.text(" ", false);
         }
@@ -180,9 +186,9 @@ impl Builder {
             TagEnd::Paragraph | TagEnd::Item => self.flush(),
             TagEnd::HtmlBlock => {
                 if let Some(html) = self.html.take() {
-                    for line in strip_comments(&html).split_inclusive('\n') {
-                        self.html_text(line);
-                    }
+                    // Parse across source lines so quoted attributes and
+                    // multi-line comments/tags cannot leak into the text.
+                    self.html_text(&html);
                 }
                 self.flush();
             }
@@ -238,52 +244,58 @@ impl Builder {
 
 impl Builder {
     fn html_text(&mut self, html: &str) {
-        let text = strip_html(html);
-        // `<br>` だけなら改行。
-        if text == "\n" && !html.ends_with('\n') {
-            self.text("\n", false);
-        } else if !text.trim().is_empty() || text == "\n" {
-            self.text(text.trim_end_matches('\n'), false);
+        self.text(&strip_html(html), false);
+    }
+}
+
+/// Display-only HTML extraction. Tags/comments never become active markup or
+/// network requests. Raw source whitespace folds, explicit BR remains a break.
+fn strip_html(html: &str) -> String {
+    fn append_text(out: &mut String, pending: &mut bool, text: &str) {
+        for c in text.chars() {
+            if c.is_ascii_whitespace() {
+                *pending = true;
+            } else {
+                if *pending && !out.is_empty() && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                *pending = false;
+                out.push(c);
+            }
         }
     }
-}
 
-/// コメントは複数の行にまたがるので、先に取り除く。閉じていなければ最後まで。
-fn strip_comments(html: &str) -> String {
     let mut out = String::new();
-    let mut rest = html;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        rest = rest[start..].find("-->").map_or("", |end| &rest[start + end + 3..]);
-    }
-    out.push_str(rest);
-    out
-}
-
-/// HTML はタグを除いて文字だけにする。`<br>` は改行。
-fn strip_html(html: &str) -> String {
-    let mut out = String::new();
+    let mut pending = false;
     let mut rest = html;
     while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
+        append_text(&mut out, &mut pending, &rest[..start]);
         let tag = &rest[start..];
         let end = if tag.starts_with("<!--") {
             tag.find("-->").map(|i| i + 3)
         } else {
-            tag.find('>').map(|i| i + 1)
+            // Ignore a > inside single/double quoted attributes.
+            let mut quote = None;
+            tag.char_indices().skip(1).find_map(|(i, c)| {
+                if let Some(active) = quote {
+                    if c == active { quote = None; }
+                } else if matches!(c, '\'' | '"') {
+                    quote = Some(c);
+                } else if c == '>' {
+                    return Some(i + 1);
+                }
+                None
+            })
         };
-        let Some(end) = end else {
-            rest = "";
-            break;
-        };
-        if tag.get(1..3).is_some_and(|name| name.eq_ignore_ascii_case("br"))
-            && !tag[3..].starts_with(|c: char| c.is_ascii_alphanumeric())
-        {
+        let Some(end) = end else { rest = ""; break; };
+        let name = tag[1..end].split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>').next();
+        if name.is_some_and(|name| name.eq_ignore_ascii_case("br")) {
+            pending = false;
             out.push('\n');
         }
         rest = &tag[end..];
     }
-    out.push_str(rest);
+    append_text(&mut out, &mut pending, rest);
     out.replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").replace("&amp;", "&")
 }
 
@@ -354,6 +366,21 @@ mod tests {
     fn japanese_lines_join_without_spaces() {
         let blocks = parse("日本語の\n文章\nand\nwords\n");
         assert!(matches!(&blocks[0].kind, Kind::Paragraph(i) if plain(i) == "日本語の文章 and words"));
+    }
+
+    #[test]
+    fn korean_soft_break_keeps_word_spacing() {
+        let blocks = parse("안녕하세요\n반갑습니다\n");
+        assert!(matches!(&blocks[0].kind, Kind::Paragraph(i) if plain(i) == "안녕하세요 반갑습니다"));
+    }
+
+    #[test]
+    fn multiline_html_folds_source_lines_but_keeps_explicit_breaks() {
+        let html = "<div>\nA fast editor\nfor everyone<br>\n<img\n src=\"test>hidden.png\">\nnext<br/>\n</div>\n";
+        let blocks = parse(html);
+        assert!(matches!(&blocks[0].kind, Kind::Paragraph(i) if plain(i) == "A fast editor for everyone\nnext\n"));
+        assert_eq!(strip_html("a<!--\nsecret\n--> b"), "a b");
+        assert_eq!(strip_html("a<bravo>b"), "ab");
     }
 
     #[test]

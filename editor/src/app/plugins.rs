@@ -51,6 +51,7 @@ impl App {
     /// 起動時の準備。承認と実行時データの保存先をそれぞれ渡す。
     pub(crate) fn start_plugins(&mut self, ctx: &egui::Context) {
         self.plugins.set_paths(&paths::config_dir(), &paths::data_dir());
+        self.plugins.set_workspace_trust(self.trust.clone());
         let waker = ctx.clone();
         self.plugins.set_waker(Arc::new(move || waker.request_repaint()));
         self.load_plugins();
@@ -88,8 +89,10 @@ impl App {
 
     pub(crate) fn reload_plugins(&mut self, ctx: &egui::Context) {
         self.load_plugins();
-        self.apply_theme(ctx);
-        self.emit(PluginEvent::Startup);
+        if !self.plugins.scan_retry_pending() {
+            self.apply_theme(ctx);
+            self.emit(PluginEvent::Startup);
+        }
     }
 
     pub(crate) fn editor_context(&self) -> EditorContext {
@@ -108,8 +111,17 @@ impl App {
             context.file_path = doc.path.clone();
             context.plugin_opened = self.plugin_opened.contains(&doc.id);
             context.text = doc.text.clone();
-            let range = &cursor.selection;
+            let range = if context.language.is_empty() {
+                // A newly activated tab resets CursorInfo until the next paint.
+                // Restored tabs use their saved committed caret; new ones use 1,1.
+                context.language = crate::editor::document_language(doc, &self.plugins.editor_contributions());
+                let (line, col, range) = self.group().editor.saved_cursor(doc);
+                context.line = line;
+                context.col = col;
+                range
+            } else { cursor.selection.clone() };
             context.selection = doc.text.chars().skip(range.start).take(range.len()).collect();
+            context.selection_range = Some(range);
         }
         context
     }
@@ -119,6 +131,7 @@ impl App {
     }
 
     pub(crate) fn emit_with(&mut self, event: PluginEvent, payload: Value) {
+        if event == PluginEvent::Workspace { self.plugins.workspace_changed(); }
         // プラグインの操作で起きたイベント(open_file → on_open など)も、連鎖の上限に数える。
         if self.plugin_depth > 0 && !self.may_chain() {
             return;
@@ -129,7 +142,28 @@ impl App {
         }
         let context = self.editor_context();
         let effects = self.plugins.emit_with(event, &payload, &context, self.plugin_depth > 0);
+        let origin = self.active_text_doc().map(|i| self.docs[i].id);
+        // GotoPosition is drawn next frame. For a change handler, suppress
+        // exactly its resulting caret state, not any intervening user edits.
+        let expected = if event == PluginEvent::Change
+            && !effects.iter().any(|effect| matches!(effect, PluginEffect::OpenFile(_) | PluginEffect::OpenAnyFile(_)
+                | PluginEffect::NewDocument { .. } | PluginEffect::RunCommand(_) | PluginEffect::RunCommandWith { .. }))
+        {
+            effects.iter().rev().find_map(|effect| match effect {
+                PluginEffect::GotoPosition { line, col } => Some((*line, *col)),
+                _ => None,
+            })
+        } else { None };
         self.apply_effects(effects, false);
+        if event == PluginEvent::Change {
+            self.change_seen = self.change_state();
+            self.change_expected = expected.and_then(|(line, col)| {
+                let doc = self.active_text_doc().map(|i| &self.docs[i])?;
+                if Some(doc.id) != origin { return None; }
+                let at = crate::editor::index_of_line_col(&doc.text, line, col);
+                Some((self.change_seen.0, self.change_seen.1, at, at))
+            });
+        }
     }
 
     /// パスを内容に持つイベント。
@@ -243,6 +277,31 @@ impl App {
         self.plugin_opening = before;
     }
 
+    /// Navigation requested by a diagnostic must not become a user-opened tab.
+    /// Do not resolve arbitrary outside paths (in particular network paths).
+    pub(crate) fn open_plugin_diagnostic(&mut self, path: &Path) -> bool {
+        if self.active_text_doc().is_some_and(|i| self.docs[i].path.as_deref() == Some(path)) {
+            // Already displayed by a prior explicit open; caret movement needs no IO.
+            return true;
+        }
+        let Some(root) = self.explorer.root() else {
+            self.notify(t("Locations outside the open folder cannot be used"));
+            return false;
+        };
+        let Ok((_, real)) = crate::plugin::verified_under(root, path) else {
+            self.notify(t("Locations outside the open folder cannot be used"));
+            return false;
+        };
+        if let Err(error) = self.plugins.may_read(&real) {
+            self.notify(t_dyn(error));
+            return false;
+        }
+        let before = std::mem::replace(&mut self.plugin_opening, true);
+        let opened = self.open_file(&real);
+        self.plugin_opening = before;
+        opened
+    }
+
     fn run_chained(&mut self, id: &str, arg: Value) {
         if !self.may_chain() {
             if Instant::now() >= self.chain_deadline {
@@ -269,6 +328,9 @@ impl App {
 
     /// 毎フレームの処理: 非同期の結果と依頼、画面の切り替え、承認の確認。
     pub(crate) fn plugin_frame(&mut self, ctx: &egui::Context) {
+        if self.plugins.scan_retry_due(ctx) {
+            self.reload_plugins(ctx);
+        }
         if let Some(after) = self.plugins.check_active_permissions() {
             ctx.request_repaint_after(after);
         }
@@ -338,6 +400,9 @@ impl App {
     }
 
     pub(crate) fn change_events(&mut self, ctx: &egui::Context) {
+        // Consume the expected caret at the very next event frame only. A
+        // later user edit with the same text/caret is not a plugin-origin edit.
+        let expected = self.change_expected.take();
         // IME の変換中に本文を書き換えられると入力が壊れるので、確定を待つ。
         if !self.plugins.wants_change_events() || self.is_composing() {
             return;
@@ -346,14 +411,17 @@ impl App {
         if state == self.change_seen {
             return;
         }
+        if expected == Some(state) {
+            self.change_seen = state;
+            return;
+        }
         if self.change_sent.elapsed() < CHANGE_DEBOUNCE {
             ctx.request_repaint_after(CHANGE_DEBOUNCE);
             return;
         }
         self.change_sent = Instant::now();
+        self.change_seen = state;
         self.emit(PluginEvent::Change);
-        // ハンドラー自身の編集で再びイベントが出ないようにする。
-        self.change_seen = self.change_state();
     }
 
     fn change_state(&self) -> (u64, u64, usize, usize) {

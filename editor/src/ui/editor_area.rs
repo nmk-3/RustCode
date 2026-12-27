@@ -203,6 +203,7 @@ impl App {
                 line_markers: &markers,
                 diagnostics: &diagnostics,
                 lsp: path.as_deref().is_some_and(|p| self.lsp.handles(p)),
+                hover_generation: path.as_deref().and_then(|p| self.lsp.hover_generation(p)),
                 focus_allowed,
                 contributions: &contributions,
                 decorations: &decorations,

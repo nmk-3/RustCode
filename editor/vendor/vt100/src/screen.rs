@@ -123,6 +123,18 @@ impl Screen {
         self.grid_mut().set_scrollback(rows);
     }
 
+    /// Absolute index of the oldest retained row. Evictions advance it.
+    #[must_use]
+    pub fn history_origin(&self) -> usize {
+        self.grid().history_origin()
+    }
+
+    /// Changes when row coordinates cannot safely be reused for a selection.
+    #[must_use]
+    pub fn selection_revision(&self) -> u64 {
+        self.grid().selection_revision()
+    }
+
     /// Returns the current position in the scrollback.
     ///
     /// This position indicates the offset from the top of the screen, and is
@@ -661,10 +673,12 @@ impl Screen {
         self.grid_mut().set_scrollback(0);
         self.set_mode(MODE_ALTERNATE_SCREEN);
         self.alternate_grid.allocate_rows();
+        self.alternate_grid.invalidate_selection();
     }
 
     fn exit_alternate_grid(&mut self) {
         self.clear_mode(MODE_ALTERNATE_SCREEN);
+        self.grid.invalidate_selection();
     }
 
     fn save_cursor(&mut self) {
@@ -764,29 +778,17 @@ impl Screen {
             // width() can only return 0, 1, or 2
             .unwrap();
 
-        // it doesn't make any sense to wrap if the last column in a row
-        // didn't already have contents. don't try to handle the case where a
-        // character wraps because there was only one column left in the
-        // previous row - literally everything handles this case differently,
-        // and this is tmux behavior (and also the simplest). i'm open to
-        // reconsidering this behavior, but only with a really good reason
-        // (xterm handles this by introducing the concept of triple width
-        // cells, which i really don't want to do).
+        // A width-two glyph which cannot fit in the final column wraps as
+        // part of the same logical line. A spare default cell is only a
+        // packing gap (the reflow and selection paths already omit it).
+        if width > size.cols { return; }
         let mut wrap = false;
         if pos.col > size.cols - width {
-            let last_cell = self
-                .grid()
-                .drawing_cell(crate::grid::Pos {
-                    row: pos.row,
-                    col: size.cols - 1,
-                })
-                // pos.row is valid, since it comes directly from
-                // self.grid().pos() which we assume to always have a valid
-                // row value. size.cols - 1 is also always a valid column.
-                .unwrap();
-            if last_cell.has_contents() || last_cell.is_wide_continuation() {
-                wrap = true;
-            }
+            let last_cell = self.grid().drawing_cell(crate::grid::Pos {
+                row: pos.row, col: size.cols - 1,
+            }).unwrap();
+            wrap = last_cell.has_contents() || last_cell.is_wide_continuation()
+                || (width == 2 && pos.col == size.cols - 1);
         }
         self.grid_mut().col_wrap(width, wrap);
         let pos = self.grid().pos();
@@ -1108,6 +1110,8 @@ impl Screen {
             0 => self.grid_mut().erase_all_forward(attrs),
             1 => self.grid_mut().erase_all_backward(attrs),
             2 => self.grid_mut().erase_all(attrs),
+            // xterm ED 3 erases saved lines, not the visible screen.
+            3 => self.grid_mut().clear_scrollback(),
             _ => unhandled(self),
         }
     }
@@ -1116,9 +1120,9 @@ impl Screen {
     pub(crate) fn decsed(
         &mut self,
         mode: u16,
-        unhandled: impl FnMut(&mut Self),
+        mut unhandled: impl FnMut(&mut Self),
     ) {
-        self.ed(mode, unhandled);
+        if mode == 3 { unhandled(self); } else { self.ed(mode, unhandled); }
     }
 
     // CSI K

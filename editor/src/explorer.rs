@@ -175,6 +175,8 @@ fn watch_file_keys(paths: &[PathBuf]) -> HashSet<String> {
     let mut keys = HashSet::with_capacity(paths.len());
     for path in paths {
         keys.insert(path_key(path));
+        #[cfg(windows)]
+        keys.insert(crate::lsp::resolved_path_key(path));
         #[cfg(target_os = "macos")]
         if let Some(alias) = crate::paths::mac_system_alias(path) { keys.insert(path_key(&alias)); }
     }
@@ -205,6 +207,8 @@ impl WatchRoot {
         #[cfg(target_os = "macos")]
         if path == self.native() || path == self.display { return true; }
         if files.contains(&path_key(path)) { return true; }
+        #[cfg(windows)]
+        if files.contains(&crate::lsp::resolved_path_key(path)) { return true; }
         #[cfg(target_os = "macos")]
         match self.display_path(path) {
             Some(std::borrow::Cow::Owned(display)) => return files.contains(&path_key(&display)),
@@ -603,11 +607,31 @@ impl Explorer {
         if self.root.as_ref() == Some(&root) {
             return;
         }
-        *self = Self { root: Some(root), ..Self::default() };
+        let deletes = std::mem::take(&mut self.deletes);
+        *self = Self { root: Some(root), deletes, ..Self::default() };
+    }
+
+    pub(crate) fn clear_root(&mut self) {
+        let deletes = std::mem::take(&mut self.deletes);
+        *self = Self { deletes, ..Self::default() };
     }
 
     pub fn root(&self) -> Option<&Path> {
         self.root.as_deref()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn diagnostic_aliases(&self) -> HashMap<String, Option<&Path>> {
+        let mut aliases = HashMap::new();
+        for path in self.cache.values().filter_map(|entries| entries.as_ref().ok())
+            .flat_map(|entries| entries.iter().map(|entry| entry.path.as_path()))
+            .chain(self.root())
+        {
+            aliases.entry(path_key(path).to_ascii_lowercase())
+                .and_modify(|known| { if *known != Some(path) { *known = None; } })
+                .or_insert(Some(path));
+        }
+        aliases
     }
 
     pub(crate) fn delete_dialog_open(&self) -> bool {
@@ -669,7 +693,7 @@ impl Explorer {
             return actions;
         };
         let ctx = ui.ctx().clone();
-        self.update(&root, &ctx, &mut actions);
+        self.update(&root, &ctx);
         self.follow_active(&root, active);
 
         let mut ops = Vec::new();
@@ -750,7 +774,7 @@ impl Explorer {
     }
 
     /// 監視結果と別スレッドの結果を取り込む。
-    fn update(&mut self, root: &Path, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
+    fn update(&mut self, root: &Path, ctx: &egui::Context) {
         self.start_watch(root, ctx);
         if !std::mem::replace(&mut self.listed, true) {
             self.loader.request(root, ctx);
@@ -772,18 +796,7 @@ impl Explorer {
             self.cache.insert(dir, result);
         }
 
-        while let Ok((path, result)) = self.deletes.rx.try_recv() {
-            match result {
-                Ok(()) => {
-                    self.forget(&path);
-                    if let Some(parent) = path.parent() {
-                        self.loader.request(parent, ctx);
-                    }
-                    actions.push(AppAction::FileDeleted(path));
-                }
-                Err(e) => actions.push(AppAction::Notify(crate::i18n::tf("Cannot delete {path}: {error}", &[("path", &path.display()), ("error", &e)]))),
-            }
-        }
+
 
         let dirty = match &self.watch {
             Some(watch) => watch.dirty.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default(),
@@ -811,6 +824,26 @@ impl Explorer {
         for dir in changed {
             self.reload(&dir, root, ctx);
         }
+    }
+
+    /// Drain independently of whether the Explorer sidebar is displayed.
+    pub(crate) fn delete_actions(&mut self, ctx: &egui::Context) -> Vec<AppAction> {
+        let mut actions = Vec::new();
+        while let Ok((path, result)) = self.deletes.rx.try_recv() {
+            match result {
+                Ok(()) => {
+                    if self.root.as_ref().is_some_and(|root| path.starts_with(root)) {
+                        self.forget(&path);
+                        if let Some(parent) = path.parent() {
+                            self.loader.request(parent, ctx);
+                        }
+                    }
+                    actions.push(AppAction::FileDeleted(path));
+                }
+                Err(e) => actions.push(AppAction::Notify(crate::i18n::tf("Cannot delete {path}: {error}", &[("path", &path.display()), ("error", &e)]))),
+            }
+        }
+        actions
     }
 
     /// 表示中なら読み直し、閉じているなら次に開くときまで捨てる。
@@ -1393,6 +1426,20 @@ mod tests {
     }
 
     #[test]
+    fn deletion_results_survive_workspace_reset_without_explorer_ui() {
+        let mut explorer = super::Explorer::default();
+        explorer.set_root(PathBuf::from("first"));
+        let tx = explorer.deletes.tx.clone();
+        let removed = PathBuf::from("first/removed.txt");
+        explorer.clear_root();
+        explorer.set_root(PathBuf::from("second"));
+        tx.send((removed.clone(), Ok(()))).unwrap();
+        let actions = explorer.delete_actions(&egui::Context::default());
+        assert!(matches!(actions.as_slice(), [crate::commands::AppAction::FileDeleted(path)] if *path == removed));
+        assert!(explorer.delete_actions(&egui::Context::default()).is_empty());
+    }
+
+    #[test]
     fn delete_confirmation_shows_the_target_and_keeps_cancel_on_the_right() {
         let root = PathBuf::from("workspace");
         for is_dir in [false, true] {
@@ -1723,7 +1770,7 @@ mod tests {
         let wait = |explorer: &mut Explorer, folder: &Path, name: &str| {
             let start = Instant::now();
             loop {
-                explorer.update(&dir, &ctx, &mut Vec::new());
+                explorer.update(&dir, &ctx);
                 if let Some(Ok(entries)) = explorer.cache.get(folder)
                     && entries.iter().any(|e| e.name == name)
                 {
@@ -1737,7 +1784,7 @@ mod tests {
         wait(&mut explorer, &dir.join("sub"), "baseline.txt");
         let start = Instant::now();
         while explorer.watch.is_none() || !explorer.loader.pending.is_empty() {
-            explorer.update(&dir, &ctx, &mut Vec::new());
+            explorer.update(&dir, &ctx);
             assert!(start.elapsed() < Duration::from_secs(10), "watcher did not start");
             std::thread::sleep(Duration::from_millis(10));
         }

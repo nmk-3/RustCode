@@ -7,6 +7,8 @@ mod dialogs;
 mod dispatch;
 mod editing;
 mod file_picker;
+#[cfg(windows)]
+mod windows_shutdown;
 mod files;
 mod git_glue;
 mod groups;
@@ -134,6 +136,7 @@ pub struct App {
     inline_menu: Option<InlineMenuSession>,
     inline_search_edit: Option<InlineSearchEdit>,
     pub(crate) settings: Settings,
+    settings_base: Settings,
     updates: crate::update::Updater,
     pub(crate) theme: Theme,
     pub(crate) docs: Vec<Document>,
@@ -185,6 +188,7 @@ pub struct App {
     pub(crate) was_focused: bool,
     /// Change イベントを最後に送った状態と時刻。
     pub(crate) change_seen: (u64, u64, usize, usize),
+    change_expected: Option<(u64, u64, usize, usize)>,
     pub(crate) change_sent: Instant,
     pub(crate) files: FileState,
     pub(crate) git_glue: GitGlue,
@@ -383,6 +387,7 @@ impl App {
             native_search_edit: None,
             inline_menu: None,
             inline_search_edit: None,
+            settings_base: settings.clone(),
             settings,
             updates: crate::update::Updater::default(),
             theme: Theme::dark_modern(),
@@ -423,6 +428,7 @@ impl App {
             close_after_input: false,
             was_focused: true,
             change_seen: (0, 0, 0, 0),
+            change_expected: None,
             change_sent: Instant::now(),
             files: FileState::default(),
             git_glue: GitGlue::default(),
@@ -464,7 +470,10 @@ impl App {
         if cfg!(test) {
             return true;
         }
-        let result = self.settings.save();
+        let result = self.settings.save_delta(&self.settings_base, &self.settings_file);
+        if result.is_ok() {
+            self.settings_base = self.settings.clone();
+        }
         if let Err(e) = &result {
             self.notify(tf("Cannot save settings: {error}", &[("error", e)]));
         }
@@ -486,6 +495,7 @@ impl App {
         match Settings::read_with_default(&self.settings_file, self.settings.default_theme) {
             Some(settings) => {
                 let plugins_changed = settings.disabled_plugins != self.settings.disabled_plugins;
+                self.settings_base = settings.clone();
                 self.settings = settings;
                 self.sync_shortcut_reservations();
                 self.settings_broken = false;
@@ -921,7 +931,7 @@ impl App {
         #[cfg(target_os = "macos")]
         let native_search_id = self.prepare_native_search_edit(&ctx);
         let inline_search_id = self.prepare_inline_search_edit(&ctx);
-        let mut actions = Vec::new();
+        let mut actions = self.explorer.delete_actions(&ctx);
         let mut intel = Vec::new();
         // 画面の部品。パネルは先に足したものほど外側になる。
         let zen = self.chrome.zen;
@@ -1095,6 +1105,8 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(target_os = "linux")]
         self.remember_picker_window(_frame.winit_window());
+        #[cfg(windows)]
+        windows_shutdown::sync(_frame.winit_window(), windows_shutdown::has_unsaved(self));
         // eframe calls only logic (not ui) for an occluded/minimized root window.
         #[cfg(target_os = "macos")]
         {
@@ -1111,6 +1123,8 @@ impl eframe::App for App {
         if self.quit_confirmed { return; }
         theme::sync_fonts(ui.ctx());
         self.draw(ui);
+        #[cfg(windows)]
+        windows_shutdown::sync(_frame.winit_window(), windows_shutdown::has_unsaved(self));
     }
 
     fn on_exit(&mut self) {

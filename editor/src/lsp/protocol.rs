@@ -290,15 +290,29 @@ pub(super) fn pull_diagnostics(report: &Value, lines: &LineIndex) -> Option<Vec<
     Some(diagnostics(&report["items"], lines))
 }
 
-fn text_change(edit: &Value, lines: &LineIndex) -> Option<TextChange> {
-    Some(TextChange {
-        span: span(&edit["range"], lines)?,
-        new_text: edit["newText"].as_str()?.replace("\r\n", "\n"),
-    })
-}
-
-pub fn text_changes(list: &Value, lines: &LineIndex) -> Vec<TextChange> {
-    list.as_array().into_iter().flatten().filter_map(|e| text_change(e, lines)).collect()
+/// Formatting is one atomic edit. Reject malformed/out-of-range UTF-16
+/// positions instead of clamping or applying a partial result.
+pub fn text_changes(list: &Value, lines: &LineIndex) -> Option<Vec<TextChange>> {
+    if list.is_null() { return Some(Vec::new()); }
+    let edits = list.as_array()?;
+    // The 64 MiB transport bound does not bound positional conversion work.
+    // Leave ample room for a large document's normal formatting changes.
+    if edits.len() > 100_000 { return None; }
+    let mut work = 16 * 1024 * 1024;
+    let mut bytes = 16 * 1024 * 1024usize;
+    let mut changes: Vec<_> = edits.iter().map(|edit| {
+        let new_text = edit["newText"].as_str()?;
+        bytes = bytes.checked_sub(new_text.len())?;
+        Some(TextChange {
+            span: completion_span(&edit["range"], lines, &mut work)?,
+            new_text: new_text.replace("\r\n", "\n"),
+        })
+    }).collect::<Option<_>>()?;
+    changes.sort_by_key(|edit| (edit.span.start, edit.span.end));
+    if changes.windows(2).any(|pair| pair[0].span.end > pair[1].span.start) {
+        return None;
+    }
+    Some(changes)
 }
 
 // Bound untrusted completion list processing independently of the transport limit.

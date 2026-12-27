@@ -1276,3 +1276,189 @@ fn a_linked_work_tree_has_its_own_git_folder() {
     assert_eq!(super::exec::own_git_dir(&linked), Some(linked.join("../main/.git/worktrees/linked")));
     assert_eq!(super::exec::own_git_dir(&f.dir), Some(f.dir.join(".git")));
 }
+
+#[test]
+fn divergent_merge_pull_keeps_ignored_files() {
+    let f = Fixture::new("merge-ignored");
+    f.write(".gitignore", "secret.env\n");
+    f.commit_all("initial");
+    f.git(&["init", "-q", "--bare", "../remote.git"]);
+    f.git(&["remote", "add", "origin", "../remote.git"]);
+    f.git(&["push", "-q", "-u", "origin", "main"]);
+    f.git(&["switch", "-q", "-c", "other"]);
+    f.write("secret.env", "remote secret\n");
+    f.git(&["add", "-f", "secret.env"]);
+    f.git(&["commit", "-q", "-m", "remote"]);
+    f.git(&["push", "-q", "origin", "other:main"]);
+    f.git(&["switch", "-q", "main"]);
+    f.write("local.txt", "local\n");
+    f.commit_all("local");
+    f.write("secret.env", "private\n");
+    f.git(&["config", "pull.rebase", "false"]);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    assert!(matches!(ops::run(&f.dir, &Op::Pull { merge: false }, fake_trash), Err(Failure::Diverged)));
+    let result = ops::run(&f.dir, &Op::Pull { merge: true }, fake_trash);
+    assert!(matches!(result, Err(Failure::Blocked)), "{result:?}");
+    assert_eq!(f.read("secret.env"), "private\n");
+    assert_eq!(f.read("local.txt"), "local\n");
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+    assert!(!f.path(".git/MERGE_HEAD").exists());
+    assert!(f.git(&["diff", "--cached", "--name-only"]).is_empty());
+    // When no private file would be overwritten, the merge works normally.
+    std::fs::remove_file(f.path("secret.env")).unwrap();
+    ops::run(&f.dir, &Op::Pull { merge: true }, fake_trash).unwrap();
+    assert_eq!(f.read("secret.env"), "remote secret\n");
+    assert_eq!(f.read("local.txt"), "local\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn diverged_rebase_allows_case_only_tracked_rename_without_overwrite() {
+    let f = Fixture::new("rebase-case");
+    f.write("Foo.txt", "same\n");
+    f.commit_all("initial");
+    // The reported issue concerns case-insensitive filesystems; do not
+    // assume all APFS volumes use this policy.
+    if !f.path("foo.txt").exists() { return; }
+    f.git(&["init", "-q", "--bare", "../remote.git"]);
+    f.git(&["remote", "add", "origin", "../remote.git"]);
+    f.git(&["push", "-q", "-u", "origin", "main"]);
+    f.git(&["switch", "-q", "-c", "other"]);
+    f.git(&["mv", "Foo.txt", "temp.txt"]);
+    f.git(&["mv", "temp.txt", "foo.txt"]);
+    f.git(&["commit", "-q", "-m", "case-only rename"]);
+    f.git(&["push", "-q", "origin", "other:main"]);
+    f.git(&["switch", "-q", "main"]);
+    // Restore the exact old entry name if Git kept the case-insensitive alias.
+    if std::fs::read_dir(&f.dir).unwrap().flatten().any(|e| e.file_name() == "foo.txt") {
+        std::fs::rename(f.path("foo.txt"), f.path("temp.txt")).unwrap();
+        std::fs::rename(f.path("temp.txt"), f.path("Foo.txt")).unwrap();
+    }
+    f.write("local.txt", "local\n");
+    f.commit_all("local");
+    f.git(&["config", "pull.rebase", "true"]);
+    ops::run(&f.dir, &Op::Pull { merge: false }, fake_trash).unwrap();
+    assert!(f.git(&["ls-files"]).lines().any(|p| p == "foo.txt"));
+    assert_eq!(f.read("local.txt"), "local\n");
+    assert_eq!(f.read("foo.txt"), "same\n");
+}
+
+#[test]
+fn undo_commit_keeps_an_existing_draft() {
+    let mut f = Fixture::new("undo-draft");
+    f.write("a.txt", "a\n");
+    f.commit_all("initial");
+    f.write("a.txt", "b\n");
+    f.commit_all("previous");
+    f.open(&f.dir.clone());
+    f.state.panel.message = "new draft".into();
+    f.run(GitAction::UndoCommit);
+    f.accept();
+    assert_eq!(f.state.panel.message, "new draft");
+    assert_eq!(f.snapshot().history.len(), 1);
+    assert_eq!(f.entry("a.txt"), pair("M", "-"));
+}
+
+#[test]
+fn history_and_undo_use_utf8_despite_log_encoding_config() {
+    let mut f = Fixture::new("history-encoding");
+    f.write("a.txt", "a\n");
+    f.commit_all("最初");
+    f.git(&["config", "i18n.logOutputEncoding", "CP932"]);
+    f.git(&["config", "i18n.commitEncoding", "CP932"]);
+    f.open(&f.dir.clone());
+    assert_eq!(f.snapshot().history[0].subject, "最初");
+    f.write("a.txt", "b\n");
+    f.reload();
+    f.state.panel.message = "日本語のコミット".into();
+    f.run(GitAction::CommitAll);
+    assert_eq!(f.snapshot().history[0].subject, "日本語のコミット");
+    assert_eq!(f.git(&["log", "-1", "--encoding=UTF-8", "--format=%B"]).trim(), "日本語のコミット");
+    f.run(GitAction::UndoCommit);
+    f.accept();
+    assert_eq!(f.state.panel.message, "日本語のコミット");
+}
+
+#[test]
+fn watcher_failure_falls_back_to_periodic_status_refresh() {
+    let mut f = Fixture::new("watch-fallback");
+    f.write("a.txt", "a\n");
+    f.commit_all("first");
+    f.open(&f.dir.clone());
+    // Model a failed subscription (e.g. inaccessible descendant or watch
+    // limit) without requiring privileged changes to the host.
+    f.state.watch = None;
+    f.state.watch_tried = true;
+    f.state.last_read = Some(Instant::now() - WATCH_FALLBACK_INTERVAL);
+    f.write("a.txt", "b\n");
+    f.commit_all("second");
+    let ctx = f.ctx.clone();
+    f.state.poll_watch(&ctx);
+    f.settle();
+    assert_eq!(f.snapshot().history[0].subject, "second");
+}
+
+#[test]
+fn inferred_directory_rename_does_not_overwrite_private_destination() {
+    let f = Fixture::new("merge-dir-ignored");
+    f.write(".gitignore", "new/secret.env\nlocal-cache\n");
+    f.write("old/a.txt", "one\n");
+    f.commit_all("initial");
+    f.git(&["init", "-q", "--bare", "../remote.git"]);
+    f.git(&["remote", "add", "origin", "../remote.git"]);
+    f.git(&["push", "-q", "-u", "origin", "main"]);
+    f.git(&["switch", "-q", "-c", "other"]);
+    f.write("old/secret.env", "remote\n");
+    f.commit_all("new upstream file");
+    f.git(&["push", "-q", "origin", "other:main"]);
+    f.git(&["switch", "-q", "main"]);
+    std::fs::create_dir_all(f.path("new")).unwrap();
+    f.git(&["mv", "old/a.txt", "new/a.txt"]);
+    f.commit_all("rename directory");
+    f.git(&["config", "merge.directoryRenames", "true"]);
+    f.write("new/secret.env", "private\n");
+    f.write("local-cache", "untouched\n");
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let result = ops::run(&f.dir, &Op::Pull { merge: true }, fake_trash);
+    assert!(matches!(result, Err(Failure::Blocked)), "{result:?}");
+    assert_eq!(f.read("new/secret.env"), "private\n");
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+    assert!(!f.path(".git/MERGE_HEAD").exists());
+    std::fs::remove_file(f.path("new/secret.env")).unwrap();
+    // An unrelated ignored file is not a collision.
+    ops::run(&f.dir, &Op::Pull { merge: true }, fake_trash).unwrap();
+    assert_eq!(f.read("local-cache"), "untouched\n");
+    assert_eq!(f.read("new/secret.env"), "remote\n");
+}
+
+#[test]
+fn rebase_checks_paths_written_by_intermediate_commits() {
+    let f = Fixture::new("rebase-transient-ignored");
+    f.write(".gitignore", "transient.env\n");
+    f.write("base.txt", "base\n");
+    f.commit_all("initial");
+    f.git(&["init", "-q", "--bare", "../remote.git"]);
+    f.git(&["remote", "add", "origin", "../remote.git"]);
+    f.git(&["push", "-q", "-u", "origin", "main"]);
+    f.git(&["switch", "-q", "-c", "other"]);
+    f.write("upstream.txt", "remote\n");
+    f.commit_all("upstream");
+    f.git(&["push", "-q", "origin", "other:main"]);
+    f.git(&["switch", "-q", "main"]);
+    f.write("transient.env", "temporary tracked data\n");
+    f.git(&["add", "-f", "transient.env"]);
+    f.git(&["commit", "-q", "-m", "temporary file"]);
+    f.git(&["rm", "transient.env"]);
+    f.commit_all("remove temporary file");
+    f.write("transient.env", "ignored private data\n");
+    f.git(&["config", "pull.rebase", "true"]);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let result = ops::run(&f.dir, &Op::Pull { merge: false }, fake_trash);
+    assert!(matches!(result, Err(Failure::Blocked)), "{result:?}");
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(f.read("transient.env"), "ignored private data\n");
+    std::fs::remove_file(f.path("transient.env")).unwrap();
+    ops::run(&f.dir, &Op::Pull { merge: false }, fake_trash).unwrap();
+    assert!(!f.path("transient.env").exists());
+    assert_eq!(f.read("upstream.txt"), "remote\n");
+}

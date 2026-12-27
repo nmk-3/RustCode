@@ -22,6 +22,18 @@ pub(crate) fn runnable(extension: &str) -> bool {
         }
 }
 
+/// rustc derives a crate name from the filename unless one is supplied.
+/// Keep ordinary names (and their crate attributes) unchanged.
+fn crate_name_arg(path: &Path) -> &'static str {
+    if path.file_stem().and_then(|s| s.to_str()).is_some_and(|stem|
+        !stem.is_empty() && stem.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-'))
+    {
+        ""
+    } else {
+        " --crate-name rustcode_run"
+    }
+}
+
 /// PowerShell の単一引用符の文字列にする。曲がった引用符も区切りとして扱われるので重ねる。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn quote(text: &str) -> String {
@@ -61,7 +73,7 @@ pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Pat
     let npm = find_upward("package.json", file, root);
     let go = find_upward("go.mod", file, root);
     let in_dir = |dir: &Path, command: &str| {
-        format!("Set-Location -LiteralPath {}; {command}", quote(&dir.to_string_lossy()))
+        format!("Set-Location -LiteralPath {} -ErrorAction Stop; {command}", quote(&dir.to_string_lossy()))
     };
     let project = |cargo_command: &str, npm_command: &str, go_command: &str| {
         cargo
@@ -92,8 +104,10 @@ pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Pat
                     // プロジェクトに属さない Rust のファイルは、一時フォルダーにコンパイルする。
                     "rs" if cargo.is_none() => Some(format!(
                         "& {{ $exe = Join-Path ([IO.Path]::GetTempPath()) ('rustcode-run-' + [Guid]::NewGuid().ToString('N') + '.exe'); \
-                         try {{ rustc {path} -o $exe; if ($?) {{ & $exe }} }} \
-                         finally {{ Remove-Item -LiteralPath $exe -ErrorAction SilentlyContinue }} }}"
+                         $code = 1; try {{ $global:LASTEXITCODE = 1; rustc{crate_name} {path} -o $exe; \
+                         $code = $LASTEXITCODE; if ($code -eq 0) {{ $global:LASTEXITCODE = 1; & $exe; $code = $LASTEXITCODE }} }} \
+                         catch {{ Write-Error $_ -ErrorAction Continue; $code = 1 }} \
+                         finally {{ Remove-Item -LiteralPath $exe -ErrorAction SilentlyContinue }}; exit $code }}", crate_name = crate_name_arg(file)
                     )),
                     _ => None,
                 };
@@ -149,7 +163,7 @@ pub(crate) fn command_line(kind: RunKind, file: Option<&Path>, root: Option<&Pat
                         // 一時ディレクトリ内の、このコマンドだけが作る実行ファイルを片付ける。
                         // 終了・中断は subshell 内で処理して、実行タブ自体は使い回す。
                         "rs" => format!(
-                            r#"( d=''; trap 'if [ -n "$d" ]; then rm -f -- "$d/run"; rmdir -- "$d"; fi' 0; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; d=$(umask 077; mktemp -d -- "${{TMPDIR:-/tmp}}/rustcode-run.XXXXXXXX") && rustc {path} -o "$d/run" && "$d/run" )"#
+                            r#"( d=''; trap 'if [ -n "$d" ]; then rm -f -- "$d/run"; rmdir -- "$d"; fi' 0; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; d=$(umask 077; mktemp -d -- "${{TMPDIR:-/tmp}}/rustcode-run.XXXXXXXX") && rustc{crate_name} {path} -o "$d/run" && "$d/run" )"#, crate_name = crate_name_arg(file)
                         ),
                         _ => unreachable!(),
                     };
@@ -223,7 +237,10 @@ mod tests {
         let single = dir.join("one.rs");
         let line = command_line(RunKind::Active, Some(&single), Some(&dir)).unwrap();
         assert!(line.contains("rustc ") && line.contains("[Guid]::NewGuid()"), "{line}");
-        assert!(line.contains("-o $exe; if ($?) { & $exe }"), "{line}");
+        assert!(line.contains("-o $exe;"), "{line}");
+        assert!(line.contains("$code = $LASTEXITCODE; if ($code -eq 0) { $global:LASTEXITCODE = 1; & $exe; $code = $LASTEXITCODE }"), "{line}");
+        assert!(line.contains("exit $code"), "{line}");
+        assert!(line.contains("-ErrorAction Stop;"), "{line}");
         assert!(line.contains("finally { Remove-Item -LiteralPath $exe"), "{line}");
         assert!(command_line(RunKind::Active, Some(&dir.join("memo.txt")), Some(&dir)).is_err());
         assert!(command_line(RunKind::Active, None, None).is_err());
@@ -258,4 +275,13 @@ mod posix_tests {
         assert!(line.contains("rm -f -- \"$d/run\"; rmdir -- \"$d\""));
         assert!(!runnable("bat") && !runnable("ps1"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_rust_names_with_whitespace_get_a_valid_crate_name() {
+    assert_eq!(crate_name_arg(Path::new("a.rs")), "");
+    assert_eq!(crate_name_arg(Path::new("hello-world.rs")), "");
+    assert_eq!(crate_name_arg(Path::new("test 1.rs")), " --crate-name rustcode_run");
+    assert_eq!(crate_name_arg(Path::new("main (copy).rs")), " --crate-name rustcode_run");
 }

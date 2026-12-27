@@ -210,7 +210,7 @@ impl PermissionStore {
                 if bytes.len() > MAX_STORE_BYTES {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "permission store too large"));
                 }
-                crate::document::write_file(file, &bytes)?;
+                crate::document::write_encoded_file(file, &bytes, crate::document::Encoding::Utf8)?;
             }
             Ok(grants)
         })();

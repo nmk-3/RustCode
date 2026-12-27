@@ -56,6 +56,7 @@ impl Harness {
             line: 1,
             col: 1,
             workspace_root: Some(root.join("ws")),
+            workspace_trusted: true,
             file_path: Some(root.join("ws/open.txt")),
             text: "本文".into(),
             ..Default::default()
@@ -458,6 +459,17 @@ fn fs_needs_an_absolute_local_path_and_still_protects_rustcode() {
 
 // ---- 外部プログラム --------------------------------------------------------------------
 
+#[test]
+fn process_working_directory_without_workspace_is_confined_before_program_lookup() {
+    let mut h = Harness::new(&[Permission::Process]);
+    h.context.workspace_root = None;
+    h.call = CallState::new(&h.context);
+    let outside = h.abs("outside");
+    // The nonexistent program must not even be looked up for an outside cwd.
+    let error = h.error("process.exec", json!({ "command": ["audit-nonexistent"], "cwd": outside }));
+    assert!(error.message.contains("trusted working folder"), "{error:?}");
+}
+
 #[cfg(windows)]
 #[test]
 fn process_exec_returns_the_output_without_blocking() {
@@ -714,6 +726,18 @@ fn storage_persists_across_reloads_and_is_limited() {
 }
 
 #[test]
+fn storage_set_merges_another_editors_latest_values() {
+    let mut h = Harness::new(&[]);
+    h.ready("storage.set", json!({ "key": "first", "value": 1 }));
+    let path = h.path("data/plugin-storage/me.json");
+    std::fs::write(&path, r#"{"first":1,"another":2}"#).unwrap();
+    h.services.storage_next.clear();
+    h.ready("storage.set", json!({ "key": "third", "value": 3 }));
+    let stored: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(stored, json!({"first":1,"another":2,"third":3}));
+}
+
+#[test]
 fn timers_fire_once_or_repeatedly_until_cancelled() {
     let mut h = Harness::new(&[]);
     let started = Instant::now();
@@ -836,6 +860,20 @@ fn writing_over_a_file_that_cannot_be_read_back_is_refused_or_keeps_its_format()
     std::fs::write(&big, "a\r\n".repeat(6 * 1024 * 1024)).unwrap();
     h.ready("workspace.writeFile", json!({ "path": "big.txt", "text": "x\ny\n" }));
     assert_eq!(std::fs::read(&big).unwrap(), b"x\r\ny\r\n");
+    // The larger write-side format-read boundary is inclusive, independent
+    // of the editable Document's 8 MiB limit and readFile's 16 MiB limit.
+    let ceiling = 32 * 1024 * 1024;
+    let mut original = vec![b'a'; ceiling];
+    original[ceiling - 2..].copy_from_slice(b"\r\n");
+    std::fs::write(&big, &original).unwrap();
+    assert!(crate::document::Document::open(1, &big).is_err());
+    h.ready("workspace.writeFile", json!({ "path": "big.txt", "text": "x\ny\n" }));
+    assert_eq!(std::fs::read(&big).unwrap(), b"x\r\ny\r\n");
+    original.push(b'x');
+    std::fs::write(&big, &original).unwrap();
+    h.error("workspace.writeFile", json!({ "path": "big.txt", "text": "x" }));
+    assert_eq!(std::fs::read(&big).unwrap(), original);
+    drop(original);
     // UTF-16 は元の形を保てないので、書かない。
     let wide = h.path("ws/wide.txt");
     let original = [0xff, 0xfe, b'a', 0, b'\n', 0];

@@ -21,6 +21,7 @@ const MAX_GROWTH: usize = 32 * 1024 * 1024;
 pub(crate) struct CallState {
     pub text: String,
     selected: Range<usize>,
+    head: usize,
     /// 本文内の選択範囲が特定できなかったときの選択文字列。
     unlocated: Option<String>,
     pub file_path: Option<PathBuf>,
@@ -85,16 +86,31 @@ impl CallState {
         let cursor = offset_of(&text, ctx.line, ctx.col);
         let len = ctx.selection.len();
         let mut unlocated = None;
-        // カーソルは選択範囲のどちらかの端にある。
-        let selected = if len == 0 {
+        // Production contexts carry the exact range. A legacy/synthetic
+        // context may infer a selection only when exactly one side matches.
+        let selected = if let Some(range) = &ctx.selection_range {
+            let byte = |at| text.char_indices().nth(at).map(|(i, _)| i)
+                .or_else(|| (at == text.chars().count()).then_some(text.len()));
+            match (byte(range.start), byte(range.end)) {
+                (Some(start), Some(end)) if start <= end
+                    && (cursor == start || cursor == end)
+                    && text.get(start..end) == Some(ctx.selection.as_str()) => start..end,
+                _ => {
+                    unlocated = Some(ctx.selection.clone());
+                    cursor..cursor
+                }
+            }
+        } else if len == 0 {
             cursor..cursor
-        } else if text[..cursor].ends_with(&ctx.selection) {
-            cursor - len..cursor
-        } else if text[cursor..].starts_with(&ctx.selection) {
-            cursor..cursor + len
         } else {
-            unlocated = Some(ctx.selection.clone());
-            cursor..cursor
+            match (text[..cursor].ends_with(&ctx.selection), text[cursor..].starts_with(&ctx.selection)) {
+                (true, false) => cursor - len..cursor,
+                (false, true) => cursor..cursor + len,
+                _ => {
+                    unlocated = Some(ctx.selection.clone());
+                    cursor..cursor
+                }
+            }
         };
         Self {
             max_text: text.len() + MAX_GROWTH,
@@ -103,6 +119,7 @@ impl CallState {
             snapshots: 0,
             text,
             selected,
+            head: cursor,
             unlocated,
             file_path: ctx.file_path.clone(),
             save_path: ctx.save_path.clone(),
@@ -144,9 +161,12 @@ impl CallState {
     /// フォルダー内のどのファイルでも読める道になってしまうため。
     pub fn restrict_for(&mut self, permissions: &std::collections::BTreeSet<super::permission::Permission>) {
         use super::permission::Permission;
-        self.text_hidden = self.plugin_opened
-            && !permissions.contains(&Permission::WorkspaceRead)
-            && !permissions.contains(&Permission::Fs);
+        self.text_hidden = self.plugin_opened && !permissions.contains(&Permission::Fs)
+            && !(permissions.contains(&Permission::WorkspaceRead)
+                && self.file_path.as_deref().zip(self.workspace_root.as_deref()).is_some_and(|(path, root)| {
+                    super::guard::probe_is_safe(path, Some(root))
+                    && path.to_str().is_some_and(|path| super::guard::within(root, path).is_ok())
+                }));
     }
 
     /// プラグインに見せる本文。
@@ -172,7 +192,7 @@ impl CallState {
     }
 
     fn position(&self) -> (usize, usize) {
-        line_col_of(&self.text, self.selected.end)
+        line_col_of(&self.text, self.head)
     }
 
     fn check_editable(&self) -> Result<(), &'static str> {
@@ -185,6 +205,9 @@ impl CallState {
 
     pub fn replace_selection(&mut self, replacement: &str) -> Result<(), &'static str> {
         self.check_editable()?;
+        if self.unlocated.is_some() {
+            return Err(crate::i18n::mark("The file on screen changed, so nothing was edited"));
+        }
         let replacement = normalize(replacement);
         if self.text.len() - self.selected.len() + replacement.len() > self.max_text {
             return Err(crate::i18n::mark("The text to insert is too large"));
@@ -196,6 +219,7 @@ impl CallState {
         self.text.replace_range(self.selected.clone(), &replacement);
         let cursor = self.selected.start + replacement.len();
         self.selected = cursor..cursor;
+        self.head = cursor;
         self.unlocated = None;
         if !self.rewritten {
             match self.pending.last_mut() {
@@ -212,6 +236,7 @@ impl CallState {
         self.text = normalize(text);
         let cursor = offset_of(&self.text, line, col);
         self.selected = cursor..cursor;
+        self.head = cursor;
         self.unlocated = None;
         self.pending.clear();
         self.rewritten = true;
@@ -224,6 +249,7 @@ impl CallState {
         if !self.detached {
             let cursor = offset_of(&self.text, line, col);
             self.selected = cursor..cursor;
+            self.head = cursor;
             self.unlocated = None;
             (line, col) = line_col_of(&self.text, cursor);
         }
@@ -363,6 +389,13 @@ impl CallState {
         self.flush(false);
         self.effects
     }
+
+    /// Change handlers must apply their own text edits before the application
+    /// captures its change baseline. Ordinary commands still use editor requests.
+    pub fn finish_change(mut self) -> Vec<PluginEffect> {
+        self.flush(true);
+        self.effects
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +421,20 @@ mod tests {
         assert_eq!(s.line_col(), (2, 3));
         s.goto(99, 99).unwrap();
         assert_eq!(s.line_col(), (3, 1));
+    }
+
+    #[test]
+    fn exact_reverse_selection_is_used_before_save() {
+        let mut context = context("foofoo", "foo", 1, 4);
+        // Both sides of the caret contain "foo"; the selected text is on the right.
+        context.selection_range = Some(3..6);
+        let mut state = CallState::new(&context);
+        assert_eq!(state.line_col(), (1, 4));
+        state.replace_selection("bar").unwrap();
+        state.save_quietly().unwrap();
+        assert_eq!(state.finish()[0], PluginEffect::SetText("foobar".into()));
+        context.selection_range = None;
+        assert!(CallState::new(&context).replace_selection("bar").is_err());
     }
 
     #[test]

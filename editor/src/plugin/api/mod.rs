@@ -217,6 +217,8 @@ pub(crate) struct Env {
     pub plugin_folders: Vec<PathBuf>,
     /// 実際の場所に直した、守る場所。読み込むときに作る。None なら、そのつど調べる(テスト)。
     pub protected: Option<std::rc::Rc<super::guard::Protected>>,
+    pub workspace_trust: Option<crate::trust::Trust>,
+    pub workspace_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// すべてのプラグインが共有するもの。
@@ -233,6 +235,7 @@ pub(crate) struct Services {
     pub revision: u64,
     /// `storage.*` の内容(プラグイン ID ごと)。使うときに読み込む。
     pub storage: HashMap<String, serde_json::Map<String, Value>>,
+    pub storage_stamps: HashMap<String, system::StorageStamp>,
     /// プラグイン ID ごとに、次に保存してよい時刻(大きな値を続けて書いてディスクを占領させない)。
     pub storage_next: HashMap<String, std::time::Instant>,
 }

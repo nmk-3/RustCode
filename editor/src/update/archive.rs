@@ -50,6 +50,7 @@ pub(super) struct ArchiveUpdater {
 fn failure_message(failure: Failure, manual: bool) -> Option<String> {
     match failure {
         Failure::Cancelled => None,
+        Failure::Busy => Some(t("RustCode update was not installed because another RustCode window is open. Close all windows and check again.").into_owned()),
         Failure::Network if !manual => None,
         Failure::Network => Some(t("Could not check for updates. Try again later.").into_owned()),
         Failure::Invalid => {
@@ -61,10 +62,29 @@ fn failure_message(failure: Failure, manual: bool) -> Option<String> {
     }
 }
 
+/// Use an ordinary drive-path spelling for display only. Never feed this
+/// string back into an updater check or filesystem operation.
+pub(super) fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let ordinary = text.strip_prefix(r"\\?\");
+        if let Some(rest) = ordinary {
+            if let Some(unc) = rest.strip_prefix("UNC\\") {
+                return format!(r"\\{unc}");
+            }
+            if rest.as_bytes().get(1) == Some(&b':') && rest.as_bytes().get(2) == Some(&b'\\') {
+                return rest.to_owned();
+            }
+        }
+    }
+    text.into_owned()
+}
+
 fn ready_message(version: &str, path: &Path) -> String {
     tf(
         "RustCode {version} is ready. Quit RustCode to install it at {path}.",
-        &[("version", &version), ("path", &path.display())],
+        &[("version", &version), ("path", &display_path(path))],
     )
 }
 
@@ -106,10 +126,14 @@ impl ArchiveUpdater {
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
         let ctx = ctx.clone();
+        let worker_lease = self.installation.worker_lease()?;
         std::thread::Builder::new()
             .name("rustcode-archive-update".into())
             .spawn(move || {
                 let result = work(&cancelled);
+                // Drop before publishing a Ready result, so its caller can
+                // upgrade the installation lease without contending with us.
+                drop(worker_lease);
                 let _ = sender.send(result);
                 ctx.request_repaint();
             })
@@ -271,6 +295,10 @@ impl ArchiveUpdater {
                 }
                 #[cfg(windows)]
                 Ok(super::archive_apply::ApplyOutcome::Deferred) => {} // The helper reports its actual result.
+                Err(Failure::Busy) => {
+                    let _ = record_deferred(&cache, &version);
+                }
+                Err(Failure::Cancelled) => {}
                 Err(_) => {
                     let _ = record_outcome(&cache, &version, false);
                 }
@@ -282,14 +310,22 @@ impl ArchiveUpdater {
 struct Outcome {
     version: String,
     installed: bool,
+    #[serde(default)]
+    deferred: bool,
 }
 fn installed_message(version: &str, path: &Path) -> String {
     tf(
         "RustCode {version} was installed at {path}.",
-        &[("version", &version), ("path", &path.display())],
+        &[("version", &version), ("path", &display_path(path))],
     )
 }
 pub(super) fn record_outcome(cache: &Path, version: &str, installed: bool) -> std::io::Result<()> {
+    record_result(cache, version, installed, false)
+}
+pub(super) fn record_deferred(cache: &Path, version: &str) -> std::io::Result<()> {
+    record_result(cache, version, false, true)
+}
+fn record_result(cache: &Path, version: &str, installed: bool, deferred: bool) -> std::io::Result<()> {
     let path = cache.join("last-update-outcome.json");
     if path.symlink_metadata().is_ok_and(|m| !regular(&m)) {
         return Err(std::io::Error::other("Invalid update outcome"));
@@ -300,6 +336,7 @@ pub(super) fn record_outcome(cache: &Path, version: &str, installed: bool) -> st
         &Outcome {
             version: version.to_owned(),
             installed,
+            deferred,
         },
     )?;
     file.as_file().sync_all()?;
@@ -311,12 +348,18 @@ fn read_outcome(inst: &Installation) -> Option<String> {
     let outcome: Outcome = serde_json::from_str(&read_bounded(&path, 1024)?).ok()?;
     let version = numbers(&outcome.version)?;
     let current = numbers(CURRENT)?;
-    let text = if outcome.installed && version == current {
+    let text = if outcome.deferred {
+        if version <= current {
+            let _ = fs::remove_file(path);
+            return None;
+        }
+        failure_message(Failure::Busy, true)?
+    } else if outcome.installed && version == current {
         installed_message(&outcome.version, &inst.root)
     } else if !outcome.installed && version >= current {
         tf(
             "Could not complete the update. Check the recovery folder at {path}.",
-            &[("path", &inst.cache.display())],
+            &[("path", &display_path(&inst.cache))],
         )
     } else {
         return None;
@@ -335,8 +378,122 @@ pub(super) fn create_stage(cache: &Path) -> Result<tempfile::TempDir, Failure> {
     builder.tempdir_in(cache).map_err(|_| Failure::Disk)
 }
 
+const STAGE_MARKER: &str = "rustcode-download-stage-v1";
+
+fn note_stage(staging: &Path, release: &ArchiveRelease) -> Result<(), Failure> {
+    let path = staging.join(STAGE_MARKER);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut marker = options.open(path).map_err(|_| Failure::Disk)?;
+    marker.write_all(release.version.as_bytes()).and_then(|_| marker.sync_all())
+        .map_err(|_| Failure::Disk)
+}
+
+fn temporary_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|tail| tail.len() == 6 && tail.bytes().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Reclaim only explicitly marked staging trees created by this app, under
+/// the exclusive installation lease and with no unresolved transaction.
+/// Unknown files, legacy unmarked folders, hard links and other metadata
+/// are retained. Inventory everything before deleting any member.
+pub(super) fn cleanup_stages(cache: &Path, kind: archive_release::ArchiveKind) {
+    use super::archive_apply as security;
+    if security::plain_chain(cache).is_err() || security::protected(cache).is_err() { return; }
+    let Ok(entries) = fs::read_dir(cache) else { return; };
+    for entry in entries.take(1024).flatten() {
+        if entry.file_name().to_str().is_some_and(|name| temporary_name(name, "archive-stage-")) {
+            let _ = cleanup_stage(&entry.path(), kind);
+        }
+    }
+}
+
+fn cleanup_stage(root: &Path, kind: archive_release::ArchiveKind) -> std::result::Result<(), Failure> {
+    use super::archive_apply as security;
+    use std::collections::BTreeSet;
+    security::plain_chain(root)?;
+    security::protected(root)?;
+    security::stock_metadata(root, true)?;
+    let marker = root.join(STAGE_MARKER);
+    security::checked(&marker, false)?;
+    security::protected(&marker)?;
+    security::stock_metadata(&marker, false)?;
+    let version = read_bounded(&marker, 64).ok_or(Failure::Invalid)?;
+    numbers(&version).ok_or(Failure::Invalid)?;
+    let package = match kind {
+        archive_release::ArchiveKind::WindowsZip => format!("RustCode-v{version}-windows-x64"),
+        archive_release::ArchiveKind::LinuxX64 => format!("RustCode-v{version}-linux-x86_64"),
+        archive_release::ArchiveKind::MacArm64 | archive_release::ArchiveKind::MacX64 => "RustCode.app".into(),
+    };
+    let mut files = BTreeSet::from([STAGE_MARKER.to_owned(), kind.filename(&version)]);
+    let mut dirs = BTreeSet::from([package.clone()]);
+    for member in archive_unpack::managed_names(kind, &version)? {
+        let name = format!("{package}/{member}");
+        for (index, _) in name.match_indices('/') { dirs.insert(name[..index].to_owned()); }
+        files.insert(name);
+    }
+    let mut pending = vec![String::new()];
+    let mut actual_files = Vec::new();
+    let mut actual_dirs = BTreeSet::new();
+    while let Some(relative) = pending.pop() {
+        let folder = root.join(&relative);
+        security::plain_chain(&folder)?;
+        for item in fs::read_dir(folder).map_err(|_| Failure::Disk)? {
+            if actual_dirs.len() + actual_files.len() >= 512 { return Err(Failure::Invalid); }
+            let item = item.map_err(|_| Failure::Disk)?;
+            let leaf = item.file_name().into_string().map_err(|_| Failure::Invalid)?;
+            let name = if relative.is_empty() { leaf.clone() } else { format!("{relative}/{leaf}") };
+            if dirs.contains(&name) {
+                security::checked(&item.path(), true)?;
+                security::protected(&item.path())?;
+                security::stock_metadata(&item.path(), true)?;
+                actual_dirs.insert(name.clone());
+                pending.push(name);
+            } else if files.contains(&name)
+                || (relative.is_empty() && (temporary_name(&leaf, "archive-snapshot-") || temporary_name(&leaf, "archive-expanded-")))
+            {
+                security::checked(&item.path(), false)?;
+                security::protected(&item.path())?;
+                security::stock_metadata(&item.path(), false)?;
+                if name != STAGE_MARKER { actual_files.push(name); }
+            } else {
+                return Err(Failure::Invalid);
+            }
+        }
+    }
+    // Keep the ownership marker until the other stock members were removed.
+    for name in actual_files {
+        let path = root.join(name);
+        security::plain_chain(path.parent().ok_or(Failure::Invalid)?)?;
+        security::checked(&path, false)?;
+        security::protected(&path)?;
+        security::stock_metadata(&path, false)?;
+        fs::remove_file(path).map_err(|_| Failure::Disk)?;
+    }
+    for name in actual_dirs.iter().rev() {
+        let path = root.join(name);
+        security::plain_chain(&path)?;
+        security::protected(&path)?;
+        security::stock_metadata(&path, true)?;
+        fs::remove_dir(path).map_err(|_| Failure::Disk)?;
+    }
+    security::checked(&marker, false)?;
+    security::protected(&marker)?;
+    security::stock_metadata(&marker, false)?;
+    if read_bounded(&marker, 64).as_deref() != Some(version.as_str()) { return Err(Failure::Invalid); }
+    fs::remove_file(marker).map_err(|_| Failure::Disk)?;
+    fs::remove_dir(root).map_err(|_| Failure::Disk)
+}
+
 fn prepare(cache: &Path, release: ArchiveRelease, stop: &AtomicBool) -> Result<Ready, Failure> {
     let staging = create_stage(cache)?;
+    note_stage(staging.path(), &release)?;
     let archive = staging.path().join(release.kind.filename(&release.version));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -562,6 +719,70 @@ fn mac_notes_paths() -> Option<(PathBuf, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_update_path_display_preserves_the_underlying_path() {
+        let path = Path::new(r"\\?\C:\Users\Example\RustCode");
+        assert_eq!(display_path(path), r"C:\Users\Example\RustCode");
+        assert_eq!(path.as_os_str(), std::ffi::OsStr::new(r"\\?\C:\Users\Example\RustCode"));
+        assert_eq!(display_path(Path::new(r"\\?\UNC\server\share")), r"\\server\share");
+        assert_eq!(display_path(Path::new(r"\\?\Volume{abc}\dir")), r"\\?\Volume{abc}\dir");
+    }
+
+    #[test]
+    fn deferred_outcome_is_distinct_and_legacy_receipts_still_parse() {
+        let tmp = tempfile::tempdir().unwrap();
+        record_deferred(tmp.path(), "1.0.0").unwrap();
+        let text = fs::read_to_string(tmp.path().join("last-update-outcome.json")).unwrap();
+        let outcome: Outcome = serde_json::from_str(&text).unwrap();
+        assert!(outcome.deferred && !outcome.installed);
+        let legacy: Outcome = serde_json::from_str(r#"{"version":"1.0.0","installed":true}"#).unwrap();
+        assert!(!legacy.deferred && legacy.installed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_stage_cleanup_keeps_unmarked_and_unknown_contents() {
+        if !crate::update::isolated_umasks("update::archive::tests::abandoned_stage_cleanup_keeps_unmarked_and_unknown_contents") {
+            return;
+        }
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // Match the production owner-only cache under both isolated umasks.
+        // Keep the outer fixture private even when testing an unsafe cache.
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let cache = temp.path().canonicalize().unwrap().join("cache");
+        fs::DirBuilder::new().mode(0o700).create(&cache).unwrap();
+        assert_eq!(fs::metadata(&cache).unwrap().permissions().mode() & 0o777, 0o700);
+        let kind = if cfg!(target_os = "linux") { archive_release::ArchiveKind::LinuxX64 } else { archive_release::ArchiveKind::MacArm64 };
+        let release = ArchiveRelease { version: "1.0.0".into(), size: 8, sha256: [0; 32], kind };
+        let make = |marked| {
+            let dir = create_stage(&cache).unwrap();
+            if marked { note_stage(dir.path(), &release).unwrap(); }
+            let file = dir.path().join(release.kind.filename(&release.version));
+            fs::write(&file, b"partial").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            dir.keep()
+        };
+        let disposable = make(true);
+        let legacy = make(false);
+        let unknown = make(true);
+        fs::write(unknown.join("owner-file"), b"do not remove").unwrap();
+        // An untrusted shared-writable cache must retain even a marked stage.
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o775)).unwrap();
+        cleanup_stages(&cache, kind);
+        assert_eq!(fs::read(disposable.join(release.kind.filename(&release.version))).unwrap(), b"partial");
+        assert!(disposable.join(STAGE_MARKER).exists());
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+        cleanup_stages(&cache, kind);
+        assert!(!disposable.exists());
+        assert!(legacy.exists());
+        assert_eq!(fs::read(unknown.join("owner-file")).unwrap(), b"do not remove");
+        assert!(unknown.join(release.kind.filename(&release.version)).exists());
+    }
+
     #[test]
     fn version_order_is_numeric_and_canonical() {
         assert!(numbers("0.10.0") > numbers("0.9.0"));

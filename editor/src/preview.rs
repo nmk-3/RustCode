@@ -16,6 +16,7 @@ use crate::theme::Theme;
 pub struct PreviewState {
     /// `blocks` を解析した本文の版。
     revision: Option<u64>,
+    last_parse: f64,
     blocks: Vec<Block>,
     layout: render::Layout,
 }
@@ -31,9 +32,19 @@ impl PreviewState {
         font_size: f32,
     ) -> Vec<AppAction> {
         if self.revision != Some(revision) {
-            self.revision = Some(revision);
-            self.blocks = parse::parse(text);
-            self.layout.invalidate();
+            let time = ui.input(|i| i.time);
+            const LARGE_PREVIEW: usize = 128 * 1024;
+            const PARSE_INTERVAL: f64 = 0.12;
+            let wait = PARSE_INTERVAL - (time - self.last_parse);
+            if self.revision.is_some() && text.len() >= LARGE_PREVIEW && wait > 0.0 {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait.min(PARSE_INTERVAL)));
+            } else {
+                self.revision = Some(revision);
+                self.last_parse = time;
+                let blocks = parse::parse(text);
+                self.layout.reconcile(&self.blocks, &blocks);
+                self.blocks = blocks;
+            }
         }
         let mut actions = Vec::new();
         render::show(ui, theme, &self.blocks, &mut self.layout, font_size, &mut actions);

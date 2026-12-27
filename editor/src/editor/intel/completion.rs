@@ -116,6 +116,10 @@ pub(super) struct Completion {
     caret_col: usize,
     /// 返事を待っている。
     pub waiting: bool,
+    pub retry_at: Option<f64>,
+    pub resolve_retry_at: Option<f64>,
+    pub busy_retries: u8,
+    pub busy_resolves: u8,
     /// 返事を待つ間に本文が変わった。
     pub stale: bool,
     pub incomplete: bool,
@@ -153,6 +157,10 @@ impl Completion {
             anchor_col: 1,
             caret_col: 1,
             waiting: true,
+            retry_at: None,
+            resolve_retry_at: None,
+            busy_retries: 0,
+            busy_resolves: 0,
             stale: false,
             incomplete: false,
             moved: false,
@@ -187,6 +195,10 @@ impl Completion {
         }
         self.incomplete = incomplete;
         self.waiting = false;
+        self.retry_at = None;
+        self.resolve_retry_at = None;
+        self.busy_retries = 0;
+        self.busy_resolves = 0;
         self.resolving.clear();
         self.extra_sources.clear();
         self.resolved.clear();
@@ -418,11 +430,18 @@ pub(super) fn map_position(position: usize, applied: &[(usize, usize, String)]) 
 }
 
 /// 言語サーバーの範囲を本文の文字位置にする。
-pub(super) fn char_changes(text: &str, edits: &[TextChange]) -> Vec<(usize, usize, String)> {
-    edits
-        .iter()
-        .map(|e| (index_of(text, e.span.start), index_of(text, e.span.end), e.new_text.clone()))
-        .collect()
+pub(super) fn char_changes(text: &str, edits: Vec<TextChange>) -> Option<Vec<(usize, usize, String)>> {
+    let lines = super::marks::Lines::new(text);
+    let mut changes: Vec<_> = edits.into_iter().map(|e| Some((
+        lines.exact_index(e.span.start)?, lines.exact_index(e.span.end)?, e.new_text,
+    ))).collect::<Option<_>>()?;
+    changes.sort_by_key(|c| (c.0, c.1));
+    let mut end = 0;
+    for (a, b, _) in &changes {
+        if *a < end || b < a { return None; }
+        end = *b;
+    }
+    Some(changes)
 }
 
 type Origin = (Arc<String>, Pos);

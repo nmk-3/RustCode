@@ -178,7 +178,7 @@ impl Journal {
             .transpose()?;
         if prior
             .as_ref()
-            .is_some_and(|p| p.id != old.id || numbers(&p.version) >= numbers(&old.version))
+            .is_some_and(|p| p.id != old.id || numbers(&p.version) > numbers(&new.version))
         {
             return Err(invalid());
         }
@@ -332,16 +332,20 @@ fn check_saved(slots: &Slots, prior: Option<&str>, also: Option<&str>) -> Result
     }
 }
 
-fn existing_previous(slots: &Slots, old: &Receipt) -> Result<Option<Vec<u8>>> {
+fn existing_previous(slots: &Slots, old: &Receipt, target: &Receipt) -> Result<Option<Vec<u8>>> {
     let saved = saved_receipt(slots)?;
     if present(&slots.previous)? != saved.is_some() {
         return Err(invalid());
     }
     if let Some(raw) = &saved {
         let receipt = stock::parse_receipt(raw)?;
-        if receipt.id != old.id || numbers(&receipt.version) >= numbers(&old.version) {
+        if receipt.id != old.id || numbers(&receipt.version) > numbers(&target.version) {
+            // Never retire a newer backup to install an earlier version.
             return Err(invalid());
         }
+        // An explicitly confirmed newer update may rotate a verified previous
+        // package even after the user manually restored an older active one.
+        // Keep the normal journal/backup recovery checks and exact receipt.
         verify_tree(&slots.previous, &receipt, raw)?;
     }
     Ok(saved)
@@ -532,7 +536,7 @@ fn apply_verified(root: &Path, active: &Path, ready: &Ready) -> Result<()> {
     {
         return Err(invalid());
     }
-    let prior = existing_previous(&slots, before)?;
+    let prior = existing_previous(&slots, before, after)?;
     let j = Journal::create(ready, folder, prior.as_deref())?;
     j.parse()?;
     // A fixed isolated staging name prevents accumulating abandoned new
@@ -543,10 +547,19 @@ fn apply_verified(root: &Path, active: &Path, ready: &Ready) -> Result<()> {
         let _ = retire_subset(&slots.staging, after, &ready.bundle.receipt_bytes);
         return Err(e);
     }
+    #[cfg(target_os = "linux")]
+    if !crate::update::equal_stock_labels(active, &slots.staging)
+        || !crate::update::equal_stock_labels(active, &slots.home)
+    {
+        // Directory exchange moves the label itself; never relabel to make
+        // an incompatible update work. Fail safely, retaining old content.
+        let _ = retire_subset(&slots.staging, after, &ready.bundle.receipt_bytes);
+        return Err(invalid());
+    }
     // Recheck both current and prior generations immediately before
     // committing the journal that gives us permission to move them.
     verify_tree(active, before, &ready.installed_receipt_bytes)?;
-    if existing_previous(&slots, before)? != prior {
+    if existing_previous(&slots, before, after)? != prior {
         return Err(invalid());
     }
     let bytes = serde_json::to_vec(&j).map_err(|_| invalid())?;
@@ -637,7 +650,7 @@ pub(super) fn preflight(root: &Path, ready: &Ready) -> Result<()> {
                 {
                     return Err(invalid());
                 }
-                existing_previous(&slots, before)?;
+                existing_previous(&slots, before, after)?;
             }
         }
         Ok(())
@@ -773,6 +786,29 @@ mod tests {
         )
         .unwrap();
         (slots, ready)
+    }
+
+    #[test]
+    fn verified_backup_does_not_prevent_updating_after_manual_restore() {
+        if !crate::update::runtime_mutation_allowed() { return; }
+        let (_tmp, root, active, old) = fixture();
+        let first = ready(&active, &old, bundle("1.0.5", CORE));
+        apply(&root, &first).unwrap();
+        let second = ready(&active, &first.bundle, bundle("1.1.0", CORE));
+        apply(&root, &second).unwrap();
+        // Simulate the user's manual restore. Do not touch the recovery slot.
+        fs::rename(&active, root.join("manual-backup")).unwrap();
+        make_dir(&active, false).unwrap();
+        stage_bundle(&old, &active).unwrap();
+        let older = ready(&active, &old, bundle("1.0.1", CORE));
+        assert!(preflight(&root, &older).is_err());
+        let update = ready(&active, &old, bundle("1.2.0", CORE));
+        preflight(&root, &update).unwrap();
+        apply(&root, &update).unwrap();
+        verify_tree(&active, &update.bundle.receipt, &update.bundle.receipt_bytes).unwrap();
+        let slots = Slots::new(&root.join(CACHE), &old.receipt.id);
+        verify_tree(&slots.previous, &old.receipt, &old.receipt_bytes).unwrap();
+        assert!(root.join("manual-backup").is_dir());
     }
 
     #[test]
