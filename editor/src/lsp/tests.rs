@@ -1554,6 +1554,127 @@ fn formatting_no_edits_is_distinct_from_invalid_utf16_or_overlapping_edits() {
     assert!(protocol::text_changes(&json!([edit(1,3)]), &lines).is_some());
     assert!(protocol::text_changes(&json!([edit(1,2)]), &lines).is_none()); // inside emoji
     assert!(protocol::text_changes(&json!([edit(1,3), edit(0,3)]), &lines).is_none());
-    assert!(protocol::text_changes(&json!([edit(1,99)]), &lines).is_none());
+    assert_eq!(protocol::text_changes(&json!([edit(1,99)]), &lines).unwrap()[0].span.end, Pos { line:1,col:4 });
     assert!(matches!(Request::Formatting.empty(42), LspEvent::Formatting { id: 42, success: false, .. }));
+}
+
+
+#[test]
+fn evening_review_formatter_eof_reply_applies_through_editor_and_saves_utf8() {
+    use crate::document::Document;
+    use crate::editor::{EditorOptions, EditorRequest, EditorView};
+    use crate::editor::intel::{IntelCommand, IntelRequest};
+    let temp=TempDir::new("evening-format-eof");
+    let file=temp.0.join("example.py");
+    let original="# 😀\nprint( 1 )"; // no final newline
+    let formatted="# 😀\nprint(1)\n";
+    std::fs::write(&file,original).unwrap();
+    let mut doc=Document::open(1,&file).unwrap();
+    let ctx=egui::Context::default();
+    let mut service=LanguageService::default();
+    let kind=ServerKind::Python;
+    service.configure(true,Some(&temp.0),&ctx);
+    service.specs.found.insert(kind,silent_server(kind));
+    assert!(service.did_open(&file,1,original));
+    service.poll(None);
+    let server=service.servers.get_mut(&kind).unwrap();
+    server.ready=true;
+    server.capabilities=Capabilities::read(&json!({
+        "textDocumentSync":{"openClose":true,"change":2},"documentFormattingProvider":true,
+    }));
+    service.send_open(&key(&file));
+    let theme=crate::theme::Theme::dark();
+    let contributions=crate::plugin::contrib::EditorContributions::default();
+    let menus=crate::plugin::contrib::Menus::default();
+    let opts=EditorOptions {
+        theme:&theme,font_size:14.,word_wrap:false,minimap:true,tab_size:4,insert_spaces:true,
+        render_whitespace:false,indent_guides:true,line_markers:&[],diagnostics:&[],lsp:true,
+        hover_generation:Some(1),focus_allowed:true,contributions:&contributions,decorations:&[],menus:&menus,
+    };
+    let mut view=EditorView::default();
+    let frame=|view:&mut EditorView,doc:&mut Document| {
+        let mut requests=Vec::new();
+        ctx.run_ui(Default::default(),|ui|{
+            egui::CentralPanel::default().show(ui,|ui|{
+                requests.extend(view.ui(ui,doc,&opts).intel);
+            });
+        }).textures_delta.clear();
+        requests
+    };
+    frame(&mut view,&mut doc);
+    view.request(doc.id,EditorRequest::Intel(IntelCommand::FormatDocument));
+    assert!(frame(&mut view,&mut doc).iter().any(|r|matches!(r,IntelRequest::Format{..})));
+    let id=service.format(&file,4,true).unwrap();
+    // Simulate a formatter which uses len(document.lines),0 as its end.
+    service.response(kind,json!({"id":id,"result":[{
+        "range":{"start":{"line":0,"character":0},"end":{"line":2,"character":0}},
+        "newText":formatted,
+    }]}));
+    let (success,edits)=service.events.iter().find_map(|event| match event {
+        LspEvent::Formatting{id:i,edits,success} if *i==id => Some((*success,edits.clone())),
+        _=>None,
+    }).expect("formatter reply");
+    assert!(success,"formatter's one-past-last-line endpoint must work");
+    view.request_quietly(doc.id,EditorRequest::Intel(IntelCommand::Formatted{edits}));
+    frame(&mut view,&mut doc);
+    assert_eq!(doc.text,formatted);
+    doc.save_to(&file).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(),formatted.as_bytes());
+    service.did_close(&file);
+}
+
+#[test]
+fn evening_review_format_end_clamp_only_preserves_strict_edit_validation() {
+    let lines=LineIndex::new("a😀b\nxyz");
+    let edit=|start_line,start_char,end_line,end_char| json!({
+        "range":{"start":{"line":start_line,"character":start_char},
+                 "end":{"line":end_line,"character":end_char}},
+        "newText":"replacement",
+    });
+    let eof=protocol::text_changes(&json!([edit(0,0,2,0)]),&lines).unwrap();
+    assert_eq!(eof[0].span.end,Pos{line:2,col:4});
+    let end=protocol::text_changes(&json!([edit(0,1,0,99)]),&lines).unwrap();
+    assert_eq!(end[0].span.end,Pos{line:1,col:4});
+    for invalid in [edit(0,2,0,4),edit(0,1,0,2),edit(0,99,0,99),
+        edit(2,0,2,0),edit(0,0,2,1),edit(0,0,3,0),edit(1,2,0,99)] {
+        assert!(protocol::text_changes(&json!([invalid]),&lines).is_none());
+    }
+    assert!(protocol::text_changes(&json!([edit(0,0,0,99),edit(0,1,1,2)]),&lines).is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn evening_review_case_only_rename_closes_the_exact_old_document() {
+    let temp=TempDir::new("evening-case-rename");
+    let old=temp.0.join("before.rs");
+    let tmp=temp.0.join("temporary.rs");
+    let new=temp.0.join("Before.rs");
+    std::fs::write(&old,"fn main() {}\n").unwrap();
+    let mut service=LanguageService::default();
+    service.configure(true,Some(&temp.0),&egui::Context::default());
+    let kind=ServerKind::Rust;
+    service.specs.found.insert(kind,silent_server(kind));
+    assert!(service.did_open(&old,1,"fn main() {}\n"));
+    service.poll(None);
+    let server=service.servers.get_mut(&kind).unwrap();
+    server.ready=true;
+    server.capabilities=Capabilities::read(&json!({"textDocumentSync":{"openClose":true,"change":2}}));
+    let old_key=key(&old);
+    service.send_open(&old_key);
+    assert!(service.docs[&old_key].opened.is_some());
+    std::fs::rename(&old,&tmp).unwrap();
+    std::fs::rename(&tmp,&new).unwrap();
+    // The exact spelling cache is time-limited. A case-insensitive NTFS
+    // directory eventually resolves the old lexical spelling to the new one.
+    std::thread::sleep(Duration::from_millis(1100));
+    if old.exists() { assert_eq!(key(&old),key(&new)); }
+    service.did_close(&old);
+    assert!(!service.docs.contains_key(&old_key),"stale LSP document remains after close");
+    assert!(service.did_open(&new,2,"fn main() {}\n"));
+    assert_eq!(service.docs.len(),1);
+    assert_eq!(service.docs[&key(&new)].path,new);
+    service.did_close(&new);
+    assert!(service.docs.is_empty());
+    service.poll(None);
+    assert!(!service.servers.contains_key(&kind),"server must retire after last document closes");
 }

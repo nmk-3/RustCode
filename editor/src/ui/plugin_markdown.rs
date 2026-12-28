@@ -334,7 +334,14 @@ pub(crate) fn show(ui: &mut egui::Ui, theme: &Theme, id: egui::Id, text: &str) {
                 let question =
                     if usable { t("Open this plugin link in your browser?") } else { t("This link cannot be opened.") };
                 ui.add(egui::Label::new(&*question).wrap());
-                ui.add(egui::Label::new(RichText::new(url.as_ref()).monospace().small()).wrap().selectable(true));
+                let available = ui.ctx().content_rect().height();
+                egui::ScrollArea::vertical()
+                    .id_salt(link_id.with("url"))
+                    .max_height((available - 160.0).clamp(24.0, 240.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(url.as_ref()).monospace().small()).wrap().selectable(true));
+                    });
                 ui.horizontal(|ui| {
                     if usable && ui.button(t("Open")).clicked() {
                         ui.ctx().open_url(OpenUrl::new_tab(url.as_ref()));
@@ -358,6 +365,59 @@ mod tests {
             Block::Text { spans, .. } => spans.iter().map(|s| s.text.as_str()).collect(),
             _ => String::new(),
         }
+    }
+
+    #[test]
+    fn audit_long_link_dialog_buttons_are_visible_and_clickable() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        let id = egui::Id::unique("audit-link");
+        let link_id = id.with("link");
+        let url: Arc<str> = format!("https://example.org/?q={}", "Japanese日本語".repeat(1400)).into();
+        ctx.data_mut(|d| d.insert_temp(link_id, url.clone()));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0));
+        fn find_text(shape: &egui::Shape, want: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == want => Some(t.pos + t.galley.rect.center().to_vec2()),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find_text(s, want)),
+                _ => None,
+            }
+        }
+        let frame = |events| {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, events, ..Default::default()
+            }, |ui| show(ui, &theme, id, "plain"));
+            output.textures_delta.clear();
+            output
+        };
+        frame(Vec::new());
+        frame(Vec::new());
+        let out = frame(Vec::new());
+        let find = |label: &str| out.shapes.iter().rev().find_map(|s|
+            find_text(&s.shape, label).filter(|p| screen.contains(*p) && s.clip_rect.contains(*p)));
+        assert!(find("Open").is_some(), "Open is outside visible clip");
+        let close = find("Close").expect("Close is outside visible clip");
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerMoved(close), egui::Event::PointerButton {
+                pos: close, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(ctx.data(|d| d.get_temp::<Arc<str>>(link_id)).is_none(), "visible Close did not dismiss");
+        ctx.data_mut(|d| d.insert_temp(link_id, url.clone()));
+        frame(Vec::new());
+        frame(Vec::new());
+        let out = frame(Vec::new());
+        let open = out.shapes.iter().rev().find_map(|s|
+            find_text(&s.shape, "Open").filter(|p| screen.contains(*p) && s.clip_rect.contains(*p))).unwrap();
+        let mut commands = Vec::new();
+        for pressed in [true, false] {
+            commands.extend(frame(vec![egui::Event::PointerMoved(open), egui::Event::PointerButton {
+                pos: open, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]).platform_output.commands);
+        }
+        assert_eq!(commands.iter().filter(|command| matches!(command,
+            egui::OutputCommand::OpenUrl(opened) if opened.url == url.as_ref())).count(), 1);
+        assert!(ctx.data(|d| d.get_temp::<Arc<str>>(link_id)).is_none(), "Open must dismiss only after confirmation");
     }
 
     #[test]

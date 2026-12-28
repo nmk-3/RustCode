@@ -22,6 +22,16 @@ pub enum Event {
     /// The integration detected a "cut" event (e.g. Cmd+X).
     Cut,
 
+    /// Optional origin metadata for the immediately following Copy or Cut event.
+    /// It is not an additional key press. Terminal emulators can distinguish a
+    /// physical Ctrl+C interrupt from a dedicated Copy key or Ctrl+Insert.
+    ClipboardKey {
+        /// The originating logical key (the same key used to detect the shortcut).
+        key: Key,
+        /// The modifiers at the time of that key press.
+        modifiers: Modifiers,
+    },
+
     /// The integration detected a "paste" event (e.g. Cmd+V).
     Paste(String),
 

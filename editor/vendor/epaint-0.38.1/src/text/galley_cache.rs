@@ -5,7 +5,7 @@ use nohash_hasher::IntMap;
 
 use crate::text::{
     ByteIndex, Galley, LayoutJob, LayoutSection, PlacedRow, fonts::FontsImpl,
-    text_layout::layout, text_layout_types::ConcatPart,
+    text_layout::{layout, MeshPolicy}, text_layout_types::ConcatPart,
 };
 
 /// A laid-out [`Galley`], and what we need to know to evict it.
@@ -72,7 +72,7 @@ impl GalleyCache {
         mut job: LayoutJob,
         pixels_per_point: f32,
         allow_split_paragraphs: bool,
-        deferred: bool,
+        policy: MeshPolicy,
     ) -> (u64, Arc<Galley>) {
         if job.wrap.max_width.is_finite() {
             // Protect against rounding errors in egui layout code.
@@ -99,7 +99,7 @@ impl GalleyCache {
             job.wrap.max_width = job.wrap.max_width.round();
         }
 
-        let hash = crate::util::hash((&job, OrderedFloat(pixels_per_point), deferred)); // TODO(emilk): even faster hasher?
+        let hash = crate::util::hash((&job, OrderedFloat(pixels_per_point), policy)); // TODO(emilk): even faster hasher?
 
         let galley = match self.cache.entry(hash) {
             std::collections::hash_map::Entry::Occupied(entry) => {
@@ -125,7 +125,7 @@ impl GalleyCache {
                 let job = Arc::new(job);
                 if allow_split_paragraphs && should_cache_each_paragraph_individually(&job) {
                     let (child_galleys, child_hashes) =
-                        self.layout_each_paragraph_individually(fonts, &job, pixels_per_point, deferred);
+                        self.layout_each_paragraph_individually(fonts, &job, pixels_per_point, policy);
                     debug_assert_eq!(
                         child_hashes.len(),
                         child_galleys.len(),
@@ -140,14 +140,14 @@ impl GalleyCache {
                         CachedGalley {
                             last_used: self.generation,
                             children: Some(child_hashes.into()),
-                            deferred_children: deferred,
+                            deferred_children: policy.deferred(),
                             galley: Arc::clone(&galley),
                         },
                     );
                     galley
                 } else {
-                    let galley = if deferred {
-                        super::text_layout::layout_with_mesh_policy(fonts, pixels_per_point, job, true)
+                    let galley = if policy.deferred() {
+                        super::text_layout::layout_with_mesh_policy(fonts, pixels_per_point, job, policy)
                     } else {
                         layout(fonts, pixels_per_point, job)
                     };
@@ -173,14 +173,14 @@ impl GalleyCache {
         job: LayoutJob,
         allow_split_paragraphs: bool,
     ) -> Arc<Galley> {
-        self.layout_internal(fonts, job, pixels_per_point, allow_split_paragraphs, false)
+        self.layout_internal(fonts, job, pixels_per_point, allow_split_paragraphs, MeshPolicy::Eager)
             .1
     }
 
     pub(super) fn layout_editor_keyed(
-        &mut self, fonts: &mut FontsImpl, pixels_per_point: f32, job: LayoutJob, deferred: bool,
+        &mut self, fonts: &mut FontsImpl, pixels_per_point: f32, job: LayoutJob, policy: MeshPolicy,
     ) -> (u64, Arc<Galley>) {
-        self.layout_internal(fonts, job, pixels_per_point, true, deferred)
+        self.layout_internal(fonts, job, pixels_per_point, true, policy)
     }
 
     pub(super) fn reuse_exact(&mut self, key: u64, expected: &Arc<Galley>) -> Option<Arc<Galley>> {
@@ -214,14 +214,14 @@ impl GalleyCache {
     }
 
     fn layout_deferred_paragraph(
-        &mut self, fonts: &mut FontsImpl, job: LayoutJob, pixels_per_point: f32,
+        &mut self, fonts: &mut FontsImpl, job: LayoutJob, pixels_per_point: f32, policy: MeshPolicy,
     ) -> (u64, Arc<DeferredParagraph>) {
         // Width is already rounded by parent layout_internal; job has the same
         // wrap width. The separate cache also prevents full single-line editor
         // metrics and internal child records with this same hash from aliasing.
-        let hash = crate::util::hash((&job, OrderedFloat(pixels_per_point), true));
+        let hash = crate::util::hash((&job, OrderedFloat(pixels_per_point), policy));
         let child = self.deferred_paragraphs.entry(hash).or_insert_with(|| {
-            let g = super::text_layout::layout_with_mesh_policy(fonts, pixels_per_point, Arc::new(job), true);
+            let g = super::text_layout::layout_with_mesh_policy(fonts, pixels_per_point, Arc::new(job), policy);
             debug_assert_eq!((g.num_vertices, g.num_indices), (0, 0));
             CachedDeferredParagraph {
                 last_used: self.generation,
@@ -242,7 +242,7 @@ impl GalleyCache {
         fonts: &mut FontsImpl,
         job: &LayoutJob,
         pixels_per_point: f32,
-        deferred: bool,
+        policy: MeshPolicy,
     ) -> (Vec<ChildGalley>, Vec<u64>) {
         profiling::function_scope!();
 
@@ -270,7 +270,7 @@ impl GalleyCache {
                     ..job.wrap
                 },
                 // Deferred single-format editor paragraphs contain at most one overlapping section.
-                sections: if deferred && job.sections.len() == 1 {
+                sections: if policy == MeshPolicy::DeferredPlain && job.sections.len() == 1 {
                     Vec::with_capacity(1)
                 } else {
                     Vec::new()
@@ -330,12 +330,12 @@ impl GalleyCache {
             }
 
             // TODO(emilk): we could lay out each paragraph in parallel to get a nice speedup on multicore machines.
-            let (hash, galley) = if deferred {
-                let (hash, data) = self.layout_deferred_paragraph(fonts, paragraph_job, pixels_per_point);
+            let (hash, galley) = if policy.deferred() {
+                let (hash, data) = self.layout_deferred_paragraph(fonts, paragraph_job, pixels_per_point, policy);
                 (hash, ChildGalley::Deferred(data))
             } else {
                 let (hash, data) =
-                    self.layout_internal(fonts, paragraph_job, pixels_per_point, false, false);
+                    self.layout_internal(fonts, paragraph_job, pixels_per_point, false, MeshPolicy::Eager);
                 (hash, ChildGalley::Full(data))
             };
             child_hashes.push(hash);

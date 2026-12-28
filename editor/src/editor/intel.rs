@@ -214,6 +214,7 @@ impl IntelState {
                 }
             }
             IntelCommand::ShowHover => {
+                self.probe = None;
                 let range = word_around(text, sel.head);
                 self.hover = Some(HoverPopup {
                     range,
@@ -683,6 +684,13 @@ impl IntelState {
             return;
         }
         if on_popup {
+            return;
+        }
+        // Explicit keyboard hover is tied to the caret, not a stationary
+        // mouse over a different word. Existing caret movement, Escape,
+        // focus loss and Ctrl-click still dismiss it.
+        if self.hover.as_ref().is_some_and(|h| h.keyboard) {
+            self.probe = None;
             return;
         }
         // 診断の上なら、単語でなくても出す。

@@ -16,6 +16,11 @@ struct Harness {
     screen: egui::Vec2,
     pane: Option<Rect>,
     other: Option<(EditorView, Document)>,
+    same_document_other: Option<EditorView>,
+    lsp: bool,
+    last_intel: Vec<IntelRequest>,
+    capture_text: bool,
+    painted_text: Vec<String>,
     contributions: crate::plugin::contrib::EditorContributions,
     capture_minimap: bool,
     minimap_ink: Vec<(Pos2, egui::Color32)>,
@@ -39,6 +44,11 @@ impl Harness {
             screen: vec2(900.0, 600.0),
             pane: None,
             other: None,
+            same_document_other: None,
+            lsp: false,
+            last_intel: Vec::new(),
+            capture_text: false,
+            painted_text: Vec::new(),
             contributions: Default::default(),
             capture_minimap: false,
             minimap_ink: Vec::new(),
@@ -65,6 +75,7 @@ impl Harness {
             ..Default::default()
         };
         let mut info = CursorInfo::default();
+        let mut requests = Vec::new();
         let options = EditorOptions {
             theme: &self.theme,
             font_size: 14.0,
@@ -76,8 +87,8 @@ impl Harness {
             indent_guides: true,
             line_markers: &[],
             diagnostics: &[],
-            lsp: false,
-            hover_generation: None,
+            lsp: self.lsp,
+            hover_generation: self.lsp.then_some(1),
             focus_allowed: true,
             contributions: &self.contributions,
             decorations: &[],
@@ -86,12 +97,15 @@ impl Harness {
         let (view, doc) = (&mut self.view, &mut self.doc);
         let pane_rect = self.pane;
         let other = &mut self.other;
+        let same_document_other = &mut self.same_document_other;
         let mut output = self.ctx.run_ui(input, |ui| {
             eframe::egui::CentralPanel::default().show(ui, |ui| {
                 if let Some(rect) = pane_rect {
                     let mut pane = ui.new_child(UiBuilder::new().max_rect(rect));
                     pane.set_clip_rect(rect.intersect(ui.clip_rect()));
-                    info = view.ui(&mut pane, doc, &options).cursor;
+                    let response = view.ui(&mut pane, doc, &options);
+                    info = response.cursor;
+                    requests.extend(response.intel);
                     if let Some((other_view, other_doc)) = other {
                         let rect = Rect::from_min_max(pos2(rect.right(), rect.top()), pos2(ui.max_rect().right(), rect.bottom()));
                         let mut pane = ui.new_child(UiBuilder::new().max_rect(rect));
@@ -99,14 +113,35 @@ impl Harness {
                         let other_options = EditorOptions { focus_allowed: false, ..options };
                         other_view.ui(&mut pane, other_doc, &other_options);
                     }
+                    if let Some(other_view) = same_document_other {
+                        let rect = Rect::from_min_max(pos2(rect.right(), rect.top()), pos2(ui.max_rect().right(), rect.bottom()));
+                        let mut pane = ui.new_child(UiBuilder::new().max_rect(rect));
+                        pane.set_clip_rect(rect.intersect(ui.clip_rect()));
+                        let other_options = EditorOptions { focus_allowed: false, ..options };
+                        other_view.ui(&mut pane, doc, &other_options);
+                    }
                 } else {
-                    info = view.ui(ui, doc, &options).cursor;
+                    let response = view.ui(ui, doc, &options);
+                    info = response.cursor;
+                    requests.extend(response.intel);
                 }
             });
         });
         #[cfg(target_os = "windows")]
         { self.last_ime = output.platform_output.ime; }
         output.textures_delta.clear();
+        self.last_intel = requests;
+        if self.capture_text {
+            fn collect(shape: &Shape, text: &mut Vec<String>) {
+                match shape {
+                    Shape::Text(shape) => text.push(shape.galley.job.text.clone()),
+                    Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, text)),
+                    _ => {}
+                }
+            }
+            self.painted_text.clear();
+            for shape in &output.shapes { collect(&shape.shape, &mut self.painted_text); }
+        }
         if self.capture_minimap {
             self.minimap_ink.clear();
             for egui::epaint::ClippedShape { clip_rect, shape, .. } in output.shapes {
@@ -1166,4 +1201,136 @@ fn large_search_cache_releases_measurable_range_payload() {
     view.handle_find(&Context::default(), &mut doc, Id::NULL, FindAction::Close);
     assert_eq!(view.find.matches.capacity(), 0);
     assert!(view.find.matcher.is_none() && view.find.key.is_none());
+}
+
+#[test]
+fn rich_deferred_editor_scroll_copy_edit_ime_and_undo() {
+    let text: String = (0..500).map(|i| {
+        format!("pub fn item_{i:05}() -> u64 {{\t{i} + 123456 }} // 日 🦀 e\u{301} 한국어\n")
+    }).collect();
+    let total = text.chars().count();
+    for wrap in [false, true] {
+        let mut h = Harness::new("rich.rs", &text);
+        h.word_wrap = wrap;
+        h.screen = vec2(760.0, 420.0);
+        h.capture_minimap = true;
+        h.tab_size = 3;
+        let id = editor_id(0, h.doc.id);
+        h.ctx.memory_mut(|m| m.request_focus(id));
+        for _ in 0..4 { h.frame(Vec::new()); }
+        let mut job = h.view.docs[&h.doc.id].layout.job.as_ref().unwrap().1.clone();
+        assert!(job.sections.len() > 1 && job.text.len() >= 8192);
+        job.wrap.max_width = if wrap { 420.0 } else { f32::INFINITY };
+        h.ctx.run_ui(RawInput::default(), |ui| {
+            let galley = layout_editor_job(ui, job.clone());
+            assert_eq!(galley.num_indices, 0);
+            assert!(galley.rows.iter().any(|row| row.needs_rich_editor_sampling()));
+        }).textures_delta.clear();
+
+        // The independent layout assertion ran a frame without the editor
+        // widget; restore its focus through the actual host before input.
+        h.ctx.memory_mut(|m| m.request_focus(id));
+        h.frame(Vec::new());
+        assert!(h.ctx.memory(|m| m.has_focus(id)));
+        assert!(!h.minimap_ink.is_empty(), "host must paint the rich minimap");
+        let info = h.key_with(Key::A, Modifiers::COMMAND);
+        assert_eq!(info.selection, 0..total);
+        for offset in [100_000.0, 4000.0, 0.0] {
+            h.view.docs.get_mut(&h.doc.id).unwrap().pending_scroll = Some(offset);
+            for _ in 0..2 { h.frame(Vec::new()); }
+            assert_eq!(h.view.position_of(h.doc.id).unwrap().sel.min()..h.view.position_of(h.doc.id).unwrap().sel.max(), 0..total);
+            let (_, commands) = h.frame_with_commands(vec![Event::Copy]);
+            assert!(commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == &text)));
+            assert_eq!(h.doc.text, text);
+        }
+        let doc_view = h.view.docs.get_mut(&h.doc.id).unwrap();
+        doc_view.select(&h.ctx, id, Sel::caret(total));
+        h.frame(Vec::new());
+        h.frame(vec![ime_preedit("にほん")]);
+        assert_eq!(h.doc.text, format!("{text}にほん"));
+        h.frame(vec![Event::Ime(ImeEvent::Commit("日本".into()))]);
+        assert_eq!(h.doc.text, format!("{text}日本"));
+        h.undo();
+        assert_eq!(h.doc.text, text);
+        assert_eq!(h.view.position_of(h.doc.id).unwrap().sel, Sel::caret(total));
+    }
+}
+
+
+#[test]
+fn evening_review_palette_focus_request_preserves_lsp_completion_and_hover() {
+    let mut h = Harness::new("focus.rs", "alpha");
+    h.lsp = true;
+    h.capture_text = true;
+    h.frame(Vec::new());
+    let id = editor_id(0, h.doc.id);
+    h.view.docs.get_mut(&h.doc.id).unwrap().select(&h.ctx, id, Sel::caret(5));
+    h.frame(Vec::new());
+    h.ctx.memory_mut(|m| m.surrender_focus(id));
+    h.view.want_focus = 0;
+    assert!(!h.ctx.memory(|m| m.has_focus(id)));
+    // The command palette surrenders its focus and queues this same host request.
+    h.view.request(h.doc.id, EditorRequest::Intel(IntelCommand::TriggerSuggest));
+    h.frame(Vec::new());
+    let at = h.last_intel.iter().find_map(|r| match r {
+        IntelRequest::Completion { at, .. } => Some(*at),
+        _ => None,
+    }).expect("manual LSP completion request");
+    h.view.request_quietly(h.doc.id, EditorRequest::Intel(IntelCommand::Completion {
+        at, items: vec![crate::lsp::CompletionItem {
+            label: "alphabetical".into(), insert_text: "alphabetical".into(),
+            filter_text: "alphabetical".into(), sort_text: "alphabetical".into(),
+            ..Default::default()
+        }], incomplete: false, source: Some(std::sync::Arc::new(h.doc.text.clone())),
+    }));
+    h.frame(Vec::new());
+    h.frame(Vec::new());
+    assert_eq!(h.view.selected_completion(), Some("alphabetical"));
+    // Close the completion before launching the distinct keyboard hover command.
+    h.key(Key::Escape);
+    h.ctx.memory_mut(|m| m.surrender_focus(id));
+    h.view.want_focus = 0;
+    h.view.request(h.doc.id, EditorRequest::Intel(IntelCommand::ShowHover));
+    h.frame(Vec::new());
+    let at = h.last_intel.iter().find_map(|r| match r {
+        IntelRequest::Hover { at } => Some(*at),
+        _ => None,
+    }).expect("manual LSP hover request");
+    h.view.request_quietly(h.doc.id, EditorRequest::Intel(IntelCommand::Hover {
+        at, hover: Some(crate::lsp::Hover {
+            contents: "palette hover proof".into(), span: None,
+        }),
+    }));
+    for _ in 0..3 { h.frame(Vec::new()); }
+    assert!(h.painted_text.iter().any(|t| t.contains("palette hover proof")));
+    assert_eq!(h.doc.text, "alpha");
+}
+
+#[test]
+fn evening_review_split_ime_cancellation_invalidates_other_view_analysis() {
+    let text = "abc\n(foo)\n";
+    let mut h = Harness::new("split.rs", text);
+    h.pane = Some(Rect::from_min_max(pos2(8.,8.),pos2(445.,580.)));
+    h.same_document_other = Some(EditorView::new(1));
+    let id = editor_id(0,h.doc.id);
+    h.ctx.memory_mut(|m| m.request_focus(id));
+    h.frame(Vec::new());
+    h.view.docs.get_mut(&h.doc.id).unwrap().select(&h.ctx,id,Sel::new(0,3));
+    h.frame(Vec::new());
+    let version = h.doc.undo.version;
+    h.frame(vec![ime_preedit("日")]);
+    assert_eq!(h.doc.text, "日\n(foo)\n");
+    assert_eq!(h.doc.text.len(), text.len());
+    assert!(h.doc.undo.has_preedit());
+    // The other pane really sees the provisional document, whose second line
+    // now starts at a different character index despite the equal byte length.
+    let other = h.same_document_other.as_mut().unwrap();
+    let secondary = other.docs.get_mut(&h.doc.id).unwrap();
+    assert_eq!(secondary.analyze(&h.doc).line_start(1), 2);
+    h.frame(vec![ime_escape_key(), ime_preedit("")]);
+    assert_eq!(h.doc.text,text);
+    assert_eq!(h.doc.undo.version,version);
+    assert!(!h.doc.undo.has_preedit());
+    let other = h.same_document_other.as_mut().unwrap();
+    assert_eq!(other.docs.get_mut(&h.doc.id).unwrap().analyze(&h.doc).line_start(1),4);
 }

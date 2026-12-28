@@ -688,7 +688,7 @@ mod tests {
         let files: BTreeMap<String, Vec<u8>> = BTreeMap::from([
             (
                 "main.rhai".into(),
-                format!("let version = \"{version}\";").into_bytes(),
+                format!("let version = \"{version}\"; fn on_startup() {{ notify(\"fixture started\"); }}").into_bytes(),
             ),
             (
                 "plugin.toml".into(),
@@ -738,6 +738,11 @@ mod tests {
         #[cfg(unix)]
         let tmp = tempfile::tempdir().unwrap();
         let parent = tmp.path().canonicalize().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let root = parent.join("plugins");
         make_dir(&root, false).unwrap();
         let active = root.join("Official plugin");
@@ -1034,4 +1039,38 @@ mod tests {
         );
         host.shutdown();
     }
+    #[test]
+    fn review_plugin_a4_2_failed_update_reports_only_a_restarted_old_runtime() {
+        if !crate::update::runtime_mutation_allowed() { return; }
+        let (tmp, root, active, old) = fixture();
+        let home = tmp.path().canonicalize().unwrap();
+        let config = home.join("config");
+        let data = home.join("data");
+        make_dir(&config, false).unwrap();
+        make_dir(&data, false).unwrap();
+        let mut host = crate::plugin::PluginHost::default();
+        host.set_paths(&config, &data);
+        host.load(&root, &Default::default());
+        host.request_review("official-fixture");
+        let review = host.pending_review().unwrap();
+        let _ = host.approve(&review, &crate::plugin::EditorContext::default());
+        let index = host.plugins.iter().position(|p| p.id == "official-fixture").unwrap();
+        assert!(host.plugins[index].runtime.is_some());
+        let before = host.plugins[index].info.instance;
+        let competing = super::super::settings::checked_update_owner(&data, "official-fixture").unwrap();
+        competing.try_lock_shared().unwrap();
+        host.runtime_updates.pending = Some(ready(&active, &old, bundle("1.0.1", CORE)));
+        let failed = host.confirm_runtime_update().unwrap_err();
+        assert!(failed.restarted);
+        assert!(host.plugins[index].runtime.is_some());
+        assert_ne!(host.plugins[index].info.instance, before);
+        assert_eq!(host.plugins[index].version, "1.0.0");
+        let effects = host.updated_plugin_startup("official-fixture", &crate::plugin::EditorContext::default());
+        assert!(effects.iter().any(|effect| matches!(effect, crate::plugin::PluginEffect::Notify(text) if text == "fixture started")), "{effects:?}");
+        // A preflight/absent update error must never deliver Startup twice.
+        let absent = host.confirm_runtime_update().unwrap_err();
+        assert!(!absent.restarted);
+        host.shutdown();
+    }
+
 }

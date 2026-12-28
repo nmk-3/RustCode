@@ -1,0 +1,6 @@
+egui-winit 0.38.1
+Upstream: https://github.com/emilk/egui/tree/4c9460b644b27168d16fdadf646f4390aab2250f/crates/egui-winit
+Packaged upstream crate: https://crates.io/crates/egui-winit/0.38.1
+Crate SHA-256: a9521a24eb1fa605e4243e1275f9eaeb82759bef4b6ce9da0eecd371e5bd9390
+MIT OR Apache-2.0; license files from the exact same upstream revision accompany this copy.
+Local RustCode modification: preserve the originating logical key and modifier snapshot immediately before a clipboard Copy/Cut event, without emitting an additional key press or changing ordinary clipboard action delivery.

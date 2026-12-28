@@ -13,6 +13,7 @@ mod dialogs;
 mod diff_view;
 mod exec;
 mod icons;
+mod ignored;
 mod lines;
 mod ops;
 mod panel;
@@ -156,6 +157,7 @@ enum Repo {
 enum Msg {
     Loaded(u64, Result<status::Load, String>),
     Watching(u64, Option<watch::Watch>),
+    Ignored(u64, ignored::Ticket, Option<ignored::Answer>),
     CommitFiles(u64, String, Result<Vec<CommitFile>, String>),
     Done(u64, Op, Result<ops::Done, Failure>),
     Base { generation: u64, key: String, text: Option<Arc<str>> },
@@ -208,6 +210,7 @@ pub struct GitState {
     watch_tried: bool,
     label: Option<String>,
     markers: HashMap<String, Marker>,
+    explorer_ignores: ignored::Cache,
     panel: panel::PanelState,
     dialog: Option<dialogs::Dialog>,
     /// ダイアログを出す前にフォーカスがあった欄。
@@ -230,7 +233,10 @@ impl GitState {
         if self.root.as_deref() == root {
             return;
         }
+        let mut explorer_ignores = std::mem::take(&mut self.explorer_ignores);
+        explorer_ignores.invalidate();
         *self = Self {
+            explorer_ignores,
             root: root.map(Path::to_path_buf),
             generation: self.generation + 1,
             channel: self.channel.take(),
@@ -243,6 +249,7 @@ impl GitState {
 
     /// 信頼の一覧を、ほかの機能(言語サーバー)と共有する。
     pub fn set_trust(&mut self, trust: Trust) {
+        self.explorer_ignores.invalidate();
         self.trust = trust;
     }
 
@@ -261,7 +268,12 @@ impl GitState {
 
     /// 状態を別スレッドで読み直すよう依頼する。
     pub fn refresh(&mut self, ctx: &egui::Context) {
+        self.refresh_status(ctx, true);
+    }
+
+    fn refresh_status(&mut self, ctx: &egui::Context, revalidate_ignores: bool) {
         let Some(root) = self.root.clone() else { return };
+        if revalidate_ignores { self.explorer_ignores.revalidate(); }
         if self.reading {
             self.read_again = true;
             return;
@@ -292,12 +304,18 @@ impl GitState {
             Msg::Loaded(generation, result) if generation == self.generation => {
                 self.reading = false;
                 self.epoch += 1;
-                let was_merging = self.snapshot().is_some_and(|s| s.merging.is_some());
+                let old = self.snapshot().cloned();
+                let was_merging = old.as_ref().is_some_and(|s| s.merging.is_some());
                 self.repo = match result {
                     Ok(Some(snapshot)) => Repo::Ready(Arc::from(snapshot)),
                     Ok(None) => Repo::Missing,
                     Err(e) => Repo::Failed(exec::describe(&e)),
                 };
+                if !old.as_ref().zip(self.snapshot()).is_some_and(|(a, b)| {
+                    a.top == b.top && a.canonical_opened == b.canonical_opened && a.git_dir == b.git_dir
+                }) {
+                    self.explorer_ignores.invalidate();
+                }
                 self.label = self.snapshot().map(|s| branch_label(s));
                 // ターミナルなど、エディターの外で HEAD が変わったときも修正を解除する。
                 let head = self.snapshot().and_then(|s| s.amendable_head()).map(|c| c.id.as_str());
@@ -313,8 +331,16 @@ impl GitState {
                 }
                 self.start_watch(ctx);
                 if std::mem::take(&mut self.read_again) {
-                    self.refresh(ctx);
+                    // The refresh request already invalidated ignore generations
+                    // if relevant; a queued status retry need not do so again.
+                    self.refresh_status(ctx, false);
                 }
+            }
+            Msg::Ignored(generation, ticket, result) => {
+                // Clear the old worker token even when a different workspace
+                // is now open; never show an old-generation match.
+                let result = if generation == self.generation { result } else { None };
+                self.explorer_ignores.receive(ticket, result, Instant::now());
             }
             Msg::Watching(generation, watch) if generation == self.generation => {
                 self.watch = watch;
@@ -385,8 +411,18 @@ impl GitState {
                     actions.push(AppAction::Notify(done.toast));
                 }
             }
-            Err(Failure::Identity) => {
-                self.open_dialog(ctx, dialogs::Dialog::identity(inner.clone()));
+            Err(Failure::Identity(binding)) => {
+                // Commit has already completed its optional stage step. A
+                // deleted path is now absent from both index/worktree; retry
+                // only the commit, not add -A using the consumed path list.
+                // Also avoid staging fresh edits made while the dialog is open.
+                let then = match inner {
+                    Op::Commit { message, amend, .. } => Op::Commit {
+                        message: message.clone(), amend: amend.clone(), stage: Vec::new(),
+                    },
+                    _ => inner.clone(),
+                };
+                self.open_dialog(ctx, dialogs::Dialog::identity(then, binding));
             }
             Err(Failure::Blocked) => match inner {
                 Op::Switch { name, remote } => {
@@ -397,6 +433,13 @@ impl GitState {
                     t("Cancelled because your uncommitted changes would be lost. Commit or stash them first.").into_owned(),
                 )),
             },
+            Err(Failure::UntrackedCollision(path)) => {
+                let detail = path.as_ref().map_or_else(
+                    || "An ignored or untracked path may be overwritten by Pull. Move or rename the obstructing files before retrying.".to_owned(),
+                    |path| format!("Pull would overwrite an ignored or untracked path: {path:?}. Move or rename it before retrying."),
+                );
+                actions.push(AppAction::Notify(format!("{}: {}", t("Operation cancelled"), exec::describe(&detail))));
+            }
             Err(Failure::Untrusted(top, git_dir, programs)) => {
                 self.open_dialog(ctx, dialogs::Dialog::trust(top, git_dir, programs, op.clone()));
             }
@@ -506,8 +549,8 @@ impl GitState {
         }
         let wait = at.saturating_duration_since(Instant::now());
         if wait.is_zero() {
-            watch.clear();
-            self.refresh(ctx);
+            let revalidate_ignores = watch.clear();
+            self.refresh_status(ctx, revalidate_ignores);
         } else {
             ctx.request_repaint_after(wait);
         }
@@ -542,6 +585,45 @@ impl GitState {
             return None;
         }
         snapshot.marks.get(&status::key(&snapshot.mapped(path))).copied()
+    }
+
+    /// Called once by the drawn Explorer for visible rows and bounded overscan.
+    /// The worker performs authoritative trust/root checks. Old display
+    /// values survive status refreshes for this same trusted root only.
+    pub(crate) fn prepare_explorer_ignores<'a, I>(
+        &mut self, paths: I, ctx: &egui::Context,
+    ) -> bool
+    where I: IntoIterator<Item = &'a Path>, I::IntoIter: Clone {
+        let Some(snapshot) = self.snapshot().cloned() else {
+            self.explorer_ignores.suppress();
+            return false;
+        };
+        match self.trust.cached_canonical_trusted(&snapshot.top) {
+            Some(true) => {}
+            Some(false) => {
+                self.explorer_ignores.suppress();
+                return false;
+            }
+            None => {
+                // Do not block on trust-store I/O happening in another
+                // thread, or show old results while revocation is in flight.
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return false;
+            }
+        }
+        // Status refreshes or build writes do not clear same-repo display
+        // values. Defer only new ignore reads during active Git operations.
+        if self.reading || self.busy > 0 { return true; }
+        if let Some((ticket, paths)) = self.explorer_ignores.request(paths, Instant::now()) {
+            let (generation, trust) = (self.generation, self.trust.clone());
+            self.spawn(ctx, move || Msg::Ignored(generation, ticket, ignored::load(&snapshot, &trust, paths)));
+        }
+        true
+    }
+
+    /// Explorer decoration only, after prepare_explorer_ignores in this frame.
+    pub(crate) fn explorer_ignored(&self, path: &Path) -> bool {
+        self.explorer_ignores.contains(path)
     }
 
     /// 編集中の本文と HEAD(またはインデックス)の違い。`revision` が同じなら同じ本文。
@@ -685,7 +767,7 @@ impl GitState {
             GitAction::Stage(paths) => {
                 let entries = chosen(Some(&paths), |e| e.work.is_some());
                 let resolving = entries.iter().any(|e| conflicted(e));
-                let paths: Vec<String> = entries.iter().map(|e| e.rel.clone()).collect();
+                let paths = stage_paths(&entries);
                 if resolving {
                     self.open_dialog(ctx, dialogs::Dialog::mark_resolved(paths));
                 } else if !paths.is_empty() {
@@ -694,12 +776,9 @@ impl GitState {
             }
             GitAction::StageAll => {
                 // 競合は、1 つずつ確認して解決済みにする。
-                let paths: Vec<String> = chosen(None, |e| {
+                let paths = stage_paths(&chosen(None, |e| {
                     e.work.is_some_and(|w| w != FileStatus::Conflicted)
-                })
-                .iter()
-                .map(|e| e.rel.clone())
-                .collect();
+                }));
                 if !paths.is_empty() {
                     self.start(Op::Stage(paths), ctx);
                 }
@@ -781,8 +860,7 @@ impl GitState {
             return;
         }
         let staged = snapshot.entries.iter().any(|e| e.index.is_some());
-        let all: Vec<String> =
-            snapshot.entries.iter().filter(|e| e.work.is_some()).map(|e| e.rel.clone()).collect();
+        let all = stage_paths(&snapshot.entries.iter().filter(|e| e.work.is_some()).collect::<Vec<_>>());
         if everything {
             self.start(Op::Commit { message, amend, stage: all }, ctx);
         } else if staged || amend.is_some() || snapshot.merging.is_some() {
@@ -835,6 +913,7 @@ impl GitState {
                 .and_then(|s| entry_of(s, &s.relative(paths.first()?)?));
             let applies = entry.is_some_and(|e| match action {
                 GitAction::Unstage(_) => e.index.is_some(),
+                GitAction::Discard(_) => e.work.is_some() && !e.submodule && !conflicted_entry(e),
                 _ => e.work.is_some(),
             });
             if !applies {
@@ -934,6 +1013,28 @@ fn chosen_entries<'a>(_top: &Path, entries: &'a [Entry], wanted: &HashSet<String
 }
 
 /// ステージの解除は、名前を変えた場合は元の名前も必要。
+fn conflicted_entry(entry: &Entry) -> bool {
+    entry.work == Some(FileStatus::Conflicted)
+}
+
+/// Work-tree renames such as git add -N require both source and destination.
+/// A rename already staged with new unstaged edits is different: its old
+/// index name may not exist and must not be sent back to git add.
+fn stage_paths(entries: &[&Entry]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        if seen.insert(entry.rel.as_str()) { paths.push(entry.rel.clone()); }
+        if entry.work == Some(FileStatus::Renamed)
+            && let Some(orig) = &entry.orig
+            && seen.insert(orig.as_str())
+        {
+            paths.push(orig.clone());
+        }
+    }
+    paths
+}
+
 fn with_originals(entries: &[&Entry]) -> Vec<String> {
     entries.iter().flat_map(|e| std::iter::once(e.rel.clone()).chain(e.orig.clone())).collect()
 }

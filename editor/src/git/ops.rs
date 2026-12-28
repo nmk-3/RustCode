@@ -42,6 +42,15 @@ pub struct PublishTarget {
     endpoints: [u8; 32],
 }
 
+/// The attempted commit's exact branch, HEAD and staged change set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
+pub struct CommitBinding {
+    branch: Option<Vec<u8>>,
+    head: Option<String>,
+    index: [u8; 32],
+}
+
 #[derive(Clone, Debug)]
 pub enum Op {
     Stage(Vec<String>),
@@ -59,7 +68,7 @@ pub enum Op {
     /// 確認を出したときの直前のコミット。変わっていたら何もしない。
     UndoCommit(String),
     /// このリポジトリの作成者を設定してから、元の操作をやり直す。
-    Identity { name: String, email: String, then: Box<Op> },
+    Identity { name: String, email: String, then: Box<Op>, binding: CommitBinding },
     /// ファイルの中の 1 か所だけをステージする(`stage` が false なら戻す)。
     /// 範囲は差分の表示と同じ、0 始まりの行番号。
     Hunk { rel: String, orig: Option<String>, old: Range<usize>, new: Range<usize>, seen: Seen, stage: bool },
@@ -99,9 +108,12 @@ pub struct Done {
 #[derive(Debug)]
 pub enum Failure {
     /// 作成者の名前とメールアドレスが未設定。
-    Identity,
+    Identity(CommitBinding),
     /// 切り替えると作業中の変更が失われるので、git が断った。
     Blocked,
+    /// Pull's conservative preflight detected an ignored/untracked collision.
+    /// Large ambiguous directory relocation predictions may lack one exact name.
+    UntrackedCollision(Option<String>),
     /// 信頼していないリポジトリで、中のプログラムが動く操作をしようとした。
     Untrusted(std::path::PathBuf, Option<Vec<u8>>, Vec<String>),
     /// こちらと送信先の両方にコミットがある。
@@ -159,9 +171,10 @@ pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
                 check_head(dir, expected)?;
                 args.push("--amend");
             }
+            let binding = commit_binding(dir)?;
             exec::write(dir, &args, Some(message.as_bytes())).map_err(|stderr| {
                 let unknown = ["tell me who you are", "empty ident name", "unable to auto-detect email"];
-                if unknown.iter().any(|s| stderr.contains(s)) { Failure::Identity } else { stderr.into() }
+                if unknown.iter().any(|s| stderr.contains(s)) { Failure::Identity(binding) } else { stderr.into() }
             })?;
             said(tf("Committed: {message}", &[("message", &message.lines().next().unwrap_or_default())]))
         }
@@ -245,9 +258,13 @@ pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
                 message: Some(message.trim_end().to_owned()),
             })
         }
-        Op::Identity { name, email, then } => {
+        Op::Identity { name, email, then, binding } => {
+            // The author dialog approves the previously attempted commit,
+            // not whichever branch or staged changes may now be selected.
+            verify_commit_binding(dir, binding)?;
             exec::write(dir, &["config", "user.name", name], None)?;
             exec::write(dir, &["config", "user.email", email], None)?;
+            verify_commit_binding(dir, binding)?;
             run(dir, then, trash)
         }
         Op::Fetch => {
@@ -315,6 +332,30 @@ fn commit_oid(dir: &Path, reference: &str) -> Result<String, Failure> {
     oid(&exec::read(dir, &["rev-parse", "--verify", reference])?)
 }
 
+fn commit_binding(dir: &Path) -> Result<CommitBinding, Failure> {
+    // Git reports a detached HEAD or unborn branch using exit status 1.
+    // Any other problem is not evidence of a meaningful identity.
+    let branch = exec::run(dir, &["symbolic-ref", "-q", "HEAD"], None, false)?;
+    let branch = if branch.ok && !branch.stdout.is_empty() { Some(branch.stdout) }
+        else if branch.exit_code == Some(1) && branch.stdout.is_empty() && branch.stderr.is_empty() { None }
+        else { return Err(fail(&t("Operation cancelled"))); };
+    let head = exec::run(dir, &["rev-parse", "-q", "--verify", "HEAD^{commit}"], None, false)?;
+    let head = if head.ok { Some(oid(&head.stdout)?) }
+        else if head.exit_code == Some(1) && head.stdout.is_empty() && head.stderr.is_empty() { None }
+        else { return Err(fail(&t("Operation cancelled"))); };
+    if branch.is_none() && head.is_none() { return Err(fail(&t("Operation cancelled"))); }
+    // Raw diff contains exact object IDs/modes and native path bytes. No
+    // worktree reads, rename detection, external diff, or whole-index copy.
+    let raw = exec::read(dir, &["diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff"])?;
+    let index = ring::digest::digest(&ring::digest::SHA256, &raw).as_ref().try_into()
+        .map_err(|_| fail(&t("Operation cancelled")))?;
+    Ok(CommitBinding { branch, head, index })
+}
+
+fn verify_commit_binding(dir: &Path, binding: &CommitBinding) -> Result<(), Failure> {
+    if commit_binding(dir)? == *binding { Ok(()) } else { Err(fail(&t("Operation cancelled"))) }
+}
+
 fn verify_pull_refs(dir: &Path, branch: &str, head: &str, upstream: &str) -> Result<(), Failure> {
     if current_branch(dir)? != branch
         || commit_oid(dir, "HEAD^{commit}")? != head
@@ -347,7 +388,7 @@ fn pull(dir: &Path, merge: bool) -> Result<Done, Failure> {
         return said(t("There are no commits to pull"));
     }
     if ahead == 0 {
-        if overwrites_ignored(dir, &head, &upstream, false, false)? { return Err(Failure::Blocked); }
+        if let Some(path) = overwrites_ignored(dir, &head, &upstream, false, false)? { return Err(Failure::UntrackedCollision(Some(path))); }
         verify_pull_refs(dir, &branch, &head, &upstream)?;
         exec::write(dir, &["merge", "--quiet", "--ff-only", NO_CLOBBER, &upstream], None).map_err(blocked)?;
         return said(tf("Pulled {count} commits", &[("count", &behind)]));
@@ -363,8 +404,8 @@ fn pull(dir: &Path, merge: bool) -> Result<Done, Failure> {
             return Err(fail(&t("A rebase is already in progress. Finish or abort it in a terminal")));
         }
         // リベースには `--no-overwrite-ignore` がないので、先に調べる。
-        if overwrites_ignored(dir, &head, &upstream, true, true)? {
-            return Err(Failure::Blocked);
+        if let Some(path) = overwrites_ignored(dir, &head, &upstream, true, true)? {
+            return Err(Failure::UntrackedCollision(Some(path)));
         }
         verify_pull_refs(dir, &branch, &head, &upstream)?;
         if let Err(stderr) = exec::write(dir, &["rebase", "--quiet", &upstream], None) {
@@ -389,7 +430,7 @@ fn pull(dir: &Path, merge: bool) -> Result<Done, Failure> {
     }
     // Some merge strategies do not honor --no-overwrite-ignore for a divergent
     // history. Use the same conservative preflight as rebase before merging.
-    if overwrites_ignored(dir, &head, &upstream, true, false)? { return Err(Failure::Blocked); }
+    if let Some(path) = overwrites_ignored(dir, &head, &upstream, true, false)? { return Err(Failure::UntrackedCollision(Some(path))); }
     verify_pull_refs(dir, &branch, &head, &upstream)?;
     match exec::write(dir, &["merge", "--quiet", "--no-edit", NO_CLOBBER, &upstream], None) {
         Ok(_) => said(tf("Merged {count} commits", &[("count", &behind)])),
@@ -518,7 +559,7 @@ fn ambiguous_relocation_collision(dir: &Path, destinations: &HashSet<&str>, suff
 }
 
 /// 取り込み先で増えるファイルの場所に、git が管理していないファイルがあるか。
-fn overwrites_ignored(dir: &Path, head: &str, upstream: &str, divergent: bool, rebase: bool) -> Result<bool, Failure> {
+fn overwrites_ignored(dir: &Path, head: &str, upstream: &str, divergent: bool, rebase: bool) -> Result<Option<String>, Failure> {
     let direct = tree_changes(dir, head, upstream)?;
     let mut candidates = direct.written;
     if divergent {
@@ -536,13 +577,13 @@ fn overwrites_ignored(dir: &Path, head: &str, upstream: &str, divergent: bool, r
                         || !relocation_candidates(dir, history, &remote, &mut candidates)?
                 } else { false }
             {
-                return Ok(true);
+                return Err(Failure::UntrackedCollision(None));
             }
         }
         if bases.is_empty() { return Err(Failure::Blocked); }
     }
 
-    if candidates.is_empty() { return Ok(false); }
+    if candidates.is_empty() { return Ok(None); }
     // Use exact index entries; a directory pathspec matching its descendants
     // is not evidence that an obstructing file or symlink is tracked.
     let index = exec::read(dir, &["ls-files", "-z"])?;
@@ -555,10 +596,10 @@ fn overwrites_ignored(dir: &Path, head: &str, upstream: &str, divergent: bool, r
     for path in candidates {
         let path = path.as_str();
         if let Some(parent) = blocker(dir, path)? {
-            let parent = parent.strip_prefix(dir).unwrap_or(&parent).to_string_lossy();
+            let parent = parent.strip_prefix(dir).map_or_else(|_| Cow::Borrowed(path), |p| p.to_string_lossy());
             #[cfg(windows)]
             let parent = parent.replace('\\', "/");
-            if !tracked(&parent) { return Ok(true); }
+            if !tracked(&parent) { return Ok(Some(parent.to_string())); }
             continue;
         }
         if tracked(path) { continue; }
@@ -570,16 +611,18 @@ fn overwrites_ignored(dir: &Path, head: &str, upstream: &str, divergent: bool, r
         match std::fs::symlink_metadata(dir.join(path)) {
             // フォルダーがファイルに変わる場合は、中に管理していないファイルがなければよい。
             Ok(meta) if plain_directory(&meta) => {
-                if !exec::read(dir, &["ls-files", "--others", "-z", "--", path])?.is_empty() {
-                    return Ok(true);
+                let others = exec::read(dir, &["ls-files", "--others", "-z", "--", path])?;
+                if !others.is_empty() {
+                    let first = others.split(|b| *b == 0).next().and_then(|b| std::str::from_utf8(b).ok()).filter(|p| !p.is_empty());
+                    return Ok(Some(first.unwrap_or(path).to_owned()));
                 }
             }
-            Ok(_) => return Ok(true),
+            Ok(_) => return Ok(Some(path.to_owned())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Failure::Other(tf("Cannot read {path}: {error}", &[("path", &path), ("error", &e)]))),
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[cfg(windows)]

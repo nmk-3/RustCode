@@ -1480,3 +1480,41 @@ fn delayed_menu_cut_is_discarded_when_the_window_loses_focus() {
         assert_eq!(h.doc(0), "keep selection");
     }
 }
+
+#[test]
+fn review_plugin_a2_1_diagnostic_open_normalizes_only_safe_physical_spelling() {
+    let temp = TempDir::new("diagnostic-alias");
+    let real = temp.0.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let file = real.join("candidate.rs");
+    std::fs::write(&file, "fn main() {}").unwrap();
+    #[cfg(unix)]
+    let opened = {
+        let alias = temp.0.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        alias
+    };
+    #[cfg(windows)]
+    let opened = real;
+    let path = opened.join("candidate.rs");
+    let mut h = Harness::new();
+    h.app.explorer.set_root(opened.clone());
+    h.app.handle_action(crate::commands::AppAction::OpenPluginDiagnosticAt { path: path.clone(), line: 1, col: 1 }, &h.ctx);
+    assert!(h.app.editor_context().plugin_opened);
+    #[cfg(windows)]
+    assert_eq!(h.app.editor_context().file_path, Some(path));
+    #[cfg(unix)]
+    {
+        // Alias display is a separate issue; don't allow the opened tab to
+        // acquire another write/read target if its workspace alias changes.
+        assert_eq!(h.app.editor_context().file_path, Some(file.canonicalize().unwrap()));
+        let elsewhere = temp.0.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let unrelated = elsewhere.join("candidate.rs");
+        std::fs::write(&unrelated, "do not change").unwrap();
+        std::fs::remove_file(&opened).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &opened).unwrap();
+        let physical = h.app.editor_context().file_path.unwrap();
+        assert_ne!(physical.canonicalize().unwrap(), unrelated.canonicalize().unwrap());
+    }
+}

@@ -17,7 +17,7 @@ use crate::platform::vcs_lsp;
 
 pub struct Output {
     pub ok: bool,
-    exit_code: Option<i32>,
+    pub(super) exit_code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: String,
 }
@@ -125,12 +125,18 @@ fn command(program: &Path) -> Command {
 /// `write` が false なら、インデックスを書き換えない(ほかの git の操作を邪魔しない)。
 /// Err は起動できなかった場合と、中止した場合だけ。
 pub fn run(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool) -> Result<Output, String> {
-    execute(dir, args, input, write, false)
+    execute(dir, args, input, write, false, None, &[])
 }
 
 /// `trusted` は、信頼されたリポジトリの `status` で、設定されたフィルターもそのまま使う指定。
-fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted: bool) -> Result<Output, String> {
+fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted: bool, deadline: Option<std::time::Instant>, native_paths: &[std::ffi::OsString]) -> Result<Output, String> {
+    if deadline.is_some_and(|at| at <= std::time::Instant::now()) { return Err(cancelled()); }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    if deadline.is_some() { return Err(cancelled()); }
+    // An ignore worker is only started after a Git status snapshot has
+    // already resolved the executable. Keep the general resolver unchanged.
     let program = program().ok_or_else(missing)?;
+    if deadline.is_some_and(|at| at <= std::time::Instant::now()) { return Err(cancelled()); }
     // 中止するのは、フックや通信で長引く書き換えの操作だけ(読み取りが中止を受け取ると、判断を誤る)。
     let cancel = CANCEL.with_borrow(Clone::clone).filter(|_| write);
     if cancel.as_ref().is_some_and(|c| c.take()) {
@@ -143,7 +149,16 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
         .args(["-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "-c", "color.ui=false"])
         // フォルダーの中に置かれた裸のリポジトリ(設定を自由に書ける)は使わない。
         .args(["-c", "safe.bareRepository=explicit"])
-        .args(["--no-pager", "--literal-pathspecs"]);
+        .arg("--no-pager");
+    if args.first() == Some(&"check-ignore") {
+        // check-ignore rejects literal pathspec mode. Its stdin operands are
+        // independently validated, NUL-terminated and prefixed with "./".
+        for name in ["GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS"] {
+            command.env_remove(name);
+        }
+    } else {
+        command.arg("--literal-pathspecs");
+    }
     if !write {
         // 開いただけで、フックや署名の検査、取得(部分クローン)のプログラムが動かないようにする。
         command
@@ -161,10 +176,11 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
     if args.first() == Some(&"commit") {
         command.args(["-c", "i18n.commitEncoding=UTF-8"]);
     }
-    command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.args(args).args(native_paths).stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
+    if deadline.is_some_and(|at| at <= std::time::Instant::now()) { return Err(cancelled()); }
     let started = SystemTime::now();
     let failed = |e: std::io::Error| tf("Cannot run git: {error}", &[("error", &e)]);
     // 中止できるようにする。アプリが終わったときに、フックが残らないようにもなる。
@@ -183,12 +199,12 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
             (child, Some(job))
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        None if write => {
+        None if write || deadline.is_some() => {
             let (child, job) = Job::spawn_detached(&mut command).map_err(failed)?;
             (child, Some(Arc::new(job)))
         }
         #[cfg(windows)]
-        None if write => {
+        None if write || deadline.is_some() => {
             let (child, job) = Job::spawn(&mut command).map_err(failed)?;
             (child, Some(Arc::new(job)))
         }
@@ -210,9 +226,9 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
     });
     let output = match &job {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Some(job) => capture_posix_job(&mut child, job, input.unwrap_or_default()),
+        Some(job) => capture_posix_job(&mut child, job, input.unwrap_or_default(), deadline),
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        Some(job) => capture_job(&mut child, job),
+        Some(job) => capture_job(&mut child, job, deadline),
         None => child.wait_with_output(),
     };
     #[cfg(windows)]
@@ -237,7 +253,7 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
         }
         return Err(cancelled());
     }
-    if output.status.success()
+    if output.status.success() && deadline.is_none()
         && let Some(job) = &job
     {
         job.release();
@@ -316,15 +332,48 @@ impl WindowsInput {
     }
 }
 
+/// Ignore discovery is read-only and time-bounded. Existing Git mutation jobs
+/// still release legitimate background children after success; the short read
+/// job never needs any child to outlive the command.
+fn wait_git_job(child: &mut Child, job: &Job, deadline: Option<std::time::Instant>) -> io::Result<std::process::ExitStatus> {
+    let Some(deadline) = deadline else { return job.wait_releasing_on_success(child); };
+    loop {
+        match job.try_wait(child) {
+            Ok(Some(status)) => {
+                job.terminate(); // owned Job, never a raw/reused PID
+                return Ok(status);
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                job.terminate();
+                // Do not abandon a potentially unreaped child and start a
+                // new ignore worker. Even if the OS is temporarily stuck in
+                // uncancellable I/O, the sole Explorer worker remains off
+                // the UI thread and owns this job until cleanup completes.
+                let _ = job.wait(child);
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(err) => {
+                job.terminate();
+                let _ = job.wait(child);
+                return Err(err);
+            }
+        }
+    }
+}
+
 /// ジョブで回収する間に、標準出力と標準エラーを並行して読み取る。
 #[cfg(windows)]
-fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
+fn capture_job(child: &mut Child, job: &Job, deadline: Option<std::time::Instant>) -> io::Result<ChildOutput> {
     use std::os::windows::io::AsRawHandle;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
-    fn drain(mut pipe: impl Read + AsRawHandle, finished: &AtomicBool) -> io::Result<Vec<u8>> {
+    fn drain(mut pipe: impl Read + AsRawHandle, finished: &AtomicBool, cap: usize, strict: bool) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
+        let mut truncated = false;
         let mut buffer = [0; 16384];
         let mut ended = None;
         loop {
@@ -350,7 +399,8 @@ fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
             match pipe.read(&mut buffer[..limit]) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let take = n.min((16 * 1024 * 1024usize).saturating_sub(bytes.len()));
+                    let take = n.min(cap.saturating_sub(bytes.len()));
+                    truncated |= take < n;
                     bytes.extend_from_slice(&buffer[..take]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -358,16 +408,18 @@ fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
                 Err(e) => return Err(e),
             }
         }
+        if strict && truncated { return Err(io::ErrorKind::InvalidData.into()); }
         Ok(bytes)
     }
 
     let stdout = child.stdout.take().ok_or_else(|| io::Error::other("missing stdout"))?;
     let stderr = child.stderr.take().ok_or_else(|| io::Error::other("missing stderr"))?;
     let finished = AtomicBool::new(false);
+    let strict = deadline.is_some();
     std::thread::scope(|scope| {
-        let output = scope.spawn(|| drain(stdout, &finished));
-        let errors = scope.spawn(|| drain(stderr, &finished));
-        let status = job.wait_releasing_on_success(child);
+        let output = scope.spawn(|| drain(stdout, &finished, if strict { 256 * 1024 } else { 16 * 1024 * 1024 }, strict));
+        let errors = scope.spawn(|| drain(stderr, &finished, if strict { 64 * 1024 } else { 16 * 1024 * 1024 }, strict));
+        let status = wait_git_job(child, job, deadline);
         finished.store(true, Ordering::Release);
         if status.is_err() { job.terminate(); }
         let stdout = output.join().map_err(|_| io::Error::other("git stdout reader stopped"))??;
@@ -377,7 +429,7 @@ fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
+fn capture_job(child: &mut Child, job: &Job, deadline: Option<std::time::Instant>) -> io::Result<ChildOutput> {
     fn read_all(pipe: Option<impl Read>) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
@@ -389,7 +441,7 @@ fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
     std::thread::scope(|scope| {
         let stdout = scope.spawn(move || read_all(stdout));
         let stderr = scope.spawn(move || read_all(stderr));
-        let status = match job.wait_releasing_on_success(child) {
+        let status = match wait_git_job(child, job, deadline) {
             Ok(status) => status,
             Err(error) => {
                 job.terminate();
@@ -405,7 +457,7 @@ fn capture_job(child: &mut Child, job: &Job) -> io::Result<ChildOutput> {
 /// On POSIX successful jobs release their process group. A surviving process may keep a pipe
 /// open. Stop draining after the direct child exits; never signal an already reaped PID.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn capture_posix_job(child: &mut Child, job: &Job, input: &[u8]) -> io::Result<ChildOutput> {
+fn capture_posix_job(child: &mut Child, job: &Job, input: &[u8], deadline: Option<std::time::Instant>) -> io::Result<ChildOutput> {
     use std::os::fd::{AsRawFd, BorrowedFd, AsFd};
     use std::time::{Duration, Instant};
 
@@ -428,8 +480,9 @@ fn capture_posix_job(child: &mut Child, job: &Job, input: &[u8]) -> io::Result<C
         Ok(())
     }
 
-    fn drain(mut pipe: impl Read + AsFd, finished: &AtomicBool) -> io::Result<Vec<u8>> {
+    fn drain(mut pipe: impl Read + AsFd, finished: &AtomicBool, cap: usize, strict: bool) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
+        let mut truncated = false;
         let mut buffer = [0; 16384];
         let mut ended = None;
         loop {
@@ -439,7 +492,8 @@ fn capture_posix_job(child: &mut Child, job: &Job, input: &[u8]) -> io::Result<C
                 Ok(0) => break,
                 Ok(n) => {
                     // Output from mutation commands is diagnostic, not document content.
-                    let take = n.min((16 * 1024 * 1024usize).saturating_sub(bytes.len()));
+                    let take = n.min(cap.saturating_sub(bytes.len()));
+                    truncated |= take < n;
                     bytes.extend_from_slice(&buffer[..take]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -450,6 +504,7 @@ fn capture_posix_job(child: &mut Child, job: &Job, input: &[u8]) -> io::Result<C
                 Err(e) => return Err(e),
             }
         }
+        if strict && truncated { return Err(io::ErrorKind::InvalidData.into()); }
         Ok(bytes)
     }
 
@@ -460,9 +515,10 @@ fn capture_posix_job(child: &mut Child, job: &Job, input: &[u8]) -> io::Result<C
         .and_then(|()| stdin.as_ref().map_or(Ok(()), |p| nonblocking(p.as_fd())));
     if let Err(err) = setup { job.terminate(); let _ = job.wait(child); return Err(err); }
     let finished = AtomicBool::new(false);
+    let strict = deadline.is_some();
     std::thread::scope(|scope| {
-        let output = scope.spawn(|| drain(stdout, &finished));
-        let errors = scope.spawn(|| drain(stderr, &finished));
+        let output = scope.spawn(|| drain(stdout, &finished, if strict { 256 * 1024 } else { 16 * 1024 * 1024 }, strict));
+        let errors = scope.spawn(|| drain(stderr, &finished, if strict { 64 * 1024 } else { 16 * 1024 * 1024 }, strict));
         if let Some(mut pipe) = stdin {
             let finished = &finished;
             scope.spawn(move || {
@@ -480,7 +536,7 @@ fn capture_posix_job(child: &mut Child, job: &Job, input: &[u8]) -> io::Result<C
                 }
             });
         }
-        let status = job.wait_releasing_on_success(child);
+        let status = wait_git_job(child, job, deadline);
         finished.store(true, Ordering::Release);
         if status.is_err() { job.terminate(); }
         let stdout = output.join().map_err(|_| io::Error::other("git stdout reader stopped"))??;
@@ -491,7 +547,7 @@ fn capture_posix_job(child: &mut Child, job: &Job, input: &[u8]) -> io::Result<C
 
 /// 信頼されたリポジトリの読み取り。
 pub fn read_trusted(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = execute(dir, args, None, false, true)?;
+    let out = execute(dir, args, None, false, true, None, &[])?;
     if out.ok { Ok(out.stdout) } else { Err(out.stderr) }
 }
 
@@ -883,6 +939,27 @@ pub fn read(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     if out.ok { Ok(out.stdout) } else { Err(out.stderr) }
 }
 
+/// Only read-only ignore discovery uses this deadline. In particular do not
+/// route check-ignore through the mutation API to get process containment.
+pub(super) fn bounded_read(dir: &Path, args: &[&str], input: Option<&[u8]>, deadline: std::time::Instant) -> Result<Output, String> {
+    match (args, input) {
+        (["rev-parse", "--is-inside-work-tree", "--show-cdup", "--absolute-git-dir"], None)
+        | (["check-ignore", "-z", "--stdin"], Some(_))
+        | (["check-ignore", "--no-index", "-z", "--stdin"], Some(_)) => {}
+        _ => return Err(cancelled()),
+    }
+    execute(dir, args, input, false, false, Some(deadline), &[])
+}
+
+/// Limited exact native pathspec read for the check-ignore glob corner case.
+/// All paths follow a fixed --, and execute applies --literal-pathspecs.
+pub(super) fn bounded_tracked_paths(dir: &Path, paths: &[std::ffi::OsString], deadline: std::time::Instant) -> Result<Output, String> {
+    if paths.is_empty() || paths.iter().map(|p| p.as_encoded_bytes().len() + 3).sum::<usize>() > 12 * 1024 {
+        return Err(cancelled());
+    }
+    execute(dir, &["ls-files", "--cached", "-z", "--"], None, false, false, Some(deadline), paths)
+}
+
 /// 書き換え。
 pub fn write(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let out = run(dir, args, input, true)?;
@@ -999,10 +1076,55 @@ mod tests {
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let (mut child, job) = Job::spawn(&mut command).unwrap();
         let data = vec![b'x'; 512 * 1024];
-        let out = capture_posix_job(&mut child, &job, &data).unwrap();
+        let out = capture_posix_job(&mut child, &job, &data, None).unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, data);
         assert!(out.stderr.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn short_read_job_deadline_and_output_limit() {
+        use std::time::{Duration, Instant};
+        let mut command = Command::new("/bin/sleep");
+        command.arg("5").stdout(Stdio::piped()).stderr(Stdio::piped());
+        let started = Instant::now();
+        let (mut child, job) = Job::spawn(&mut command).unwrap();
+        let err = capture_posix_job(&mut child, &job, &[], Some(started + Duration::from_millis(150))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let mut command = Command::new("/bin/cat");
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (mut child, job) = Job::spawn(&mut command).unwrap();
+        let data = vec![b'x'; 512 * 1024];
+        let err = capture_posix_job(&mut child, &job, &data, Some(Instant::now() + Duration::from_secs(3))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_short_read_deadline_and_output_limit() {
+        use std::time::{Duration, Instant};
+        const MODE: &str = "RUSTCODE_TEST_GIT_SHORT_READ_MODE";
+        const TEST: &str = "windows_short_read_deadline_and_output_limit";
+        match std::env::var(MODE).as_deref() {
+            Ok("wait") => { std::thread::sleep(Duration::from_secs(10)); return; }
+            Ok("output") => {
+                use std::io::Write;
+                std::io::stdout().write_all(&vec![b'x'; 512 * 1024]).unwrap();
+                return;
+            }
+            _ => {}
+        }
+        let run = |mode, duration| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.env(MODE, mode).args([TEST, "--nocapture"])
+                .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let (mut child, job) = Job::spawn(&mut command).unwrap();
+            capture_job(&mut child, &job, Some(Instant::now() + duration)).unwrap_err().kind()
+        };
+        assert_eq!(run("wait", Duration::from_millis(500)), io::ErrorKind::TimedOut);
+        assert_eq!(run("output", Duration::from_secs(8)), io::ErrorKind::InvalidData);
     }
 
     #[cfg(windows)]
@@ -1033,7 +1155,7 @@ mod tests {
         // Neither direct child nor its descendant reads stdin; this is larger
         // than a pipe buffer and forces the input writer to wait.
         let writer = WindowsInput::start(child.stdin.take().unwrap(), &vec![b'x'; 512 * 1024]);
-        let result = capture_job(&mut child, &job);
+        let result = capture_job(&mut child, &job, None);
         writer.finish(Some(&job));
         // This isolated test owns the descendant; always stop it afterward.
         job.terminate();

@@ -19,6 +19,12 @@ fn crumb_path(base: Option<&Path>, shown: &Path, index: usize) -> PathBuf {
     at
 }
 
+fn crumb_parts(shown: &Path) -> Vec<(usize, std::borrow::Cow<'_, str>)> {
+    shown.components().enumerate()
+        .filter(|(_, component)| !matches!(component, std::path::Component::RootDir))
+        .map(|(index, component)| (index, component.as_os_str().to_string_lossy())).collect()
+}
+
 impl App {
     pub(super) fn breadcrumbs(&mut self, ui: &mut egui::Ui, g: usize) {
         if !self.settings.breadcrumbs {
@@ -33,7 +39,7 @@ impl App {
         let base = root.filter(|_| relative.is_some());
         let shown = relative.unwrap_or(path);
 
-        let parts: Vec<_> = shown.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+        let parts = crumb_parts(shown);
 
         let mut clicked = None;
         let theme = &self.theme;
@@ -47,7 +53,7 @@ impl App {
                 let font = FontId::proportional(12.5);
                 let widths: Vec<f32> = parts
                     .iter()
-                    .map(|name| {
+                    .map(|(_, name)| {
                         ui.painter().layout_no_wrap(name.as_ref().to_owned(), font.clone(), theme.text_dim).size().x
                     })
                     .collect();
@@ -65,7 +71,7 @@ impl App {
                     ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, "…", font.clone(), theme.text_dim);
                     x += 14.0;
                 }
-                for (i, name) in parts.iter().enumerate().skip(skip) {
+                for (i, (component_index, name)) in parts.iter().enumerate().skip(skip) {
                     let name = name.as_ref();
                     let last = i + 1 == parts.len();
                     let icon = if last { 20.0 } else { 0.0 };
@@ -95,7 +101,7 @@ impl App {
                         x += 14.0;
                     }
                     if actionable && response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        clicked = Some((i, last));
+                        clicked = Some((*component_index, last));
                     }
                 }
             });
@@ -121,6 +127,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_absolute_crumbs_omit_root_separator() {
+        #[cfg(windows)]
+        let absolute = Path::new(r"C:\Users\日本語\file.rs");
+        #[cfg(not(windows))]
+        let absolute = Path::new("/Users/日本語/file.rs");
+        let parts = crumb_parts(absolute);
+        assert!(!parts.iter().any(|(_, name)| name == "/" || name == "\\"), "{parts:?}");
+        let (index, name) = parts.last().unwrap();
+        assert_eq!(name, "file.rs");
+        assert_eq!(crumb_path(None, absolute, *index), absolute);
+    }
 
     #[test]
     fn clicked_crumb_uses_original_path_components() {

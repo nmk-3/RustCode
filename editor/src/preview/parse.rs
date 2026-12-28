@@ -67,6 +67,8 @@ struct Builder {
     heading: bool,
     /// HTML のブロックは行ごとに届くので、まとめてから読む。
     html: Option<String>,
+    // Retain formatting at the break, not the upcoming span (e.g. a link).
+    soft_break: Option<(Style, Option<String>)>,
 }
 
 impl Builder {
@@ -76,6 +78,7 @@ impl Builder {
 
     /// ためた文字を段落か項目にする。
     fn flush(&mut self) {
+        self.soft_break = None;
         if self.inlines.is_empty() && self.marker.is_none() {
             return;
         }
@@ -99,26 +102,48 @@ impl Builder {
         if text.is_empty() {
             return;
         }
-        let style = Style { bold: self.bold > 0, italic: self.italic > 0, strike: self.strike > 0, code };
+        if let Some((style, link)) = self.soft_break.take() {
+            let previous = self.inlines.last().and_then(|s| s.text.chars().next_back());
+            let next = text.chars().next();
+            if next != Some('\n') && !(Self::wide(previous) && Self::wide(next)) {
+                self.push_span(" ", style, link);
+            }
+        }
+        let style = self.style(code);
         match self.inlines.last_mut() {
             Some(last) if last.style == style && last.link == self.link => last.text.push_str(text),
             _ => self.inlines.push(Span { text: text.to_owned(), style, link: self.link.clone() }),
         }
     }
 
-    /// 段落の中の改行。日本語どうしの間には空白を入れない。
-    fn soft_break(&mut self, next: Option<char>) {
-        let previous = self.inlines.last().and_then(|s| s.text.chars().next_back());
+    fn style(&self, code: bool) -> Style {
+        Style { bold: self.bold > 0, italic: self.italic > 0, strike: self.strike > 0, code }
+    }
+
+    fn push_span(&mut self, text: &str, style: Style, link: Option<String>) {
+        match self.inlines.last_mut() {
+            Some(last) if last.style == style && last.link == link => last.text.push_str(text),
+            _ => self.inlines.push(Span { text: text.to_owned(), style, link }),
+        }
+    }
+
+    /// 段落の中の改行。次の表示文字まで遅延し、日本語どうしの間には空白を入れない。
+    fn soft_break(&mut self) {
+        if self.code.is_some() || self.image.is_some() {
+            self.text(" ", false);
+        } else {
+            self.soft_break = Some((self.style(false), self.link.clone()));
+        }
+    }
+
+    fn wide(c: Option<char>) -> bool {
         // Japanese and Chinese may break within words. Hangul uses word
         // spacing; being a wide character is not enough to remove the space.
-        let wide = |c: Option<char>| c.is_some_and(|c| matches!(c,
+        c.is_some_and(|c| matches!(c,
             '\u{2e80}'..='\u{312f}' | '\u{3190}'..='\u{31ff}' |
             '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' |
-            '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ff9f}' |
-            '\u{20000}'..='\u{323af}'));
-        if !(wide(previous) && wide(next)) {
-            self.text(" ", false);
-        }
+            '\u{f900}'..='\u{faff}' | '\u{ff01}'..='\u{ff9f}' |
+            '\u{20000}'..='\u{323af}'))
     }
 
     fn start(&mut self, tag: Tag) {
@@ -194,6 +219,7 @@ impl Builder {
             }
             TagEnd::Heading(level) => {
                 self.heading = false;
+                self.soft_break = None;
                 let inlines = std::mem::take(&mut self.inlines);
                 self.push_block(Kind::Heading { level: level as usize, inlines });
             }
@@ -227,6 +253,7 @@ impl Builder {
                 }
             }
             TagEnd::TableCell => {
+                self.soft_break = None;
                 let cell = std::mem::take(&mut self.inlines);
                 if let Some(row) = self.table.as_mut().and_then(|t| t.1.last_mut()) {
                     row.push(cell);
@@ -271,6 +298,17 @@ fn strip_html(html: &str) -> String {
     while let Some(start) = rest.find('<') {
         append_text(&mut out, &mut pending, &rest[..start]);
         let tag = &rest[start..];
+        // A literal less-than (including an incomplete bare "<") is text,
+        // not an HTML tag. Do not let a later apostrophe hide the block.
+        let after = &tag.as_bytes()[1..];
+        let looks_like_tag = after.first().is_some_and(|b|
+            b.is_ascii_alphabetic() || matches!(b, b'!' | b'?')
+                || (*b == b'/' && after.get(1).is_some_and(u8::is_ascii_alphabetic)));
+        if !looks_like_tag {
+            append_text(&mut out, &mut pending, "<");
+            rest = &tag[1..];
+            continue;
+        }
         let end = if tag.starts_with("<!--") {
             tag.find("-->").map(|i| i + 3)
         } else {
@@ -302,8 +340,7 @@ fn strip_html(html: &str) -> String {
 pub fn parse(text: &str) -> Vec<Block> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut builder = Builder::default();
-    let mut events = Parser::new_ext(text, options).peekable();
-    while let Some(event) = events.next() {
+    for event in Parser::new_ext(text, options) {
         match event {
             Event::Start(tag) => builder.start(tag),
             Event::End(tag) => builder.end(tag),
@@ -313,13 +350,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                 Some(block) => block.push_str(&html),
                 None => builder.html_text(&html),
             },
-            Event::SoftBreak => {
-                let next = match events.peek() {
-                    Some(Event::Text(t)) => t.chars().next(),
-                    _ => None,
-                };
-                builder.soft_break(next);
-            }
+            Event::SoftBreak => builder.soft_break(),
             Event::HardBreak => builder.text("\n", false),
             Event::Rule => {
                 builder.flush();
@@ -366,6 +397,37 @@ mod tests {
     fn japanese_lines_join_without_spaces() {
         let blocks = parse("日本語の\n文章\nand\nwords\n");
         assert!(matches!(&blocks[0].kind, Kind::Paragraph(i) if plain(i) == "日本語の文章 and words"));
+    }
+
+    #[test]
+    fn audit_bare_less_than_preserves_html_block_text() {
+        let blocks = parse("<p>\nUse it when a < b, but don't overdo it.\nMore text\n</p>");
+        assert!(matches!(&blocks[0].kind, Kind::Paragraph(i) if plain(i) ==
+            "Use it when a < b, but don't overdo it. More text"), "{blocks:?}");
+        assert_eq!(strip_html("a < b</p>"), "a < b");
+        assert_eq!(strip_html("a <"), "a <");
+        assert_eq!(strip_html("a < 3 and <中文</p>"), "a < 3 and <中文");
+        assert_eq!(strip_html("a<!-- hidden"), "a");
+    }
+
+    #[test]
+    fn audit_cjk_soft_break_skips_inline_format_tags() {
+        for (source, expected) in [
+            ("これは\n**重要**です", "これは重要です"),
+            ("これは\n*重要*です", "これは重要です"),
+            ("これは\n[重要](https://example.org/)です", "これは重要です"),
+            ("これは\n\u{60}重要\u{60}です", "これは重要です"),
+            ("本当ですか？\nはい", "本当ですか？はい"),
+            ("日本語\n（例）", "日本語（例）"),
+            ("hello\n**world**", "hello world"),
+            ("안녕하세요\n**반갑습니다**", "안녕하세요 반갑습니다"),
+        ] {
+            let blocks = parse(source);
+            assert!(matches!(&blocks[0].kind, Kind::Paragraph(i) if plain(i) == expected), "{source:?}: {blocks:?}");
+        }
+        let blocks = parse("hello\n[world](https://example.org/)");
+        assert!(matches!(&blocks[0].kind, Kind::Paragraph(i) if i[0].text == "hello " && i[0].link.is_none()
+            && i[1].text == "world" && i[1].link.as_deref() == Some("https://example.org/")));
     }
 
     #[test]

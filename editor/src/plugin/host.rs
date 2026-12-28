@@ -65,7 +65,8 @@ impl PluginHost {
             return vec![PluginEffect::RequestPermission(plugin.id.clone())];
         }
         let Some(runtime) = &mut plugin.runtime else {
-            let reason = plugin.error.clone().unwrap_or_else(|| crate::tr!("There is no code to run").into_owned());
+            let reason = plugin.error.clone().or_else(|| plugin.runtime_error.clone())
+                .unwrap_or_else(|| crate::tr!("There is no code to run").into_owned());
             return vec![PluginEffect::Notify(format!("[{}] {reason}", plugin.id))];
         };
         let mut call = CallState::new(ctx);

@@ -279,7 +279,9 @@ impl DiffView {
             if icons::button(&mut right, theme, Icon::Plus, &t("Stage File")).clicked() {
                 actions.push(AppAction::Git(GitAction::Stage(paths.clone())));
             }
-            if icons::button(&mut right, theme, Icon::Discard, &t("Discard File Changes")).clicked() {
+            if entry.is_some_and(|e| !e.submodule && e.work != Some(FileStatus::Conflicted))
+                && icons::button(&mut right, theme, Icon::Discard, &t("Discard File Changes")).clicked()
+            {
                 actions.push(AppAction::Git(GitAction::Discard(paths)));
             }
         }
@@ -716,7 +718,7 @@ fn within_line_budget(before: &str, after: &str, limit: usize) -> bool {
 
 fn load(top: &Path, rel: &str, entry: Option<&Entry>, source: &Source, wanted: &Wanted) -> Data {
     let problem = |text: &str| Data { problem: Some(text.to_owned()), ..Data::default() };
-    if rel.ends_with('/') {
+    if rel.ends_with('/') || entry.is_some_and(|e| e.submodule) {
         return problem(&t("Diffs of folders (other repositories) cannot be shown."));
     }
     let work = entry.and_then(|e| e.work);

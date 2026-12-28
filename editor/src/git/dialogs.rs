@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use super::icons::{self, BUTTON_SIZE, Icon};
-use super::ops::{Op, PublishTarget, Target};
+use super::ops::{CommitBinding, Op, PublishTarget, Target};
 use super::panel::{elided, format};
 use super::status::Branch;
 use super::GitState;
@@ -23,7 +23,7 @@ const MAX_ITEMS: usize = 100;
 pub enum Dialog {
     Confirm(Box<Confirm>),
     Branches(Picker),
-    Identity { name: String, email: String, then: Box<Op> },
+    Identity { name: String, email: String, then: Box<Op>, binding: CommitBinding },
 }
 
 pub struct Confirm {
@@ -72,8 +72,8 @@ impl Dialog {
         Self::Confirm(Box::new(Confirm { title, body: body.into(), items: Vec::new(), accept, danger: false, scroll_reset: true, trust: None }))
     }
 
-    pub fn identity(then: Op) -> Self {
-        Self::Identity { name: String::new(), email: String::new(), then: Box::new(then) }
+    pub fn identity(then: Op, binding: CommitBinding) -> Self {
+        Self::Identity { name: String::new(), email: String::new(), then: Box::new(then), binding }
     }
 
     pub fn branches(from: Option<String>) -> Self {
@@ -286,7 +286,7 @@ impl GitState {
                 ui.set_width(width);
                 picked = picker.ui(ui, theme, &branches);
             }
-            Dialog::Identity { name, email, then } => {
+            Dialog::Identity { name, email, then, binding } => {
                 ui.set_width(width);
                 heading(ui, theme, &t("Set Author"), false, theme.accent);
                 ui.label(t("Enter the name and email address to record in commits."));
@@ -306,6 +306,7 @@ impl GitState {
                             name: name.trim().to_owned(),
                             email: email.trim().to_owned(),
                             then: then.clone(),
+                            binding: binding.clone(),
                         });
                         keep = false;
                     }
@@ -703,7 +704,7 @@ mod dialog_design_tests {
             theme.apply(&ctx);
             let mut state = GitState::default();
             // 名前とメールが空なので、「保存してコミット」は押せない。
-            state.open_dialog(&ctx, Dialog::identity(Op::Init));
+            state.open_dialog(&ctx, Dialog::identity(Op::Init, CommitBinding::default()));
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
             let mut shapes = Vec::new();
             for step in 1..=20 {

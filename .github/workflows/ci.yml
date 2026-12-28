@@ -28,7 +28,7 @@ jobs:
         run: |
           node --test sdk/tests/json-tools.test.js
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B sdk/tests/test_python_protocol.py
+          python -B -m unittest discover -s sdk/tests -p 'test_*.py'
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: cargo test
         shell: bash
@@ -73,7 +73,7 @@ jobs:
         working-directory: .
         run: |
           node --test sdk/tests/json-tools.test.js
-          python3 -B sdk/tests/test_python_protocol.py
+          python3 -B -m unittest discover -s sdk/tests -p 'test_*.py'
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: cargo test
         env:

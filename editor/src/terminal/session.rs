@@ -590,6 +590,57 @@ mod tests {
     }
 
     #[test]
+    fn audit_rep_repeats_graphics_and_defaults() {
+        let mut parser = new_parser(6, 40);
+        for byte in b"\x1b[b=\x1b[4b\x1b[b\x1b[0b\r\n\x1b(0q\x1b(B\x1b[3b" {
+            feed(&mut parser, &[*byte]);
+        }
+        assert_eq!(parser.screen().contents(), "=======\n────");
+    }
+
+    #[test]
+    fn audit_rep_is_bounded_and_hard_reset_clears_last_graphic() {
+        let mut parser = new_parser(2, 10);
+        feed(&mut parser, b"Z\x1b[65535b");
+        parser.screen_mut().set_scrollback(usize::MAX);
+        assert!(parser.screen().scrollback() <= 2);
+        feed(&mut parser, b"\x1bc\x1b[9b");
+        assert!(parser.screen().contents().is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn audit_rep_and_hvp_cross_the_real_posix_pty() {
+        let line = "printf '\\033[3;5fA\\033[4b\\033[s\\033[1;1H!\\033[uB'".to_owned();
+        let session = Session::spawn(runner_command(None, line), 10, 80, || {}).expect("isolated PTY runner");
+        wait_for(&session, "PTY exit", |s| s.exit_code().is_some());
+        wait_for(&session, "PTY drain", Session::can_reuse);
+        assert_eq!(session.exit_code(), Some(0));
+        let parser = session.parser();
+        let screen = parser.screen();
+        assert_eq!(screen.cell(0, 0).unwrap().contents(), "!");
+        for col in 4..=8 {
+            assert_eq!(screen.cell(2, col).unwrap().contents(), "A");
+        }
+        assert_eq!(screen.cell(2, 9).unwrap().contents(), "B");
+    }
+
+    #[test]
+    fn audit_cursor_aliases_and_save_restore() {
+        let mut parser = new_parser(6, 40);
+        feed(&mut parser, b"\x1b[3;5fA\x1b[s\x1b[1;1H!\x1b[uB\x1b[15\x60C\x1b[2aD\x1b[2eE");
+        assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "!");
+        assert_eq!(parser.screen().cell(2, 4).unwrap().contents(), "A");
+        assert_eq!(parser.screen().cell(2, 5).unwrap().contents(), "B");
+        assert_eq!(parser.screen().cell(2, 14).unwrap().contents(), "C");
+        assert_eq!(parser.screen().cell(2, 17).unwrap().contents(), "D");
+        assert_eq!(parser.screen().cell(4, 18).unwrap().contents(), "E");
+        // Parameterized CSI s belongs to a different control; do not clobber SCOSC.
+        feed(&mut parser, b"\x1b[2;3H\x1b[s\x1b[5;5H\x1b[2;3s\x1b[u");
+        assert_eq!(parser.screen().cursor_position(), (1, 2));
+    }
+
+    #[test]
     fn dec_graphics_designation_shift_reset_and_chunk_boundaries() {
         let mut parser = new_parser(6, 40);
         for byte in b"\x1b(0lqqqk\x1b(B ascii\r\n\x1b)0\x0exq\x0f abc" {

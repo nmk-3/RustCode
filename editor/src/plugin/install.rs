@@ -397,10 +397,20 @@ struct Budget {
 }
 
 /// シンボリックリンクとジャンクションは辿らずに飛ばす。
-fn copy_tree(from: &Path, to: &Path, depth: usize, budget: &mut Budget, limits: &Limits) -> io::Result<()> {
+fn copy_tree(from: &Path, to: &Path, depth: usize, budget: &mut Budget, limits: &Limits, _official: bool) -> io::Result<()> {
     if depth > MAX_DEPTH {
         return Err(error(crate::tr!("The folder hierarchy is too deep")));
     }
+    #[cfg(unix)]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        if _official {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o755);
+        }
+        builder.create(to)?;
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -417,7 +427,7 @@ fn copy_tree(from: &Path, to: &Path, depth: usize, budget: &mut Budget, limits: 
         }
         let target = to.join(&name);
         if kind.is_dir() {
-            copy_tree(&entry.path(), &target, depth + 1, budget, limits)?;
+            copy_tree(&entry.path(), &target, depth + 1, budget, limits, _official)?;
         } else if kind.is_file() {
             let too_large = || error(crate::tr!("The plugin is too large (up to {max} MB)", max = limits.bytes / 1024 / 1024));
             if budget.bytes.saturating_add(entry.metadata()?.len()) > limits.bytes {
@@ -467,7 +477,8 @@ pub(crate) fn install_from_folder_checked(
     if staging.symlink_metadata().is_ok() {
         std::fs::remove_dir_all(&staging)?;
     }
-    let result = copy_tree(&source, &staging, 0, &mut Budget::default(), limits)
+    let official = source.join(super::official_bundle::MARKER).symlink_metadata().is_ok_and(|m| m.is_file() && !m.is_symlink());
+    let result = copy_tree(&source, &staging, 0, &mut Budget::default(), limits, official)
         .and_then(|()| {
             // リンクは飛ばされるので、コピー先でもう一度確認する。
             let copied = Manifest::load(&staging).map_err(error)?;
@@ -487,4 +498,19 @@ pub(crate) fn install_from_folder_checked(
         let _ = std::fs::remove_dir_all(&staging);
     }
     result.map(|()| id)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn review_plugin_a4_1_official_folder_copy_has_protected_directories() {
+    if !crate::update::isolated_umasks("plugin::install::review_plugin_a4_1_official_folder_copy_has_protected_directories") { return; }
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let from = tmp.path().join("source");
+    let to = tmp.path().join("installed");
+    std::fs::create_dir_all(from.join("lib")).unwrap();
+    std::fs::write(from.join("lib/file.rhai"), "let a = 1;").unwrap();
+    copy_tree(&from, &to, 0, &mut Budget::default(), &RHAI_LIMITS, true).unwrap();
+    assert_eq!(std::fs::metadata(&to).unwrap().mode() & 0o022, 0);
+    assert_eq!(std::fs::metadata(to.join("lib")).unwrap().mode() & 0o022, 0);
 }

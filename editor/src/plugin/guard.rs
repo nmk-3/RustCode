@@ -287,6 +287,223 @@ pub(crate) fn private_state_parent(path: &Path) -> std::io::Result<PathBuf> {
     Ok(parent)
 }
 
+/// Settings are an application-selected path rather than a plugin-provided
+/// child. Permit one deliberate user-owned directory alias only when both
+/// sides are independently private. Never pass this resolver to plugin
+/// storage, owner/permission receipts, workspace operations, or updates.
+pub(crate) struct SettingsPath {
+    path: PathBuf,
+    alias: Option<SettingsAlias>,
+}
+
+struct SettingsAlias {
+    link: PathBuf,
+    raw_target: PathBuf,
+    physical_target: PathBuf,
+    requested_parent: PathBuf,
+    #[cfg(unix)]
+    id: (u64, u64),
+    #[cfg(windows)]
+    _pin: std::fs::File,
+}
+
+fn state_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        meta.is_symlink() || meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))] { meta.is_symlink() }
+}
+
+#[cfg(windows)]
+fn pin_private_settings_link(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::io::ErrorKind;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LocalFree},
+        Security::{Authorization::{GetSecurityInfo, SE_FILE_OBJECT}, *},
+        Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_GENERIC_READ, FILE_SHARE_READ},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let invalid = || std::io::Error::from(ErrorKind::PermissionDenied);
+    // Include real read/list access, not only READ_CONTROL/metadata access:
+    // native sharing restrictions cannot pin a metadata-only open. The
+    // actual reparse entry (not its target) has no write/delete sharing.
+    let file = std::fs::File::options().access_mode(FILE_GENERIC_READ)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if !state_link(&file.metadata()?) { return Err(invalid()); }
+    // Inspect the *opened reparse object*, not a pathname ACL that might
+    // describe the followed target. This allowlist mirrors the existing
+    // trusted-data ACL policy; other mutating trustees fail closed.
+    let valid = unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(invalid());
+        }
+        let mut descriptor = std::ptr::null_mut();
+        let allowed = (|| {
+            let mut user_buffer = [0usize; 32];
+            let mut length = 0;
+            let (mut owner, mut dacl) = (std::ptr::null_mut(), std::ptr::null_mut());
+            if GetTokenInformation(token, TokenUser, user_buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&user_buffer) as u32, &mut length) == 0
+                || GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner, std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut descriptor) != 0
+                || owner.is_null() || dacl.is_null() { return false; }
+            let user = (*user_buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            if EqualSid(user, owner) == 0 { return false; }
+            for index in 0..(*dacl).AceCount {
+                let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                if GetAce(dacl, u32::from(index), &mut ptr) == 0 || ptr.is_null() { return false; }
+                let header = &*ptr.cast::<ACE_HEADER>();
+                if header.AceType == 1 { continue; }
+                if header.AceType != 0 || usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+                    return false;
+                }
+                let ace = ptr.cast::<ACCESS_ALLOWED_ACE>();
+                if (*ace).Mask & 0x500d_0156 == 0 { continue; }
+                let sid = std::ptr::addr_of_mut!((*ace).SidStart).cast();
+                if EqualSid(user, sid) == 0
+                    && IsWellKnownSid(sid, WinLocalSystemSid) == 0
+                    && IsWellKnownSid(sid, WinBuiltinAdministratorsSid) == 0
+                    && IsWellKnownSid(sid, WinCreatorOwnerRightsSid) == 0
+                    && !(u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
+                        && IsWellKnownSid(sid, WinCreatorOwnerSid) != 0) { return false; }
+            }
+            true
+        })();
+        if !descriptor.is_null() { LocalFree(descriptor); }
+        CloseHandle(token);
+        allowed
+    };
+    if !valid { return Err(invalid()); }
+    Ok(file)
+}
+
+fn resolve_settings_alias(parent: &Path) -> std::io::Result<(PathBuf, SettingsAlias)> {
+    use std::io::ErrorKind;
+    let invalid = || std::io::Error::from(ErrorKind::PermissionDenied);
+    if !probe_is_safe(parent, None) || parent.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(invalid());
+    }
+    let mut ancestors: Vec<_> = parent.ancestors().collect();
+    ancestors.reverse();
+    let mut link = None;
+    for entry in ancestors {
+        let meta = std::fs::symlink_metadata(entry)?;
+        if state_link(&meta) { link = Some(entry); break; }
+        if !meta.is_dir() { return Err(invalid()); }
+    }
+    let link = link.ok_or_else(invalid)?;
+    let link_parent = link.parent().ok_or_else(invalid)?;
+    // No independently mutable ancestor or foreign-owned link parent.
+    super::official_bundle::private_root(link_parent).map_err(std::io::Error::other)?;
+    #[cfg(windows)]
+    let pin = pin_private_settings_link(link)?;
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(link)?;
+        let uid = unsafe { libc::getuid() };
+        if !m.is_symlink() || m.uid() != uid || m.nlink() != 1 || unsafe { libc::geteuid() } != uid {
+            return Err(invalid());
+        }
+        (m.dev(), m.ino())
+    };
+    let raw_target = std::fs::read_link(link)?;
+    // Inspect the target spelling before any canonicalization. Reject
+    // remote/device paths, ambiguous '..', nested aliases and unknown reparse
+    // types instead of following them to an unrelated filesystem.
+    let target = if raw_target.is_absolute() { raw_target.clone() } else { link_parent.join(&raw_target) };
+    if !probe_is_safe(&target, None) || target.components().any(|c| matches!(c, Component::ParentDir))
+        || plain_state_chain(&target)? != target {
+        return Err(invalid());
+    }
+    // Check the literal chain's ownership and ACLs BEFORE canonicalization;
+    // a replaceable ancestor must not redirect to some unrelated private dir.
+    super::official_bundle::private_root(&target).map_err(std::io::Error::other)?;
+    let physical = target.canonicalize()?;
+    super::official_bundle::private_root(&physical).map_err(std::io::Error::other)?;
+    let relative = parent.strip_prefix(link).map_err(|_| invalid())?;
+    if relative.components().any(|c| !matches!(c, Component::Normal(_))) { return Err(invalid()); }
+    let resolved = physical.join(relative);
+    let deepest = plain_state_chain(&resolved)?;
+    super::official_bundle::private_root(&deepest).map_err(std::io::Error::other)?;
+    let proof = SettingsAlias {
+        link: link.to_path_buf(), raw_target, physical_target: physical, requested_parent: parent.to_path_buf(),
+        #[cfg(unix)] id,
+        #[cfg(windows)] _pin: pin,
+    };
+    proof.verify_link()?;
+    Ok((resolved, proof))
+}
+
+impl SettingsAlias {
+    fn verify_link(&self) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        let invalid = || std::io::Error::from(ErrorKind::PermissionDenied);
+        super::official_bundle::private_root(self.link.parent().ok_or_else(invalid)?).map_err(std::io::Error::other)?;
+        let meta = std::fs::symlink_metadata(&self.link)?;
+        if !state_link(&meta) { return Err(invalid()); }
+        #[cfg(unix)] {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != self.id || meta.uid() != unsafe { libc::getuid() } || meta.nlink() != 1 {
+                return Err(invalid());
+            }
+        }
+        if std::fs::read_link(&self.link)? != self.raw_target { return Err(invalid()); }
+        let target = if self.raw_target.is_absolute() { self.raw_target.clone() } else {
+            self.link.parent().ok_or_else(invalid)?.join(&self.raw_target)
+        };
+        if !probe_is_safe(&target, None) || plain_state_chain(&target)? != target { return Err(invalid()); }
+        super::official_bundle::private_root(&target).map_err(std::io::Error::other)?;
+        if target.canonicalize()? != self.physical_target { return Err(invalid()); }
+        Ok(())
+    }
+}
+
+pub(crate) fn settings_path(requested: &Path) -> std::io::Result<SettingsPath> {
+    let parent = state_parent_path(requested)?;
+    let name = requested.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let (parent, alias) = match plain_state_chain(&parent) {
+        Ok(_) => (parent, None),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let (resolved, proof) = resolve_settings_alias(&parent)?;
+            (resolved, Some(proof))
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(SettingsPath { path: parent.join(name), alias })
+}
+
+impl SettingsPath {
+    pub(crate) fn path(&self) -> &Path { &self.path }
+
+    pub(crate) fn verify(&self) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        let parent = private_state_parent(&self.path)?;
+        if let Some(alias) = &self.alias {
+            alias.verify_link()?;
+            super::official_bundle::private_root(&parent).map_err(std::io::Error::other)?;
+            if alias.requested_parent.canonicalize()? != parent.canonicalize()? {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+        }
+        // A file alias could name the same data from a different lock domain.
+        // Permit a directory alias, not an arbitrary linked state JSON file.
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.is_file() && !state_link(&meta) => Ok(()),
+            Ok(_) => Err(ErrorKind::PermissionDenied.into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// A lock domain is independent of the atomic JSON replacement. Windows
 /// portable installations can inherit broad drive ACLs, so a filesystem
 /// sidecar is not a safe lock there. Use a named kernel mutex instead: it
@@ -483,12 +700,43 @@ fn macos_inside(path: &Path, dir: &Path) -> bool {
         m.is_dir() && root.dev() == m.dev() && root.ino() == m.ino()))
 }
 
+fn relative_workspace_spelling(path: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let mut path_parts = path.components();
+        let mut root_parts = root.components();
+        let (Component::Prefix(path_prefix), Component::Prefix(root_prefix)) = (path_parts.next()?, root_parts.next()?) else { return None };
+        let same_prefix = match (path_prefix.kind(), root_prefix.kind()) {
+            (Prefix::Disk(a) | Prefix::VerbatimDisk(a), Prefix::Disk(b) | Prefix::VerbatimDisk(b)) => a.eq_ignore_ascii_case(&b),
+            (Prefix::UNC(a, b) | Prefix::VerbatimUNC(a, b), Prefix::UNC(c, d) | Prefix::VerbatimUNC(c, d)) =>
+                a.eq_ignore_ascii_case(c) && b.eq_ignore_ascii_case(d),
+            _ => false,
+        };
+        if !same_prefix { return None; }
+        for component in root_parts {
+            if path_parts.next()? != component { return None; }
+        }
+        Some(path_parts.collect())
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 /// `root` の中の場所にする。相対パスは `root` が基準。外に出る場合は失敗する。
 pub(crate) fn within(root: &Path, path: &str) -> Result<PathBuf, &'static str> {
+    let selected_root = root;
     let root = root.canonicalize().map_err(|_| crate::i18n::mark("Cannot resolve the folder"))?;
     let path = Path::new(path);
     let full = if path.is_absolute() {
-        path.to_path_buf()
+        // The already opened mapped-drive/UNC (or Unix alias) is allowed, not
+        // any other network location. Map its exact spelling without probing
+        // the leaf; real_path and the final containment check still apply.
+        relative_workspace_spelling(path, selected_root)
+            .or_else(|| relative_workspace_spelling(path, &root))
+            .map_or_else(|| path.to_path_buf(), |relative| root.join(relative))
     } else if path.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir)) {
         return Err(crate::i18n::mark("Specify a relative or absolute path"));
     } else {
@@ -764,6 +1012,52 @@ mod state_lock_tests {
         assert!(private_write_lock(&path).is_ok());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn settings_alias_pin_acl_and_physical_lock_domain() {
+        let home = std::env::home_dir().unwrap();
+        let temp = tempfile::tempdir_in(&home).unwrap();
+        let physical = temp.path().join("physical");
+        std::fs::create_dir(&physical).unwrap();
+        let make_junction = |link: &Path| {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"])
+                .arg(link).arg(&physical).output().unwrap();
+            assert!(made.status.success(), "junction fixture {made:?}");
+        };
+        let alias = temp.path().join("alias");
+        make_junction(&alias);
+        // Success proves actual User SID ownership and restrictive link ACL,
+        // rather than only inspecting the target's ACL.
+        let resolved = settings_path(&alias.join("settings.json")).unwrap();
+        assert_eq!(resolved.path().parent(), Some(physical.canonicalize().unwrap().as_path()));
+        let lock = private_write_lock(&resolved.path().with_extension("json.write-lock")).unwrap();
+        resolved.verify().unwrap();
+        lock.verify(resolved.path()).unwrap();
+        let other = physical.join("settings.json.write-lock");
+        assert!(std::thread::spawn(move || private_write_lock(&other).is_err()).join().unwrap());
+        // A live, reduced-sharing reparse handle must prevent retargeting by
+        // removal. This touches only our junction inside the private fixture.
+        assert!(std::fs::remove_dir(&alias).is_err());
+        drop(lock);
+        drop(resolved);
+        std::fs::remove_dir(&alias).unwrap();
+        assert!(physical.is_dir());
+
+        let broad = temp.path().join("broad");
+        make_junction(&broad);
+        let icacls = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/icacls.exe");
+        // /L applies only to this fixture's reparse entry; the private
+        // target remains unchanged. Everyone gets write access only here.
+        let grant = std::process::Command::new(icacls).arg(&broad)
+            .args(["/grant", "*S-1-1-0:(W)", "/L"]).output().unwrap();
+        assert!(grant.status.success(), "ACL fixture {grant:?}");
+        assert!(super::super::official_bundle::private_root(&physical.canonicalize().unwrap()).is_ok());
+        let denied_by_link_acl = pin_private_settings_link(&broad).is_err();
+        let denied_by_resolver = settings_path(&broad.join("settings.json")).is_err();
+        std::fs::remove_dir(&broad).unwrap();
+        assert!(denied_by_link_acl && denied_by_resolver, "wide ACL on the link must not be accepted");
+    }
+
     #[test]
     fn verified_children_refuse_outside_and_links_without_following() {
         let dir = tempfile::tempdir().unwrap();
@@ -838,5 +1132,20 @@ mod linux_tests {
         assert!(guard.removable(&temp.0).is_err());
         assert!(guard.writable(&workspace.join("notes.txt")).is_ok());
         assert!(!inside(&workspace, &temp.0.join("workspace")));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn review_plugin_a3_5_network_workspace_prefix_spelling_is_lexical_and_bounded() {
+    for (root, path) in [
+        (r"Z:\proj", r"\\?\Z:\proj\a.txt"),
+        (r"\\server\share\proj", r"\\?\UNC\server\share\proj\a.txt"),
+        (r"\\?\UNC\server\share\proj", r"\\server\share\proj\a.txt"),
+    ] {
+        assert_eq!(relative_workspace_spelling(Path::new(path), Path::new(root)), Some(PathBuf::from("a.txt")));
+    }
+    for path in [r"\\server\other\proj\a.txt", r"\\server\share\another\a.txt", r"\\?\GLOBALROOT\Device\a.txt"] {
+        assert!(relative_workspace_spelling(Path::new(path), Path::new(r"\\server\share\proj")).is_none());
     }
 }

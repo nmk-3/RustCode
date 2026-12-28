@@ -7,3 +7,6 @@
 *.png binary
 *.icns binary
 *.ttf binary
+
+# Font notice hashes describe the exact upstream license bytes.
+editor/assets/fonts/*-LICENSE.txt -text

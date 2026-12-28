@@ -776,11 +776,14 @@ fn change_row(
         _ => &[(Icon::OpenFile, mark("Open File")), (Icon::Discard, mark("Discard Changes")), (Icon::Plus, mark("Stage"))],
     };
     // 削除したファイルは開けない。
-    let buttons = if status == FileStatus::Deleted { &buttons[1..] } else { buttons };
+    let allowed = |icon: Icon| {
+        !(matches!(icon, Icon::OpenFile) && (status == FileStatus::Deleted || entry.submodule)
+            || matches!(icon, Icon::Discard) && entry.submodule)
+    };
     let mut right = rect.right() - 20.0;
     let mut used = None;
     if hovered {
-        for (icon, tip) in buttons.iter().rev() {
+        for (icon, tip) in buttons.iter().rev().filter(|(icon, _)| allowed(*icon)) {
             let center = pos2(right - BUTTON_SIZE / 2.0, y);
             if icons::button_at(ui, theme, *icon, center, response.id.with(tip), &t_dyn(tip)).clicked() {
                 used = Some(*icon);
@@ -817,7 +820,7 @@ fn change_row(
         if section != Section::Conflicts && ui.button(t("Open Changes")).clicked() {
             actions.push(AppAction::OpenDiff { path: shown.clone(), staged });
         }
-        for (icon, tip) in buttons {
+        for (icon, tip) in buttons.iter().filter(|(icon, _)| allowed(*icon)) {
             if ui.button(t_dyn(tip)).clicked() {
                 actions.push(act(*icon));
             }
@@ -833,7 +836,7 @@ fn change_row(
     } else if response.clicked() {
         // 競合は、エディターで直す。
         actions.push(match section {
-            Section::Conflicts => AppAction::OpenFile(shown.clone()),
+            Section::Conflicts if !entry.submodule => AppAction::OpenFile(shown.clone()),
             _ => AppAction::OpenDiff { path: shown.clone(), staged },
         });
         return true;

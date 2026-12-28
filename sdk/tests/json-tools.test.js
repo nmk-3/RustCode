@@ -60,3 +60,27 @@ test("raw-number support preserves number spellings, otherwise conversion is ref
     && JSON.parse("1", (_key, _value, ctx) => ctx?.source) === "1";
   assert.deepEqual(await formatter(false)(input), supported ? [input, 0] : [undefined, 1]);
 });
+
+test("JSON diagnostics do not report unknown error positions at EOF", async () => {
+  const events = new Map();
+  let current, diagnostics;
+  const host = {
+    command() {}, on: (id, fn) => events.set(id, fn), run() {},
+    editor: {
+      get: async () => ({path: "sample.json", text: current}),
+      setDiagnostics: async (found) => {diagnostics = found;},
+    },
+  };
+  vm.runInContext(source, vm.createContext({require: () => host}));
+  const check = async text => {
+    current = text;
+    await events.get("open")({path: "sample.json"});
+    return diagnostics;
+  };
+  const invalid = '{\n "a": [1,]\n}\n';
+  const result = await check(invalid);
+  assert.equal(result.length, 1);
+  assert.notEqual(result[0].line, 4, "misleading EOF location");
+  assert.ok(result[0].line === 2 || (result[0].line === 1 && result[0].message.includes("位置は不明")), result[0].message);
+  assert.equal((await check('{"a":[1]}')).length, 0);
+});

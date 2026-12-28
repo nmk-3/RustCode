@@ -462,3 +462,14 @@ fn replace_checked(text: &mut ImmutableString, from: &str, to: &str) -> ScriptRe
     *text = text.replace(from, to).into();
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn review_plugin_a5_4_options_budget_remains_bounded() {
+    let mut options = Map::new();
+    options.insert("stdin".into(), Dynamic::from("x".repeat(64)));
+    assert_eq!(merge(options, Value::Null).unwrap()["stdin"].as_str().unwrap().len(), 64);
+    let mut options = Map::new();
+    options.insert("stdin".into(), Dynamic::from("x".repeat(contrib::MAX_VIEW_BYTES * 2)));
+    assert!(merge(options, Value::Null).is_err());
+}

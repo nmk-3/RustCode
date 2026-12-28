@@ -37,7 +37,7 @@ After creation, RustCode asks whether to allow the plugin to run. Review the det
 
 After editing the code, choose "Plugins: Reload" in the Command Palette to apply the changes. To add a plugin folder created by someone else, use "Install from Folder" in the Extensions view. Installing it alone does not run it; the same approval dialog appears.
 
-The `sdk\examples\` folder contains ready-to-run examples.
+The [`sdk\examples\`](https://github.com/nmk-3/RustCode/tree/main/sdk/examples) folder in the source repository contains ready-to-run examples. The Windows package includes these files; on Linux and macOS, obtain them from the repository. The in-app templates already include the SDK.
 
 | Example | Purpose |
 |---|---|
@@ -110,7 +110,7 @@ There are six permissions you can declare in `permissions`.
 
 ## 4. SDK (Python / JavaScript)
 
-`sdk\python\rustcode.py` and `sdk\javascript\rustcode.js` are single-file libraries that handle communication. They use only the standard library; copy them into the plugin folder (the templates already include them).
+[`sdk\python\rustcode.py`](https://github.com/nmk-3/RustCode/blob/main/sdk/python/rustcode.py) and [`sdk\javascript\rustcode.js`](https://github.com/nmk-3/RustCode/blob/main/sdk/javascript/rustcode.js) are single-file libraries that handle communication. They use only the standard library; copy them into the plugin folder (the templates already include them).
 
 > **Caution**
 > - External calls are asynchronous. The selection at the time a request is sent may differ from the selection that `editor.replaceSelection` actually modifies. Specifying `path` does not detect a changed selection within the same file.

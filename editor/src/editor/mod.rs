@@ -733,7 +733,10 @@ impl DocView {
             Some((cached, analysis)) if stable && *cached == key => analysis.clone(),
             _ => {
                 let analysis = Rc::new(Analysis::new(&doc.text, Lang::for_key(&self.file_key())));
-                self.analysis = Some((key, analysis.clone()));
+                // A different pane may render the provisional IME text. It
+                // can have the same byte length and undo version as the text
+                // restored by cancellation. Never retain provisional analysis.
+                self.analysis = stable.then(|| (key, analysis.clone()));
                 analysis
             }
         }
@@ -864,6 +867,8 @@ struct KeyContext<'a> {
 fn layout_editor_job(ui: &egui::Ui, job: LayoutJob) -> std::sync::Arc<egui::Galley> {
     if job.text.len() > highlight::MAX_HIGHLIGHT_BYTES {
         ui.fonts_mut(|f| f.layout_editor_metrics(job))
+    } else if job.text.len() >= 8 * 1024 && job.sections.len() > 1 {
+        ui.fonts_mut(|f| f.layout_rich_editor_metrics(job))
     } else {
         ui.fonts_mut(|f| f.layout_job(job))
     }
@@ -2065,7 +2070,9 @@ impl EditorView {
             sel,
             theme,
             diagnostics: opts.diagnostics,
-            focused,
+            // The palette/menu command already asked the host to restore
+            // editor focus, which happens after this frame's keyboard handling.
+            focused: focused || (modal_free && opts.focus_allowed && self.force_focus),
             changed: doc.undo.version != version_before,
             enabled: opts.lsp,
             hover_generation: opts.hover_generation,

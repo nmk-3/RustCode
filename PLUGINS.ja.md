@@ -432,7 +432,7 @@ permissions = ["workspace.read", "network"]
 
 | 関数 | 動作 |
 |---|---|
-| `process_exec(command, cb)` / `process_exec(command, options, cb)` | 終了まで実行して、`cb` に `#{ code, stdout, stderr, truncated }` を渡す。`command` は `["プログラム", "引数", …]`。`options`: `#{ cwd: "sub", stdin: "…", timeout_ms: 10000 }`(既定 60 秒)。出力は 8 MB まで。時間切れは `result.ok` が `false` |
+| `process_exec(command, cb)` / `process_exec(command, options, cb)` | 終了まで実行して、`cb` に `#{ code, stdout, stderr, truncated }` を渡す。`command` は `["プログラム", "引数", …]`。`options`: `#{ cwd: "sub", stdin: "…", timeout_ms: 10000 }`(既定 60 秒)。Rhai の options は stdin などの本文とマップの管理量を含め約 4 MiB の JSON 変換上限があります。出力は 8 MB まで。時間切れは `result.ok` が `false` |
 | `process_spawn(command, cb)` / `process_spawn(command, options, cb)` | 出力が届くたびに `cb` が呼ばれる。`result.value` は `#{ type: "stdout" / "stderr", data }`、最後に `#{ type: "exit", code }`(`result.done` が `true`) |
 | `process_write(task, text)` / `process_close(task)` | `process_spawn` したプロセスの標準入力に送る・閉じる |
 
@@ -447,7 +447,7 @@ permissions = ["workspace.read", "network"]
 |---|---|
 | `http_get(url, cb)` | GET |
 | `http_post(url, body, cb)` | POST(本文は文字列) |
-| `http_request(options, cb)` | `options`: `#{ url, method: "PUT", headers: #{ "Authorization": "…" }, body: "…", timeout_ms: 10000 }` |
+| `http_request(options, cb)` | Rhai の options は body などの本文とマップの管理量を含め約 4 MiB の JSON 変換上限があります。`options`: `#{ url, method: "PUT", headers: #{ "Authorization": "…" }, body: "…", timeout_ms: 10000 }` |
 
 `cb` の `result.value` は `#{ status, headers, body, truncated }` です。`404` などの HTTP のエラー状態もエラーにはならず、`status` で知らせます。つながらない・時間切れ(既定 30 秒)のときは `result.ok` が `false` になります。`http://` と `https://` だけで、本文は 16 MB までです。応答の文字コードは `Content-Type` の `charset` に従います。
 
@@ -547,7 +547,7 @@ fn act() {
 
 - 名前は、フォルダー内の相対パスで、拡張子 `.rhai` は省略できます。使えるのは英数字・`_`・`-` と区切りの `/` だけです。`..`・絶対パス・ドライブ名・リンクで外を指すものは使えません。
 - モジュールの中からも、この文書の関数(`notify` など)が使えます。権限もプラグイン本体と同じです。
-- 同じモジュールは 1 回だけ実行され、結果は共有されます。モジュール同士が読み込み合う(循環)とエラーになります。1 つのプラグインで読み込めるのは読み込み中を含め 32 個まで、深さは最大 8 段です。関数の再帰と読み込みは同じ実行予算を消費するため、組み合わせによってはさらに浅い段数で停止します。モジュールのソースは合計 8 MiB まで、1 回の呼び出しの読み込み試行は 64 回までです。
+- 同じモジュールは 1 回だけ実行され、結果は共有されます。モジュール同士が読み込み合う(循環)とエラーになります。1 つのプラグインで読み込めるのは読み込み中を含め 32 個まで、深さは最大 8 段です。関数の再帰と読み込みは同じ実行予算を消費するため、組み合わせによってはさらに浅い段数で停止します。モジュールのソースは合計 8 MiB まで、1 回の呼び出しの未読み込み・失敗したモジュールの読み込み試行は 64 回までです。既に読み込んだモジュールも通常の実行予算を消費します。
 
 ---
 
@@ -664,7 +664,7 @@ permissions = ["process"]           # 必須。ほかに必要なものも書く
 
 ### SDK を使う(Python / JavaScript)
 
-`sdk\python\rustcode.py` と `sdk\javascript\rustcode.js` は、通信を引き受ける 1 ファイルのライブラリです(標準ライブラリだけで動き、プラグインのフォルダーにコピーして使います。ひな形には入っています)。
+[`sdk\python\rustcode.py`](https://github.com/nmk-3/RustCode/blob/main/sdk/python/rustcode.py) と [`sdk\javascript\rustcode.js`](https://github.com/nmk-3/RustCode/blob/main/sdk/javascript/rustcode.js) は、通信を引き受ける 1 ファイルのライブラリです(標準ライブラリだけで動き、プラグインのフォルダーにコピーして使います。ひな形には入っています)。
 
 呼び出し後にタブや選択範囲が変わるため、外部ひな形の例は元の文書を編集せず、結果を新しいタブに開きます。作成済みのひな形は自動更新されません。
 
@@ -799,7 +799,7 @@ Rhai だけにあるもの: 文字列・JSON・正規表現・パスの補助関
 
 ## 10. 同梱のサンプル
 
-`plugins` フォルダーに同梱しているのは、言語パック(14 章)だけです。そのまま動く例は `sdk\examples\`(Python と JavaScript)にあります。
+`plugins` フォルダーに同梱しているのは、言語パック(14 章)だけです。Windows 配布版には SDK が含まれます。Linux / macOS 配布版では、サンプルと単体 SDK はソースリポジトリから取得してください。そのまま動く例は [`sdk\examples\`](https://github.com/nmk-3/RustCode/tree/main/sdk/examples)(Python と JavaScript)にあります。
 Rhai のプラグインは、拡張機能の「新規作成」で作るひな形を手本にしてください。
 
 ## 11. デバッグと困ったとき

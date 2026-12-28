@@ -63,6 +63,7 @@ pub struct Screen {
     gl: usize,
     saved_graphics: [bool; 2],
     saved_gl: usize,
+    last_graphic: Option<char>,
 
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
@@ -86,6 +87,7 @@ impl Screen {
             gl: 0,
             saved_graphics: [false; 2],
             saved_gl: 0,
+            last_graphic: None,
 
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
@@ -763,6 +765,26 @@ impl Screen {
             c
         };
 
+        // Remember the decoded, designated graphic, not the source character:
+        // changing DEC G0/G1 must not reinterpret a subsequent REP.
+        if c.width().is_some_and(|width| width > 0) {
+            self.last_graphic = Some(c);
+        }
+        self.draw_text(c);
+    }
+
+    pub(crate) fn rep(&mut self, count: u16) {
+        let Some(c) = self.last_graphic else { return };
+        let (rows, cols) = self.size();
+        // Limit a single compressed sequence to at most one screen of
+        // glyphs. Normal terminfo REP runs stay within this bound.
+        let count = usize::from(count).min(usize::from(rows) * usize::from(cols));
+        for _ in 0..count {
+            self.draw_text(c);
+        }
+    }
+
+    fn draw_text(&mut self, c: char) {
         let pos = self.grid().pos();
         let size = self.grid().size();
         let attrs = self.attrs;

@@ -2,3 +2,4 @@ RustCode uses a locally modified copy of vt100 0.16.2, Copyright (c) 2016 Jesse 
 Upstream source: https://github.com/doy/vt100-rust
 Original crates.io archive SHA-256: 054ff75fb8fa83e609e685106df4faeffdf3a735d3c74ebce97ec557d5d36fd9
 Local modifications: bounded in-place terminal grid/scrollback reflow and clipping of cursor-addressed alternate buffers; DEC G0/G1 Special Graphics designation, shift and reset. The package manifest omits upstream development-only dependencies.
+Local additions: bounded CSI REP and standard cursor-position/save/restore aliases.

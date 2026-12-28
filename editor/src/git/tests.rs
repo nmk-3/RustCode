@@ -1259,7 +1259,7 @@ fn rebasing_pull_does_not_overwrite_ignored_files() {
     f.write("secret.env", "手元の秘密\n");
 
     let result = ops::run(&f.dir, &Op::Pull { merge: false }, fake_trash);
-    assert!(matches!(result, Err(Failure::Blocked)), "{result:?}");
+    assert!(matches!(&result, Err(Failure::UntrackedCollision(Some(path))) if path == "secret.env"), "{result:?}");
     assert_eq!(f.read("secret.env"), "手元の秘密\n");
     // 重ならなければ、そのまま載せ替える。
     std::fs::remove_file(f.path("secret.env")).unwrap();
@@ -1298,7 +1298,7 @@ fn divergent_merge_pull_keeps_ignored_files() {
     let head = f.git(&["rev-parse", "HEAD"]);
     assert!(matches!(ops::run(&f.dir, &Op::Pull { merge: false }, fake_trash), Err(Failure::Diverged)));
     let result = ops::run(&f.dir, &Op::Pull { merge: true }, fake_trash);
-    assert!(matches!(result, Err(Failure::Blocked)), "{result:?}");
+    assert!(matches!(&result, Err(Failure::UntrackedCollision(Some(path))) if path == "secret.env"), "{result:?}");
     assert_eq!(f.read("secret.env"), "private\n");
     assert_eq!(f.read("local.txt"), "local\n");
     assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
@@ -1420,7 +1420,7 @@ fn inferred_directory_rename_does_not_overwrite_private_destination() {
     f.write("local-cache", "untouched\n");
     let head = f.git(&["rev-parse", "HEAD"]);
     let result = ops::run(&f.dir, &Op::Pull { merge: true }, fake_trash);
-    assert!(matches!(result, Err(Failure::Blocked)), "{result:?}");
+    assert!(matches!(&result, Err(Failure::UntrackedCollision(Some(path))) if path == "new/secret.env"), "{result:?}");
     assert_eq!(f.read("new/secret.env"), "private\n");
     assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
     assert!(!f.path(".git/MERGE_HEAD").exists());
@@ -1454,11 +1454,130 @@ fn rebase_checks_paths_written_by_intermediate_commits() {
     f.git(&["config", "pull.rebase", "true"]);
     let head = f.git(&["rev-parse", "HEAD"]);
     let result = ops::run(&f.dir, &Op::Pull { merge: false }, fake_trash);
-    assert!(matches!(result, Err(Failure::Blocked)), "{result:?}");
+    assert!(matches!(&result, Err(Failure::UntrackedCollision(Some(path))) if path == "transient.env"), "{result:?}");
     assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
     assert_eq!(f.read("transient.env"), "ignored private data\n");
     std::fs::remove_file(f.path("transient.env")).unwrap();
     ops::run(&f.dir, &Op::Pull { merge: false }, fake_trash).unwrap();
     assert!(!f.path("transient.env").exists());
     assert_eq!(f.read("upstream.txt"), "remote\n");
+}
+
+#[test]
+fn explorer_ignored_decoration_is_separate_from_clean_tracked_status_and_refresh() {
+    let mut f = Fixture::new("explorer-ignored");
+    f.write(".gitignore", "*.ignore-me\n");
+    f.write("hide.ignore-me", "ignored");
+    f.write("tracked.ignore-me", "tracked");
+    f.git(&["add", "-f", "--", "tracked.ignore-me"]);
+    f.commit_all("initial");
+    f.open(&f.dir.clone());
+    let hidden = f.path("hide.ignore-me");
+    let tracked = f.path("tracked.ignore-me");
+    let start = Instant::now();
+    loop {
+        let ctx = f.ctx.clone();
+        f.state.poll(&ctx);
+        f.state.prepare_explorer_ignores([hidden.as_path(), tracked.as_path()], &ctx);
+        if f.state.explorer_ignored(&hidden) { break; }
+        assert!(start.elapsed() < Duration::from_secs(10), "Explorer ignore worker did not resolve");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!f.state.explorer_ignored(&tracked));
+    assert_eq!(f.state.status_of(&hidden), None);
+    assert_eq!(f.state.status_of(&tracked), None);
+    assert_eq!(f.state.change_count(), 0);
+
+    f.write(".gitignore", "*.ignore-me\n!hide.ignore-me\n");
+    f.state.refresh(&f.ctx);
+    assert!(f.state.explorer_ignored(&hidden), "old visual mark survives same-repo refresh");
+    f.settle();
+    assert_eq!(f.state.status_of(&hidden), Some(FileStatus::Untracked));
+    let start = Instant::now();
+    loop {
+        let ctx = f.ctx.clone();
+        f.state.poll(&ctx);
+        f.state.prepare_explorer_ignores([hidden.as_path(), tracked.as_path()], &ctx);
+        if !f.state.explorer_ignored(&hidden) { break; }
+        assert!(start.elapsed() < Duration::from_secs(10), "real negation did not clear cache");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.state.set_root(None);
+    assert!(!f.state.explorer_ignored(&hidden));
+}
+
+#[test]
+fn author_retry_does_not_restage_deleted_path_or_newer_work() {
+    let mut f = Fixture::new("author-retry-delete");
+    f.write("deleted.txt", "old");
+    f.write("other.txt", "before");
+    f.commit_all("initial");
+    f.git(&["config", "user.name", ""]);
+    f.git(&["config", "user.email", ""]);
+    std::fs::remove_file(f.path("deleted.txt")).unwrap();
+    f.open(&f.dir.clone());
+    f.state.panel.message = "deletion".into();
+    f.run(GitAction::CommitAll);
+    let Some(dialogs::Dialog::Identity { then, binding, .. }) = f.state.dialog.take() else {
+        panic!("author dialog not presented");
+    };
+    assert!(matches!(&*then, Op::Commit { stage, .. } if stage.is_empty()));
+    f.write("other.txt", "later unsaved in Git");
+    f.state.start(Op::Identity { name: "Author".into(), email: "author@example.invalid".into(), then, binding }, &f.ctx);
+    f.settle();
+    assert_eq!(f.snapshot().history[0].subject, "deletion");
+    assert!(f.git(&["ls-files", "deleted.txt"]).is_empty());
+    assert_eq!(f.entry("other.txt"), pair("-", "M"));
+    f.git(&["config", "user.name", ""]);
+    f.git(&["config", "user.email", ""]);
+    f.state.panel.message = "next".into();
+    f.run(GitAction::CommitAll);
+    let Some(dialogs::Dialog::Identity { then, binding, .. }) = f.state.dialog.take() else {
+        panic!("second author dialog not presented");
+    };
+    f.git(&["switch", "-q", "-c", "other"]);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    f.state.start(Op::Identity { name: "Author".into(), email: "author@example.invalid".into(), then, binding }, &f.ctx);
+    f.settle();
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), head, "never commit to a different branch");
+    assert!(f.notices.iter().any(|n| n.contains("Operation cancelled")));
+}
+
+#[test]
+fn intent_to_add_work_rename_stages_both_paths_for_every_action() {
+    for action in ["row", "all", "commit"] {
+        let mut f = Fixture::new(&format!("stage-rename-{action}"));
+        f.write("old.txt", "same content\n");
+        f.commit_all("initial");
+        std::fs::rename(f.path("old.txt"), f.path("new.txt")).unwrap();
+        f.git(&["add", "-N", "new.txt"]);
+        f.open(&f.dir.clone());
+        assert!(f.snapshot().entries.iter().any(|e| e.work == Some(FileStatus::Renamed) && e.orig.as_deref() == Some("old.txt")));
+        match action {
+            "row" => f.run(GitAction::Stage(vec![f.path("new.txt")])),
+            "all" => f.run(GitAction::StageAll),
+            _ => {
+                f.state.panel.message = "rename".to_owned();
+                f.run(GitAction::CommitAll);
+            }
+        }
+        assert_eq!(f.git(&["ls-files"]).trim(), "new.txt");
+        assert!(f.snapshot().entries.iter().all(|e| e.work.is_none()));
+    }
+}
+
+#[test]
+fn submodule_discard_command_reports_no_applicable_changes() {
+    let mut f = Fixture::new("submodule-ui");
+    let dep = Fixture::new("submodule-dep");
+    dep.write("file.txt", "initial");
+    dep.commit_all("dep");
+    f.git(&["-c", "protocol.file.allow=always", "submodule", "add", dep.dir.to_str().unwrap(), "module"]);
+    f.commit_all("initial");
+    f.write("module/file.txt", "changed");
+    f.open(&f.dir.clone());
+    assert!(f.snapshot().entries.iter().any(|e| e.rel == "module" && e.submodule && e.work.is_some()));
+    let actions = f.state.command("git.discardFile", Some(&f.path("module")), &f.ctx);
+    assert!(actions.iter().any(|a| matches!(a, AppAction::Notify(n) if n.contains("no applicable changes"))));
+    assert_eq!(f.read("module/file.txt"), "changed");
 }

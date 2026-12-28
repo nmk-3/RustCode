@@ -41,7 +41,7 @@ jobs:
       - name: SDK regression tests
         run: |
           node --test sdk/tests/json-tools.test.js
-          python3 -B sdk/tests/test_python_protocol.py
+          python3 -B -m unittest discover -s sdk/tests -p 'test_*.py'
       - name: Clippy
         working-directory: editor
         run: cargo clippy --locked --all-targets -- -D warnings

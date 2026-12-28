@@ -109,7 +109,7 @@ fn a_repository_cannot_run_its_own_programs_through_a_plugins_git() {
     let context = EditorContext { workspace_root: Some(work.clone()), ..ctx() };
     let effects = host.run_command("plugin.g.act", &context);
     assert!(effects.iter().any(|effect| matches!(effect, PluginEffect::Notify(message)
-        if message.contains("trusted working folder"))), "{effects:?}");
+        if message.contains("Untrusted folder"))), "{effects:?}");
     assert!(!work.join("fsm-marker.txt").exists(), "リポジトリの設定のプログラムが動いた");
 }
 
@@ -133,7 +133,7 @@ fn started_programs_do_not_search_the_working_folder_for_executables_and_git_is_
     let effects = host.run_command("plugin.e.act", &context);
     // A command can launch Git indirectly, so untrusted workspaces cannot run it.
     assert!(effects.iter().any(|effect| matches!(effect, PluginEffect::Notify(message)
-        if message.contains("trusted working folder"))), "{effects:?}");
+        if message.contains("Untrusted folder"))), "{effects:?}");
 
     // 信頼したフォルダーでは、git の設定には触れない。
     let trusted = EditorContext { workspace_trusted: true, ..context.clone() };

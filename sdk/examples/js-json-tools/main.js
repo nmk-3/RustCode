@@ -100,18 +100,24 @@ async function check(context) {
     if (text.trim()) JSON.parse(text);
   } catch (error) {
     // Node.js の版と誤りの種類で、位置の書き方が違う。
-    const at = /line (\d+) column (\d+)/.exec(error.message);
-    let position = Number(/position (\d+)/.exec(error.message)?.[1] ?? text.length);
-    if (at) {
-      const before = text.split("\n").slice(0, Number(at[1]) - 1);
-      position = before.reduce((sum, line) => sum + line.length + 1, 0) + Number(at[2]) - 1;
+    const offset = / at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(error.message);
+    const at = /\(line (\d+) column (\d+)\)$/.exec(error.message);
+    let position = offset ? Number(offset[1]) : null;
+    if (position === null && at) {
+      const rows = text.split("\n");
+      const row = Number(at[1]) - 1;
+      const col = Number(at[2]) - 1;
+      if (row >= 0 && row < rows.length && col >= 0 && col <= rows[row].length) {
+        position = rows.slice(0, row).reduce((sum, line) => sum + line.length + 1, 0) + col;
+      }
     }
-    const lines = text.slice(0, position).split("\n");
+    const known = Number.isSafeInteger(position) && position >= 0 && position <= text.length;
+    const lines = text.slice(0, known ? position : 0).split("\n");
     found.push({
       line: lines.length,
       col: [...lines.at(-1)].length + 1,
       severity: "error",
-      message: `JSON の書き方が正しくありません: ${error.message}`,
+      message: `JSON の書き方が正しくありません: ${error.message}${known ? "" : "（エラー位置は不明です）"}`,
     });
   }
   await rustcode.editor.setDiagnostics(found, context.path);

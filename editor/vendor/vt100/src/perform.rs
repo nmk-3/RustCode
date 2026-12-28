@@ -110,13 +110,18 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             None => match c {
                 '@' => self.screen.ich(canonicalize_params_1(params, 1)),
                 'A' => self.screen.cuu(canonicalize_params_1(params, 1)),
-                'B' => self.screen.cud(canonicalize_params_1(params, 1)),
-                'C' => self.screen.cuf(canonicalize_params_1(params, 1)),
+                'B' | 'e' => self.screen.cud(canonicalize_params_1(params, 1)),
+                'C' | 'a' => self.screen.cuf(canonicalize_params_1(params, 1)),
                 'D' => self.screen.cub(canonicalize_params_1(params, 1)),
                 'E' => self.screen.cnl(canonicalize_params_1(params, 1)),
                 'F' => self.screen.cpl(canonicalize_params_1(params, 1)),
-                'G' => self.screen.cha(canonicalize_params_1(params, 1)),
-                'H' => self.screen.cup(canonicalize_params_2(params, 1, 1)),
+                'G' | '\x60' => self.screen.cha(canonicalize_params_1(params, 1)),
+                'H' | 'f' => self.screen.cup(canonicalize_params_2(params, 1, 1)),
+                'b' if !_ignore && params.len() <= 1 =>
+                    self.screen.rep(canonicalize_params_1(params, 1)),
+                // Parameterized CSI s (left/right margins) is not SCOSC.
+                's' if !_ignore && default_cursor_param(params) => self.screen.decsc(),
+                'u' if !_ignore && default_cursor_param(params) => self.screen.decrc(),
                 'J' => self
                     .screen
                     .ed(canonicalize_params_1(params, 0), unhandled),
@@ -242,6 +247,10 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             }
         }
     }
+}
+
+fn default_cursor_param(params: &vte::Params) -> bool {
+    params.is_empty() || (params.len() == 1 && params.iter().next() == Some(&[0][..]))
 }
 
 fn canonicalize_params_1(params: &vte::Params, default: u16) -> u16 {

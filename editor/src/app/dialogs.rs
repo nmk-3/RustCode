@@ -64,7 +64,12 @@ fn discarding(label: &str) -> bool {
 pub(super) fn buttons(ui: &mut egui::Ui, theme: &Theme, labels: &[&str]) -> Option<usize> {
     let mut pressed = None;
     ui.add_space(18.0);
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+    let layout = if labels.len() == 1 {
+        Layout::top_down(Align::Center)
+    } else {
+        Layout::right_to_left(Align::Center).with_main_wrap(true)
+    };
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), layout, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         for (i, label) in labels.iter().enumerate().rev() {
             // 変更を捨てる選択肢は、取り消せないので赤みのあるボタンにする。
@@ -734,7 +739,15 @@ impl App {
                                 self.apply_effects(effects, false);
                                 self.notify(message);
                             }
-                            Err(error) => self.notify(tf("Could not update official plugin: {error}", &[("error", &error)])),
+                            Err(error) => {
+                                if error.restarted {
+                                    self.apply_theme(ctx);
+                                    let context = self.editor_context();
+                                    let effects = self.plugins.updated_plugin_startup(id, &context);
+                                    self.apply_effects(effects, false);
+                                }
+                                self.notify(tf("Could not update official plugin: {error}", &[("error", &error.message)]));
+                            }
                         }
                     } else {
                         self.plugins.dismiss_runtime_update();

@@ -202,8 +202,12 @@ fn candidate_for_exe(exe: &Path, kind: ArchiveKind) -> Result<Option<(PathBuf, A
     } else {
         dir
     };
+    // A binary at a volume/share root has no enclosing installation to swap.
+    // It is a valid manual-update layout, never an exchange target.
+    let (Some(parent), Some(root_name)) = (root.parent(), root.file_name()) else {
+        return Ok(None);
+    };
     // Canonicalize the parent only: the live root itself may be in transit.
-    let parent = root.parent().ok_or(Failure::Invalid)?;
     if plain_chain(parent).is_err() {
         return Ok(None);
     }
@@ -211,7 +215,7 @@ fn candidate_for_exe(exe: &Path, kind: ArchiveKind) -> Result<Option<(PathBuf, A
     if recovery_path(&parent) {
         return Err(Failure::Disk);
     }
-    let root = parent.join(root.file_name().ok_or(Failure::Invalid)?);
+    let root = parent.join(root_name);
     #[cfg(windows)]
     let Some(root) = windows_candidate_root(&root, exe)? else {
         return Ok(None);
@@ -2525,6 +2529,14 @@ mod tests {
         fs::create_dir(&hard_link).unwrap();
         fs::hard_link(actual.join("rustcode.exe"), hard_link.join("rustcode.exe")).unwrap();
         assert!(windows_resolve_case(&hard_link, &hard_link.join("rustcode.exe"), &hard_link).is_err());
+    }
+
+
+    #[cfg(windows)]
+    #[test]
+    fn night_review_windows_volume_root_is_manual_not_startup_error() {
+        assert!(matches!(candidate_for_exe(Path::new(r"E:\rustcode.exe"), ArchiveKind::WindowsZip), Ok(None)));
+        assert!(matches!(candidate_for_exe(Path::new(r"\\server\share\rustcode.exe"), ArchiveKind::WindowsZip), Ok(None)));
     }
 
     #[cfg(windows)]

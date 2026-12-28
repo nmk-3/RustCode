@@ -695,3 +695,26 @@ fn formatting_changes_use_index_and_reject_invalid_batch() {
     }).collect();
     assert_eq!(completion::char_changes(&text, edits).unwrap().len(), 10_000);
 }
+
+
+#[test]
+fn evening_review_keyboard_hover_is_not_replaced_by_stationary_pointer() {
+    let mut d = Driver::new("alpha beta");
+    d.frame(vec![Event::PointerMoved(Pos2::new(12.0, 12.0))], false);
+    for _ in 0..15 { d.frame(Vec::new(), false); }
+    let pointer_at = d.state.take_requests().into_iter().find_map(|r| match r {
+        IntelRequest::Hover {at} => Some(at), _ => None,
+    }).expect("pointer hover");
+    d.sel = Sel::caret(8);
+    d.frame(Vec::new(), false);
+    let at = position(&d.text,d.sel.head);
+    assert_ne!(at,pointer_at);
+    d.state.take_requests();
+    d.state.command(IntelCommand::ShowHover,&d.text,d.sel);
+    d.frame(Vec::new(),false);
+    assert!(d.state.hover.as_ref().is_some_and(|p|p.keyboard && p.at==at));
+    d.state.command(IntelCommand::Hover {at,hover:Some(crate::lsp::Hover {contents:"keyboard hover".into(),span:None})},&d.text,d.sel);
+    for _ in 0..20 { d.frame(Vec::new(),false); }
+    assert!(d.state.hover.as_ref().is_some_and(|p|p.keyboard && p.at==at && p.contents=="keyboard hover"));
+    assert!(d.state.take_requests().iter().all(|r| !matches!(r,IntelRequest::Hover {at:asked} if *asked!=at)));
+}

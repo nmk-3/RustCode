@@ -4,8 +4,8 @@
 
 | About This Mac | Download |
 | --- | --- |
-| Apple Silicon (M-series chip) | `RustCode-v1.0.0-macos-arm64-preview.zip` |
-| Intel (physical Mac unverified) | `RustCode-v1.0.0-macos-x86_64-preview.zip` |
+| Apple Silicon (M-series chip) | `RustCode-v1.0.1-macos-arm64-preview.zip` |
+| Intel (physical Mac unverified) | `RustCode-v1.0.1-macos-x86_64-preview.zip` |
 
 Download the `.sha256` matching your ZIP. These are separate native packages, not a Universal binary. Choose your Mac's actual architecture; the ARM build cannot run on Intel. The historical `-preview.zip` filenames are retained for updater compatibility. Earlier releases remain unchanged (v0.3.4 did not ship an Intel archive).
 
@@ -20,7 +20,7 @@ bash packaging/macos/package.sh
 This creates the ZIP matching the host architecture and its `.sha256` sidecar in `dist/`. From the download directory, verify the digest before extracting (Intel: replace `arm64` with `x86_64`):
 
 ```sh
-shasum -a 256 -c RustCode-v1.0.0-macos-arm64-preview.zip.sha256
+shasum -a 256 -c RustCode-v1.0.1-macos-arm64-preview.zip.sha256
 ```
 
 (Adjust the version for later releases.) Extract the full bundle and test `RustCode.app` on macOS 14 or newer. The minimum deployment target is a build choice, not a verified claim of support on every macOS 14+ system. The bundle is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may prevent launching a downloaded copy. Leave Gatekeeper enabled; a trusted local build is an alternative to the prebuilt distribution.

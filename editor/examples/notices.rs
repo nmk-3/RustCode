@@ -50,6 +50,7 @@ fn main() {
             "vt100" => Some("vt100"),
             "epaint" => Some("epaint-0.38.1"),
             "egui" => Some("egui-0.38.1"),
+            "egui-winit" => Some("egui-winit-0.38.1"),
             _ => None,
         };
         if let Some(dir) = vendor_dir.filter(|_| package["source"].is_null()) {

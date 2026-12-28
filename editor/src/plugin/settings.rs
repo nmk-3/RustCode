@@ -43,8 +43,33 @@ fn read_values(path: &Path) -> io::Result<Values> {
 }
 
 fn open_lock(path: &Path) -> io::Result<File> {
-    if let Some(dir) = path.parent() { fs::create_dir_all(dir)?; }
-    File::options().read(true).write(true).create(true).truncate(false).open(path)
+    if let Some(dir) = path.parent() { crate::update::create_private_dirs(dir)?; }
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn open_owner_lock(path: &Path) -> io::Result<File> {
+    let file = open_lock(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Existing ordinary plugins keep running if migration is unsafe or a
+        // second process holds a legacy shared lease. Official updates still
+        // reject unchecked owner locks. Never unlink or replace the inode.
+        if file.metadata()?.mode() & 0o7777 == 0o664
+            && path.parent().is_some_and(|parent| super::official_bundle::private_root(parent).is_ok())
+            && let Ok(repaired) = crate::update::repair_legacy_plugin_owner_lease(path)
+        {
+            return Ok(repaired);
+        }
+    }
+    Ok(file)
 }
 
 // Recovery uses the exact same per-ID lease as active plugin owners. The
@@ -135,7 +160,7 @@ impl PluginSettings {
         let changed = previous != folder.as_deref();
         let retired = changed && previous.is_some();
         let path = data.map(|dir| super::api::storage_path(dir, id));
-        let lease = path.as_ref().map(|path| open_lock(&path.with_extension("owner-lock"))).transpose()?;
+        let lease = path.as_ref().map(|path| open_owner_lock(&path.with_extension("owner-lock"))).transpose()?;
 
         if changed {
             if let Some(file) = &lease { file.try_lock().map_err(io::Error::other)?; }
@@ -359,6 +384,75 @@ mod rollback_tests {
         for section in ["new", "empty", "old"] {
             assert!(settings.set(section, &spec, Value::Bool(false)).is_err());
             assert_eq!(settings.values, before);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn review_plugin_a4_1_private_owner_lease_created_and_legacy_mode_repaired() {
+    if !crate::update::isolated_umasks("plugin::settings::review_plugin_a4_1_private_owner_lease_created_and_legacy_mode_repaired") {
+        return;
+    }
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let tmp = tempfile::Builder::new().prefix("owner-audit").tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let data = tmp.path().canonicalize().unwrap();
+    // Model startup's explicitly private directory, even under umask 002.
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = super::api::storage_path(&data, "owner-audit").with_extension("owner-lock");
+    let parent = owner.parent().unwrap();
+    let file = open_owner_lock(&owner).unwrap();
+    let mode = || fs::symlink_metadata(&owner).unwrap().mode() & 0o7777;
+    assert_eq!(fs::metadata(parent).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(mode(), 0o600);
+    file.set_permissions(fs::Permissions::from_mode(0o664)).unwrap();
+    let inode = file.metadata().unwrap().ino();
+    file.try_lock_shared().unwrap();
+    let active = open_owner_lock(&owner).unwrap();
+    assert_eq!(active.metadata().unwrap().ino(), inode);
+    assert_eq!(mode(), 0o664); // an old owner's active lease cannot be repaired
+    assert!(checked_update_owner(&data, "owner-audit").is_err());
+    drop(active);
+    file.unlock().unwrap();
+    drop(file);
+    let file = open_owner_lock(&owner).unwrap();
+    assert_eq!(file.metadata().unwrap().ino(), inode);
+    assert_eq!(mode(), 0o600);
+    drop(file);
+    let file = checked_update_owner(&data, "owner-audit").unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o664)).unwrap();
+    drop(file);
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o775)).unwrap();
+    drop(open_owner_lock(&owner).unwrap());
+    assert_eq!(mode(), 0o664); // untrusted parent must not be repaired
+    assert!(checked_update_owner(&data, "owner-audit").is_err());
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // A native named-group ACL adds metadata without changing the legacy
+        // 0664 base mode. Only a private disposable test file is touched.
+        let file = File::options().read(true).write(true).open(&owner).unwrap();
+        let group = if file.metadata().unwrap().gid() == 65534 { 65533 } else { 65534 };
+        let mut acl = 2u32.to_le_bytes().to_vec(); // Linux POSIX ACL xattr version
+        for (tag, perms, qualifier) in [(1u16, 6u16, u32::MAX), (4, 4, u32::MAX),
+            (8, 4, group), (16, 6, u32::MAX), (32, 4, u32::MAX)] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perms.to_le_bytes());
+            acl.extend_from_slice(&qualifier.to_le_bytes());
+        }
+        // SAFETY: valid fd and bounded native access ACL bytes on this fixture.
+        let rc = unsafe { libc::fsetxattr(file.as_raw_fd(), c"system.posix_acl_access".as_ptr(),
+            acl.as_ptr().cast(), acl.len(), 0) };
+        if rc == 0 {
+            assert_eq!(mode(), 0o664);
+            drop(file);
+            drop(open_owner_lock(&owner).unwrap());
+            assert_eq!(mode(), 0o664);
+            assert!(checked_update_owner(&data, "owner-audit").is_err());
+        } else {
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EOPNOTSUPP));
         }
     }
 }

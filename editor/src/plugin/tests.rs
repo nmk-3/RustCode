@@ -1440,3 +1440,20 @@ fn the_error_for_a_variable_outside_functions_says_why_it_cannot_be_read() {
     assert!(plain.contains("missing") && !plain.contains("not a constant expression") && !plain.contains("outside functions"), "{plain}");
     assert!(error_of("d").is_ok());
 }
+
+#[test]
+fn review_plugin_a5_2_cached_imports_do_not_exhaust_distinct_load_budget() {
+    let mut rig = Rig::new(&[], r#"fn f() { import "util" as u; u::value() }
+        fn act() { let sum = 0; for i in 0..100 { sum += f(); } notify(sum.to_string()); }"#);
+    std::fs::write(rig.temp.0.join("p/util.rhai"), "fn value() { 1 }").unwrap();
+    rig.host.load(&rig.temp.0, &BTreeSet::new());
+    assert_eq!(Rig::notes(&rig.act()), ["100"]);
+}
+#[test]
+fn review_plugin_a3_6_stopped_runtime_notifies_actual_exit_reason() {
+    let mut rig = Rig::new(&[], "fn act() {}");
+    rig.host.stop(0);
+    rig.host.plugins[0].runtime_error = Some("fixture process exited".into());
+    let notes = Rig::notes(&rig.act());
+    assert!(notes.iter().any(|n| n.contains("fixture process exited")), "{notes:?}");
+}

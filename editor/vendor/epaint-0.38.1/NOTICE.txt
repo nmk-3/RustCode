@@ -10,3 +10,4 @@ Size single-format paragraph glyph allocation from Unicode scalar count; reserve
 Expose exact compact metrics for supported unwrapped editor rows, guarded reusable layout keys and viewport mesh preparation. Unsupported styles keep the standard layout path.
 Expose a bounded one-row materialization path for minimap color sampling, with the same paragraph reconstruction validation as viewport painting.
 Reduce deferred glyph capacity and store private paragraph metrics without complete child Galleys; losslessly pack eligible cell coordinates with exact fallback.
+Defer undecorated rich editor row meshes in a separate cache policy; retain exact per-glyph colors and sample equivalent minimap vertex colors without selected or unselected offscreen mesh allocation.

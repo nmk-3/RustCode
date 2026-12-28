@@ -4,3 +4,4 @@ MIT OR Apache-2.0; license files accompany this copy.
 Local RustCode change: optionally clip text-edit selection decoration by painter viewport; canonical selection and editing operations are unchanged.
 For the host editor, prepare deferred text meshes in the viewport and optionally use host-owned undo. Other text fields retain widget undo by default.
 Report exact opt-in painted selection endpoints/colors for the host minimap; no behavioral change to ordinary text widgets.
+Preserve optional clipboard-key origin metadata as a non-keyboard event; standard Copy/Cut widget behavior remains unchanged.

@@ -467,7 +467,7 @@ fn process_working_directory_without_workspace_is_confined_before_program_lookup
     let outside = h.abs("outside");
     // The nonexistent program must not even be looked up for an outside cwd.
     let error = h.error("process.exec", json!({ "command": ["audit-nonexistent"], "cwd": outside }));
-    assert!(error.message.contains("trusted working folder"), "{error:?}");
+    assert!(error.message.contains("Locations outside the open folder cannot be used"), "{error:?}");
 }
 
 #[cfg(windows)]
@@ -912,4 +912,32 @@ fn cancelling_requests_does_not_free_their_threads_early() {
         h.services.tasks.cancel(h.info.instance, task);
     }
     assert!(start(&mut h).is_err(), "中止を繰り返すと、スレッドがいくらでも増える");
+}
+
+#[test]
+fn review_plugin_a5_3_invalid_enum_is_not_unknown_method() {
+    for invalid in ["warn", "editor.setDiagnostics"] {
+        let error = HostCall::parse("editor.setDiagnostics", json!({"diagnostics":[{"line":1,"message":"x","severity":invalid}]})).err().unwrap();
+        assert_ne!(error.code, HostError::UNKNOWN_METHOD, "{error:?}");
+        assert!(error.message.contains(invalid), "{error:?}");
+    }
+    let error = HostCall::parse("missing.method", json!({})).err().unwrap();
+    assert_eq!(error.code, HostError::UNKNOWN_METHOD);
+}
+#[test]
+fn review_plugin_a5_7_relative_editor_guard_targets_open_document() {
+    let mut h = Harness::new(&[]);
+    h.ready("editor.setText", json!({"path":"open.txt","text":"replacement"}));
+    assert!(h.call("editor.replaceSelection", json!({"path":"open.txt","text":"x"})).is_ok());
+    assert!(h.call("editor.setText", json!({"path":"different.txt","text":"bad"})).is_err());
+}
+#[test]
+fn review_plugin_a5_5_missing_cwd_is_distinct_from_untrusted_workspace() {
+    let mut h = Harness::new(&[Permission::Process]);
+    let error = h.error("process.exec", json!({"command":["audit-nonexistent"],"cwd":"missing-directory"}));
+    assert!(error.message.contains("working folder does not exist"), "{error:?}");
+    h.context.workspace_trusted = false;
+    h.call = CallState::new(&h.context);
+    let error = h.error("process.exec", json!({"command":["audit-nonexistent"],"cwd":"sub"}));
+    assert!(error.message.contains("Untrusted folder"), "{error:?}");
 }

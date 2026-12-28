@@ -1465,7 +1465,7 @@ mod tests {
         assert!(Arc::ptr_eq(&again, &current.font_data["current"]));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn snapshot_font_parity_over_languages_and_mixed_scripts() {
         let mut cache = FontCache::new(desktop::font_dir());
@@ -1502,6 +1502,7 @@ mod tests {
             }
         }
     }
+
 
     #[test]
     fn semibold_family_reuses_the_same_name_allocation() {

@@ -290,8 +290,9 @@ pub(super) fn pull_diagnostics(report: &Value, lines: &LineIndex) -> Option<Vec<
     Some(diagnostics(&report["items"], lines))
 }
 
-/// Formatting is one atomic edit. Reject malformed/out-of-range UTF-16
-/// positions instead of clamping or applying a partial result.
+/// Formatting is one atomic edit. Keep strict starts and UTF-16 boundaries,
+/// allowing only the conventional whole-document EOF end sentinel and the
+/// protocol's end-column clamp. Completion and other edit ranges stay strict.
 pub fn text_changes(list: &Value, lines: &LineIndex) -> Option<Vec<TextChange>> {
     if list.is_null() { return Some(Vec::new()); }
     let edits = list.as_array()?;
@@ -304,7 +305,7 @@ pub fn text_changes(list: &Value, lines: &LineIndex) -> Option<Vec<TextChange>> 
         let new_text = edit["newText"].as_str()?;
         bytes = bytes.checked_sub(new_text.len())?;
         Some(TextChange {
-            span: completion_span(&edit["range"], lines, &mut work)?,
+            span: formatting_span(&edit["range"], lines, &mut work)?,
             new_text: new_text.replace("\r\n", "\n"),
         })
     }).collect::<Option<_>>()?;
@@ -313,6 +314,37 @@ pub fn text_changes(list: &Value, lines: &LineIndex) -> Option<Vec<TextChange>> 
         return None;
     }
     Some(changes)
+}
+
+// A formatting reply can use the start of the line just past the document
+// to denote EOF (e.g. when the source has no trailing newline). Other
+// impossible line positions remain errors. An oversized character on an
+// existing end line denotes EOL; never split a surrogate pair.
+fn formatting_span(value: &Value, lines: &LineIndex, work: &mut usize) -> Option<Span> {
+    let start = completion_position_bounded(&value["start"], lines, work)?;
+    let end = &value["end"];
+    let mut line = usize::try_from(end["line"].as_u64()?).ok()?;
+    let mut units = usize::try_from(end["character"].as_u64()?).ok()?;
+    // LSP uinteger is at most i32::MAX; do not normalize malformed numbers.
+    if line > i32::MAX as usize || units > i32::MAX as usize { return None; }
+    if line == lines.count() && units == 0 && line > 0 {
+        line -= 1;
+        units = lines.line(line).len(); // UTF-8 bytes >= UTF-16 units; clamp at EOF.
+    } else if line >= lines.count() {
+        return None;
+    }
+    let content = lines.line(line);
+    // Charge the actual worst-case scan, including an EOL clamp.
+    let cost = units.min(content.len()).saturating_add(1);
+    *work = work.checked_sub(cost)?;
+    let mut col = 1;
+    for ch in content.chars() {
+        if units == 0 { break; }
+        units = units.checked_sub(ch.len_utf16())?; // invalid surrogate-split.
+        col += 1;
+    }
+    let end = Pos { line: line + 1, col };
+    (start <= end).then_some(Span { start, end })
 }
 
 // Bound untrusted completion list processing independently of the transport limit.

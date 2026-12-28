@@ -13,7 +13,7 @@ use eframe::egui::{self, Align, Align2, FontId, Id, Key, Layout, Rect, Sense, po
 use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
 
 use crate::commands::AppAction;
-use crate::git::FileStatus;
+use crate::git::GitState;
 use crate::lsp::path_key;
 use crate::plugin::contrib::{MenuContext, MenuItem, MenuLocation, Menus};
 use crate::theme::Theme;
@@ -21,6 +21,7 @@ use icons::HeaderIcon;
 use listing::Entry;
 
 const ROW_HEIGHT: f32 = 22.0;
+const IGNORE_OVERSCAN: usize = 32;
 const INDENT: f32 = 12.0;
 
 /// Keep a useful amount of room for names, edit fields and messages at any depth.
@@ -115,6 +116,8 @@ impl Default for Deletes {
 #[derive(Default)]
 struct Dirty {
     dirs: HashSet<PathBuf>,
+    // Structural changes can replace an expanded subtree at the same path.
+    replaced: HashSet<PathBuf>,
     all: bool,
 }
 
@@ -272,13 +275,16 @@ impl Watch {
                             break;
                         }
                         let Some(parent) = path.parent() else { continue };
-                        if dirty.dirs.len() >= 1024 {
+                        if dirty.dirs.len() + dirty.replaced.len() >= 1024 {
                             dirty.all = true;
                             break;
                         }
                         if !dirty.dirs.contains(parent) {
                             dirty.dirs.insert(parent.to_path_buf());
                         }
+                        // A swap by rename may leave the parent listing
+                        // identical while all cached children are obsolete.
+                        dirty.replaced.insert(path.into_owned());
                     }
                 }
                 _ => dirty.all = true,
@@ -671,13 +677,13 @@ impl Explorer {
         if !root_in_list { self.loader.request(&root, ctx); }
     }
 
-    /// `status` はファイルやフォルダーの git の状態。
+    /// Git status and Explorer-only ignore decoration are independent.
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         theme: &Theme,
         active: Option<&Path>,
-        status: &dyn Fn(&Path) -> Option<FileStatus>,
+        git: &mut GitState,
         colored_folders: bool,
     ) -> Vec<AppAction> {
         let mut actions = Vec::new();
@@ -702,7 +708,7 @@ impl Explorer {
         let mut ops = Vec::new();
         self.header(ui, theme, &root, &mut ops);
         if !self.collapsed || self.input.is_some() {
-            self.tree(ui, theme, &root, active, status, &mut ops, &mut actions, colored_folders);
+            self.tree(ui, theme, &root, active, git, &mut ops, &mut actions, colored_folders);
         }
         for op in ops {
             self.apply(op, &ctx, &mut actions);
@@ -809,7 +815,7 @@ impl Explorer {
                 if due {
                     self.last_poll = Some(Instant::now());
                 }
-                Dirty { dirs: HashSet::new(), all: due }
+                Dirty { all: due, ..Dirty::default() }
             }
         };
         let changed: Vec<PathBuf> = if dirty.all {
@@ -817,12 +823,17 @@ impl Explorer {
             // dropped-event rescan must not become the final cached listing.
             self.cache.keys().chain(self.loader.pending.keys().filter(|d| self.watch.is_some() && !self.cache.contains_key(*d))).cloned().collect()
         } else {
-            // 読み込み中のフォルダーは、終わったあとにもう一度読む。
-            dirty
-                .dirs
-                .into_iter()
-                .filter(|d| self.cache.contains_key(d) || self.loader.pending.contains_key(d))
-                .collect()
+            // Reload a structural event's cached subtree as well as its
+            // parent. Pending reads are flagged for another pass.
+            if dirty.replaced.is_empty() {
+                dirty.dirs.into_iter()
+                    .filter(|d| self.cache.contains_key(d) || self.loader.pending.contains_key(d))
+                    .collect()
+            } else {
+                self.cache.keys().chain(self.loader.pending.keys().filter(|d| !self.cache.contains_key(*d)))
+                    .filter(|dir| dirty.dirs.contains(*dir) || dirty.replaced.iter().any(|path| dir.starts_with(path)))
+                    .cloned().collect()
+            }
         };
         for dir in changed {
             self.reload(&dir, root, ctx);
@@ -966,7 +977,7 @@ impl Explorer {
         theme: &Theme,
         root: &Path,
         active: Option<&Path>,
-        status: &dyn Fn(&Path) -> Option<FileStatus>,
+        git: &mut GitState,
         ops: &mut Vec<Op>,
         actions: &mut Vec<AppAction>,
         colored_folders: bool,
@@ -1019,6 +1030,15 @@ impl Explorer {
         let mut finish = None;
         area.show_rows(ui, ROW_HEIGHT, rows.len() + 1, |ui, range| {
             *visible_rows = range.clone();
+            // Prioritize real visible rows, then a few on either side for
+            // scrolling. Never walk the whole expanded tree for Git ignore.
+            let before = range.start.saturating_sub(IGNORE_OVERSCAN)..range.start;
+            let after = range.end..range.end.saturating_add(IGNORE_OVERSCAN).min(rows.len());
+            let visible = range.clone().chain(before.rev()).chain(after).filter_map(|index| match rows.get(index) {
+                Some(Row::Entry { entry, .. }) => Some(entry.path.as_path()),
+                _ => None,
+            });
+            let show_ignored = git.prepare_explorer_ignores(visible, &ctx);
             for index in range {
                 let width = ui.available_width();
                 match rows.get(index) {
@@ -1090,25 +1110,36 @@ impl Explorer {
                             crate::ui::widgets::blend(theme.side_bar, theme.hover, hover_t)
                         };
                         // 深い階層でも、絵が右端の印に重ならないようにする。
-                        let marker = if status(&entry.path).is_some() { 18.0 } else { 4.0 };
+                        let file_status = git.status_of(&entry.path);
+                        let ignored = file_status.is_none() && show_ignored && git.explorer_ignored(&entry.path);
+                        let muted = ignored && !is_active && !is_selected && !hovered;
+                        let marker = if file_status.is_some() || ignored { 18.0 } else { 4.0 };
                         let icon_clip = rect.with_max_x(rect.right() - marker).intersect(painter.clip_rect());
-                        let icon_painter = painter.with_clip_rect(icon_clip);
+                        let mut icon_painter = painter.with_clip_rect(icon_clip);
+                        if muted { icon_painter.multiply_opacity(0.55); }
                         if entry.is_dir {
                             icons::chevron(&icon_painter, pos2(x + 6.0, y), *open, theme.text_dim);
                             icons::folder_named_on(&icon_painter, pos2(x + 23.0, y), *open, &entry.name, row_bg, colored_folders);
                         } else {
                             icons::file_on(&icon_painter, pos2(x + 23.0, y), &entry.name, row_bg);
                         }
-                        let git = status(&entry.path);
-                        let color = git.map_or(theme.text, |s| s.color(theme));
+                        let color = file_status.map_or(if muted { theme.text_dim } else { theme.text }, |s| s.color(theme));
                         let diag = diagnostics.get(&path_key(&entry.path)).copied().filter(|d| d.0 + d.1 > 0);
-                        let marker_width = 4.0 + if git.is_some() { 14.0 } else { 0.0 } + if diag.is_some() { 18.0 } else { 0.0 };
+                        let marker_width = 4.0 + if file_status.is_some() || ignored { 14.0 } else { 0.0 } + if diag.is_some() { 18.0 } else { 0.0 };
                         let clip = rect.with_max_x(rect.right() - marker_width).intersect(painter.clip_rect());
                         let name = crate::ui::widgets::fit(painter, &entry.name, FontId::proportional(13.0), color, clip.right() - (x + 36.0));
-                        let resp = if name.elided { resp.on_hover_text(entry.path.display().to_string()) } else { resp };
+                        let resp = match (ignored, name.elided) {
+                            // Fixed technical tooltip until the next coordinated
+                            // core/language-pack release. Do not invalidate the
+                            // currently published official pack fingerprints.
+                            (true, true) => resp.on_hover_text(format!("Ignored by Git\n{}", entry.path.display())),
+                            (true, false) => resp.on_hover_text("Ignored by Git"),
+                            (false, true) => resp.on_hover_text(entry.path.display().to_string()),
+                            (false, false) => resp,
+                        };
                         painter.with_clip_rect(clip).galley(pos2(x + 36.0, y - name.size().y / 2.0), name, color);
                         if let Some((errors, warnings)) = diag {
-                            let right = rect.right() - 10.0 - if git.is_some() { 14.0 } else { 0.0 };
+                            let right = rect.right() - 10.0 - if file_status.is_some() || ignored { 14.0 } else { 0.0 };
                             let (count, tint) = if errors > 0 { (errors, theme.error) } else { (warnings, theme.warning) };
                             if entry.is_dir {
                                 painter.circle_filled(pos2(right - 3.0, y), 3.0, tint.gamma_multiply(0.85));
@@ -1118,14 +1149,16 @@ impl Explorer {
                                 painter.text(pos2(right, y), Align2::RIGHT_CENTER, label, font, tint);
                             }
                         }
-                        if let Some(git) = git {
+                        if let Some(status) = file_status {
                             let at = pos2(rect.right() - 8.0, y);
                             if entry.is_dir {
                                 painter.circle_filled(at - vec2(3.0, 0.0), 3.0, color.gamma_multiply(0.8));
                             } else {
                                 let font = FontId::proportional(11.5);
-                                painter.text(at, Align2::RIGHT_CENTER, git.letter(), font, color);
+                                painter.text(at, Align2::RIGHT_CENTER, status.letter(), font, color);
                             }
+                        } else if ignored {
+                            painter.text(pos2(rect.right() - 8.0, y), Align2::RIGHT_CENTER, "I", FontId::proportional(11.5), theme.text_dim);
                         }
                         if resp.clicked() {
                             ops.push(if entry.is_dir {
@@ -1642,7 +1675,7 @@ mod tests {
         let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 600.0)));
         let input = egui::RawInput { screen_rect, events, ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
-            explorer.ui(ui, &Theme::dark(), None, &|_| None, false);
+            explorer.ui(ui, &Theme::dark(), None, &mut GitState::default(), false);
         });
         let mut out = Vec::new();
         output.shapes.iter().for_each(|s| texts(&s.shape, &mut out));
@@ -1843,6 +1876,16 @@ mod tests {
 
         std::fs::write(actual.join("sub").join("外部で作成.txt"), "").unwrap();
         wait(&mut explorer, &dir.join("sub"), "外部で作成.txt");
+
+        // A new deployment can atomically replace an expanded same-name
+        // folder; both the folder and any cached descendants must refresh.
+        std::fs::create_dir(actual.join("replacement")).unwrap();
+        std::fs::write(actual.join("replacement/new.txt"), "").unwrap();
+        std::fs::rename(actual.join("sub"), actual.join("sub.old")).unwrap();
+        std::fs::rename(actual.join("replacement"), actual.join("sub")).unwrap();
+        wait(&mut explorer, &dir.join("sub"), "new.txt");
+        assert!(explorer.cache.get(&dir.join("sub")).and_then(|listing| listing.as_ref().ok())
+            .is_some_and(|entries| !entries.iter().any(|e| e.name == "baseline.txt")));
 
         // 監視中でもサブフォルダーは改名できる。
         std::fs::rename(actual.join("sub"), actual.join("renamed")).unwrap();

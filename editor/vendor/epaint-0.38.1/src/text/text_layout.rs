@@ -95,12 +95,27 @@ impl Paragraph {
 /// In most cases you should use [`crate::FontsView::layout_job`] instead
 /// since that memoizes the input, making subsequent layouting of the same text much faster.
 pub(crate) fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<LayoutJob>) -> Galley {
-    layout_with_mesh_policy(fonts, pixels_per_point, job, false)
+    layout_with_mesh_policy(fonts, pixels_per_point, job, MeshPolicy::Eager)
+}
+
+/// Separate cache identities: rich child paragraphs must never take the
+/// single-format compact path, even when that child happens to have one color.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum MeshPolicy {
+    Eager,
+    DeferredPlain,
+    DeferredRich,
+}
+
+impl MeshPolicy {
+    pub(super) fn deferred(self) -> bool {
+        self != Self::Eager
+    }
 }
 
 // The canonical glyph positions, line wrapping, text, size and cursor methods
 // stay identical. Only the expensive per-row vertex/index buffers are optional.
-pub(super) fn layout_with_mesh_policy(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<LayoutJob>, deferred: bool) -> Galley {
+pub(super) fn layout_with_mesh_policy(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<LayoutJob>, policy: MeshPolicy) -> Galley {
     profiling::function_scope!();
 
     job.debug_sanity_check();
@@ -173,7 +188,7 @@ pub(super) fn layout_with_mesh_policy(fonts: &mut FontsImpl, pixels_per_point: f
     }
 
     // Calculate the Y positions and tessellate the text:
-    galley_from_rows(point_scale, job, rows, elided, intrinsic_size, deferred)
+    galley_from_rows(point_scale, job, rows, elided, intrinsic_size, policy)
 }
 
 /// Shared context for emitting shaped glyphs into a [`Paragraph`].
@@ -1121,7 +1136,7 @@ fn galley_from_rows(
     mut rows: Vec<PlacedRow>,
     elided: bool,
     intrinsic_size: Vec2,
-    deferred: bool,
+    policy: MeshPolicy,
 ) -> Galley {
     let mut first_row_min_height = job.first_row_min_height;
     let mut cursor_y = 0.0;
@@ -1170,7 +1185,7 @@ fn galley_from_rows(
     let mut num_indices = 0;
 
     let mut scratch = BackgroundScratch::default();
-    let compact = deferred && job.wrap.max_width == f32::INFINITY
+    let compact = policy == MeshPolicy::DeferredPlain && job.wrap.max_width == f32::INFINITY
         && job.wrap.max_rows == usize::MAX && job.break_on_newline && !job.justify
         && job.halign == Align::LEFT && job.first_row_min_height == 0.0
         && job.sections.len() == 1 && job.sections[0].leading_space == 0.0
@@ -1181,15 +1196,17 @@ fn galley_from_rows(
         rect |= placed_row.rect();
 
         let row = Arc::make_mut(&mut placed_row.row);
-        if deferred {
-            // Restricted to plain single-format jobs. Preserve exact ink
-            // bounds (including vertical overhang), but no offscreen meshes.
+        if policy.deferred() {
+            // Restricted to undecorated jobs without italics. Preserve exact
+            // ink bounds (including vertical overhang), but no offscreen meshes.
             let mut bounds = Rect::NOTHING;
+            let mut virtual_vertices = 0u32;
             for glyph in &row.glyphs {
                 if !glyph.uv_rect.is_nothing() {
                     let lt = glyph.pos + glyph.uv_rect.offset;
                     let lt = pos2(point_scale.round_to_pixel(lt.x), point_scale.round_to_pixel(lt.y));
                     bounds |= Rect::from_min_size(lt, glyph.uv_rect.size);
+                    virtual_vertices += 4;
                 }
             }
             row.visuals.mesh_bounds = bounds;
@@ -1206,10 +1223,35 @@ fn galley_from_rows(
                     row.glyphs = Vec::new();
                 }
             }
-            row.section_index_at_start = 0; // deferred, single format
+            if policy == MeshPolicy::DeferredRich {
+                // The eager undecorated mesh emits four vertices per inked
+                // glyph and records each scalar's first vertex (including
+                // zero-ink scalars). Preserve that exact index and the sampled
+                // vertex's premultiplied RGBA, without storing any vertices.
+                // Reverse traversal assigns zero-ink scalars the next ink
+                // color, if present; trailing ones have first_vertex == end.
+                // For actual ink glyphs this is exactly their local format color.
+                let mut vertex = virtual_vertices;
+                let mut next_color = None;
+                for glyph in row.glyphs.iter_mut().rev() {
+                    if !glyph.uv_rect.is_nothing() {
+                        vertex -= 4;
+                        next_color = Some(u32::from_le_bytes(
+                            job.sections[glyph.section_index as usize].format.color.to_array()
+                        ));
+                    }
+                    glyph.first_vertex = vertex;
+                    // Trailing zero-ink colors are never sampled or tessellated.
+                    glyph.section_index = next_color.unwrap_or_default();
+                }
+                debug_assert_eq!(vertex, 0);
+                row.section_index_at_start = DEFERRED_RICH_ROW;
+            } else {
+                row.section_index_at_start = 0; // deferred, single format
+            }
             continue;
         }
-        row.visuals = tessellate_row(point_scale, &job, &format_summary, &mut scratch, row);
+        row.visuals = tessellate_row(point_scale, &job, &format_summary, &mut scratch, row, false);
 
         mesh_bounds |= row.visuals.mesh_bounds.translate(placed_row.pos.to_vec2());
         num_vertices += row.visuals.mesh.vertices.len();
@@ -1240,6 +1282,10 @@ fn galley_from_rows(
 
     galley
 }
+
+// Only interpreted once a row is fully laid out, not while shaping
+// (where any of these small values can be an ordinary section index).
+pub(super) const DEFERRED_RICH_ROW: u32 = 1;
 
 impl Galley {
     /// Build frame-local meshes for the rows intersecting the unrotated
@@ -1278,9 +1324,10 @@ impl Galley {
                 continue;
             }
             let row = Arc::make_mut(&mut placed.row);
-            // The paragraph cache uses local section 0; the eligible global
-            // job has exactly one identical section.
-            row.visuals = tessellate_row(scale, &out.job, &formats, &mut scratch, row);
+            // Plain children use section 0; rich children store exact color
+            // payloads instead of section indices.
+            let rich = row.section_index_at_start == DEFERRED_RICH_ROW;
+            row.visuals = tessellate_row(scale, &out.job, &formats, &mut scratch, row, rich);
             out.num_vertices += row.visuals.mesh.vertices.len();
             out.num_indices += row.visuals.mesh.indices.len();
         }
@@ -1298,8 +1345,10 @@ impl Galley {
             return reconstructed_row(placed,&self.job,fonts);
         }
         let mut row = (*placed.row).clone();
+        let rich = row.section_index_at_start == DEFERRED_RICH_ROW;
+        let formats = if rich { FormatSummary::default() } else { format_summary(&self.job) };
         row.visuals = tessellate_row(PointScale::new(self.pixels_per_point), &self.job,
-            &format_summary(&self.job), &mut BackgroundScratch::default(), &mut row);
+            &formats, &mut BackgroundScratch::default(), &mut row, rich);
         Some(Arc::new(row))
     }
 }
@@ -1360,6 +1409,7 @@ fn tessellate_row(
     format_summary: &FormatSummary,
     scratch: &mut BackgroundScratch,
     row: &mut Row,
+    deferred_rich_colors: bool,
 ) -> RowVisuals {
     if row.glyphs.is_empty() {
         return Default::default();
@@ -1373,16 +1423,16 @@ fn tessellate_row(
     mesh.reserve_triangles(inked * 2);
     mesh.reserve_vertices(inked * 4);
 
-    if format_summary.any_background {
+    if !deferred_rich_colors && format_summary.any_background {
         add_row_backgrounds(point_scale, job, scratch, row, &mut mesh);
     }
 
     let glyph_index_start = mesh.indices.len();
     let glyph_vertex_start = mesh.vertices.len();
-    tessellate_glyphs(point_scale, job, row, &mut mesh);
+    tessellate_glyphs(point_scale, job, row, &mut mesh, deferred_rich_colors);
     let glyph_vertex_end = mesh.vertices.len();
 
-    if format_summary.any_underline {
+    if !deferred_rich_colors && format_summary.any_underline {
         add_row_hline(point_scale, row, &mut mesh, |glyph| {
             let format = &job.sections[glyph.section_index as usize].format;
             let stroke = format.underline;
@@ -1391,7 +1441,7 @@ fn tessellate_row(
         });
     }
 
-    if format_summary.any_strikethrough {
+    if !deferred_rich_colors && format_summary.any_strikethrough {
         add_row_hline(point_scale, row, &mut mesh, |glyph| {
             let format = &job.sections[glyph.section_index as usize].format;
             let stroke = format.strikethrough;
@@ -1499,7 +1549,7 @@ fn add_row_backgrounds(
     end_run(run_start.take(), last_rect.right());
 }
 
-fn tessellate_glyphs(point_scale: PointScale, job: &LayoutJob, row: &mut Row, mesh: &mut Mesh) {
+fn tessellate_glyphs(point_scale: PointScale, job: &LayoutJob, row: &mut Row, mesh: &mut Mesh, deferred_rich_colors: bool) {
     for glyph in &mut row.glyphs {
         glyph.first_vertex = mesh.vertices.len() as u32;
         let uv_rect = glyph.uv_rect;
@@ -1514,13 +1564,17 @@ fn tessellate_glyphs(point_scale: PointScale, job: &LayoutJob, row: &mut Row, me
                 pos2(uv_rect.max[0] as f32, uv_rect.max[1] as f32),
             );
 
-            let format = &job.sections[glyph.section_index as usize].format;
-
             // Color glyphs (e.g. color emoji) are untinted by the tessellator,
             // which is also where `Color32::PLACEHOLDER` and `override_text_color` are resolved.
-            let color = format.color;
+            let (color, italics) = if deferred_rich_colors {
+                let [r, g, b, a] = glyph.section_index.to_le_bytes();
+                (Color32::from_rgba_premultiplied(r, g, b, a), false)
+            } else {
+                let format = &job.sections[glyph.section_index as usize].format;
+                (format.color, format.italics)
+            };
 
-            if format.italics {
+            if italics {
                 let idx = mesh.vertices.len() as u32;
                 mesh.add_triangle(idx, idx + 1, idx + 2);
                 mesh.add_triangle(idx + 2, idx + 1, idx + 3);

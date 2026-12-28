@@ -84,7 +84,7 @@ impl App {
 
     fn activity_button(&self, ui: &mut egui::Ui, icon: Icon, selected: bool, badge: usize) -> Response {
         self.activity_slot(ui, selected, badge, |painter, center, color| {
-            icons::paint(painter, icon, center, color, 1.45);
+            icons::paint_cached(painter, icon, center, color, 1.45);
         })
     }
 

@@ -126,10 +126,21 @@ fn wrong_root() -> String {
 }
 
 pub(super) fn verify_top(top: &Path, expected_git_dir: &[u8]) -> Result<(), String> {
+    verify_top_with(top, expected_git_dir, exec::read)
+}
+
+pub(super) fn verify_top_for_ignore(top: &Path, expected_git_dir: &[u8], deadline: std::time::Instant) -> Result<(), String> {
+    verify_top_with(top, expected_git_dir, |dir, args| {
+        let out = exec::bounded_read(dir, args, None, deadline)?;
+        if out.ok && out.stderr.is_empty() { Ok(out.stdout) } else { Err(wrong_root()) }
+    })
+}
+
+fn verify_top_with(top: &Path, expected_git_dir: &[u8], read: impl FnOnce(&Path, &[&str]) -> Result<Vec<u8>, String>) -> Result<(), String> {
     if !top.join(".git").exists() || real_root(top)? != top {
         return Err(wrong_root());
     }
-    let out = exec::read(top, &["rev-parse", "--is-inside-work-tree", "--show-cdup", "--absolute-git-dir"])?;
+    let out = read(top, &["rev-parse", "--is-inside-work-tree", "--show-cdup", "--absolute-git-dir"])?;
     let actual = out.strip_prefix(b"true\n\n").or_else(|| out.strip_prefix(b"true\r\n\r\n"));
     if actual == Some(expected_git_dir) { Ok(()) } else { Err(wrong_root()) }
 }

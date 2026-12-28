@@ -101,6 +101,10 @@ fn missing_folder(cwd: &Path) -> HostError {
     HostError::failed(crate::tr!("The working folder does not exist: {path}", path = cwd.display()))
 }
 
+fn untrusted_folder(cwd: &Path) -> HostError {
+    HostError::failed(crate::tr!("{name}: Untrusted folder", name = cwd.display()))
+}
+
 fn spec(cx: &CallCx, command: Vec<String>, cwd: Option<String>) -> Result<Spec, HostError> {
     let mut command = command.into_iter();
     let program = command.next().filter(|p| !p.trim().is_empty());
@@ -122,13 +126,13 @@ fn spec(cx: &CallCx, command: Vec<String>, cwd: Option<String>) -> Result<Spec, 
     let trust = if trusted_workspace {
         // The UI flag is only a hint. Recheck the actual shared trust store.
         if !cx.call.workspace_trusted {
-            return Err(HostError::failed("External programs require a trusted working folder."));
+            return Err(untrusted_folder(&cwd));
         }
         let trust = cx.services.env.workspace_trust.clone();
         #[cfg(test)]
         let trust = trust.or_else(|| Some(crate::trust::Trust::default()));
         let Some(trust) = trust else {
-            return Err(HostError::failed("External programs require a trusted working folder."));
+            return Err(untrusted_folder(&cwd));
         };
         Some(trust)
     } else { None };
@@ -137,10 +141,17 @@ fn spec(cx: &CallCx, command: Vec<String>, cwd: Option<String>) -> Result<Spec, 
     // Without a workspace, only the approved plugin directory is a valid root.
     // Reject lexical outsiders before inspecting any path components.
     let (canonical_root, cwd) = verified_under(&requested_root, &requested_cwd)
-        .map_err(|_| HostError::failed("External programs require a trusted working folder."))?;
-    if !cwd.is_dir()
-        || trust.as_ref().is_some_and(|trust| !trust.trusted_now(&canonical_root)) {
-        return Err(HostError::failed("External programs require a trusted working folder."));
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => missing_folder(&requested_cwd),
+            _ if !requested_cwd.starts_with(&requested_root) =>
+                HostError::failed(crate::tr!("Locations outside the open folder cannot be used")),
+            _ if requested_cwd.components().any(|c| matches!(c, std::path::Component::ParentDir)) =>
+                HostError::failed(crate::tr!("Paths containing \"..\" cannot be used")),
+            _ => HostError::failed(crate::tr!("Cannot resolve the path")),
+        })?;
+    if !cwd.is_dir() { return Err(missing_folder(&requested_cwd)); }
+    if trust.as_ref().is_some_and(|trust| !trust.trusted_now(&canonical_root)) {
+        return Err(untrusted_folder(&cwd));
     }
     let root_id = entry_id(&canonical_root).map_err(|_| missing_folder(&cwd))?;
     let cwd_id = entry_id(&cwd).map_err(|_| missing_folder(&cwd))?;
@@ -217,8 +228,11 @@ pub(crate) fn harden_environment(command: &mut Command, trusted_workspace: bool)
 impl Running {
     fn start(spec: &Spec, stdin: bool, sink: &TaskSink) -> Result<Self, HostError> {
         // 別のスレッドなので、ネットワークの場所でも UI は止まらない。
-        if sink.cancelled() || !spec.authorized() {
-            return Err(HostError::failed("External programs require a trusted working folder."));
+        if sink.cancelled() {
+            return Err(HostError::failed(crate::tr!("Operation cancelled")));
+        }
+        if !spec.authorized() {
+            return Err(untrusted_folder(&spec.cwd));
         }
         let mut command = Command::new(&spec.program);
         command
@@ -237,8 +251,11 @@ impl Running {
             command.env("GIT_CEILING_DIRECTORIES", spec.canonical_root.parent().and_then(|parent|
                 std::env::join_paths([parent]).ok()).ok_or_else(|| missing_folder(&spec.cwd))?);
         }
-        if sink.cancelled() || !spec.authorized() {
-            return Err(HostError::failed("External programs require a trusted working folder."));
+        if sink.cancelled() {
+            return Err(HostError::failed(crate::tr!("Operation cancelled")));
+        }
+        if !spec.authorized() {
+            return Err(untrusted_folder(&spec.cwd));
         }
         // 止めた状態で作ってジョブに入れてから動かすので、孫のプロセスも必ず止められる。
         // コンソールの窓も出さない。ジョブに入れられなければ起動しない。

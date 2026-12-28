@@ -432,7 +432,7 @@ The API has the same form as `workspace_*`, with **absolute paths beginning with
 
 | Function | Behavior |
 |---|---|
-| `process_exec(command, cb)` / `process_exec(command, options, cb)` | Runs to completion and passes `#{ code, stdout, stderr, truncated }` to `cb`. `command` is `["program", "argument", …]`. `options`: `#{ cwd: "sub", stdin: "…", timeout_ms: 10000 }` (default 60 seconds). Output up to 8 MB. On timeout, `result.ok` is `false`. |
+| `process_exec(command, cb)` / `process_exec(command, options, cb)` | Runs to completion and passes `#{ code, stdout, stderr, truncated }` to `cb`. `command` is `["program", "argument", …]`. `options`: `#{ cwd: "sub", stdin: "…", timeout_ms: 10000 }` (default 60 seconds). Rhai options share a roughly 4 MiB JSON conversion budget, including stdin and map overhead. Output up to 8 MB. On timeout, `result.ok` is `false`. |
 | `process_spawn(command, cb)` / `process_spawn(command, options, cb)` | Calls `cb` each time output arrives. `result.value` is `#{ type: "stdout" / "stderr", data }`, followed by `#{ type: "exit", code }` at the end (`result.done` is `true`). |
 | `process_write(task, text)` / `process_close(task)` | Writes to / closes the standard input of a process started with `process_spawn` |
 
@@ -447,7 +447,7 @@ The API has the same form as `workspace_*`, with **absolute paths beginning with
 |---|---|
 | `http_get(url, cb)` | GET |
 | `http_post(url, body, cb)` | POST (body is a string) |
-| `http_request(options, cb)` | `options`: `#{ url, method: "PUT", headers: #{ "Authorization": "…" }, body: "…", timeout_ms: 10000 }` |
+| `http_request(options, cb)` | Rhai options share a roughly 4 MiB JSON conversion budget, including body and map overhead. `options`: `#{ url, method: "PUT", headers: #{ "Authorization": "…" }, body: "…", timeout_ms: 10000 }` |
 
 The `result.value` passed to `cb` is `#{ status, headers, body, truncated }`. HTTP error statuses such as `404` are not treated as errors; inspect `status` instead. Connection failure or timeout (default 30 seconds) sets `result.ok` to `false`. Only `http://` and `https://` are supported, with a body limit of 16 MB. The response encoding follows the `charset` in `Content-Type`.
 
@@ -547,7 +547,7 @@ fn act() {
 
 - Names are relative paths within the folder, and the `.rhai` extension can be omitted. Only ASCII letters, digits, `_`, `-`, and the `/` separator can be used. `..`, absolute paths, drive names, and links that point outside the folder cannot be used.
 - Functions in this document (such as `notify`) can also be used within modules. They have the same permissions as the plugin itself.
-- A module is executed only once and its result is shared. Circular imports between modules cause an error. Each plugin can load up to 32 modules, including those currently being loaded, to a maximum depth of eight. Function recursion and imports consume the same execution budget, so combinations may stop at a shallower depth. The total module source limit is 8 MiB, with up to 64 import attempts per invocation.
+- A module is executed only once and its result is shared. Circular imports between modules cause an error. Each plugin can load up to 32 modules, including those currently being loaded, to a maximum depth of eight. Function recursion and imports consume the same execution budget, so combinations may stop at a shallower depth. The total module source limit is 8 MiB, with up to 64 uncached or failed import attempts per invocation (cached imports still consume the ordinary execution budget).
 
 ---
 
@@ -664,7 +664,7 @@ permissions = ["process"]           # 必須。ほかに必要なものも書く
 
 ### Using the SDK (Python / JavaScript)
 
-`sdk\python\rustcode.py` and `sdk\javascript\rustcode.js` are single-file libraries that handle communication (they use only the standard library; copy them into the plugin folder. They are included in the templates).
+[`sdk\python\rustcode.py`](https://github.com/nmk-3/RustCode/blob/main/sdk/python/rustcode.py) and [`sdk\javascript\rustcode.js`](https://github.com/nmk-3/RustCode/blob/main/sdk/javascript/rustcode.js) are single-file libraries that handle communication (they use only the standard library; copy them into the plugin folder. They are included in the templates).
 
 Because the tab or selection may change after an invocation, the examples in the external-process templates do not edit the original document; they open the result in a new tab. Templates that have already been created are not updated automatically.
 
@@ -799,7 +799,7 @@ Rhai-only features: string, JSON, regular-expression, and path helper functions 
 
 ## 10. Bundled Examples
 
-Only language packs (Section 14) are bundled in the `plugins` folder. Ready-to-run examples are in `sdk\examples\` (Python and JavaScript).
+Only language packs (Section 14) are bundled in the `plugins` folder. Windows packages include the SDK; on Linux and macOS, download examples and standalone SDK files from the source repository. Ready-to-run examples are in [`sdk\examples\`](https://github.com/nmk-3/RustCode/tree/main/sdk/examples) (Python and JavaScript).
 For Rhai plugins, use the templates generated by "Create New" in Extensions as examples.
 
 ## 11. Debugging and Troubleshooting

@@ -13,7 +13,7 @@ mod datetime;
 #[cfg(test)]
 mod foundation_tests;
 mod guard;
-pub(crate) use guard::{inside, private_write_lock, probe_is_safe, verified_under};
+pub(crate) use guard::{inside, private_write_lock, probe_is_safe, settings_path, verified_under};
 mod host;
 mod install;
 mod log;
@@ -275,6 +275,21 @@ pub(crate) struct RuntimeUpdateDetails {
     pub(crate) installed_version: String,
     pub(crate) description: String,
     pub(crate) release_url: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct RuntimeUpdateFailure {
+    pub(crate) message: String,
+    /// True only when the previous runtime was restarted after the failed update.
+    pub(crate) restarted: bool,
+}
+
+impl From<String> for RuntimeUpdateFailure {
+    fn from(message: String) -> Self { Self { message, restarted: false } }
+}
+
+impl From<&str> for RuntimeUpdateFailure {
+    fn from(message: &str) -> Self { message.to_owned().into() }
 }
 
 fn official_runtime_release_url(tag: &str) -> Option<String> {
@@ -852,7 +867,7 @@ impl PluginHost {
         self.runtime_updates.pending = None;
     }
 
-    pub(crate) fn confirm_runtime_update(&mut self) -> Result<String, String> {
+    pub(crate) fn confirm_runtime_update(&mut self) -> Result<String, RuntimeUpdateFailure> {
         let ready = self.runtime_updates.pending.take().ok_or("No pending official plugin update")?;
         let id = ready.installed.id.as_str();
         let index = self.plugins.iter().position(|p| !p.bundled && p.id == id
@@ -882,7 +897,7 @@ impl PluginHost {
             self.plugins[index].error = Some(error.clone());
             self.register_contributions();
             self.register_translations();
-            return Err(error);
+            return Err(error.into());
         }
         let lease = self.plugins[index]._storage_owner.take().ok_or("Missing plugin owner lease")?;
         if let Err(error) = lease.unlock().and_then(|_| exclusive.try_lock().map_err(std::io::Error::other)) {
@@ -905,7 +920,10 @@ impl PluginHost {
                 self.register_contributions();
                 self.register_translations();
             }
-            return Err(error.to_string());
+            return Err(RuntimeUpdateFailure {
+                message: error.to_string(),
+                restarted: self.plugins[index].runtime.is_some(),
+            });
         }
         drop(lease);
         let lease = exclusive;
@@ -932,12 +950,19 @@ impl PluginHost {
                 && official_bundle::verify_tree(&ready.dir, &ready.installed, &ready.installed_receipt_bytes).is_ok()
             {
                 self.start(index);
+                // A successful revocation is durable even if applying files
+                // failed. The verified old plugin may request fresh consent;
+                // never reinstate an authorization for it automatically.
+                self.request_review(id);
             } else {
                 self.plugins[index].error = Some(error.clone());
             }
             self.register_contributions();
             self.register_translations();
-            return Err(error);
+            return Err(RuntimeUpdateFailure {
+                message: error,
+                restarted: self.plugins[index].runtime.is_some(),
+            });
         }
         // Rebuild only this plugin. A verified replacement must not cause
         // unrelated installed runtimes to receive another startup event.
@@ -960,7 +985,7 @@ impl PluginHost {
                 self.register_contributions();
                 self.register_translations();
                 self.refresh_runtime_candidates();
-                return Err(format!("The files were updated, but plugin activation was blocked: {error}"));
+                return Err(format!("The files were updated, but plugin activation was blocked: {error}").into());
             }
         };
         let old = &mut self.plugins[index];

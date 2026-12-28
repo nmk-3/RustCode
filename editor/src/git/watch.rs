@@ -8,16 +8,22 @@ use notify::{EventKind, RecursiveMode, Watcher};
 
 use super::exec;
 
+#[derive(Default)]
+struct Changes {
+    at: Option<Instant>,
+    ignore: bool,
+}
+
 pub struct Watch {
     _watcher: notify::RecommendedWatcher,
     /// まだ反映していない変更のうち、最初に気づいた時刻。
-    changed: Arc<Mutex<Option<Instant>>>,
+    changed: Arc<Mutex<Changes>>,
     degraded: Arc<AtomicBool>,
 }
 
 impl Watch {
     pub fn start(top: &Path, ctx: egui::Context) -> Option<Self> {
-        let changed = Arc::new(Mutex::new(None));
+        let changed = Arc::new(Mutex::new(Changes::default()));
         // 作業ツリーを分けている場合、git の状態は作業ツリーの外にある。
         let dot = top.join(".git");
         let linked = (!dot.is_dir()).then(|| exec::own_git_dir(top)).flatten().map(|own| {
@@ -45,12 +51,16 @@ impl Watch {
                 }
                 Err(_) => true,
             };
-            if relevant
-                && let Ok(mut changed) = shared.lock()
-                && changed.is_none()
-            {
-                *changed = Some(Instant::now());
-                ctx.request_repaint();
+            if relevant && let Ok(mut changed) = shared.lock() {
+                changed.ignore |= match &event {
+                    Ok(event) => event.need_rescan()
+                        || event.paths.iter().any(|path| ignore_matters(&git_dirs, path, &event.kind)),
+                    Err(_) => true,
+                };
+                if changed.at.is_none() {
+                    changed.at = Some(Instant::now());
+                    ctx.request_repaint();
+                }
             }
         }, notify::Config::default().with_follow_symlinks(false)).ok()?;
         let mut watch = |path: &Path, mode| {
@@ -61,9 +71,11 @@ impl Watch {
         // metadata monitors. Periodic status refresh covers any missing paths.
         if let Some((own, common)) = linked {
             watch(&own, RecursiveMode::NonRecursive);
+            if own.join("info").is_dir() { watch(&own.join("info"), RecursiveMode::NonRecursive); }
             if let Some(common) = common {
                 watch(&common, RecursiveMode::NonRecursive);
                 watch(&common.join("refs"), RecursiveMode::Recursive);
+                if common.join("info").is_dir() { watch(&common.join("info"), RecursiveMode::NonRecursive); }
             }
         } else if degraded.load(Ordering::Acquire) && dot.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             watch(&dot, RecursiveMode::NonRecursive);
@@ -79,13 +91,11 @@ impl Watch {
     }
 
     pub fn changed_at(&self) -> Option<Instant> {
-        self.changed.lock().ok().and_then(|c| *c)
+        self.changed.lock().ok().and_then(|c| c.at)
     }
 
-    pub fn clear(&self) {
-        if let Ok(mut changed) = self.changed.lock() {
-            *changed = None;
-        }
+    pub fn clear(&self) -> bool {
+        self.changed.lock().map(|mut changed| std::mem::take(&mut *changed).ignore).unwrap_or(true)
     }
 }
 
@@ -110,12 +120,36 @@ fn matters(git_dirs: &[PathBuf], path: &Path) -> bool {
         return false;
     }
     inside.starts_with("refs")
-        || ["index", "HEAD", "MERGE_HEAD", "packed-refs"].iter().any(|name| inside == Path::new(name))
+        || ["index", "HEAD", "MERGE_HEAD", "packed-refs", "config", "config.worktree", "commondir", "info", "info/exclude"]
+            .iter().any(|name| inside == Path::new(name))
+}
+
+// Ordinary worktree file writes do not affect ignore rules. Structural
+// events can replace a rule subtree/entry type, and the index affects tracking.
+fn ignore_matters(git_dirs: &[PathBuf], path: &Path, kind: &EventKind) -> bool {
+    if let Some(inside) = git_dirs.iter().find_map(|dir| path.strip_prefix(dir).ok()) {
+        return ["index", "HEAD", "config", "config.worktree", "commondir", "info", "info/exclude"]
+            .iter().any(|name| inside == Path::new(name));
+    }
+    path.file_name().is_some_and(|name| name == ".gitignore")
+        || matches!(kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_)) | EventKind::Any | EventKind::Other)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_build_content_writes_do_not_invalidate_ignore_rules() {
+        use notify::event::{DataChange, ModifyKind};
+        let repo = Path::new("repo");
+        let git = [repo.join(".git")];
+        let content = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+        assert!(!ignore_matters(&git, &repo.join("target/build.log"), &content));
+        for path in ["sub/.gitignore", ".git/index", ".git/info/exclude", ".git/config"] {
+            assert!(ignore_matters(&git, &repo.join(path), &content), "{path}");
+        }
+    }
 
     #[test]
     fn only_meaningful_git_files_trigger() {
@@ -126,6 +160,8 @@ mod tests {
             (".git/index", true),
             (".git/index.lock", false),
             (".git/HEAD", true),
+            (".git/config", true),
+            (".git/info/exclude", true),
             (".git/refs/heads/main", true),
             (".git/objects/ab/cd", false),
             (".git", false),

@@ -296,8 +296,25 @@ impl App {
             self.notify(t_dyn(error));
             return false;
         }
+        #[cfg(windows)]
+        let opened_path = {
+            use std::path::{Component, Prefix};
+            // Only ordinary physical DOS paths, not an opened mapped-drive/
+            // UNC alias. Keep verbatim-only names and inaccessible spellings.
+            let ordinary = crate::lsp::normalize_path(&real);
+            if matches!(real.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+                && crate::lsp::path_key(&ordinary) == crate::lsp::path_key(&real)
+                && ordinary.canonicalize().is_ok_and(|actual| actual == real)
+            {
+                ordinary
+            } else {
+                real
+            }
+        };
+        #[cfg(not(windows))]
+        let opened_path = real;
         let before = std::mem::replace(&mut self.plugin_opening, true);
-        let opened = self.open_file(&real);
+        let opened = self.open_file(&opened_path);
         self.plugin_opening = before;
         opened
     }

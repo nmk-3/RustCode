@@ -211,19 +211,25 @@ impl PaintedSelection {
 /// The eager selector recolors a *vertex* interval, not a Unicode scalar
 /// interval: invisible glyphs can refer to the next vertex, or the background
 /// quad appended for this row. Match that rule without copying a row mesh.
-fn minimap_color(row: &Row, vertex: usize, selected: Option<(Range<usize>, PaintedSelection)>, fallback: Color32) -> Color32 {
+fn minimap_color(row: &Row, vertex: usize, selected: Option<(Range<usize>, PaintedSelection)>, fallback: Color32,
+    virtual_vertex: Option<(Option<Color32>, usize)>,
+) -> Color32 {
     if let Some((cols, selection)) = selected {
-        let vertex_of = |i: usize| row.glyphs.get(i).map_or(row.visuals.glyph_vertex_range.end, |g| g.first_vertex as usize);
+        let glyph_end = virtual_vertex.map_or(row.visuals.glyph_vertex_range.end, |(_,end)| end);
+        let vertex_of = |i: usize| row.glyphs.get(i).map_or(glyph_end, |g| g.first_vertex as usize);
         if !row.glyphs.is_empty() && (vertex_of(cols.start)..vertex_of(cols.end)).contains(&vertex) {
             return selection.foreground;
         }
         // The eager paint appends a background quad even on empty rows.
         // On already-painted rows the quad is already in the mesh.
-        if vertex == row.visuals.mesh.vertices.len() {
+        if vertex == virtual_vertex.map_or(row.visuals.mesh.vertices.len(), |(_,end)| end) {
             return selection.background;
         }
     }
-    row.visuals.mesh.vertices.get(vertex).map_or(fallback, |v| v.color)
+    virtual_vertex.map_or_else(
+        || row.visuals.mesh.vertices.get(vertex).map_or(fallback, |v| v.color),
+        |(color,_)| color.unwrap_or(fallback),
+    )
 }
 
 /// ミニマップを描き、クリックやドラッグで指定されたスクロール位置を返す。
@@ -277,9 +283,13 @@ pub(super) fn minimap(
             }
         };
         let selected = painted_selection.and_then(|s| s.columns(i, row.char_count_excluding_newline().0).map(|cols| (cols,s)));
-        // Only selected minimap rows with skipped mesh work need a temporary
-        // real row. The visible editor mesh and all unselected rows stay as is.
-        let sampled = (selected.is_some() && row.char_count_excluding_newline().0 > 0
+        // Rich undecorated rows already retain the exact eager virtual
+        // vertex indices and colors, including zero-ink scalars and selection
+        // boundaries. Only the old plain path may require materialization.
+        let mut direct_colors = row.rich_editor_sample_colors();
+        let direct_end = row.rich_editor_vertex_end();
+        let sampled = (direct_end.is_none() && selected.is_some()
+            && row.char_count_excluding_newline().0 > 0
             && row.visuals.mesh.vertices.is_empty()).then(|| {
                 ui.fonts_mut(|fonts| {
                     galley.editor_row_for_sampling(i,fonts).unwrap_or_else(|| {
@@ -292,11 +302,13 @@ pub(super) fn minimap(
             });
         let metrics = sampled.as_deref().unwrap_or(&row.row);
         for (ch, x, advance, first_vertex) in metrics.cell_metrics().take(MINI_COLUMNS) {
+            let direct = direct_colors.as_mut().zip(direct_end).map(|(colors,end)| (colors.next().flatten(),end));
             if ch.is_whitespace() {
                 flush(run.take());
                 continue;
             }
-            let color = minimap_color(metrics, first_vertex as usize, selected.clone(), theme.text).gamma_multiply(0.7);
+            let color = minimap_color(metrics, first_vertex as usize, selected.clone(), theme.text, direct)
+                .gamma_multiply(0.7);
             let left = row.pos.x + x;
             let right = left + advance;
             match &mut run {
@@ -397,7 +409,7 @@ mod tests {
                                     if ch.is_whitespace() {continue;}
                                     let expected = reference.rows[i].visuals.mesh.vertices.get(rv as usize)
                                         .map_or(ink, |v| v.color);
-                                    assert_eq!(minimap_color(row,v as usize,selected.clone(),ink),expected,
+                                    assert_eq!(minimap_color(row,v as usize,selected.clone(),ink,None),expected,
                                         "row={i} ch={ch:?} styled={styled} wrap={wrap} range={range:?}");
                                     checked+=1;
                                 }
@@ -412,5 +424,234 @@ mod tests {
                 }
             }
         }).textures_delta.clear();
+    }
+    #[test]
+    fn rich_deferred_exact_rows_tessellation_and_minimap() {
+        use egui::epaint::{ClippedShape, Tessellator, text::{FontDefinitions, Fonts, TextOptions, ViewportKey}};
+        use egui::epaint::text::cursor::CCursor;
+        let options = TextOptions::default();
+        let mut fonts = Fonts::new(options, FontDefinitions::default());
+        fonts.begin_pass(options, ViewportKey::default());
+        for dpi in [1.0, 1.25, 2.0] {
+            let mut view = fonts.with_pixels_per_point(dpi);
+            for width in [f32::INFINITY, 82.0] {
+                for decorated in [false, true] {
+                    let mut job = LayoutJob {
+                        keep_trailing_whitespace: true,
+                        wrap: egui::epaint::text::TextWrapping { max_width: width, ..Default::default() },
+                        ..Default::default()
+                    };
+                    let mut fmt = TextFormat { font_id: FontId::monospace(14.0), line_height: Some(19.0), ..Default::default() };
+                    // Different-color child paragraphs with identical geometry
+                    // must never alias the old single-format compact cache.
+                    fmt.color = Color32::WHITE;
+                    job.append("same same same\n", 0.0, fmt.clone());
+                    fmt.color = Color32::from_rgba_premultiplied(55, 82, 99, 128);
+                    job.append("same same same\n", 0.0, fmt.clone());
+                    for i in 0..16 {
+                        fmt.color = Color32::from_rgb(42 + i, 95, 182);
+                        job.append("ffi -> a\t日 e\u{301} ", 0.0, fmt.clone());
+                        fmt.color = Color32::PLACEHOLDER;
+                        fmt.extra_letter_spacing = 1.25;
+                        job.append("🦀\u{200b} 한국어  ", 0.0, fmt.clone());
+                        fmt.extra_letter_spacing = 0.0;
+                        fmt.color = Color32::from_rgba_premultiplied(15, 20, 10, 0);
+                        job.append("-> tail\n\n", 0.0, fmt.clone());
+                    }
+                    if decorated {
+                        job.sections[1].format.italics = true;
+                        job.sections[2].format.background = Color32::DARK_GRAY;
+                        job.sections[2].format.underline = egui::Stroke::new(1.0, Color32::YELLOW);
+                    }
+                    let full = view.layout_job(job.clone());
+                    // Existing plain and generic entry points remain eager
+                    // for multisection jobs (including >1 MiB tabbed files).
+                    assert!(Arc::ptr_eq(&view.layout_editor_metrics(job.clone()), &full));
+                    let base = view.layout_rich_editor_metrics(job.clone());
+                    if decorated {
+                        assert!(Arc::ptr_eq(&base, &full)); // unsupported styles stay eager
+                        continue;
+                    }
+                    assert_eq!(base.num_vertices, 0);
+                    assert_eq!(base.num_indices, 0);
+                    assert_eq!((base.rect, base.mesh_bounds, base.intrinsic_size(), base.end()),
+                               (full.rect, full.mesh_bounds, full.intrinsic_size(), full.end()));
+                    assert_eq!(base.rows.len(), full.rows.len());
+                    for (i, (a, b)) in base.rows.iter().zip(&full.rows).enumerate() {
+                        assert_eq!((a.pos, a.ends_with_newline, a.size, a.visuals.mesh_bounds),
+                                   (b.pos, b.ends_with_newline, b.size, b.visuals.mesh_bounds));
+                        assert_eq!(a.text(), b.text());
+                        assert_eq!(a.cell_metrics().map(|(c,x,w,_)| (c,x.to_bits(),w.to_bits())).collect::<Vec<_>>(),
+                                   b.cell_metrics().map(|(c,x,w,_)| (c,x.to_bits(),w.to_bits())).collect::<Vec<_>>());
+                        let actual = base.editor_row_for_sampling(i, &mut view).unwrap();
+                        assert_eq!(actual.visuals, b.visuals, "row={i} width={width} dpi={dpi}");
+                        assert_eq!(actual.cell_metrics().collect::<Vec<_>>(), b.cell_metrics().collect::<Vec<_>>());
+                        if let Some(colors) = a.rich_editor_sample_colors() {
+                            assert_eq!(a.rich_editor_vertex_end(), Some(b.visuals.glyph_vertex_range.end));
+                            assert_eq!(a.cell_metrics().collect::<Vec<_>>(), b.cell_metrics().collect::<Vec<_>>());
+                            assert_eq!(colors.collect::<Vec<_>>(),
+                                b.glyphs.iter().map(|g| b.visuals.mesh.vertices.get(g.first_vertex as usize).map(|v| v.color)).collect::<Vec<_>>());
+                        }
+                        assert!(actual.glyphs.iter().zip(&b.glyphs).all(|(x,y)| x.is_color == y.is_color));
+                    }
+                    for i in 0..=job.text.chars().count() {
+                        let c = CCursor::new(i);
+                        let rect = base.pos_from_cursor(c);
+                        assert_eq!(rect, full.pos_from_cursor(c));
+                        assert_eq!(base.cursor_from_pos(rect.center().to_vec2()), full.cursor_from_pos(rect.center().to_vec2()));
+                    }
+                    for top in [0.0, 22.0, base.size().y / 2.0, (base.size().y - 95.0).max(0.0)] {
+                        let bottom = top + 95.0;
+                        let mut clipped = base.clone();
+                        Galley::prepare_editor_meshes(&mut clipped, &mut view, top, bottom);
+                        let clip = Rect::from_min_max(pos2(-2.0, top), pos2(1000.0, bottom));
+                        let make = |galley: Arc<Galley>| ClippedShape::new(clip,
+                            egui::epaint::TextShape::new(pos2(0.0,0.0),galley,Color32::RED)
+                        );
+                        let draw = |galley| Tessellator::new(dpi, Default::default(), [2048,2048], Vec::new())
+                            .tessellate_shapes(vec![make(galley)]);
+                        let a = draw(full.clone());
+                        let b = draw(clipped.clone());
+                        assert_eq!(a.len(), b.len());
+                        for (a,b) in a.iter().zip(&b) {
+                            assert_eq!(a.clip_rect, b.clip_rect);
+                            match (&a.primitive, &b.primitive) {
+                                (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) => {
+                                    assert_eq!(a, b, "viewport top={top} width={width} dpi={dpi}");
+                                }
+                                _ => panic!("text unexpectedly generated a non-mesh primitive"),
+                            }
+                        }
+                        for range in [
+                            CCursorRange::two(CCursor::new(0), CCursor::new(0)),
+                            CCursorRange::two(CCursor::new(0), full.end()),
+                            CCursorRange::two(CCursor::new(19), CCursor::new(4)),
+                            CCursorRange::two(CCursor::new(33), CCursor::new(job.text.chars().count()-5)),
+                        ] {
+                            let mut reference = full.clone();
+                            let visuals = egui::Visuals::dark();
+                            paint_text_selection(&mut reference,&visuals,&range,None);
+                            let [lo,hi] = range.sorted_cursors();
+                            let selection = (!range.is_empty()).then(|| PaintedSelection::new((
+                                [full.layout_from_cursor(lo),full.layout_from_cursor(hi)],
+                                visuals.selection.stroke.color,visuals.selection.bg_fill
+                            )));
+                            for (i,p) in clipped.rows.iter().enumerate() {
+                                let selected = selection.and_then(|s| s.columns(i,p.char_count_excluding_newline().0)
+                                    .map(|cols| (cols,s)));
+                                let mut direct_colors = p.rich_editor_sample_colors();
+                                let direct_end = p.rich_editor_vertex_end();
+                                let row = &p.row;
+                                for ((ch, x, advance, v), (rch,rx,radvance,rv)) in row.cell_metrics().take(MINI_COLUMNS)
+                                    .zip(reference.rows[i].cell_metrics().take(MINI_COLUMNS))
+                                {
+                                    let direct = direct_colors.as_mut().zip(direct_end).map(|(colors,end)| (colors.next().flatten(),end));
+                                    assert_eq!((ch,x,advance),(rch,rx,radvance));
+                                    if ch.is_whitespace() { continue; }
+                                    let expected = reference.rows[i].visuals.mesh.vertices.get(rv as usize)
+                                        .map_or(Color32::GRAY, |v| v.color);
+                                    let actual = minimap_color(row,v as usize,selected.clone(),Color32::GRAY,direct);
+                                    assert_eq!(actual,expected,
+                                        "minimap row={i} ch={ch:?} width={width} top={top} dpi={dpi} range={range:?}");
+                                }
+                            }
+                        }
+                    }
+                    // Relayout the same job after a different paint viewport:
+                    // remains canonical and shares exact immutable row data.
+                    assert!(Arc::ptr_eq(&view.layout_rich_editor_metrics(job), &base));
+                    assert_eq!(base.num_vertices, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rich_deferred_long_invisible_run_has_exact_vertex_samples() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |ui| {
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = f32::INFINITY;
+            let mut fmt = TextFormat { font_id: FontId::monospace(14.0), color: Color32::WHITE, ..Default::default() };
+            job.append("word",0.0,fmt.clone());
+            fmt.color = Color32::RED;
+            job.append(&" \t\u{200b}".repeat(4096),0.0,fmt.clone());
+            fmt.color = Color32::LIGHT_BLUE;
+            job.append("end",0.0,fmt.clone());
+            fmt.color = Color32::GREEN;
+            job.append(&"\u{200b} ".repeat(4096),0.0,fmt);
+            let eager = ui.fonts_mut(|f| f.layout_job(job.clone()));
+            let deferred = ui.fonts_mut(|f| f.layout_rich_editor_metrics(job));
+            assert_eq!(deferred.num_vertices, 0);
+            let a = &eager.rows[0];
+            let b = &deferred.rows[0];
+            assert_eq!(a.cell_metrics().collect::<Vec<_>>(), b.cell_metrics().collect::<Vec<_>>());
+            assert_eq!(b.rich_editor_vertex_end(),Some(a.visuals.glyph_vertex_range.end));
+            assert_eq!(b.rich_editor_sample_colors().unwrap().collect::<Vec<_>>(),
+                       a.glyphs.iter().map(|g| a.visuals.mesh.vertices.get(g.first_vertex as usize).map(|v| v.color)).collect::<Vec<_>>());
+            assert_eq!(ui.fonts_mut(|f| deferred.editor_row_for_sampling(0,f).unwrap()).visuals,a.visuals);
+        }).textures_delta.clear();
+    }
+
+}
+
+
+#[cfg(test)]
+#[test]
+fn evening_review_real_minimap_mesh_matches_eager_for_rich_rows() {
+    use egui::epaint::text::{LayoutJob, TextFormat, cursor::CCursor};
+    use egui::text_selection::{CCursorRange, visuals::paint_text_selection};
+    // This test invokes minimap() itself, not a separate reimplementation of
+    // its loop. Tabs, spaces, zero-width and combining marks cross color runs.
+    let render = |job:&LayoutJob, theme:&Theme, selected:bool, offset:f32, deferred:bool| {
+        let ctx=egui::Context::default();
+        let rect=Rect::from_min_size(pos2(10.,10.),vec2(84.,176.));
+        let raw=egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(700.,400.))),..Default::default()};
+        let output=ctx.run_ui(raw,|ui|{
+            let full=ui.fonts_mut(|f| f.layout_job(job.clone()));
+            let range=CCursorRange::two(CCursor::new(0),full.end());
+            let visuals=if theme.dark {egui::Visuals::dark()} else {egui::Visuals::light()};
+            let mut galley=if deferred { ui.fonts_mut(|f|f.layout_rich_editor_metrics(job.clone())) } else { full.clone() };
+            let painted=if deferred {
+                assert!(galley.rows.iter().any(|r|r.needs_rich_editor_sampling()));
+                // Keep offscreen rich rows deferred, like the editor, while
+                // materializing visible text in the current viewport.
+                ui.fonts_mut(|f| Galley::prepare_editor_meshes(&mut galley,f,offset,offset+80.));
+                selected.then(|| {
+                    let [lo,hi]=range.sorted_cursors();
+                    PaintedSelection::new(([full.layout_from_cursor(lo),full.layout_from_cursor(hi)],
+                        visuals.selection.stroke.color,visuals.selection.bg_fill))
+                })
+            } else {
+                if selected { paint_text_selection(&mut galley,&visuals,&range,None); }
+                None
+            };
+            let scroll=Scroll{offset,view:80.,content:galley.size().y};
+            minimap(ui,rect,theme,&galley,scroll,19.0,8.0,&mut None,&[],painted);
+        });
+        let mesh=output.shapes.into_iter().find_map(|s| {
+            if s.clip_rect==rect && let egui::Shape::Mesh(mesh)=s.shape { Some(mesh) } else { None }
+        }).expect("actual minimap ink mesh");
+        assert!(!mesh.vertices.is_empty());
+        mesh
+    };
+    for wrap in [f32::INFINITY,85.] {
+        let mut job=LayoutJob::default();
+        job.wrap.max_width=wrap;
+        let mut fmt=TextFormat { font_id:FontId::monospace(14.0),line_height:Some(19.0),color:Color32::GREEN,..Default::default() };
+        for _ in 0..320 {
+            fmt.color=Color32::GREEN;job.append("a\t 日 e\u{301} ",0.0,fmt.clone());
+            fmt.color=Color32::from_rgb(190,70,120);job.append("🦀\u{200b} xyz \u{200b}\n\n",0.0,fmt.clone());
+        }
+        assert!(job.text.len()>=8192);
+        for theme in [Theme::dark(),Theme::light()] {
+            for selected in [false,true] {
+                for offset in [0.,700.,4000.] {
+                    assert_eq!(render(&job,&theme,selected,offset,false),
+                               render(&job,&theme,selected,offset,true),
+                               "wrap={wrap} selected={selected} offset={offset}");
+                }
+            }
+        }
     }
 }

@@ -792,6 +792,30 @@ fn menus_open_inside_the_window_and_are_readable() {
 }
 
 #[test]
+fn about_close_is_centered_and_dismisses_the_original_dialog() {
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    for theme in ["Dark Modern", "Nord", "Light Modern"] {
+        h.app.settings.theme = theme.to_owned();
+        h.app.apply_theme(&ctx);
+        for (size, ppp) in [(SMALL, 1.0), (SMALL, 2.0), (NORMAL, 1.0)] {
+            h.app.run_command("help.about", Some(&ctx));
+            let shot = audit::settle(&mut h, size, ppp);
+            let title = center_of(&shot, "RustCode");
+            let version = center_of(&shot, &format!("Version {}", env!("CARGO_PKG_VERSION")));
+            let close = center_of(&shot, "Close");
+            assert!((close.x - title.x).abs() <= 2.0, "{theme} {size:?} x{ppp}: close {close:?}, title {title:?}");
+            assert!(close.y > version.y);
+            assert!(shot.find("A code editor built with Rust and egui.").is_some());
+            assert!(shot.find("Plugins can be written as Rhai scripts or in other languages.").is_some());
+            audit::click(&mut h, size, ppp, close);
+            audit::settle(&mut h, size, ppp);
+            assert!(h.app.dialog.is_none(), "{theme} x{ppp}: Close must dismiss");
+        }
+    }
+}
+
+#[test]
 fn the_new_plugin_and_other_dialogs_fit_and_are_readable() {
     let ws = tricky_workspace("dialogs");
     let mut h = harness_with(&ws);

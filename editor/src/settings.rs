@@ -213,18 +213,22 @@ impl Settings {
     /// Persist only changes made in this editor since its last successful
     /// save/load. Another editor's untouched settings must not be overwritten.
     pub(crate) fn save_delta(&self, baseline: &Self, path: &Path) -> io::Result<()> {
+        let resolved = crate::plugin::settings_path(path)?;
+        let path = resolved.path();
         let lock = crate::plugin::private_write_lock(&path.with_extension("json.write-lock"))?;
+        let verify = || { resolved.verify()?; lock.verify(path) };
+        verify()?;
         let live = match std::fs::read_to_string(path) {
             Ok(text) => Self::parse_with_default(&text, self.default_theme)
                 .ok_or(io::ErrorKind::InvalidData)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                lock.verify(path)?;
+                verify()?;
                 return self.save_to(path);
             }
             Err(e) => return Err(e),
         };
         let merged = self.merge_delta(baseline, &live)?;
-        lock.verify(path)?;
+        verify()?;
         merged.save_to(path)
     }
 
@@ -236,7 +240,8 @@ impl Settings {
         let after = after.as_object().ok_or(io::ErrorKind::InvalidData)?;
         let target = merged.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
         for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-            if matches!(key.as_str(), "disabled_plugins" | "shortcut_overrides") || before.get(key) == after.get(key) { continue; }
+            if matches!(key.as_str(), "disabled_plugins" | "shortcut_overrides" | "recent_folders" | "recent_commands")
+                || before.get(key) == after.get(key) { continue; }
             match after.get(key) {
                 Some(value) => { target.insert(key.clone(), value.clone()); }
                 None => { target.remove(key); }
@@ -259,6 +264,8 @@ impl Settings {
                 None => { merged.shortcut_overrides.remove(key); }
             }
         }
+        merge_recent(&baseline.recent_folders, &self.recent_folders, &mut merged.recent_folders, MAX_RECENT_FOLDERS);
+        merge_recent(&baseline.recent_commands, &self.recent_commands, &mut merged.recent_commands, MAX_RECENT_COMMANDS);
         merged.sanitize();
         Ok(merged)
     }
@@ -266,6 +273,35 @@ impl Settings {
     fn save_to(&self, path: &Path) -> io::Result<()> {
         crate::document::write_encoded_file(path, &serde_json::to_vec_pretty(self)?, crate::document::Encoding::Utf8)
     }
+}
+
+/// A sequence of remember operations moves entries to the front. Distinguish
+/// the promoted prefix from the longest suffix still in baseline order, so a
+/// stale window never re-promotes all of its old entries over another window's
+/// recent work. Missing entries below the capacity are explicit removals;
+/// a full list may have evicted its baseline tail rather than removed it.
+fn merge_recent<T: Eq + Clone>(before: &[T], after: &[T], live: &mut Vec<T>, limit: usize) {
+    if before == after { return; }
+    let mut prefix = after.len();
+    let mut end = before.len();
+    let mut last_retained = None;
+    while prefix != 0 {
+        let Some(index) = before[..end].iter().rposition(|entry| entry == &after[prefix - 1]) else { break };
+        last_retained.get_or_insert(index);
+        end = index;
+        prefix -= 1;
+    }
+    // Do not delete an independently promoted item merely because the local
+    // list was full and happened to evict its old tail.
+    live.retain(|entry| {
+        let Some(index) = before.iter().position(|old| old == entry) else { return true };
+        after.contains(entry) || (after.len() == limit && last_retained.is_none_or(|last| index > last))
+    });
+    for item in after[..prefix].iter().rev() {
+        live.retain(|entry| entry != item);
+        live.insert(0, item.clone());
+    }
+    live.truncate(limit);
 }
 
 /// 起動を繰り返しても同じ控えは増やさない。別のウィンドウが先に作った場合も上書きしない。
@@ -314,6 +350,124 @@ mod tests {
         assert_eq!(saved.theme, "Light Modern");
         assert_eq!(saved.font_size, 20.0);
         assert_eq!(saved.disabled_plugins, BTreeSet::from(["first".into(), "second".into()]));
+    }
+
+
+    #[test]
+    fn night_review_settings_recent_histories_merge_across_windows() {
+        let dir = crate::paths::TempDir::new("recent-merge-a9-4");
+        let path = dir.0.join("settings.json");
+        let mut base = Settings::default();
+        let old = dir.0.join("old");
+        let first_folder = dir.0.join("first");
+        let second_folder = dir.0.join("second");
+        base.remember_folder(&old);
+        base.remember_command("old.command");
+        base.save_to(&path).unwrap();
+        let mut first = base.clone();
+        first.remember_folder(&first_folder);
+        first.remember_command("first.command");
+        first.save_delta(&base, &path).unwrap();
+        let mut second = base.clone();
+        second.remember_folder(&second_folder);
+        second.remember_command("second.command");
+        second.save_delta(&base, &path).unwrap();
+        let saved = Settings::read(&path).unwrap();
+        assert_eq!(saved.recent_folders, vec![second_folder, first_folder, old]);
+        assert_eq!(saved.recent_commands, ["second.command", "first.command", "old.command"]);
+    }
+
+    #[test]
+    fn recent_merge_preserves_external_order_and_explicit_removals() {
+        let mut live = vec!["external", "b", "a", "c"];
+        merge_recent(&["a", "b", "c"], &["c", "a", "b"], &mut live, 5);
+        assert_eq!(live, ["c", "external", "b", "a"]);
+        merge_recent(&["a", "b", "c"], &["a", "c"], &mut live, 5);
+        assert_eq!(live, ["c", "external", "a"]);
+        let mut full = vec!["d", "other", "a", "b"];
+        merge_recent(&["a", "b", "c", "d"], &["new", "a", "b", "c"], &mut full, 4);
+        assert_eq!(full, ["new", "d", "other", "a"]);
+        let mut mixed = vec!["outside", "a", "b", "c", "d"];
+        merge_recent(&["a", "b", "c", "d"], &["new", "a", "c", "d"], &mut mixed, 4);
+        assert_eq!(mixed, ["new", "outside", "a", "c"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn night_review_settings_save_relocated_user_owned_parent() {
+        // A profile fixture, not the actual app data, gives the same inherited
+        // ACLs as a user's relocated configuration folder.
+        let home = std::env::home_dir().unwrap();
+        let temp = tempfile::tempdir_in(&home).unwrap();
+        let real = temp.path().join("physical");
+        std::fs::create_dir(&real).unwrap();
+        let junction = temp.path().join("alias");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"])
+            .arg(&junction).arg(&real).output().unwrap();
+        assert!(made.status.success(), "junction fixture: {made:?}");
+        let base = Settings::default();
+        let path = real.join("settings.json");
+        base.save_to(&path).unwrap();
+        let mut first = base.clone();
+        first.font_size = 20.0;
+        first.save_delta(&base, &path).unwrap();
+        let mut alias = base.clone();
+        alias.theme = "Light Modern".into();
+        let outcome = alias.save_delta(&base, &junction.join("settings.json"));
+        // Explicitly remove only our junction, before asserting on the result.
+        std::fs::remove_dir(&junction).unwrap();
+        assert!(outcome.is_ok(), "relocated settings save: {outcome:?}");
+        let saved = Settings::read(&path).unwrap();
+        assert_eq!(saved.theme, "Light Modern");
+        assert_eq!(saved.font_size, 20.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_alias_is_private_and_leaf_links_remain_rejected() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let physical = root.join("physical");
+        let foreign = root.join("shared");
+        for folder in [&physical, &foreign] { std::fs::create_dir(folder).unwrap(); }
+        std::fs::set_permissions(&physical, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let alias = root.join("alias");
+        symlink(&physical, &alias).unwrap();
+        let unsafe_alias = foreign.join("alias");
+        symlink(&physical, &unsafe_alias).unwrap();
+        let base = Settings::default();
+        let path = physical.join("settings.json");
+        base.save_to(&path).unwrap();
+        let mut first = base.clone();
+        first.font_size = 22.0;
+        first.save_delta(&base, &alias.join("settings.json")).unwrap();
+        assert_eq!(Settings::read(&path).unwrap().font_size, 22.0);
+        let mut second = base.clone();
+        second.font_size = 18.0;
+        assert!(second.save_delta(&base, &unsafe_alias.join("settings.json")).is_err());
+        // Group-writable existing state remains fail-closed, with no automatic
+        // permissions change or lockless save. A private leaf beneath that
+        // same unsafe ancestor must not be admitted through an alias either.
+        let shared_state = foreign.join("settings.json");
+        base.save_to(&shared_state).unwrap();
+        assert!(second.save_delta(&base, &shared_state).is_err());
+        assert_eq!(Settings::read(&shared_state).unwrap().font_size, base.font_size);
+        assert_eq!(std::fs::metadata(&foreign).unwrap().permissions().mode() & 0o777, 0o775);
+        let private_below_shared = foreign.join("private");
+        std::fs::create_dir(&private_below_shared).unwrap();
+        std::fs::set_permissions(&private_below_shared, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let unsafe_target = root.join("unsafe-target");
+        symlink(&private_below_shared, &unsafe_target).unwrap();
+        assert!(second.save_delta(&base, &unsafe_target.join("settings.json")).is_err());
+        assert!(!private_below_shared.join("settings.json").exists());
+        let other = root.join("other.json");
+        base.save_to(&other).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(second.save_delta(&base, &alias.join("settings.json")).is_err());
+        assert_eq!(Settings::read(&other).unwrap().font_size, base.font_size);
     }
 
     #[test]

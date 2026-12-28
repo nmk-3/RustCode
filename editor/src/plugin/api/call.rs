@@ -255,7 +255,14 @@ impl HostCall {
         serde_json::from_value(json!({ "method": method, "params": params }))
             .map_err(|e| {
                 let detail = e.to_string();
-                if detail.starts_with("unknown variant") {
+                let unknown_method = detail.starts_with("unknown variant")
+                    // Invalid enum values inside params have the same serde
+                    // error prefix. Reparse an empty params object to identify
+                    // an unknown outer method, even if an inner enum value
+                    // happens to equal the method name.
+                    && serde_json::from_value::<Self>(json!({ "method": method, "params": {} }))
+                        .is_err_and(|e| e.to_string().starts_with("unknown variant"));
+                if unknown_method {
                     HostError::new(HostError::UNKNOWN_METHOD, crate::tr!("No such function: {method}", method = method))
                 } else {
                     HostError::invalid(crate::tr!("Invalid request for {method}: {detail}", method = method, detail = detail))

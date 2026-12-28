@@ -1,5 +1,53 @@
 # Changelog
 
+## v1.0.1
+
+**RustCode 1.0.1 reduces memory use and improves rendering and reliability across Windows, macOS and Linux.**
+
+### Update summary (en)
+
+- **Memory & rendering**: Reduce duplicate text layouts, selection and rendering allocations, font and UI caches; improve large-file and idle memory use.
+- **Editor, LSP & terminal**: Improve editing, IME handling, completion, navigation, Markdown previews and terminal clipboard/restart behavior.
+- **Git & Explorer**: Display Git-ignored files and folders in a subdued color instead of hiding them, and improve Git and file-path operations.
+- **Platform & UI**: Improve Windows font loading, safe configuration aliases and recent-folder handling; repair the macOS Finder icon and refine the About dialog.
+
+### Update summary (ja)
+
+- **メモリ・描画**: テキスト配置、選択範囲の描画、フォントやUIキャッシュの重複を減らし、大きなファイルと起動時のメモリ使用量を改善。
+- **エディター・LSP・ターミナル**: 編集、IME処理、補完、移動、Markdownプレビュー、端末のコピーや再起動を改善。
+- **Git・エクスプローラー**: Gitの除外対象を非表示にせず控えめな色で表示し、Git操作とパス処理の信頼性を改善。
+- **OS・UI**: Windowsフォントの読込み、安全な設定フォルダーのリンクと最近開いたフォルダーの処理、MacのFinderアイコン、About画面を改善。
+
+### What's changed
+
+This update focuses on lightweight rendering, reliability, and fixes identified during independent reviews. It retains the existing editing and safety limits. The nine bundled language packs remain unchanged; downloadable official packs must target the exact core version.
+
+In passive testing with the same 100,000-line Rust file (6,888,890 bytes), the measured memory indicators were 250.45 MiB Windows working set, 302.18 MiB Linux RSS, and 139.75 MiB macOS physical footprint. These are different OS-specific metrics rather than directly comparable measurements. The existing plain highlighting mode for files over 1 MiB is unchanged.
+
+### Install or update
+
+Use Help → Check for Updates or the verified package for your operating system. Save your work, back up settings and personal plugins before manual replacement, and verify the corresponding SHA-256 file.
+
+- Windows 10/11 x64: `RustCode-v1.0.1-windows-x64-setup.exe` or `RustCode-v1.0.1-windows-x64.zip`.
+- Linux x86-64: `RustCode-v1.0.1-linux-x86_64.tar.xz` (Ubuntu Desktop 24.04 tested; glibc 2.39+).
+- macOS 14 or later: `RustCode-v1.0.1-macos-arm64-preview.zip` for Apple Silicon or `RustCode-v1.0.1-macos-x86_64-preview.zip` for Intel. **Physical Intel Mac operation remains unverified.** The historical ZIP names are retained for updater compatibility.
+
+Keep OS security protections enabled. Automatic archive updates remain limited to verified supported installation locations. Unsafe or shared configuration locations may still be refused rather than having their permissions weakened.
+
+### 日本語での変更点・更新方法
+
+同じ10万行のRustファイル（6,888,890バイト）を開いた静止時のメモリ指標は、WindowsのWorking Set 250.45 MiB、LinuxのRSS 302.18 MiB、macOSのphysical footprint 139.75 MiBでした。OSごとに指標が異なり、直接比較はできません。1 MiBを超えるファイルの簡易ハイライト表示は従来通りです。
+
+既存の編集・安全性に関する制限は維持し、同梱9言語パックは変更していません。ヘルプから更新を確認するか、対応する配布物とSHA-256を照合して手動更新してください。Apple Silicon・IntelのMac版を引き続き配布しますが、**Intel Mac実機での動作は未検証です。** 安全性を確認できない共有設定フォルダー等は引き続き拒否する場合があります。
+
+### Verification and limitations / 検証範囲
+
+The pre-release source candidate passed 3,433 Rust and SDK checks across Windows, Ubuntu Linux and Apple Silicon macOS with zero failures, and strict Clippy checks passed. Release-package CI, installation and real update/restart paths remain separate checks. Physical Intel Mac operation and every filesystem, network and native input-method configuration have not been individually verified.
+
+公開準備前のソース候補はWindows・Ubuntu Linux・Apple Silicon macOSのRust・SDK検証計3,433件に成功し、失敗0件、厳格なClippy検証も成功しました。最終配布物のCI、インストール、実際の更新・再起動経路は別途確認する必要があります。Intel Mac実機、すべてのファイルシステム・ネットワーク・入力方式の動作を保証するものではありません。
+
+[Full changelog](https://github.com/nmk-3/RustCode/compare/v1.0.0...v1.0.1) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v1.0.1/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
+
 ## v1.0.0
 
 **RustCode 1.0.0 marks the first major stable release, focused on reliability, safety and bug fixes across Windows, macOS and Linux.**

@@ -32,7 +32,8 @@ def read_lines(path):
         return None
     if b"\0" in data:
         return None
-    return data.decode("utf-8-sig", "replace").splitlines()
+    # RustCode normalizes CRLF, then counts only LF (not form feed, CR or U+2028).
+    return data.decode("utf-8-sig", "replace").replace("\r\n", "\n").split("\n")
 
 
 def scan(root, top):

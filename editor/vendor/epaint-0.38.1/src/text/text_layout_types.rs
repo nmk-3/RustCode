@@ -1128,7 +1128,8 @@ pub struct Glyph {
 
     /// Index into [`LayoutJob::sections`]. Decides color etc.
     ///
-    /// Only used during layout, then set to an invalid value in order to
+    /// In completed deferred-rich rows this contains exact premultiplied
+    /// RGBA instead. In eager rows it is set to an invalid value in order to
     /// enable the paragraph-concat optimization path without having to
     /// adjust `section_index` when concatting.
     pub(crate) section_index: u32,
@@ -1169,6 +1170,38 @@ impl Glyph {
 // ----------------------------------------------------------------------------
 
 impl Row {
+    /// This row has materializable syntax color data with no cached glyph
+    /// vertices. A minimap must sample it even when it is not selected.
+    pub fn needs_rich_editor_sampling(&self) -> bool {
+        self.section_index_at_start == super::text_layout::DEFERRED_RICH_ROW
+            && self.visuals.mesh.vertices.is_empty()
+            && !self.glyphs.is_empty()
+    }
+
+    /// Exact virtual vertex count of a rich deferred row without a mesh.
+    /// Real RowVisuals counters still describe only actual mesh buffers.
+    pub fn rich_editor_vertex_end(&self) -> Option<usize> {
+        if !self.needs_rich_editor_sampling() {
+            return None;
+        }
+        self.glyphs.last().map(|glyph| {
+            glyph.first_vertex as usize + if glyph.uv_rect.is_nothing() { 0 } else { 4 }
+        })
+    }
+
+    /// Exact eager mesh vertex colors for rich deferred rows. first_vertex
+    /// and next-ink color were prepared during layout, so even selected rows
+    /// and long rows of invisible scalars need no temporary geometry or scan.
+    pub fn rich_editor_sample_colors(&self) -> Option<impl Iterator<Item = Option<crate::Color32>> + '_> {
+        let end = self.rich_editor_vertex_end()?;
+        Some(self.glyphs.iter().map(move |glyph| {
+            (glyph.first_vertex as usize != end).then(|| {
+                let [r, g, b, a] = glyph.section_index.to_le_bytes();
+                crate::Color32::from_rgba_premultiplied(r, g, b, a)
+            })
+        }))
+    }
+
     /// Compact and expanded rows expose exactly the same Unicode-scalar
     /// sequence and logical geometry to accessibility and the minimap.
     pub fn cell_metrics(&self) -> impl Iterator<Item = (char, f32, f32, u32)> + '_ {

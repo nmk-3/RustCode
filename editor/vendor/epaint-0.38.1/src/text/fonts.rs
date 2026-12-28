@@ -435,11 +435,29 @@ impl FontsView<'_> {
     /// Editor lab: return the cache token for a plain, owned job on a miss.
     #[doc(hidden)]
     pub fn layout_editor_keyed(&mut self, job: LayoutJob, allow_deferred: bool) -> (u64, Arc<Galley>) {
-        let deferred = allow_deferred && matches!(job.sections.as_slice(), [s] if !s.format.italics
+        self.layout_editor_keyed_policy(job, allow_deferred, false)
+    }
+
+    /// Opt-in for rich, undecorated editor paragraphs. As with plain
+    /// metrics, callers must prepare visible row meshes before painting.
+    pub fn layout_rich_editor_metrics(&mut self, job: LayoutJob) -> Arc<Galley> {
+        self.layout_editor_keyed_policy(job, true, true).1
+    }
+
+    fn layout_editor_keyed_policy(&mut self, job: LayoutJob, allow_deferred: bool, allow_rich: bool) -> (u64, Arc<Galley>) {
+        use super::text_layout::MeshPolicy;
+        let policy = if allow_deferred && (job.sections.len() == 1 || allow_rich && !job.sections.is_empty())
+            && job.sections.iter().all(|s|
+            !s.format.italics
             && s.format.background == crate::Color32::TRANSPARENT && s.format.background_stroke.is_empty()
-            && s.format.underline == crate::Stroke::NONE && s.format.strikethrough == crate::Stroke::NONE);
+            && s.format.underline == crate::Stroke::NONE && s.format.strikethrough == crate::Stroke::NONE)
+        {
+            if job.sections.len() == 1 { MeshPolicy::DeferredPlain } else { MeshPolicy::DeferredRich }
+        } else {
+            MeshPolicy::Eager
+        };
         *self.used_since_begin_pass = true;
-        self.galley_cache.layout_editor_keyed(self.fonts, self.pixels_per_point, job, deferred)
+        self.galley_cache.layout_editor_keyed(self.fonts, self.pixels_per_point, job, policy)
     }
 
     /// The caller must verify complete input text, formatting and wrap; the

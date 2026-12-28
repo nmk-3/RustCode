@@ -107,9 +107,13 @@ mod os {
 
 pub(crate) use os::{MONO, SEMIBOLD, SYMBOLS, UI, cjk, font_dir, system_locale};
 
-/// Prefer a verified immutable OS mapping only where the platform can prove
-/// that the opened bytes cannot change. Other OSes and writable files retain
-/// the historical owned-byte snapshot.
+#[cfg(windows)]
+#[path = "desktop/windows_font_snapshot.rs"]
+mod windows_font_snapshot;
+
+/// Prefer a verified immutable system font mapping when available. Windows
+/// uses a private exclusively held snapshot, not a mapping of the original
+/// system font. Other or unsupported cases retain the owned-byte read.
 pub(crate) fn font_blob(path: &std::path::Path) -> Option<eframe::epaint::text::Blob> {
     #[cfg(target_os = "macos")]
     {
@@ -123,7 +127,11 @@ pub(crate) fn font_blob(path: &std::path::Path) -> Option<eframe::epaint::text::
         file.read_to_end(&mut bytes).ok()?;
         Some(std::sync::Arc::new(bytes))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows_font_snapshot::font_blob(path, &font_dir(), &std::env::temp_dir())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Some(std::sync::Arc::new(std::fs::read(path).ok()?))
     }

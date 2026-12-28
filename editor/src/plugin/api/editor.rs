@@ -65,7 +65,17 @@ fn outside_workspace(root: Option<&Path>, path: &Path) -> Option<PathBuf> {
 fn check_target(cx: &CallCx, expected: Option<&str>) -> Result<(), HostError> {
     let current = cx.call.file_path.as_deref();
     if let Some(expected) = expected
-        && !current.is_some_and(|c| crate::lsp::path_key(c) == crate::lsp::path_key(Path::new(expected)))
+        && !current.is_some_and(|c| {
+            let expected = Path::new(expected);
+            if expected.is_absolute() {
+                return crate::lsp::path_key(c) == crate::lsp::path_key(expected);
+            }
+            if !expected.components().all(|part| matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+                return false;
+            }
+            cx.call.workspace_root.as_ref().is_some_and(|root|
+                crate::lsp::path_key(c) == crate::lsp::path_key(&root.join(expected)))
+        })
     {
         return Err(HostError::failed(crate::tr!("The file on screen changed, so nothing was edited")));
     }

@@ -197,8 +197,13 @@ impl TerminalPanel {
     }
 
     fn restart(&mut self, cwd: Option<&Path>, cells: (u16, u16), ctx: &egui::Context) {
+        self.restart_with(|runner| spawn(cwd, cells, ctx, runner));
+    }
+
+    fn restart_with(&mut self, start: impl FnOnce(bool) -> Result<Session, String>) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.session = spawn(cwd, cells, ctx, tab.runner);
+            // Restart is an interactive session even when the previous tab ran a one-shot command.
+            tab.session = start(false);
             self.reset_view();
             self.focus_requested = true;
         }
@@ -427,19 +432,38 @@ fn copy_selection(ctx: &egui::Context, session: &Session, selection: &mut Option
     true
 }
 
-/// macOS Copy/Cut events describe clipboard operations, not physical Control keystrokes.
-fn clipboard_input(key: Key, modifiers: egui::Modifiers, app_cursor: bool, mac: bool,
+/// The clipboard action alone is not a Control keystroke. Only a known
+/// originating C/X shortcut on non-Mac platforms can send ^C/^X.
+fn clipboard_input(key: Key, origin: Option<(Key, egui::Modifiers)>, app_cursor: bool, mac: bool,
     copy: impl FnOnce() -> bool, output: &mut Vec<u8>) {
-    if key == Key::Copy || mac {
-        // A terminal selection is read-only: Cut may copy it, but cannot delete shell input.
-        if !copy() && !mac {
-            output.push(0x03);
+    match (key, origin) {
+        (Key::Copy, Some((Key::C, modifiers))) if !mac && modifiers.command_only() => {
+            if !copy() {
+                output.push(0x03);
+            }
         }
-    } else if modifiers.shift && !modifiers.ctrl {
-        // On Windows Shift+Delete is delivered as a Cut action.
-        output.extend(keys::encode_key(Key::Delete, modifiers, app_cursor).unwrap_or_default());
-    } else {
-        output.push(0x18);
+        (Key::Cut, Some((Key::X, modifiers))) if !mac && modifiers.command_only() => {
+            output.push(0x18);
+        }
+        (Key::Cut, Some((Key::Delete, modifiers))) if !mac && modifiers.shift && !modifiers.ctrl => {
+            // Windows Shift+Delete retains the terminal's Delete keystroke.
+            output.extend(keys::encode_key(Key::Delete, modifiers, app_cursor).unwrap_or_default());
+        }
+        _ => { copy(); }
+    }
+}
+
+fn next_clipboard_origin(
+    pending: &mut Option<(Key, egui::Modifiers)>, event: &Event,
+) -> Option<(Key, egui::Modifiers)> {
+    let origin = pending.take();
+    match event {
+        Event::ClipboardKey { key, modifiers } => {
+            *pending = Some((*key, *modifiers));
+            None
+        }
+        Event::Copy | Event::Cut => origin,
+        _ => None,
     }
 }
 
@@ -459,7 +483,11 @@ fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selec
         (screen.application_cursor(), screen.bracketed_paste(), screen.size().0)
     };
     let mut output = Vec::new();
+    let mut clipboard_key = None;
     for event in events {
+        // The metadata is valid only for the very next event. It must
+        // never attach an old key to an injected or unrelated Copy/Cut.
+        let origin = next_clipboard_origin(&mut clipboard_key, &event);
         match event {
             Event::Text(text) => terminal_text(&text, modifiers, cfg!(target_os = "macos"), &mut output),
             Event::Ime(ImeEvent::Preedit { text, active_range_chars }) => {
@@ -480,7 +508,7 @@ fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selec
             Event::Ime(_) => preedit.clear(),
             Event::Copy | Event::Cut => {
                 let key = if matches!(event, Event::Copy) { Key::Copy } else { Key::Cut };
-                clipboard_input(key, modifiers, app_cursor, cfg!(target_os = "macos"),
+                clipboard_input(key, origin, app_cursor, cfg!(target_os = "macos"),
                     || copy_selection(ctx, session, selection), &mut output);
             }
             Event::Paste(text) => output.extend(keys::encode_paste(&text, bracketed)),
@@ -648,12 +676,111 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audit_ambiguous_clipboard_does_not_interrupt() {
+        let mut output = Vec::new();
+        clipboard_input(Key::Copy, None, false, false, || false, &mut output);
+        clipboard_input(Key::Cut, None, false, false, || false, &mut output);
+        assert!(output.is_empty(), "{output:?}");
+        // Windows translated shortcuts: Ctrl+Insert and Ctrl+Shift+Delete
+        // are clipboard actions even with no selection. A real Ctrl+C/X
+        // still reaches the PTY, and Ctrl+C copies a selected range.
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        for (action, key, mods) in [(Key::Copy, Key::Insert, ctrl),
+            (Key::Cut, Key::Delete, ctrl | egui::Modifiers::SHIFT),
+            (Key::Copy, Key::Copy, egui::Modifiers::NONE)] {
+            clipboard_input(action, Some((key, mods)), false, false, || false, &mut output);
+            assert!(output.is_empty(), "{key:?}: {output:?}");
+        }
+        clipboard_input(Key::Copy, Some((Key::C, ctrl)), false, false, || true, &mut output);
+        assert!(output.is_empty());
+        clipboard_input(Key::Copy, Some((Key::C, ctrl)), false, false, || false, &mut output);
+        clipboard_input(Key::Cut, Some((Key::X, ctrl)), false, false, || false, &mut output);
+        assert_eq!(output, [3, 24]);
+        output.clear();
+        clipboard_input(Key::Cut, Some((Key::Delete, egui::Modifiers::SHIFT)), false, false, || false, &mut output);
+        assert_eq!(output, b"\x1b[3;2~");
+    }
+
+    #[test]
+    fn audit_clipboard_origin_is_adjacent_and_never_reused() {
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let key = |key| Event::ClipboardKey { key, modifiers: ctrl };
+        let mut origin = None;
+        let mut output = Vec::new();
+        for event in [
+            key(Key::Insert), Event::Copy,
+            key(Key::C), Event::Paste("text".into()), Event::Copy,
+            key(Key::C), Event::Cut,
+            key(Key::X), Event::Copy,
+            key(Key::C), Event::Copy, Event::Copy,
+            key(Key::X), Event::Cut, Event::Cut,
+        ] {
+            let from = next_clipboard_origin(&mut origin, &event);
+            match event {
+                Event::Copy | Event::Cut => {
+                    let action = if event == Event::Copy { Key::Copy } else { Key::Cut };
+                    clipboard_input(action, from, false, false, || false, &mut output);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(output, [3, 24], "only the real adjacent Ctrl+C/X");
+    }
+
+    #[test]
+    fn audit_clipboard_origin_does_not_change_standard_text_edit() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("clipboard-origin-text-edit-test");
+        let mut text = "sample 日本".to_owned();
+        let original = text.clone();
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() },
+                |ui| { ui.add(egui::TextEdit::singleline(&mut text).id(id)); });
+            output.textures_delta.clear();
+            output
+        };
+        frame(Vec::new());
+        ctx.memory_mut(|m| m.request_focus(id));
+        frame(Vec::new());
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0), egui::text::CCursor::new(original.chars().count()))));
+        state.store(&ctx, id);
+        let modifiers = egui::Modifiers::COMMAND;
+        let copied = frame(vec![Event::ClipboardKey { key: Key::C, modifiers }, Event::Copy]);
+        assert_eq!(copied.platform_output.commands.iter().filter(|c|
+            matches!(c, egui::OutputCommand::CopyText(value) if value == &original)).count(), 1);
+        let cut = frame(vec![Event::ClipboardKey { key: Key::X, modifiers }, Event::Cut]);
+        assert_eq!(cut.platform_output.commands.iter().filter(|c|
+            matches!(c, egui::OutputCommand::CopyText(value) if value == &original)).count(), 1);
+        assert!(text.is_empty());
+    }
+
+    #[test]
+    fn audit_restart_runner_uses_interactive_shell() {
+        for runner in [false, true] {
+            let mut panel = TerminalPanel::default();
+            panel.tabs.push(Tab { number: 1, runner, session: Err("exited".into()) });
+            let mut called = false;
+            panel.restart_with(|one_shot| {
+                called = true;
+                assert!(!one_shot, "restart needs the normal interactive shell");
+                Ok(Session::idle_for_test())
+            });
+            assert!(called);
+            assert!(panel.tabs[0].session.is_ok());
+            assert_eq!(panel.tabs[0].runner, runner, "retain tab reuse category");
+            assert!(panel.focus_requested);
+        }
+    }
+
+    #[test]
     fn mac_clipboard_commands_are_not_terminal_controls_and_option_text_is_literal() {
         let mut output = Vec::new();
         for selected in [true, false] {
             for key in [Key::Copy, Key::Cut] {
                 let mut attempted = false;
-                clipboard_input(key, egui::Modifiers::COMMAND, false, true,
+                clipboard_input(key, Some((Key::C, egui::Modifiers::COMMAND)), false, true,
                     || { attempted = true; selected }, &mut output);
                 assert!(attempted);
                 assert!(output.is_empty());
@@ -664,8 +791,8 @@ mod tests {
         assert_eq!(keys::encode_key(Key::C, egui::Modifiers::CTRL, false), Some(vec![3]));
         assert_eq!(keys::encode_key(Key::X, egui::Modifiers::CTRL, false), Some(vec![24]));
         output.clear();
-        clipboard_input(Key::Copy, egui::Modifiers::CTRL, false, false, || false, &mut output);
-        clipboard_input(Key::Cut, egui::Modifiers::CTRL, false, false, || false, &mut output);
+        clipboard_input(Key::Copy, Some((Key::C, egui::Modifiers::COMMAND)), false, false, || false, &mut output);
+        clipboard_input(Key::Cut, Some((Key::X, egui::Modifiers::COMMAND)), false, false, || false, &mut output);
         assert_eq!(output, [3, 24]);
     }
 

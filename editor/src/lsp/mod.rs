@@ -538,8 +538,25 @@ impl LanguageService {
         }
     }
 
+    // Use the identity recorded when this document was opened. On Windows a
+    // case-only rename changes the filesystem-resolved spelling even for the
+    // former path, which is still the URI that must receive didClose.
+    fn opened_document_key(&self, path: &Path) -> String {
+        #[cfg(windows)]
+        {
+            let lexical = text::lexical_key(path);
+            if self.docs.get(&lexical).is_some_and(|doc| doc.path.as_os_str() == path.as_os_str()) {
+                return lexical;
+            }
+            if let Some((key, _)) = self.docs.iter().find(|(_, doc)| doc.path.as_os_str() == path.as_os_str()) {
+                return key.clone();
+            }
+        }
+        text::key(path)
+    }
+
     pub fn did_change(&mut self, path: &Path, _version: i32, text: &str) -> bool {
-        let key = text::key(path);
+        let key = self.opened_document_key(path);
         let Some(doc) = self.docs.get_mut(&key) else { return false };
         if !self.scope.contains_now(path) { return false; }
         if doc.text.as_str() == text { return true; }
@@ -618,7 +635,7 @@ impl LanguageService {
 
     pub fn did_save(&mut self, path: &Path, text: &str) {
         if !self.did_change(path, 0, text) { return; }
-        let key = text::key(path);
+        let key = self.opened_document_key(path);
         self.flush(&key);
         let Some(doc) = self.docs.get(&key) else { return };
         let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready) else { return };
@@ -630,7 +647,7 @@ impl LanguageService {
     }
 
     pub fn did_close(&mut self, path: &Path) {
-        let key = text::key(path);
+        let key = self.opened_document_key(path);
         let Some(doc) = self.docs.remove(&key) else { return };
         let Some(server) = self.servers.get_mut(&doc.kind).filter(|s| s.ready) else { return };
         if doc.opened == Some(server.generation) && server.capabilities.sync.open_close {

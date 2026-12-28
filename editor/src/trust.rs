@@ -75,6 +75,24 @@ impl Trust {
         self.check(root, false)
     }
 
+    /// Display-only hint for an already canonical Git snapshot. Never access
+    /// the filesystem or wait for a trust worker from the painting thread.
+    /// Actual ignore discovery must still call trusted_now and verify the
+    /// repo identity before/after the child process. A busy lock is unknown,
+    /// so the decoration is hidden for that frame.
+    pub(crate) fn cached_canonical_trusted(&self, canonical: &Path) -> Option<bool> {
+        let state = self.0.try_lock().ok()?;
+        if state.assume { return Some(true); }
+        // A non-Unicode root cannot be granted by the JSON trust store.
+        // None is reserved for temporary lock contention, not permanent
+        // unsupported paths that would otherwise request redraws forever.
+        let Some(key) = trust_key(canonical) else { return Some(false) };
+        let trusted = state.folders.iter().filter_map(|folder| trust_key(Path::new(folder))).any(|folder| {
+            Path::new(&key).ancestors().filter_map(trust_key).any(|dir| dir == folder)
+        });
+        Some(trusted)
+    }
+
     /// Read the authoritative store and re-resolve the path immediately before privileged work.
     pub fn trusted_now(&self, root: &Path) -> bool {
         self.check(root, true)
@@ -409,6 +427,32 @@ mod tests {
         trust.grant_reviewed(&review, Some(&first)).unwrap();
         assert!(trust.trusted_now(&first));
         assert!(!trust.trusted_now(&next));
+    }
+
+    #[test]
+    fn display_trust_hint_never_waits_and_reflects_local_revocation() {
+        let temp = Temp::new("display-trust-hint");
+        let root = temp.0.join("trusted");
+        let trust = Trust::load(None);
+        let canonical = root.canonicalize().unwrap();
+        assert_eq!(trust.cached_canonical_trusted(&canonical), Some(false));
+        trust.grant(&root).unwrap();
+        assert_eq!(trust.cached_canonical_trusted(&canonical), Some(true));
+        {
+            let _locked = trust.state();
+            assert_eq!(trust.cached_canonical_trusted(&canonical), None);
+        }
+        trust.revoke(&root).unwrap();
+        assert_eq!(trust.cached_canonical_trusted(&canonical), Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_root_is_permanently_untrusted_not_a_busy_hint() {
+        use std::os::unix::ffi::OsStringExt;
+        let path = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/not-unicode-\xff".to_vec()));
+        let trust = Trust::load(None);
+        assert_eq!(trust.cached_canonical_trusted(&path), Some(false));
     }
 
     #[test]

@@ -95,7 +95,7 @@ impl App {
                     ui.painter().rect_filled(rect, 0.0, self.theme.raised(self.theme.title_bar, 0.1));
                 }
             }
-            icons::paint(ui.painter(), icon, rect.center(), color, 1.0);
+            icons::paint_cached(ui.painter(), icon, rect.center(), color, 1.0);
             if response.on_hover_text(&*tip).clicked() {
                 self.chrome.title_clicked = true;
                 ctx.send_viewport_cmd(match icon {
@@ -279,7 +279,7 @@ impl App {
         let text_width = galley.size().x;
         let tip = if galley.elided { format!("{label}\n{}", t("Go to File")) } else { t("Go to File").into_owned() };
         let start = (rect.center().x - hint / 2.0 - (text_width + 20.0) / 2.0).max(rect.left() + 8.0);
-        icons::paint(ui.painter(), Icon::Search, pos2(start + 6.0, rect.center().y), color, 0.8);
+        icons::paint_cached(ui.painter(), Icon::Search, pos2(start + 6.0, rect.center().y), color, 0.8);
         let text = pos2(start + 20.0, rect.center().y - galley.size().y / 2.0);
         ui.painter().galley(text, galley, color);
 

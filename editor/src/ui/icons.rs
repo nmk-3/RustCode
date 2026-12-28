@@ -1,10 +1,13 @@
 //! 自前で描くアイコン(画面の部品用)。ファイルの種類のアイコンは `explorer::icons`。
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
+use egui::epaint::{Mesh, TessellationOptions, Tessellator, Vertex};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::View;
 
 /// 小さなアイコン。`paint` が中心の周り約 16px に描く。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(crate) enum Icon {
     Explorer,
     Search,
@@ -127,24 +130,24 @@ pub(crate) fn paint_named(painter: &egui::Painter, name: &str, c: Pos2, color: C
 }
 
 /// `c` を中心に、`scale` 倍(1.0 で約 16px)で描く。
-pub(crate) fn paint(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
+fn emit_icon(icon: Icon, c: Pos2, color: Color32, scale: f32, emit: impl Fn(Shape)) {
     let stroke = Stroke::new(if scale >= 1.3 { 1.6 } else { 1.2 }, color);
     let at = |x: f32, y: f32| c + vec2(x, y) * scale;
     let line = |points: &[(f32, f32)]| {
-        painter.add(Shape::line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
+        emit(Shape::line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
     };
     let closed = |points: &[(f32, f32)]| {
-        painter.add(Shape::closed_line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
+        emit(Shape::closed_line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
     };
     let outline = |x: f32, y: f32, w: f32, h: f32, radius: f32| {
         let rect = Rect::from_min_size(at(x, y), vec2(w, h) * scale);
-        painter.rect_stroke(rect, radius * scale, stroke, StrokeKind::Middle);
+        emit(Shape::rect_stroke(rect, radius * scale, stroke, StrokeKind::Middle));
     };
     let filled = |x: f32, y: f32, w: f32, h: f32| {
-        painter.rect_filled(Rect::from_min_size(at(x, y), vec2(w, h) * scale), 1.0, color);
+        emit(Shape::rect_filled(Rect::from_min_size(at(x, y), vec2(w, h) * scale), 1.0, color));
     };
     let ring = |x: f32, y: f32, r: f32| {
-        painter.circle_stroke(at(x, y), r * scale, stroke);
+        emit(Shape::circle_stroke(at(x, y), r * scale, stroke));
     };
     match icon {
         Icon::Explorer => {
@@ -179,7 +182,7 @@ pub(crate) fn paint(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32
                     c + vec2(angle.cos(), angle.sin()) * radius * scale
                 })
                 .collect();
-            painter.add(Shape::closed_line(points, stroke));
+            emit(Shape::closed_line(points, stroke));
             ring(0.0, 0.0, 2.4);
         }
         Icon::Close => {
@@ -240,12 +243,12 @@ pub(crate) fn paint(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32
         Icon::Warning => {
             closed(&[(0.0, -6.5), (7.0, 6.0), (-7.0, 6.0)]);
             line(&[(0.0, -2.0), (0.0, 2.0)]);
-            painter.circle_filled(at(0.0, 4.0), 0.9 * scale, color);
+            emit(Shape::circle_filled(at(0.0, 4.0), 0.9 * scale, color));
         }
         Icon::Info => {
             ring(0.0, 0.0, 6.5);
             line(&[(0.0, -0.5), (0.0, 3.5)]);
-            painter.circle_filled(at(0.0, -3.0), 1.0 * scale, color);
+            emit(Shape::circle_filled(at(0.0, -3.0), 1.0 * scale, color));
         }
         Icon::Bell => {
             line(&[
@@ -414,6 +417,205 @@ pub(crate) fn paint(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32
     }
 }
 
+/// Draw an icon using the ordinary vector path. Scrollable lists and arbitrary
+/// plugin content do not retain icon meshes.
+pub(crate) fn paint(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
+    emit_icon(icon, c, color, scale, |shape| { painter.add(shape); });
+}
+
+const CACHE_BYTES: usize = 256 * 1024;
+const CACHE_ENTRIES: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct IconKey {
+    icon: Icon,
+    x: u32,
+    y: u32,
+    scale: u32,
+    pixels_per_point: u32,
+    color: [u8; 4],
+}
+
+#[derive(Clone)]
+struct CachedIcon {
+    mesh: Arc<Mesh>,
+    last_used: u64,
+    bytes: usize,
+}
+
+#[derive(Clone, Default)]
+struct IconCache {
+    // Any change to tessellation rules invalidates even otherwise identical keys.
+    options: Option<TessellationOptions>,
+    meshes: HashMap<IconKey, CachedIcon>,
+    bytes: usize,
+    stamp: u64,
+    last_frame: Option<(egui::ViewportId, u64)>,
+    previous_seen: HashSet<IconKey>,
+    current_seen: HashSet<IconKey>,
+}
+
+enum CacheLookup {
+    Hit(Arc<Mesh>),
+    Admit,
+    Vector,
+}
+
+impl IconCache {
+    fn lookup(
+        &mut self,
+        options: TessellationOptions,
+        frame: (egui::ViewportId, u64),
+        key: IconKey,
+    ) -> CacheLookup {
+        if self.options != Some(options) {
+            *self = Self { options: Some(options), ..Self::default() };
+        }
+
+        // Only admit a missing key observed on two successive completed frames.
+        // Multiple UI passes in one frame are not successive observations.
+        if self.last_frame != Some(frame) {
+            if self.last_frame.is_some_and(|(viewport, nr)| {
+                viewport == frame.0 && nr.checked_add(1) == Some(frame.1)
+            }) {
+                std::mem::swap(&mut self.previous_seen, &mut self.current_seen);
+            } else {
+                self.previous_seen.clear();
+            }
+            self.current_seen.clear();
+            self.last_frame = Some(frame);
+        }
+
+        self.stamp = self.stamp.saturating_add(1);
+        if let Some(entry) = self.meshes.get_mut(&key) {
+            entry.last_used = self.stamp;
+            return CacheLookup::Hit(Arc::clone(&entry.mesh));
+        }
+
+        let admit = self.previous_seen.contains(&key);
+        if self.current_seen.len() < CACHE_ENTRIES {
+            self.current_seen.insert(key);
+        }
+        if admit { CacheLookup::Admit } else { CacheLookup::Vector }
+    }
+
+    fn insert(&mut self, key: IconKey, mesh: Arc<Mesh>) {
+        // Charge retained capacity, not just len. Map/Arc bookkeeping is separate
+        // and bounded by the entry limit.
+        let bytes = mesh_bytes(&mesh);
+        if bytes > CACHE_BYTES || self.meshes.contains_key(&key) {
+            return;
+        }
+        while self.meshes.len() >= CACHE_ENTRIES || self.bytes + bytes > CACHE_BYTES {
+            let Some(oldest) = self.meshes.iter().min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| *key)
+            else {
+                return;
+            };
+            if let Some(entry) = self.meshes.remove(&oldest) {
+                self.bytes -= entry.bytes;
+            }
+        }
+        self.bytes += bytes;
+        self.meshes.insert(key, CachedIcon { mesh, last_used: self.stamp, bytes });
+    }
+}
+
+fn cache_id() -> egui::Id {
+    egui::Id::unique("rustcode-fixed-icon-mesh-cache")
+}
+
+fn mesh_bytes(mesh: &Mesh) -> usize {
+    std::mem::size_of::<Mesh>()
+        + mesh.vertices.capacity() * std::mem::size_of::<Vertex>()
+        + mesh.indices.capacity() * std::mem::size_of::<u32>()
+}
+
+fn icon_key(icon: Icon, c: Pos2, color: Color32, scale: f32, pixels_per_point: f32) -> IconKey {
+    IconKey {
+        icon, x: c.x.to_bits(), y: c.y.to_bits(), scale: scale.to_bits(),
+        pixels_per_point: pixels_per_point.to_bits(), color: color.to_array(),
+    }
+}
+
+fn icon_mesh(
+    icon: Icon, c: Pos2, color: Color32, scale: f32,
+    pixels_per_point: f32, options: TessellationOptions,
+) -> Mesh {
+    // The emitter is shared with the ordinary vector path. Only the cache
+    // miss tessellates; a hit reuses the exact already-positioned vertices.
+    // These eligible shapes only sample the atlas's fixed white texel.
+    let state = std::cell::RefCell::new((
+        Tessellator::new(pixels_per_point, options, [0, 0], Vec::new()),
+        Mesh::default(),
+    ));
+    emit_icon(icon, c, color, scale, |shape| {
+        let (tessellator, mesh) = &mut *state.borrow_mut();
+        tessellator.tessellate_shape(shape, mesh);
+    });
+    let (_, mut mesh) = state.into_inner();
+    mesh.vertices.shrink_to_fit();
+    mesh.indices.shrink_to_fit();
+    mesh
+}
+
+/// Reuse exact meshes only in the title, activity and status bars. Their
+/// painter's transform and tessellation options stay fixed during the pass.
+pub(crate) fn paint_cached(
+    painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32, scale: f32,
+) {
+    let pixels_per_point = painter.pixels_per_point();
+    // Edge clipping must preserve egui's per-shape culling. Opacity is applied
+    // before tessellation. The two filled-disc icons use the mutable font atlas.
+    let fully_visible = painter.clip_rect().contains_rect(Rect::from_center_size(
+        c, vec2(24.0, 24.0) * scale + vec2(6.0, 6.0),
+    ));
+    if !painter.is_visible() || painter.opacity() != 1.0
+        // Explicit fixed-bar allowlist. New icon variants stay vector-only until
+        // their shapes have been checked for atlas dependence.
+        || !matches!(icon,
+            Icon::Explorer | Icon::Search | Icon::SourceControl | Icon::Extensions
+            | Icon::Gear | Icon::Close | Icon::Minimize | Icon::Maximize
+            | Icon::Restore)
+        || !fully_visible || !(0.5..=3.0).contains(&scale)
+        || !(0.5..=4.0).contains(&pixels_per_point)
+        || !c.x.is_finite() || !c.y.is_finite()
+        || painter.ctx().layer_transform_to_global(painter.layer_id())
+            .is_some_and(|transform| transform != egui::emath::TSTransform::IDENTITY)
+    {
+        return paint(painter, icon, c, color, scale);
+    }
+    let ctx = painter.ctx();
+    let options = ctx.tessellation_options(|o| *o);
+    if options.debug_paint_clip_rects || options.debug_paint_text_rects
+        || options.debug_ignore_clip_rects || !options.feathering_size_in_pixels.is_finite()
+        || !options.epsilon.is_finite() || !options.bezier_tolerance.is_finite()
+    {
+        return paint(painter, icon, c, color, scale);
+    }
+
+    let key = icon_key(icon, c, color, scale, pixels_per_point);
+    let frame = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let lookup = ctx.data_mut(|d| d.get_temp_mut_or_default::<IconCache>(cache_id())
+        .lookup(options, frame, key));
+    let mesh = match lookup {
+        CacheLookup::Hit(mesh) => mesh,
+        CacheLookup::Vector => return paint(painter, icon, c, color, scale),
+        CacheLookup::Admit => {
+            let mesh = Arc::new(icon_mesh(icon, c, color, scale, pixels_per_point, options));
+            ctx.data_mut(|d| {
+                let cache = d.get_temp_mut_or_default::<IconCache>(cache_id());
+                if cache.options == Some(options) && cache.last_frame == Some(frame) {
+                    cache.insert(key, Arc::clone(&mesh));
+                }
+            });
+            mesh
+        }
+    };
+    painter.add(Shape::Mesh(mesh));
+}
+
+
 // ---- アプリのマーク -------------------------------------------------------
 
 /// マークの線分(0〜1 の座標)。「<」「/」「>」。
@@ -483,6 +685,236 @@ fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALL_ICONS: &[Icon] = &[
+        Icon::Explorer, Icon::Search, Icon::SourceControl, Icon::Extensions,
+        Icon::Gear, Icon::Close, Icon::Minimize, Icon::Maximize, Icon::Restore,
+        Icon::SidebarToggle, Icon::PanelToggle, Icon::Split, Icon::Preview,
+        Icon::Plus, Icon::Trash, Icon::Play, Icon::Branch, Icon::Error,
+        Icon::Warning, Icon::Info, Icon::Bell, Icon::ChevronUp, Icon::ChevronDown,
+        Icon::ChevronRight, Icon::Menu, Icon::Folder, Icon::File, Icon::Puzzle,
+        Icon::Star, Icon::Heart, Icon::List, Icon::Check, Icon::Clock, Icon::Bug,
+        Icon::Database, Icon::Globe, Icon::Terminal, Icon::Bolt, Icon::Book,
+        Icon::Tag, Icon::Pin, Icon::Grid, Icon::Chart, Icon::Refresh,
+        Icon::Pencil, Icon::Chat, Icon::Eye, Icon::Flag, Icon::Bulb,
+    ];
+
+    #[derive(Clone, Copy, Debug, Default)]
+    enum PaintMode {
+        #[default]
+        Plain,
+        Clipped,
+        Faded,
+        Hidden,
+        Transformed,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Fixture {
+        ppp: f32,
+        scale: f32,
+        offset: f32,
+        color: Color32,
+        mode: PaintMode,
+    }
+
+    impl Default for Fixture {
+        fn default() -> Self {
+            Self { ppp: 1.0, scale: 1.0, offset: 0.0, color: Color32::WHITE,
+                mode: PaintMode::Plain }
+        }
+    }
+
+    fn render(ctx: &egui::Context, icons: &[Icon], cached: bool, f: Fixture) -> Vec<(Rect, Mesh)> {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+            ..Default::default()
+        };
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(f.ppp);
+        let mut output = ctx.run_pass(raw, |ctx| {
+            let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("icon-test"));
+            if matches!(f.mode, PaintMode::Transformed) {
+                ctx.set_transform_layer(layer, egui::emath::TSTransform::from_translation(vec2(2.25, 7.5))
+                    * egui::emath::TSTransform::from_scaling(1.2));
+            }
+            let mut painter = ctx.layer_painter(layer);
+            match f.mode {
+                PaintMode::Clipped => {
+                    painter = painter.with_clip_rect(Rect::from_min_size(pos2(46.0, 46.0), vec2(900.0, 630.0)));
+                }
+                PaintMode::Faded => painter.multiply_opacity(0.58),
+                PaintMode::Hidden => painter.set_invisible(),
+                PaintMode::Plain | PaintMode::Transformed => {}
+            }
+            // Ordinary shapes on both sides must batch exactly as before.
+            painter.line_segment([pos2(55.0, 60.0), pos2(70.0, 60.0)], Stroke::new(1.0, f.color));
+            for (n, &icon) in icons.iter().enumerate() {
+                let c = pos2(42.0 + (n % 9) as f32 * 85.0 + f.offset,
+                             42.0 + (n / 9) as f32 * 80.0 + f.offset);
+                if cached {
+                    paint_cached(&painter, icon, c, f.color, f.scale);
+                } else {
+                    paint(&painter, icon, c, f.color, f.scale);
+                }
+            }
+            painter.rect_filled(Rect::from_min_size(pos2(80.0, 75.0), vec2(5.0, 9.0)), 1.0, f.color);
+        });
+        // The headless test has no renderer to consume texture uploads.
+        output.textures_delta.clear();
+        ctx.tessellate(output.shapes, output.pixels_per_point).into_iter().map(|p| {
+            match p.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => (p.clip_rect, mesh),
+                _ => panic!("unexpected primitive in icon test"),
+            }
+        }).collect()
+    }
+
+    fn cache_stats(ctx: &egui::Context) -> (usize, usize, u64) {
+        ctx.data(|d| d.get_temp::<IconCache>(cache_id()))
+            .map_or((0, 0, 0), |c| (c.meshes.len(), c.bytes, c.stamp))
+    }
+
+    #[test]
+    fn fixed_icon_cache_mesh_parity_at_fractional_positions_and_scales() {
+        let control = egui::Context::default();
+        let candidate = egui::Context::default();
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            // Actual command-center, status bell, activity and window control scales.
+            for scale in [0.75, 0.8, 0.85, 1.0, 1.45] {
+                for offset in [0.0, 0.25, 0.61] {
+                    for color in [Color32::from_rgb(204,204,204), Color32::from_rgb(59,59,59),
+                        Color32::from_rgba_unmultiplied(70,140,210,145)] {
+                        let f = Fixture { ppp, scale, offset, color, mode: PaintMode::Plain };
+                        for _ in 0..3 {
+                            assert_eq!(render(&control, ALL_ICONS, false, f),
+                                       render(&candidate, ALL_ICONS, true, f), "{f:?}");
+                        }
+                        let (entries, bytes, _) = cache_stats(&candidate);
+                        assert!(entries > 0 && entries <= CACHE_ENTRIES && bytes <= CACHE_BYTES);
+                    }
+                }
+            }
+        }
+        for (ppp, scale) in [(0.5, 0.5), (4.0, 3.0)] {
+            let f = Fixture { ppp, scale, ..Default::default() };
+            for _ in 0..3 {
+                assert_eq!(render(&control, ALL_ICONS, false, f),
+                           render(&candidate, ALL_ICONS, true, f), "{f:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_icon_cache_requires_two_frames_and_invalidates_on_options_or_key_change() {
+        let candidate = egui::Context::default();
+        let control = egui::Context::default();
+        let icon = [Icon::Gear];
+        let f = Fixture::default();
+        assert_eq!(render(&control, &icon, false, f), render(&candidate, &icon, true, f));
+        assert_eq!(cache_stats(&candidate).0, 0, "first frame vector");
+        assert_eq!(render(&control, &icon, false, f), render(&candidate, &icon, true, f));
+        assert_eq!(cache_stats(&candidate).0, 1, "second frame admitted");
+        let key = icon_key(icon[0], pos2(42.0, 42.0), f.color, f.scale, f.ppp);
+        let retained = |ctx: &egui::Context| ctx.data(|d| {
+            d.get_temp::<IconCache>(cache_id()).unwrap().meshes[&key].mesh.clone()
+        });
+        let original = retained(&candidate);
+        assert_eq!(render(&control, &icon, false, f), render(&candidate, &icon, true, f));
+        assert!(Arc::ptr_eq(&original, &retained(&candidate)), "warm reuse must actually hit");
+
+        // Different colors, positions, actual DPI and icon scale each get a new key.
+        for f in [
+            Fixture { color: Color32::RED, ..f },
+            Fixture { offset: 0.37, ..f },
+            Fixture { ppp: 1.25, ..f },
+            Fixture { scale: 1.45, ..f },
+        ] {
+            assert_eq!(render(&control, &icon, false, f), render(&candidate, &icon, true, f));
+            assert_eq!(render(&control, &icon, false, f), render(&candidate, &icon, true, f));
+        }
+        assert_eq!(cache_stats(&candidate).0, 5);
+        for ctx in [&control, &candidate] {
+            ctx.tessellation_options_mut(|o| {
+                o.round_line_segments_to_pixels = false;
+                o.round_rects_to_pixels = false;
+                o.feathering = false;
+            });
+        }
+        assert_eq!(render(&control, &icon, false, f), render(&candidate, &icon, true, f));
+        assert_eq!(cache_stats(&candidate).0, 0, "new options invalidate");
+        assert_eq!(render(&control, &icon, false, f), render(&candidate, &icon, true, f));
+        assert!(!Arc::ptr_eq(&original, &retained(&candidate)));
+    }
+
+    #[test]
+    fn fixed_icon_cache_preserves_clip_opacity_transforms_and_debug_paths() {
+        for mode in [PaintMode::Clipped, PaintMode::Faded, PaintMode::Hidden, PaintMode::Transformed] {
+            let control = egui::Context::default();
+            let candidate = egui::Context::default();
+            let f = Fixture { mode, ..Default::default() };
+            for _ in 0..3 {
+                assert_eq!(render(&control, &[Icon::Gear], false, f),
+                           render(&candidate, &[Icon::Gear], true, f), "{f:?}");
+            }
+            assert_eq!(cache_stats(&candidate).0, 0, "fallback {mode:?}");
+        }
+        // Atlas-filled discs must retain their original vector path.
+        for flag in 0..4 {
+            let control = egui::Context::default();
+            let candidate = egui::Context::default();
+            let icons = if flag == 0 { &[Icon::Warning, Icon::Info][..] } else { &[Icon::Gear][..] };
+            for ctx in [&control, &candidate] {
+                ctx.tessellation_options_mut(|o| match flag {
+                    1 => o.debug_paint_clip_rects = true,
+                    2 => o.debug_paint_text_rects = true,
+                    3 => o.debug_ignore_clip_rects = true,
+                    _ => {}
+                });
+            }
+            for _ in 0..3 {
+                assert_eq!(render(&control, icons, false, Fixture::default()),
+                           render(&candidate, icons, true, Fixture::default()));
+            }
+            assert_eq!(cache_stats(&candidate).0, 0, "atlas/debug flag {flag}");
+        }
+    }
+
+    #[test]
+    fn fixed_icon_cache_bounds_and_admission() {
+        let mut cache = IconCache::default();
+        let opt = TessellationOptions::default();
+        let first = icon_key(Icon::Gear, pos2(10.0, 20.0), Color32::WHITE, 1.0, 1.0);
+        let root = egui::ViewportId::ROOT;
+        assert!(matches!(cache.lookup(opt, (root, 1), first), CacheLookup::Vector));
+        assert!(matches!(cache.lookup(opt, (root, 1), first), CacheLookup::Vector));
+        assert!(matches!(cache.lookup(opt, (root, 3), first), CacheLookup::Vector));
+        assert!(matches!(cache.lookup(opt, (root, 4), first), CacheLookup::Admit));
+        let other = egui::ViewportId::from_hash_of("other-viewport");
+        assert!(matches!(cache.lookup(opt, (other, 5), first), CacheLookup::Vector));
+        for i in 0..(CACHE_ENTRIES + 50) {
+            let key = icon_key(Icon::Search, pos2(i as f32, 0.0), Color32::WHITE, 1.0, 1.0);
+            let mesh = Mesh { vertices: Vec::with_capacity(4), ..Default::default() };
+            cache.insert(key, Arc::new(mesh));
+        }
+        assert_eq!(cache.meshes.len(), CACHE_ENTRIES);
+        assert!(cache.bytes <= CACHE_BYTES);
+        assert_eq!(cache.bytes, cache.meshes.values().map(|v| v.bytes).sum::<usize>());
+        for i in 0..32 {
+            let key = icon_key(Icon::Gear, pos2(i as f32, 0.0), Color32::WHITE, 1.0, 1.0);
+            let mesh = Mesh { vertices: Vec::with_capacity(4096), ..Default::default() };
+            cache.insert(key, Arc::new(mesh));
+        }
+        assert!(cache.meshes.len() < CACHE_ENTRIES);
+        assert!(cache.bytes <= CACHE_BYTES);
+        assert_eq!(cache.bytes, cache.meshes.values().map(|v| v.bytes).sum::<usize>());
+        let oversized = Mesh { vertices: Vec::with_capacity(CACHE_BYTES / std::mem::size_of::<Vertex>() + 1), ..Default::default() };
+        let before = cache.meshes.len();
+        cache.insert(first, Arc::new(oversized));
+        assert_eq!(cache.meshes.len(), before);
+        assert!(!cache.meshes.contains_key(&first));
+        let empty = egui::Context::default();
+        assert_eq!(cache_stats(&empty), (0, 0, 0), "context-owned cache");
+    }
 
     #[test]
     fn plugin_icon_names_are_unique_and_drawable() {

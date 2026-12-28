@@ -37,7 +37,7 @@ Rhai 版と同じ機能(エディターの操作、フォルダーの読み書�
 
 コードを編集したら、コマンドパレットの「プラグイン: 再読み込み」で反映されます。ほかの人が作ったフォルダーは、拡張機能の画面の「フォルダーからインストール」で取り込みます(取り込んだだけでは動かず、同じ確認が出ます)。
 
-`sdk\examples\` に、そのまま動く例があります。
+[`sdk\examples\`](https://github.com/nmk-3/RustCode/tree/main/sdk/examples) に、そのまま動く例があります。Windows 配布版には含まれています。Linux / macOS 配布版ではソースリポジトリから取得してください。アプリ内のひな形には SDK が含まれています。
 
 | 例 | 内容 |
 |---|---|
@@ -110,7 +110,7 @@ resource = "file"                    # any | file | folder(explorer/context)
 
 ## 4. SDK(Python / JavaScript)
 
-`sdk\python\rustcode.py` と `sdk\javascript\rustcode.js` は、通信の部分を引き受ける 1 ファイルのライブラリです。標準ライブラリだけで動き、プラグインのフォルダーにコピーして使います(ひな形には入っています)。
+[`sdk\python\rustcode.py`](https://github.com/nmk-3/RustCode/blob/main/sdk/python/rustcode.py) と [`sdk\javascript\rustcode.js`](https://github.com/nmk-3/RustCode/blob/main/sdk/javascript/rustcode.js) は、通信の部分を引き受ける 1 ファイルのライブラリです。標準ライブラリだけで動き、プラグインのフォルダーにコピーして使います(ひな形には入っています)。
 
 > **注意**
 > - 外部呼び出しは非同期です。送信時の選択位置と `editor.replaceSelection` が実際に変更する選択位置は一致するとは限りません。`path` の指定は同一ファイル内の選択変更を検出しません。

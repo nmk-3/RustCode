@@ -26,7 +26,10 @@ const MAX_NAME_CHARS: usize = 120;
 
 pub(super) fn configure(engine: &mut Engine, plugin_dir: &Path, limits: Rc<Cell<Limits>>) {
     engine.set_module_resolver(PluginModules::new(plugin_dir, limits));
-    engine.set_max_modules(MAX_MODULES);
+    // Rhai counts every executed import, including resolver cache hits. Our
+    // resolver accounts for distinct retained/in-flight modules; the ordinary
+    // operation, time, memory and uncached-load budgets still apply.
+    engine.set_max_modules(super::MAX_OPERATIONS as usize);
 }
 
 /// `import` の名前を、プラグインのフォルダー内の相対パス(`/` 区切り、拡張子なし)にする。
@@ -97,6 +100,9 @@ fn terminated(reason: &'static str) -> LoadError {
 struct PluginModules {
     dir: PathBuf,
     cache: RefCell<HashMap<PathBuf, Shared<Module>>>,
+    // Remember a bounded set of successful request names so cached helper
+    // calls do not need to traverse the filesystem again.
+    names: RefCell<HashMap<PathBuf, Shared<Module>>>,
     /// 読み込み中のモジュール(循環の検出に使う)。
     loading: RefCell<Vec<(PathBuf, usize)>>,
     cached_bytes: Cell<usize>,
@@ -106,7 +112,7 @@ struct PluginModules {
 impl PluginModules {
     fn new(dir: &Path, limits: Rc<Cell<Limits>>) -> Self {
         Self {
-            dir: dir.to_path_buf(), cache: RefCell::default(), loading: RefCell::default(),
+            dir: dir.to_path_buf(), cache: RefCell::default(), names: RefCell::default(), loading: RefCell::default(),
             cached_bytes: Cell::new(0), limits,
         }
     }
@@ -129,17 +135,32 @@ impl PluginModules {
         Ok(())
     }
 
+    fn remember_name(&self, relative: PathBuf, module: &Shared<Module>) {
+        let mut names = self.names.borrow_mut();
+        if names.len() < MAX_IMPORT_ATTEMPTS {
+            names.insert(relative, module.clone());
+        }
+    }
+
     fn load(&self, engine: &Engine, global: &mut GlobalRuntimeState, name: &str) -> Result<Shared<Module>, LoadError> {
         let mut limits = self.limits.get();
         if Instant::now() >= limits.deadline {
             return Err(terminated("timeout"));
         }
+        let relative = module_name(name);
+        if let Ok(relative) = &relative
+            && let Some(module) = self.names.borrow().get(relative) {
+            return Ok(module.clone());
+        }
+        // Every unresolved request, including invalid and missing names, is
+        // charged before any filesystem lookup. Well-known cached names are
+        // already-loaded code; they consume only ordinary execution budgets.
         if limits.module_attempts >= MAX_IMPORT_ATTEMPTS {
             return Err(crate::tr!("Up to {max} modules can be imported", max = MAX_IMPORT_ATTEMPTS).into());
         }
         limits.module_attempts += 1;
         self.limits.set(limits);
-        let relative = module_name(name)?;
+        let relative = relative?;
         let real_dir = self.dir.canonicalize().map_err(|_| crate::tr!("Cannot resolve the plugin folder").into_owned())?;
         let path = real_dir.join(&relative);
         // リンクやジャンクションでフォルダーの外を指すものは読まない。
@@ -148,7 +169,9 @@ impl PluginModules {
             return Err(crate::tr!("The module \"{name}\" is outside the plugin folder", name = name).into());
         }
         if let Some(module) = self.cache.borrow().get(&real) {
-            return Ok(module.clone());
+            let module = module.clone();
+            self.remember_name(relative, &module);
+            return Ok(module);
         }
         let active = self.loading.borrow();
         if active.iter().any(|(path, _)| path == &real) {
@@ -158,7 +181,7 @@ impl PluginModules {
         if active.len() >= MAX_DEPTH || level >= engine.max_call_levels() {
             return Err(crate::tr!("Modules are imported too deeply").into_owned().into());
         }
-        if self.cache.borrow().len() + active.len() >= MAX_MODULES || global.num_modules_loaded >= MAX_MODULES {
+        if self.cache.borrow().len() + active.len() >= MAX_MODULES {
             return Err(crate::tr!("Up to {max} modules can be imported", max = MAX_MODULES).into());
         }
         let retained = self.cached_bytes.get() + active.iter().map(|(_, size)| *size).sum::<usize>();
@@ -193,6 +216,7 @@ impl PluginModules {
         self.check_runtime()?;
         self.cached_bytes.set(self.cached_bytes.get() + source.len());
         self.cache.borrow_mut().insert(real, module.clone());
+        self.remember_name(relative, &module);
         Ok(module)
     }
 }
@@ -283,7 +307,7 @@ mod tests {
         global.level = engine.max_call_levels().saturating_sub(IMPORT_CALL_COST);
         assert!(resolver.load(&engine, &mut global, "b").is_err());
         assert!(resolver.loading.borrow().is_empty());
-        assert_eq!(limits.get().module_attempts, 4);
+        assert_eq!(limits.get().module_attempts, 3); // cached request did not trigger a new load
     }
 
     #[test]
@@ -318,4 +342,27 @@ mod tests {
             assert!(module_name(bad).is_err(), "{bad:?}");
         }
     }
+    #[test]
+    fn review_plugin_a5_2_distinct_and_failed_import_budgets_remain_bounded() {
+        let temp = crate::paths::TempDir::new("rhai-distinct-module-budget");
+        let limits = Rc::new(Cell::new(Limits::new(std::time::Duration::from_secs(10)).unwrap()));
+        let resolver = PluginModules::new(&temp.0, limits.clone());
+        let mut engine = Engine::new();
+        engine.set_max_call_levels(super::super::MAX_CALL_LEVELS);
+        let mut global = engine.new_global_runtime_state();
+        for i in 0..MAX_MODULES {
+            temp.file(&format!("m{i}.rhai"), "let x = 1;");
+            resolver.load(&engine, &mut global, &format!("m{i}")).unwrap();
+        }
+        temp.file("excess.rhai", "let x = 1;");
+        assert!(resolver.load(&engine, &mut global, "excess").is_err());
+        assert_eq!(resolver.cache.borrow().len(), MAX_MODULES);
+        let mut budget = limits.get();
+        budget.module_attempts = MAX_IMPORT_ATTEMPTS;
+        limits.set(budget);
+        assert!(resolver.load(&engine, &mut global, "no-module").is_err());
+        assert!(resolver.load(&engine, &mut global, "m0").is_ok());
+        assert_eq!(limits.get().module_attempts, MAX_IMPORT_ATTEMPTS);
+    }
+
 }

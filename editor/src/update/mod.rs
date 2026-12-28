@@ -70,6 +70,15 @@ pub(crate) fn trusted_data_ancestor(path: &std::path::Path) -> bool {
 pub(crate) fn private_data_member(path: &std::path::Path) -> bool {
     archive_apply::private_data_member(path).is_ok()
 }
+#[cfg(unix)]
+pub(crate) fn repair_legacy_plugin_owner_lease(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let name = std::ffi::CString::new(path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?.as_bytes())?;
+    let file = archive_apply::posix_lease(parent, &name, false).map_err(|_| std::io::Error::other("Cannot repair legacy plugin owner lease"))?;
+    file.unlock()?;
+    Ok(file)
+}
 pub(crate) fn move_directory_no_replace(from: &std::path::Path, to: &std::path::Path) -> bool {
     archive_apply::publish(from,to).is_ok()
 }
