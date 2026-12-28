@@ -128,12 +128,13 @@ impl App {
             return;
         };
         let (sender, receiver) = std::sync::mpsc::channel();
-        self.palette.open_loading(Mode::Files, receiver);
+        let listing = self.palette.open_loading(Mode::Files, receiver);
         self.palette.set_recent(self.recent_files.clone());
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             // 先にパレットが閉じられていれば、送り先はもうない。
-            if sender.send(workspace_files(&root)).is_ok() {
+            let items = workspace_files(&root, || listing.strong_count() != 0);
+            if let Some(items) = items && sender.send(items).is_ok() {
                 ctx.request_repaint();
             }
         });

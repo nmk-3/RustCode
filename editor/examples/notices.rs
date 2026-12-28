@@ -46,8 +46,14 @@ fn main() {
             continue;
         }
         let license = package["license"].as_str().unwrap_or("See license text below");
-        if name == "vt100" && package["source"].is_null() {
-            writeln!(listing, "{name} {version} (locally modified) | {license} | https://github.com/nmk-3/RustCode/tree/main/editor/vendor/vt100 | upstream https://crates.io/crates/{name}/{version}").unwrap();
+        let vendor_dir = match name {
+            "vt100" => Some("vt100"),
+            "epaint" => Some("epaint-0.38.1"),
+            "egui" => Some("egui-0.38.1"),
+            _ => None,
+        };
+        if let Some(dir) = vendor_dir.filter(|_| package["source"].is_null()) {
+            writeln!(listing, "{name} {version} (locally modified) | {license} | https://github.com/nmk-3/RustCode/tree/main/editor/vendor/{dir} | upstream https://crates.io/crates/{name}/{version}").unwrap();
         } else {
             writeln!(listing, "{name} {version} | {license} | https://crates.io/crates/{name}/{version}").unwrap();
         }
@@ -90,6 +96,14 @@ fn main() {
     }
     listing.push_str("\nEmbedded language and file-type logos\n");
     listing.push_str(include_str!("../assets/language-icons/NOTICE.txt"));
+    listing.push_str("\nEmbedded open-source fonts\n");
+    listing.push_str(include_str!("../assets/fonts/NOTICE.txt"));
+    for (label, license) in [
+        ("Microsoft Selawik 1.01 / Selawik-LICENSE.txt", include_str!("../assets/fonts/Selawik-LICENSE.txt")),
+        ("Microsoft Cascadia Code v2407.24 / Cascadia-LICENSE.txt", include_str!("../assets/fonts/Cascadia-LICENSE.txt")),
+    ] {
+        texts.entry(license.trim().to_owned()).or_default().push(label.into());
+    }
     listing.push_str("\nLicense texts and notices included with the packages\n");
     for (text, sources) in texts {
         write!(

@@ -138,12 +138,12 @@ pub fn whitespace(
         let start = page.rows.start_of(i);
         let origin = page.origin + vec2(row.pos.x, row.pos.y);
         let y = origin.y + row.size.y / 2.0;
-        for (column, glyph) in row.glyphs.iter().enumerate() {
-            if !matches!(glyph.chr, ' ' | '\t' | '\u{3000}') {
+        for (column, (ch, gx, _, _)) in row.cell_metrics().enumerate() {
+            if !matches!(ch, ' ' | '\t' | '\u{3000}') {
                 continue;
             }
-            let x = origin.x + glyph.pos.x;
-            let right = row.glyphs.get(column + 1).map_or(origin.x + row.size.x, |g| origin.x + g.pos.x);
+            let x = origin.x + gx;
+            let right = origin.x + row.x_offset(egui::epaint::text::CharIndex(column+1));
             if right < page.clip.left() {
                 continue;
             }
@@ -151,7 +151,7 @@ pub fn whitespace(
                 break;
             }
             let marked = all || selection.contains(&(start + column));
-            match glyph.chr {
+            match ch {
                 ' ' if marked => {
                     let center = pos2((x + right) / 2.0, y);
                     dots.add_colored_rect(Rect::from_center_size(center, vec2(1.8, 1.8)), theme.whitespace);

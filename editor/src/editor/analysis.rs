@@ -89,13 +89,14 @@ impl Analysis {
             }
         }
         let mut analysis = Self { starts, bytes: text.len(), chars, pairs: Vec::new(), scopes: Vec::new() };
-        let brackets = scan_brackets(text, lang);
-        analysis.pairs = brackets.iter().map(|b| (b.at, b.partner)).collect();
-        analysis.scopes = if lang.offside {
-            analysis.indent_scopes(text)
-        } else {
-            analysis.brace_scopes(text, &brackets)
-        };
+        let mut scopes = Vec::new();
+        let pairs = scan_brackets(text, lang, |open, close| {
+            if !lang.offside && let Some(scope) = analysis.brace_scope(text, open, close) {
+                scopes.push(scope);
+            }
+        });
+        analysis.pairs = pairs;
+        analysis.scopes = if lang.offside { analysis.indent_scopes(text) } else { outermost_per_line(scopes) };
         analysis
     }
 
@@ -159,17 +160,14 @@ impl Analysis {
             .copied()
     }
 
-    fn brace_scopes(&self, text: &str, brackets: &[Entry]) -> Vec<Scope> {
-        let scopes = brackets.iter().filter(|b| b.brace && b.partner > b.at).filter_map(|b| {
-            let (open, end) = (self.line_of(b.at), self.line_of(b.partner));
-            // 開き括弧だけの行は、その前の行を見出しにする。
-            let mut header = open;
-            if self.line(text, open).trim_start().starts_with('{') {
-                header = (0..open).rev().find(|&l| !self.line(text, l).trim().is_empty()).unwrap_or(open);
-            }
-            (end > header + 1).then_some(Scope { header, end })
-        });
-        outermost_per_line(scopes.collect())
+    fn brace_scope(&self, text: &str, open: usize, close: usize) -> Option<Scope> {
+        let (open, end) = (self.line_of(open), self.line_of(close));
+        // 開き括弧だけの行は、その前の行を見出しにする。
+        let mut header = open;
+        if self.line(text, open).trim_start().starts_with('{') {
+            header = (0..open).rev().find(|&l| !self.line(text, l).trim().is_empty()).unwrap_or(open);
+        }
+        (end > header + 1).then_some(Scope { header, end })
     }
 
     fn indent_scopes(&self, text: &str) -> Vec<Scope> {
@@ -229,21 +227,12 @@ pub fn sticky_lines(scopes: &[Scope], top: usize, max: usize) -> Vec<usize> {
     out
 }
 
-/// 対応する括弧 1 つ。
-struct Entry {
-    at: usize,
-    /// 相手の文字位置。見つかるまで `NONE`。
-    partner: usize,
-    /// `{` か `}`。
-    brace: bool,
-}
-
 const NONE: usize = usize::MAX;
 
 /// 文字列とコメントの中を除いて、括弧を文字位置の順に集める(相手のないものは除く)。
-fn scan_brackets(text: &str, lang: Lang) -> Vec<Entry> {
+fn scan_brackets(text: &str, lang: Lang, mut brace: impl FnMut(usize, usize)) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut out: Vec<Entry> = Vec::new();
+    let mut out: Vec<(usize, usize)> = Vec::new();
     // (開き括弧, `out` の番号)。
     let mut stack: Vec<(u8, usize)> = Vec::new();
     // `i` はバイト位置、`at` は文字位置。
@@ -300,7 +289,7 @@ fn scan_brackets(text: &str, lang: Lang) -> Vec<Entry> {
         match c {
             b'(' | b'[' | b'{' => {
                 stack.push((c, out.len()));
-                out.push(Entry { at, partner: NONE, brace: c == b'{' });
+                out.push((at, NONE));
             }
             b')' | b']' | b'}' => {
                 let open = match c {
@@ -311,8 +300,10 @@ fn scan_brackets(text: &str, lang: Lang) -> Vec<Entry> {
                 // 閉じ忘れがあっても、外側の対応は崩さない。
                 if let Some(found) = stack.iter().rposition(|s| s.0 == open) {
                     let index = stack[found].1;
-                    out[index].partner = at;
-                    out.push(Entry { at, partner: out[index].at, brace: c == b'}' });
+                    let start = out[index].0;
+                    out[index].1 = at;
+                    out.push((at, start));
+                    if c == b'}' { brace(start, at); }
                     stack.truncate(found);
                 }
             }
@@ -321,7 +312,8 @@ fn scan_brackets(text: &str, lang: Lang) -> Vec<Entry> {
         at += usize::from((c & 0xC0) != 0x80);
         i += 1;
     }
-    out.retain(|e| e.partner != NONE);
+    out.retain(|&(_, partner)| partner != NONE);
+    out.shrink_to_fit();
     out
 }
 
@@ -441,6 +433,24 @@ mod tests {
 
     fn at(text: &str, needle: &str) -> usize {
         text[..text.find(needle).unwrap()].chars().count()
+    }
+
+    #[test]
+    fn bracket_scope_and_partner_positions_survive_single_pass_collection() {
+        let source = "fn run()\n{\n  [('\u{96ea}', 1)]\n}\n";
+        let analysis = Analysis::new(source, Lang::for_key("rs"));
+        let chars: Vec<char> = source.chars().collect();
+        let mut matched = 0;
+        for (i, &c) in chars.iter().enumerate() {
+            let Some(p) = analysis.partner(i) else { continue; };
+            assert_eq!(analysis.partner(p), Some(i));
+            assert!(matches!((c, chars[p]), ('(',')') | (')','(') | ('[',']') | (']','[') | ('{','}') | ('}','{')));
+            matched += 1;
+        }
+        assert_eq!(matched, 8);
+        assert_eq!(analysis.scopes, vec![Scope { header: 0, end: 3 }]);
+        let mismatch = Analysis::new("a([)xx", Lang::for_key("rs"));
+        assert_eq!(mismatch.pairs, vec![(1,3), (3,1)]);
     }
 
     #[test]

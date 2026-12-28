@@ -283,8 +283,9 @@ impl Document {
             text.shrink_to_fit();
             text
         } else {
-            let text = normalize_lf(raw);
+            let mut text = normalize_lf(raw);
             drop(bytes);
+            text.shrink_to_fit();
             text
         };
         let snapshot = Arc::new(text.clone());
@@ -308,6 +309,10 @@ impl Document {
             disk_digest: Some(disk_digest),
             failed_recoveries: RefCell::default(),
         })
+    }
+
+    pub(crate) fn begin_undo(&mut self) {
+        self.undo.begin(&self.text, &self.seen_text);
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -1863,5 +1868,35 @@ mod regression_tests {
         std::fs::write(&path, "ab").unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
         assert!(doc.changed_on_disk());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn normalized_open_trims_slack_and_preserves_disk_format() {
+    use crate::paths::TempDir;
+    let dir = TempDir::new("compact-decode");
+    for (name, bytes, text, encoding, crlf) in [
+        ("crlf.txt", b"alpha beta gamma\r\n".repeat(70_001),
+         "alpha beta gamma\n".repeat(70_001), Encoding::Utf8, true),
+        ("sjis.txt", b"\x82\xa0alpha\n".repeat(110_003),
+         "あalpha\n".repeat(110_003), Encoding::ShiftJis, false),
+        ("bare-cr.txt", b"alpha\r\nline\r\nbare\rsafe\r\n".repeat(1001),
+         "alpha\nline\nbare\rsafe\n".repeat(1001), Encoding::Utf8, true),
+    ] {
+        let path = dir.0.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let baseline_capacity = normalize_lf(decode(&bytes).unwrap().0).capacity();
+        let mut doc = Document::open(1, &path).unwrap();
+        assert_eq!(doc.text, text);
+        assert_eq!(doc.encoding, encoding);
+        assert_eq!(doc.crlf, crlf);
+        assert!(!doc.is_dirty());
+        println!("normalized {name}: {} text bytes; original capacity {baseline_capacity}, new capacity {}", doc.text.len(), doc.text.capacity());
+        assert!(doc.text.capacity() <= doc.text.len() + 4096);
+        // Test the actual document save pipeline, not just encoding helpers.
+        doc.save_to(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(Document::open(2, &path).unwrap().text, text);
     }
 }

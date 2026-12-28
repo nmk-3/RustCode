@@ -355,6 +355,26 @@ fn command_only_completions_cannot_become_empty_word_replacements() {
 }
 
 #[test]
+fn workspace_first_definition_skips_invalid_then_stops_before_next_target() {
+    let result = json!([
+        {"range": {}},
+        {"uri": "bad", "range": null},
+        {"targetUri": "valid", "targetRange": "fallback", "targetSelectionRange": "selected"},
+        {"uri": "do-not-read", "range": "later"}
+    ]);
+    let mut visited = 0;
+    let chosen = protocol::first_location(&result, |uri, range| {
+        visited += 1;
+        assert_ne!(uri, "do-not-read");
+        if uri == "valid" && range.as_str() == Some("selected") { Some(uri.to_owned()) } else { None }
+    });
+    assert_eq!((chosen.as_deref(), visited), (Some("valid"), 2));
+    let single = json!({"targetUri": "one", "targetRange": "whole", "targetSelectionRange": null});
+    assert_eq!(protocol::first_location(&single, |_, r| r.as_str().map(str::to_owned)).as_deref(), Some("whole"));
+    assert!(protocol::first_location::<()>(&serde_json::Value::Null, |_, _| panic!()).is_none());
+}
+
+#[test]
 fn other_results_are_converted() {
     let lines = LineIndex::new("abc\ndef");
     let range = json!({"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}});

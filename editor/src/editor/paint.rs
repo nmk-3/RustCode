@@ -1,7 +1,7 @@
 //! 本文の周りの描画: 行の位置、背景の強調、行番号、ミニマップ。
 use std::ops::Range;
 
-use eframe::egui::epaint::text::CharIndex;
+use eframe::egui::epaint::text::{CharIndex, Row, cursor::LayoutCursor};
 use eframe::egui::{self, Color32, FontId, Galley, Mesh, Pos2, Rect, Sense, pos2, vec2};
 
 use crate::git::{LineMarker, MarkerKind};
@@ -44,6 +44,26 @@ impl Rows {
     /// 文字位置がある表示行。
     pub fn row_of(&self, index: usize) -> usize {
         self.starts.partition_point(|&s| s <= index).saturating_sub(1)
+    }
+
+    // Identical to cursor_from_pos((MAX, y)).index for an editor galley, without
+    // scanning preceding glyphs/rows. Logical row boxes are ordered vertically.
+    // At shared boundaries egui picks the first row, and in a gap, ties go up.
+    pub fn right_edge_at_y(&self, galley: &Galley, y: f32) -> usize {
+        let Some(first) = galley.rows.first() else { return 0 };
+        let n = galley.rows.len();
+        let last = &galley.rows[n - 1];
+        if y < first.min_y() - 5.0 { return 0; }
+        if y > last.max_y() + 5.0 {
+            return self.starts[n - 1] + last.char_count_including_newline().0;
+        }
+        let mut row = galley.rows.partition_point(|r| r.max_y() < y).min(n - 1);
+        if row > 0 && y < galley.rows[row].min_y()
+            && y - galley.rows[row - 1].max_y() <= galley.rows[row].min_y() - y
+        {
+            row -= 1;
+        }
+        self.starts[row] + galley.rows[row].char_count_excluding_newline().0
     }
 
     /// 表示行 `row` の先頭の文字インデックス。
@@ -167,9 +187,48 @@ pub struct Scroll {
     pub content: f32,
 }
 
+/// Layout row/column endpoints captured at the actual clipped text paint,
+/// not the final document selection (which may belong to an inactive pane).
+#[derive(Clone, Copy)]
+pub(super) struct PaintedSelection {
+    range: [LayoutCursor; 2],
+    foreground: Color32,
+    background: Color32,
+}
+impl PaintedSelection {
+    pub(super) fn new((range, foreground, background): ([LayoutCursor; 2], Color32, Color32)) -> Self {
+        Self { range, foreground, background }
+    }
+    fn columns(self, row: usize, row_len: usize) -> Option<Range<usize>> {
+        let [first,last] = self.range;
+        (first.row..=last.row).contains(&row).then(|| {
+            let start = if row == first.row { first.column.0 } else { 0 };
+            let end = if row == last.row { last.column.0 } else { row_len };
+            start..end
+        })
+    }
+}
+/// The eager selector recolors a *vertex* interval, not a Unicode scalar
+/// interval: invisible glyphs can refer to the next vertex, or the background
+/// quad appended for this row. Match that rule without copying a row mesh.
+fn minimap_color(row: &Row, vertex: usize, selected: Option<(Range<usize>, PaintedSelection)>, fallback: Color32) -> Color32 {
+    if let Some((cols, selection)) = selected {
+        let vertex_of = |i: usize| row.glyphs.get(i).map_or(row.visuals.glyph_vertex_range.end, |g| g.first_vertex as usize);
+        if !row.glyphs.is_empty() && (vertex_of(cols.start)..vertex_of(cols.end)).contains(&vertex) {
+            return selection.foreground;
+        }
+        // The eager paint appends a background quad even on empty rows.
+        // On already-painted rows the quad is already in the mesh.
+        if vertex == row.visuals.mesh.vertices.len() {
+            return selection.background;
+        }
+    }
+    row.visuals.mesh.vertices.get(vertex).map_or(fallback, |v| v.color)
+}
+
 /// ミニマップを描き、クリックやドラッグで指定されたスクロール位置を返す。
 #[allow(clippy::too_many_arguments)]
-pub fn minimap(
+pub(super) fn minimap(
     ui: &mut egui::Ui,
     rect: Rect,
     theme: &Theme,
@@ -180,6 +239,7 @@ pub fn minimap(
     grab: &mut Option<f32>,
     // (表示行の範囲, 色)。一致箇所などを帯で示す。
     highlights: &[(Range<usize>, Color32)],
+    painted_selection: Option<PaintedSelection>,
 ) -> Option<f32> {
     let response = ui.interact(rect, ui.scope_id().with("rustcode-minimap"), Sense::click_and_drag());
     let max_scroll = (scroll.content - scroll.view).max(0.0);
@@ -204,6 +264,7 @@ pub fn minimap(
             mesh.add_colored_rect(Rect::from_x_y_ranges(rect.x_range(), top..=bottom.max(top + MINI_ROW)), *color);
         }
     }
+    let mut fallback_galley = None;
     for (i, row) in galley.rows.iter().enumerate().take(last).skip(first) {
         let y = rect.top() + i as f32 * MINI_ROW - shift;
         // 同じ色で続く文字は 1 つの矩形にまとめる。
@@ -215,20 +276,29 @@ pub fn minimap(
                 mesh.add_colored_rect(Rect::from_min_max(min, max), color);
             }
         };
-        for glyph in row.glyphs.iter().take(MINI_COLUMNS) {
-            if glyph.chr.is_whitespace() {
+        let selected = painted_selection.and_then(|s| s.columns(i, row.char_count_excluding_newline().0).map(|cols| (cols,s)));
+        // Only selected minimap rows with skipped mesh work need a temporary
+        // real row. The visible editor mesh and all unselected rows stay as is.
+        let sampled = (selected.is_some() && row.char_count_excluding_newline().0 > 0
+            && row.visuals.mesh.vertices.is_empty()).then(|| {
+                ui.fonts_mut(|fonts| {
+                    galley.editor_row_for_sampling(i,fonts).unwrap_or_else(|| {
+                        // Match the TextEdit's eager fallback on an unexpected
+                        // reconstruction mismatch, at most once in this pass.
+                        fallback_galley.get_or_insert_with(|| fonts.layout_job((*galley.job).clone()))
+                            .rows[i].row.clone()
+                    })
+                })
+            });
+        let metrics = sampled.as_deref().unwrap_or(&row.row);
+        for (ch, x, advance, first_vertex) in metrics.cell_metrics().take(MINI_COLUMNS) {
+            if ch.is_whitespace() {
                 flush(run.take());
                 continue;
             }
-            let color = row
-                .visuals
-                .mesh
-                .vertices
-                .get(glyph.first_vertex as usize)
-                .map_or(theme.text, |v| v.color)
-                .gamma_multiply(0.7);
-            let left = row.pos.x + glyph.pos.x;
-            let right = left + glyph.advance_width;
+            let color = minimap_color(metrics, first_vertex as usize, selected.clone(), theme.text).gamma_multiply(0.7);
+            let left = row.pos.x + x;
+            let right = left + advance;
             match &mut run {
                 Some(r) if r.2 == color => r.1 = right,
                 _ => {
@@ -266,4 +336,81 @@ pub fn minimap(
     // スクロール量 1 あたりのつまみの移動量。
     let step = MINI_ROW / line_height - if max_scroll > 0.0 { overflow / max_scroll } else { 0.0 };
     (step > 1e-4).then(|| ((y - held) / step).clamp(0.0, max_scroll))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::epaint::text::{LayoutJob, TextFormat, cursor::CCursor};
+    use egui::text_selection::{CCursorRange, visuals::paint_text_selection};
+    use std::sync::Arc;
+
+    #[test]
+    fn minimap_selection_matches_old_full_mesh_across_viewport_boundaries() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |ui| {
+            let text = "a\t日 e\u{301} β\u{200b} xyz  \u{200b}\n\nwide characters 🦀\t\n\u{200b}omega\n".repeat(90);
+            for wrap in [f32::INFINITY, 70.0] {
+                for styled in [false,true] {
+                    let mut job = LayoutJob::default();
+                    job.wrap.max_width = wrap;
+                    let ink = Color32::from_rgb(42,98,185);
+                    let mut fmt = TextFormat { font_id: FontId::monospace(14.), color: ink, ..Default::default() };
+                    if styled {
+                        fmt.underline = egui::Stroke::new(1.0, Color32::YELLOW);
+                        fmt.background = Color32::from_rgb(60,40,24);
+                    }
+                    job.append(&text,0.0,fmt);
+                    for visual in [egui::Visuals::light(),egui::Visuals::dark()] {
+                        let full = ui.fonts_mut(|f| f.layout_job(job.clone()));
+                        let original = ui.fonts_mut(|f| f.layout_editor_metrics(job.clone()));
+                        let [start,end] = [3,text.chars().count()-11];
+                        for range in [
+                            CCursorRange::two(CCursor::new(0), full.end()),
+                            CCursorRange::two(CCursor::new(start),CCursor::new(end)),
+                            CCursorRange::two(CCursor::new(end),CCursor::new(start)),
+                            CCursorRange::two(CCursor::new(4),CCursor::new(11)),
+                            CCursorRange::two(CCursor::new(1),CCursor::new(text.find('\n').map(|i| text[..i].chars().count()).unwrap()+1)),
+                        ] {
+                            let [lo,hi] = range.sorted_cursors();
+                            let mut reference = full.clone();
+                            paint_text_selection(&mut reference,&visual,&range,None);
+                            let selection = PaintedSelection::new((
+                                [full.layout_from_cursor(lo),full.layout_from_cursor(hi)],
+                                visual.selection.stroke.color,visual.selection.bg_fill
+                            ));
+                            let mut clipped = original.clone();
+                            ui.fonts_mut(|f| Galley::prepare_editor_meshes(&mut clipped,f,0.,64.));
+                            let mut checked = 0;
+                            for i in 0..reference.rows.len() {
+                                let p = &clipped.rows[i];
+                                let selected = selection.columns(i,p.char_count_excluding_newline().0)
+                                    .map(|cols| (cols,selection));
+                                if selected.is_none() {continue;}
+                                let sampled = (p.visuals.mesh.vertices.is_empty())
+                                    .then(|| ui.fonts_mut(|f| clipped.editor_row_for_sampling(i,f).unwrap()));
+                                let row = sampled.as_deref().unwrap_or(&p.row);
+                                for ((ch, x, advance, v),(rch,rx,radvance,rv)) in row.cell_metrics().take(MINI_COLUMNS)
+                                    .zip(reference.rows[i].cell_metrics().take(MINI_COLUMNS))
+                                {
+                                    assert_eq!((ch,x,advance),(rch,rx,radvance));
+                                    if ch.is_whitespace() {continue;}
+                                    let expected = reference.rows[i].visuals.mesh.vertices.get(rv as usize)
+                                        .map_or(ink, |v| v.color);
+                                    assert_eq!(minimap_color(row,v as usize,selected.clone(),ink),expected,
+                                        "row={i} ch={ch:?} styled={styled} wrap={wrap} range={range:?}");
+                                    checked+=1;
+                                }
+                            }
+                            assert!(checked>0);
+                            if !styled {
+                                assert!(original.num_indices==0);
+                                assert!(!Arc::ptr_eq(&reference,&original));
+                            }
+                        }
+                    }
+                }
+            }
+        }).textures_delta.clear();
+    }
 }

@@ -106,3 +106,25 @@ mod os {
 }
 
 pub(crate) use os::{MONO, SEMIBOLD, SYMBOLS, UI, cjk, font_dir, system_locale};
+
+/// Prefer a verified immutable OS mapping only where the platform can prove
+/// that the opened bytes cannot change. Other OSes and writable files retain
+/// the historical owned-byte snapshot.
+pub(crate) fn font_blob(path: &std::path::Path) -> Option<eframe::epaint::text::Blob> {
+    #[cfg(target_os = "macos")]
+    {
+        // Both the snapshot check and fallback read use the same opened inode.
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path).ok()?;
+        if let Some(map) = os::map_system_font(path, &file) {
+            return Some(std::sync::Arc::new(map));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some(std::sync::Arc::new(bytes))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(std::sync::Arc::new(std::fs::read(path).ok()?))
+    }
+}

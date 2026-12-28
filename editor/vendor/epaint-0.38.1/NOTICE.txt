@@ -1,0 +1,12 @@
+egui / epaint 0.38.1
+Upstream: https://github.com/emilk/egui/tree/4c9460b644b27168d16fdadf646f4390aab2250f/crates/epaint
+Packaged upstream crate: https://crates.io/crates/epaint/0.38.1
+Crate SHA-256: 7e3c896059bf64a121101c8f6c2f45d067f95a8856e197f31a1b362c3e7380ba
+Upstream licenses: MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
+The license text files are from the exact git revision reported by the upstream crate.
+
+This vendored copy has been modified by the RustCode project:
+Size single-format paragraph glyph allocation from Unicode scalar count; reserve row primitives for inked glyphs only; avoid global mesh reservation when large galleys are culled.
+Expose exact compact metrics for supported unwrapped editor rows, guarded reusable layout keys and viewport mesh preparation. Unsupported styles keep the standard layout path.
+Expose a bounded one-row materialization path for minimap color sampling, with the same paragraph reconstruction validation as viewport painting.
+Reduce deferred glyph capacity and store private paragraph metrics without complete child Galleys; losslessly pack eligible cell coordinates with exact fallback.

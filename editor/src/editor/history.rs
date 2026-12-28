@@ -3,6 +3,7 @@
 //! egui の TextEdit の undo は本文全体を何十個も複製するうえ、プログラムからの
 //! 編集を安く追加できないので、エディター側で管理する。
 use super::ops::Sel;
+use std::sync::Arc;
 
 const MAX_STEPS: usize = 2000;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -33,7 +34,7 @@ pub struct History {
 pub struct UndoState {
     pub(super) history: History,
     /// undo の基準になる本文(IME の変換中は更新しない)。まだ一度も見ていなければ None。
-    pub(super) baseline: Option<String>,
+    pub(super) baseline: Option<Arc<String>>,
     /// 基準の本文が変わるたびに増える。
     pub(super) version: u64,
     /// IME で変換中のエディター(salt)。ほかの表示は、変換中の本文を記録しない。
@@ -57,8 +58,20 @@ impl UndoState {
     }
 
     /// 今の本文を基準にする。開いた直後に呼ぶと、描画より前の変更も戻せる。
-    pub fn begin(&mut self, text: &str) {
-        self.baseline.get_or_insert_with(|| text.to_owned());
+    pub(crate) fn begin(&mut self, text: &str, snapshot: &Arc<String>) {
+        self.baseline.get_or_insert_with(|| {
+            if text == snapshot.as_str() { Arc::clone(snapshot) } else { Arc::new(text.to_owned()) }
+        });
+    }
+
+    // The opened file can use the existing immutable revision. Once editing begins,
+    // keep a reusable private buffer; never clone the old shared text just to overwrite it.
+    pub(super) fn replace_baseline(&mut self, text: &str) {
+        if let Some(buffer) = self.baseline.as_mut().and_then(Arc::get_mut) {
+            text.clone_into(buffer);
+        } else {
+            self.baseline = Some(Arc::new(text.to_owned()));
+        }
     }
 }
 
@@ -107,6 +120,7 @@ impl History {
             if typing {
                 last.inserted.push_str(inserted);
                 last.after = after;
+                self.enforce_limits();
                 return;
             }
             // 連続する Backspace。
@@ -118,10 +132,18 @@ impl History {
                 last.at = at;
                 last.removed.insert_str(0, removed);
                 last.after = after;
+                self.enforce_limits();
                 return;
             }
         }
         self.undo.push(Change { at, removed: removed.to_owned(), inserted: inserted.to_owned(), before, after });
+        self.enforce_limits();
+    }
+
+    // Apply the same multi-step budget on a merged keystroke as on a fresh
+    // step. Keep the newest undo step even if a single edit exceeds the budget.
+    // Older versions could retain over-budget history until the next new step.
+    fn enforce_limits(&mut self) {
         while self.undo.len() > 1 && (self.undo.len() > MAX_STEPS || self.bytes > MAX_BYTES) {
             let old = self.undo.remove(0);
             self.bytes = self.bytes.saturating_sub(old.removed.len() + old.inserted.len());
@@ -133,6 +155,7 @@ impl History {
         let change = self.undo.pop()?;
         self.mergeable = false;
         if !apply(text, change.at, &change.inserted, &change.removed) {
+            self.bytes -= change.removed.len() + change.inserted.len();
             return None;
         }
         let sel = change.before;
@@ -149,6 +172,7 @@ impl History {
         let change = self.redo.pop()?;
         self.mergeable = false;
         if !apply(text, change.at, &change.removed, &change.inserted) {
+            self.bytes -= change.removed.len() + change.inserted.len();
             return None;
         }
         let sel = change.after;
@@ -220,6 +244,65 @@ mod tests {
         h.undo(&mut text);
         h.undo(&mut text);
         assert_eq!(text, "");
+    }
+
+    #[test]
+    fn undo_baseline_shares_matching_snapshot_until_first_committed_edit() {
+        let snapshot = Arc::new(String::from("saved contents"));
+        let mut state = UndoState::default();
+        state.begin(&snapshot, &snapshot);
+        assert!(Arc::ptr_eq(state.baseline.as_ref().unwrap(), &snapshot));
+        // An IME cancellation restores the same committed bytes without detaching.
+        state.composing = Some(4);
+        let mut draft = String::from("provisional");
+        assert!(state.cancel_preedit(&mut draft));
+        assert_eq!(&draft, snapshot.as_ref());
+        assert!(Arc::ptr_eq(state.baseline.as_ref().unwrap(), &snapshot));
+        state.replace_baseline("updated contents");
+        assert_eq!(snapshot.as_str(), "saved contents");
+        assert!(!Arc::ptr_eq(state.baseline.as_ref().unwrap(), &snapshot));
+        let previous = state.baseline.as_ref().unwrap().as_ptr();
+        state.replace_baseline("shorter");
+        assert_eq!(state.baseline.as_ref().unwrap().as_ptr(), previous);
+        state.begin(&snapshot, &snapshot);
+        assert_eq!(state.baseline.as_deref().unwrap().as_str(), "shorter");
+
+        let mut initial_dirty = UndoState::default();
+        initial_dirty.begin("modified before first paint", &snapshot);
+        assert_eq!(initial_dirty.baseline.as_deref().unwrap().as_str(), "modified before first paint");
+    }
+
+    #[test]
+    fn merged_typing_and_backspace_still_enforce_the_byte_budget() {
+        for erase in [false, true] {
+            let mut h = History::default();
+            let mut text = String::from("12345678");
+            // The actual history contains exactly MAX_BYTES - 2 changed bytes.
+            let old = "x".repeat(MAX_BYTES - text.len() - 2);
+            h.record(&old, &text, Sel::default(), Sel::default(), 0.);
+            drop(old);
+            for i in 0..3 {
+                let next = if erase { text[..text.len()-1].to_owned() } else { format!("{text}a") };
+                step(&mut h, &mut text, &next, 2.0 + (i as f64) * 0.1);
+            }
+            assert_eq!(h.bytes, 3);
+            assert_eq!(h.undo.len(), 1);
+            assert!(h.undo(&mut text).is_some());
+            assert_eq!(text, "12345678");
+        }
+    }
+
+    #[test]
+    fn refused_undo_or_redo_releases_its_budget_too() {
+        let mut h = History::default();
+        let mut text = String::from("old");
+        step(&mut h, &mut text, "new", 0.);
+        assert!(h.undo(&mut String::from("bad")).is_none());
+        assert_eq!(h.bytes, 0);
+        step(&mut h, &mut text, "old", 2.);
+        assert!(h.undo(&mut text).is_some());
+        assert!(h.redo(&mut String::from("bad")).is_none());
+        assert_eq!(h.bytes, 0);
     }
 
     #[test]

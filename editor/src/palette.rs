@@ -1,6 +1,7 @@
 //! コマンドパレット / クイックオープン / テーマ選択。
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Weak};
 
 use eframe::egui::{
     self, Align2, CursorIcon, FontId, Id, Key, Modifiers, Rect, Sense, Stroke, TextFormat, pos2, text::LayoutJob,
@@ -68,7 +69,7 @@ pub struct Palette {
     /// Canonical English titles for the built-in prefix of a command list. Other palettes need no per-item storage.
     command_titles: Vec<&'static str>,
     /// 別スレッドで作っている一覧。
-    loading: Option<Receiver<Vec<Item>>>,
+    loading: Option<(Receiver<Vec<Item>>, Arc<()>)>,
     /// 最近使った value(新しい順)。一覧の先頭に出す。
     recent: Vec<String>,
     /// 今の値(テーマの一覧で印を付ける)。
@@ -108,25 +109,29 @@ fn palette_list_height(mode: Mode, screen: Rect) -> f32 {
     }
 }
 
-pub fn workspace_files(root: &Path) -> Vec<Item> {
-    ignore::WalkBuilder::new(root)
+pub fn workspace_files(root: &Path, mut live: impl FnMut() -> bool) -> Option<Vec<Item>> {
+    if !live() { return None; }
+    let mut items = Vec::new();
+    let entries = ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .filter_entry(|e| !crate::search::is_generated(e.path()))
-        .build()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-        .take(MAX_FILES)
-        .map(|e| {
-            let path: PathBuf = e.into_path();
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
-            Item {
-                label: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-                detail: rel,
-                value: crate::settings::encode_path(&path),
-            }
-        })
-        .collect()
+        .build();
+    for entry in entries {
+        // The current OS directory operation need not be interruptible.
+        if !live() { return None; }
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) { continue; }
+        let path: PathBuf = entry.into_path();
+        let detail = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+        items.push(Item {
+            label: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            detail,
+            value: crate::settings::encode_path(&path),
+        });
+        if items.len() == MAX_FILES { break; }
+    }
+    Some(items)
 }
 
 /// 検索語の変換は一度だけ。候補の名前とパスを調べるときも同じバッファーを使う。
@@ -218,9 +223,12 @@ impl Palette {
     }
 
     /// 一覧を別スレッドから受け取る。
-    pub fn open_loading(&mut self, mode: Mode, items: Receiver<Vec<Item>>) {
+    pub fn open_loading(&mut self, mode: Mode, items: Receiver<Vec<Item>>) -> Weak<()> {
         self.open(mode, Vec::new());
-        self.loading = Some(items);
+        let token = Arc::new(());
+        let worker = Arc::downgrade(&token);
+        self.loading = Some((items, token));
+        worker
     }
 
     /// 最近使ったもの(新しい順)。検索語がないときは先頭に並べる。
@@ -247,6 +255,11 @@ impl Palette {
     }
 
     pub fn close(&mut self) {
+        if self.mode == Some(Mode::Files) {
+            self.items = Vec::new();
+            self.found = Vec::new();
+            self.found_for = None;
+        }
         self.mode = None;
         self.loading = None;
     }
@@ -276,7 +289,7 @@ impl Palette {
     }
 
     fn receive(&mut self) {
-        let Some(receiver) = &self.loading else { return };
+        let Some((receiver, _)) = &self.loading else { return };
         match receiver.try_recv() {
             Ok(items) => {
                 self.items = items;
@@ -467,11 +480,12 @@ impl Palette {
         }
 
         if chosen.is_some() || area.response.clicked_elsewhere() {
+            let choice = chosen.map(|i| self.items[i].value.clone());
             self.close();
             // このフレームで要求したフォーカスを、閉じたあとに残さない。
             ctx.memory_mut(|m| m.surrender_focus(query_id));
-            return Some(match chosen {
-                Some(i) => PaletteEvent::Chosen(mode, self.items[i].value.clone()),
+            return Some(match choice {
+                Some(value) => PaletteEvent::Chosen(mode, value),
                 None => PaletteEvent::Cancelled(mode),
             });
         }
@@ -715,6 +729,40 @@ mod tests {
     }
 
     #[test]
+    fn workspace_listing_cancel_close_reopen_and_drop() {
+        let mut palette = Palette::default();
+        let make_rx = || std::sync::mpsc::channel::<Vec<Item>>().1;
+        let mut begin = || palette.open_loading(Mode::Files, make_rx());
+        let old = begin();
+        let current = begin();
+        assert!(old.upgrade().is_none() && current.upgrade().is_some());
+        palette.items.push(Item { label: "file".into(), detail: "file".into(), value: "file".into() });
+        palette.close();
+        assert!(current.upgrade().is_none() && palette.items.is_empty());
+        let on_mode = palette.open_loading(Mode::Files, make_rx());
+        palette.open(Mode::Commands, Vec::new());
+        assert!(on_mode.upgrade().is_none());
+        let on_drop = palette.open_loading(Mode::Files, make_rx());
+        drop(palette);
+        assert!(on_drop.upgrade().is_none());
+    }
+
+    #[test]
+    fn workspace_walker_preserves_results_and_aborts_without_partial_list() {
+        let temp = crate::paths::TempDir::new("perf3-quick-open");
+        let a = temp.file("a.txt", "a");
+        let b = temp.file("b.rs", "b");
+        let mut actual: Vec<_> = workspace_files(&temp.0, || true).unwrap().into_iter().map(|item| item.value).collect();
+        actual.sort();
+        let mut expected = vec![crate::settings::encode_path(&a), crate::settings::encode_path(&b)];
+        expected.sort();
+        assert_eq!(actual, expected);
+        let mut checks = 0;
+        assert!(workspace_files(&temp.0, || { checks += 1; checks <= 2 }).is_none());
+        assert_eq!(checks, 3);
+    }
+
+    #[test]
     fn small_theme_preview_leaves_more_editor_visible_without_changing_other_palettes() {
         for screen in [vec2(640.0, 400.0), vec2(800.0, 500.0)] {
             let screen = Rect::from_min_size(egui::Pos2::ZERO, screen);
@@ -746,7 +794,7 @@ mod tests {
         palette.open(Mode::Commands, (0..MAX_FILES).map(|_| item()).collect());
         assert!(palette.file_limit_notice().is_none());
         let (sender, receiver) = std::sync::mpsc::channel();
-        palette.open_loading(Mode::Files, receiver);
+        let _ = palette.open_loading(Mode::Files, receiver);
         assert!(palette.file_limit_notice().is_none());
         sender.send((0..MAX_FILES).map(|_| item()).collect()).unwrap();
         palette.receive();

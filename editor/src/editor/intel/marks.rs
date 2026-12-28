@@ -70,11 +70,11 @@ pub(super) fn char_at(frame: &IntelFrame, pointer: Pos2) -> Option<usize> {
         return None;
     }
     let x = local.x - row.pos.x;
-    let column = row.glyphs.iter().position(|g| x >= g.pos.x && x < g.pos.x + g.advance_width).or_else(|| {
+    let column = row.cell_metrics().position(|(_, gx, w, _)| x >= gx && x < gx + w).or_else(|| {
         // 行末の診断の波線(幅 7)の上。
-        let end = row.glyphs.last().map_or(0.0, |g| g.pos.x + g.advance_width);
+        let end = row.cell_metrics().last().map_or(0.0, |(_, gx, w, _)| gx + w);
         let line_end = row.ends_with_newline || index + 1 == frame.galley.rows.len();
-        (line_end && x >= end && x < end + 7.0).then_some(row.glyphs.len())
+        (line_end && x >= end && x < end + 7.0).then_some(row.char_count_excluding_newline().0)
     })?;
     Some(frame.rows.start_of(index) + column)
 }

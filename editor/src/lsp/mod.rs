@@ -1130,10 +1130,8 @@ impl LanguageService {
             }
             Request::Hover => LspEvent::Hover { id, hover: protocol::hover(&result, &lines) },
             Request::Definition => {
-                let locations = protocol::locations(&result)
-                    .into_iter()
-                    .filter_map(|(uri, range)| self.location(&uri, &range))
-                    .collect();
+                // The current UI only opens the first successfully resolved location.
+                let locations = protocol::first_location(&result, |uri, range| self.location(uri, range)).into_iter().collect();
                 LspEvent::Definition { id, locations }
             }
             Request::SignatureHelp => {

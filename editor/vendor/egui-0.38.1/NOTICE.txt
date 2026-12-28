@@ -1,0 +1,6 @@
+egui 0.38.1; upstream https://github.com/emilk/egui/tree/4c9460b644b27168d16fdadf646f4390aab2250f/crates/egui
+Upstream crate SHA-256: 45edb9465240e7d8b3837bacfeb690bce8bf9d8a63a02de7e6c1f8ae7285db26
+MIT OR Apache-2.0; license files accompany this copy.
+Local RustCode change: optionally clip text-edit selection decoration by painter viewport; canonical selection and editing operations are unchanged.
+For the host editor, prepare deferred text meshes in the viewport and optionally use host-owned undo. Other text fields retain widget undo by default.
+Report exact opt-in painted selection endpoints/colors for the host minimap; no behavioral change to ordinary text widgets.

@@ -13,6 +13,7 @@ mod line_ops;
 mod matcher;
 mod ops;
 mod paint;
+mod large_layout;
 mod plugin_decor;
 mod plugin_lang;
 mod suggest;
@@ -159,6 +160,7 @@ pub struct EditorView {
     /// (対象のドキュメント, 操作, 本文へフォーカスを移すか, 積んだ時刻)。
     pending: Vec<(u64, EditorRequest, bool, Instant)>,
     docs: HashMap<u64, DocView>,
+    row_index: large_layout::RowCache,
     find: FindState,
     /// Once an active match would sit behind the find panel, keep the viewport clear until it closes.
     reserve_find_space: bool,
@@ -233,6 +235,7 @@ struct LayoutCache {
     window_start: usize,
     /// 直近の LayoutJob と、それを作った条件。
     job: Option<(JobKey, LayoutJob)>,
+    plain: Option<large_layout::PlainLayout>,
 }
 
 struct Style<'a> {
@@ -257,6 +260,23 @@ impl Style<'_> {
 }
 
 impl LayoutCache {
+    fn editor_galley(&mut self, ui: &egui::Ui, text: &str, style: &Style, deadline: Instant, width: f32) -> std::sync::Arc<egui::Galley> {
+        if text.len() > highlight::MAX_HIGHLIGHT_BYTES {
+            self.job = None;
+            self.highlight = None;
+            return large_layout::PlainLayout::layout(&mut self.plain, ui, text, style, width, true);
+        }
+        self.plain = None;
+        let mut job = self.job(text, style, deadline);
+        job.wrap.max_width = width;
+        layout_editor_job(ui, job)
+    }
+
+    fn logical_lines(&self, text: &str) -> usize {
+        if let Some(plain) = &self.plain && let Some(lines) = plain.checked_lines(text) { return lines; }
+        large_layout::count_lines(text)
+    }
+
     fn job(&mut self, text: &str, style: &Style, deadline: Instant) -> LayoutJob {
         let enabled = text.len() <= highlight::MAX_HIGHLIGHT_BYTES && style.syntax.name != "Plain Text";
         if !enabled {
@@ -464,14 +484,14 @@ impl DocView {
         if self.busy(undo) {
             return;
         }
-        let baseline = undo.baseline.get_or_insert_with(|| text.to_owned());
-        if baseline != text {
+        let baseline = undo.baseline.get_or_insert_with(|| text.to_owned().into());
+        if baseline.as_str() != text {
             if undo.last_editor != self.salt {
                 undo.last_editor = self.salt;
                 undo.history.seal();
             }
             undo.history.record(baseline, text, self.committed_sel, self.sel, time);
-            text.clone_into(baseline);
+            undo.replace_baseline(text);
             undo.version += 1;
         }
         self.committed_sel = self.sel;
@@ -489,7 +509,7 @@ impl DocView {
             let baseline = undo.baseline.get_or_insert_default();
             undo.history.record(baseline, &doc.text, self.sel, edit.sel, time);
             undo.history.seal();
-            doc.text.clone_into(baseline);
+            undo.replace_baseline(&doc.text);
             undo.version += 1;
         }
         self.sel = edit.sel;
@@ -505,7 +525,7 @@ impl DocView {
         if let Some(sel) = sel {
             self.sel = sel.clamp(doc.text.chars().count());
             self.committed_sel = self.sel;
-            doc.text.clone_into(undo.baseline.get_or_insert_default());
+            undo.replace_baseline(&doc.text);
             undo.version += 1;
             self.scroll_to_cursor = Some(None);
             self.store_sel(ctx, id);
@@ -841,6 +861,14 @@ struct KeyContext<'a> {
     style: Style<'a>,
 }
 
+fn layout_editor_job(ui: &egui::Ui, job: LayoutJob) -> std::sync::Arc<egui::Galley> {
+    if job.text.len() > highlight::MAX_HIGHLIGHT_BYTES {
+        ui.fonts_mut(|f| f.layout_editor_metrics(job))
+    } else {
+        ui.fonts_mut(|f| f.layout_job(job))
+    }
+}
+
 /// A fresh wrapped galley is needed if editing/Undo happened earlier in the
 /// same frame. Egui caches the layout job; we only request this on a page key.
 fn wrapped_page_target(ui: &mut egui::Ui, view: &mut DocView, doc: &Document, head: usize, down: bool, how: &KeyContext) -> usize {
@@ -849,7 +877,7 @@ fn wrapped_page_target(ui: &mut egui::Ui, view: &mut DocView, doc: &Document, he
     if !view.layout_safety.check(&doc.text, rows, key) { return head; }
     let width = how.full.width();
     let char_width = ui.fonts_mut(|f| f.glyph_width(&how.style.font, '0'));
-    let digits = (doc.text.bytes().filter(|&b| b == b'\n').count() + 1).to_string().len().max(3);
+    let digits = view.layout.logical_lines(&doc.text).to_string().len().max(3);
     let overhead = |w: f32| {
         digits as f32 * char_width + 32.0
             + if w > 320.0 { RULER_WIDTH } else { 0.0 }
@@ -859,9 +887,7 @@ fn wrapped_page_target(ui: &mut egui::Ui, view: &mut DocView, doc: &Document, he
         width - overhead(width) - 36.0,
         |(old_width, old_wrap)| old_wrap + width - overhead(width) - old_width + overhead(old_width),
     ).max(1.0);
-    let mut job = view.layout.job(&doc.text, &how.style, Instant::now() + TYPING_BUDGET);
-    job.wrap.max_width = wrap_width;
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let galley = view.layout.editor_galley(ui, &doc.text, &how.style, Instant::now() + TYPING_BUDGET, wrap_width);
     let rows = paint::Rows::new(&galley);
     let row = rows.row_of(head);
     // At a wrap boundary select the same visual row convention as Rows::row_of,
@@ -992,6 +1018,7 @@ fn handle_keys(ui: &mut egui::Ui, view: &mut DocView, id: Id, doc: &mut Document
 /// 本文を描いた結果。飾りはこの情報をもとに、あとから重ねる。
 struct Painted {
     galley: std::sync::Arc<egui::Galley>,
+    painted_selection: Option<paint::PaintedSelection>,
     origin: Pos2,
     painter: egui::Painter,
     /// 文字の下に描くために確保した場所。
@@ -1173,6 +1200,10 @@ impl EditorView {
     /// ドキュメントが閉じられたときにキャッシュを捨てる。
     pub fn forget(&mut self, doc_id: u64) {
         self.docs.remove(&doc_id);
+        if self.find.key.as_ref().is_some_and(|key| key.0 == doc_id) {
+            self.find.release_matches();
+        }
+        self.row_index = Default::default();
         if let Some(ctx) = &self.ctx {
             ctx.data_mut(|d| d.remove::<TextEditState>(editor_id(self.salt, doc_id)));
         }
@@ -1180,6 +1211,18 @@ impl EditorView {
             self.last_doc = None;
             self.goto = None;
         }
+    }
+
+    /// Release only reconstructible layout data when a document is hidden in
+    /// this pane. Keep focus history, popups, pending input, undo and scroll
+    /// state intact; the document may still be visible in another pane.
+    pub(crate) fn release_hidden_layout(&mut self) {
+        if let Some(view) = self.last_doc.and_then(|id| self.docs.get_mut(&id)) {
+            view.layout.job = None;
+            view.layout.plain = None;
+            view.analysis = None;
+        }
+        self.row_index = Default::default();
     }
 
     fn handle_requests(&mut self, ui: &egui::Ui, doc: &mut Document, id: Id, opts: &EditorOptions) {
@@ -1279,6 +1322,9 @@ impl EditorView {
         if fresh {
             return;
         }
+        // The old range list is no longer valid. Drop it before allocating
+        // another potentially very large one.
+        find.release_matches();
         match Matcher::new(&find.query, &find.options) {
             Ok(matcher) => {
                 find.matches = matcher.as_ref().map(|m| m.find_all(&doc.text)).unwrap_or_default();
@@ -1286,7 +1332,6 @@ impl EditorView {
                 find.error = None;
             }
             Err(error) => {
-                find.matches.clear();
                 find.matcher = None;
                 find.error = Some(error);
             }
@@ -1297,6 +1342,7 @@ impl EditorView {
     fn handle_find(&mut self, ctx: &egui::Context, doc: &mut Document, id: Id, action: FindAction) {
         if action == FindAction::Close {
             self.find.open = false;
+            self.find.release_matches();
             self.find.had_focus = false;
             self.force_focus = true;
             return;
@@ -1354,6 +1400,7 @@ impl EditorView {
     fn close_find_on_escape(&mut self, ui: &mut egui::Ui) {
         if self.find.open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.find.open = false;
+            self.find.release_matches();
             self.find.had_focus = false;
             self.force_focus = true;
         }
@@ -1401,6 +1448,7 @@ impl EditorView {
         let mut previous_editor = None;
         if self.last_doc != Some(doc.id) {
             previous_editor = self.last_doc.map(|last| editor_id(salt, last));
+            self.release_hidden_layout();
             self.last_doc = Some(doc.id);
             self.want_focus = 3;
             self.goto = None;
@@ -1409,7 +1457,7 @@ impl EditorView {
             self.want_focus = 0;
             self.force_focus = false;
         }
-        doc.undo.begin(&doc.text);
+        doc.begin_undo();
         let view = self.docs.entry(doc.id).or_insert_with(|| DocView { salt, ..Default::default() });
         if previous_editor.is_some() { view.drag_select = false; }
         if view.syntax.is_none()
@@ -1551,6 +1599,7 @@ impl EditorView {
             }
             if self.find.open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.find.open = false;
+                self.find.release_matches();
                 self.force_focus = true;
             }
             let font = FontId::monospace(opts.font_size);
@@ -1597,7 +1646,7 @@ impl EditorView {
         let theme = opts.theme;
         let font = FontId::monospace(opts.font_size);
         let (char_width, space_width) = ui.fonts_mut(|f| (f.glyph_width(&font, '0'), f.glyph_width(&font, ' ')));
-        let line_count = doc.text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let line_count = view.layout.logical_lines(&doc.text);
         let digits = line_count.to_string().len().max(3);
         let gutter_width = digits as f32 * char_width + 32.0;
         let ruler_width = if full.width() > 320.0 { RULER_WIDTH } else { 0.0 };
@@ -1638,9 +1687,7 @@ impl EditorView {
         let mut last_wrap_width = None;
         let mut layouter = |ui: &egui::Ui, buffer: &dyn TextBuffer, wrap_width: f32| {
             if wrap && wrap_width.is_finite() { last_wrap_width = Some((full.width(), wrap_width)); }
-            let mut job = cache.job(buffer.as_str(), &style, deadline);
-            job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
-            ui.fonts_mut(|f| f.layout_job(job))
+            cache.editor_galley(ui, buffer.as_str(), &style, deadline, if wrap { wrap_width } else { f32::INFINITY })
         };
 
         let mut area = egui::ScrollArea::new([!wrap, true])
@@ -1663,7 +1710,15 @@ impl EditorView {
             // 背景の強調は文字の下に描くので、先に場所を確保する。
             let background = ui.painter().add(Shape::Noop);
             let margin = Margin { left: 4, right: 16, top: 2, bottom: 2 };
+            // Our ordered key handler may leave Undo/Redo after a barrier (e.g. Paste).
+            // Retain the original widget transaction for that entire input batch.
+            let keep_widget_undo = ui.input(|i| i.events.iter().any(|e|
+                matches!(e, egui::Event::Key { key: egui::Key::Y | egui::Key::Z,
+                    pressed: true, modifiers, .. } if modifiers.command || modifiers.ctrl || modifiers.mac_cmd)));
             let output = TextEdit::multiline(&mut text)
+                .clip_selection_to_viewport(true)
+                .keep_ime_when_clipped(cfg!(target_os = "windows"))
+                .widget_undo(keep_widget_undo)
                 .id(id)
                 .font(font.clone())
                 .frame(Frame::NONE.inner_margin(margin))
@@ -1784,6 +1839,7 @@ impl EditorView {
             }
             Painted {
                 galley: output.galley.clone(),
+                painted_selection: output.painted_selection.map(paint::PaintedSelection::new),
                 origin,
                 painter: ui.painter().clone(),
                 background,
@@ -1813,7 +1869,7 @@ impl EditorView {
             ui.advance_cursor_after_rect(full);
             return EditorResponse { cursor: view.layout_cursor(doc, syntax, indent), notice, ..Default::default() };
         }
-        let Painted { galley, origin, painter, background, response } = scrolled.inner;
+        let Painted { galley, painted_selection, origin, painter, background, response } = scrolled.inner;
         let clip = scrolled.inner_rect;
         let offset = scrolled.state.clamped_offset().y;
         view.offset = offset;
@@ -1827,7 +1883,7 @@ impl EditorView {
             view.layout_safety.verified(render_rows, key);
         }
         let analysis = view.analyze(doc);
-        let rows = paint::Rows::new(&galley);
+        let rows = self.row_index.get(&galley);
         let visible = paint::Rows::visible(&galley, origin, clip);
         let page = decor::Page { galley: &galley, rows: &rows, origin, clip, visible: visible.clone() };
         view.page = ((clip.height() / line_height) as usize).saturating_sub(2);
@@ -1869,7 +1925,7 @@ impl EditorView {
         if finding {
             let start = rows.start_of(visible.start);
             let from = self.find.matches.partition_point(|m| m.1 <= start);
-            let last = galley.cursor_from_pos(vec2(f32::MAX, clip.bottom() - origin.y)).index.0;
+            let last = rows.right_edge_at_y(&galley, clip.bottom() - origin.y);
             for &(a, b) in self.find.matches[from..].iter().take_while(|m| m.0 <= last) {
                 page.rects(a..b, &mut rects);
                 let current = (a, b) == (sel.min(), sel.max());
@@ -2124,6 +2180,7 @@ impl EditorView {
                 char_width,
                 &mut view.minimap_grab,
                 &bands,
+                painted_selection,
             ) {
                 view.pending_scroll = Some(offset);
                 ctx.request_repaint();

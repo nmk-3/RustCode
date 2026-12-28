@@ -224,6 +224,10 @@ impl App {
             return;
         }
 
+        // The previously shown text document can still be open (or shown
+        // in another pane). Discard just this pane's reconstructible layout.
+        self.groups[g].editor.release_hidden_layout();
+
         // テーマとプラグインの設定は、設定のタブを出すときだけ集める。
         let (themes, plugin_settings) = match self.groups[g].tabs.get(active).map(|t| &t.content) {
             Some(TabContent::Settings(_)) => (self.themes(), self.plugin_settings_sections()),

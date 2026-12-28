@@ -37,6 +37,7 @@ winreg = "0.10"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Pipes", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+memmap2 = "0.9"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSString", "NSURL", "objc2-core-services"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder", "NSMenu", "NSMenuItem", "NSCell", "NSWindow", "NSView"] }
@@ -47,3 +48,7 @@ libc = "0.2"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 libc = "0.2"
 log = "0.4"
+
+[patch.crates-io]
+epaint = { version = "=0.38.1", path = "vendor/epaint-0.38.1" }
+egui = { version = "=0.38.1", path = "vendor/egui-0.38.1" }

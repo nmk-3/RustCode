@@ -166,7 +166,7 @@ impl App {
             Ok(mut doc) => {
                 self.next_id += 1;
                 // on_open が本文を変えても undo で戻せるように、変わる前を覚えておく。
-                doc.undo.begin(&doc.text);
+                doc.begin_undo();
                 let id = doc.id;
                 #[cfg(any(target_os = "macos", windows))]
                 self.files.remember_spelling(id, &path);

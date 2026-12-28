@@ -17,6 +17,10 @@ struct Harness {
     pane: Option<Rect>,
     other: Option<(EditorView, Document)>,
     contributions: crate::plugin::contrib::EditorContributions,
+    capture_minimap: bool,
+    minimap_ink: Vec<(Pos2, egui::Color32)>,
+    #[cfg(target_os = "windows")]
+    last_ime: Option<egui::output::IMEOutput>,
 }
 
 impl Harness {
@@ -36,6 +40,10 @@ impl Harness {
             pane: None,
             other: None,
             contributions: Default::default(),
+            capture_minimap: false,
+            minimap_ink: Vec::new(),
+            #[cfg(target_os = "windows")]
+            last_ime: None,
         };
         harness.frame(Vec::new());
         harness.frame(Vec::new());
@@ -43,6 +51,10 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> CursorInfo {
+        self.frame_with_commands(events).0
+    }
+
+    fn frame_with_commands(&mut self, events: Vec<Event>) -> (CursorInfo, Vec<egui::OutputCommand>) {
         // 連続入力がまとまりすぎないよう、フレームごとに時間を進める。
         self.time += 0.05;
         let input = RawInput {
@@ -92,8 +104,20 @@ impl Harness {
                 }
             });
         });
+        #[cfg(target_os = "windows")]
+        { self.last_ime = output.platform_output.ime; }
         output.textures_delta.clear();
-        info
+        if self.capture_minimap {
+            self.minimap_ink.clear();
+            for egui::epaint::ClippedShape { clip_rect, shape, .. } in output.shapes {
+                if (clip_rect.width()-MINIMAP_WIDTH).abs()<1.0
+                    && let Shape::Mesh(mesh) = shape
+                {
+                    self.minimap_ink.extend(mesh.vertices.iter().map(|v| (v.pos,v.color)));
+                }
+            }
+        }
+        (info, output.platform_output.commands)
     }
 
     fn typed(&mut self, text: &str) -> CursorInfo {
@@ -121,6 +145,69 @@ impl Harness {
         self.view.request(self.doc.id, request);
         self.frame(Vec::new());
         self.frame(Vec::new())
+    }
+}
+
+#[test]
+fn clipped_selection_keeps_global_copy_and_undo_when_scrolled() {
+    let text: String = (0..1_000).map(|line| {
+        format!("{line:04} \u{65e5}\u{672c}\u{8a9e} e\u{301} \u{1f980} \talpha beta gamma delta epsilon   \n")
+    }).collect();
+    let total = text.chars().count();
+
+    for wrap in [false, true] {
+        let mut h = Harness::new("selection.txt", &text);
+        h.word_wrap = wrap;
+        h.screen = vec2(500.0, 340.0);
+        h.frame(Vec::new());
+        let id = editor_id(0, h.doc.id);
+        h.ctx.memory_mut(|m| m.request_focus(id));
+        let version = h.doc.undo.version;
+
+        // The global selection stays intact even when its head is outside the
+        // clipped painter. Exercise both selection directions and view edges.
+        h.key_with(Key::A, Modifiers::COMMAND);
+        assert_eq!(h.view.position_of(h.doc.id).unwrap().sel, Sel::new(0, total));
+        for selection in [Sel::new(0, total), Sel::new(total, 0)] {
+            let view = h.view.docs.get_mut(&h.doc.id).unwrap();
+            view.select(&h.ctx, id, selection);
+            for _ in 0..3 { h.frame(Vec::new()); }
+
+            for offset in [100_000.0, 0.0] {
+                h.view.docs.get_mut(&h.doc.id).unwrap().pending_scroll = Some(offset);
+                for _ in 0..3 { h.frame(Vec::new()); }
+                let pos = h.view.position_of(h.doc.id).unwrap();
+                if offset > 0.0 {
+                    assert!(pos.offset > 15_000.0, "the final viewport was not reached: {}", pos.offset);
+                } else {
+                    assert!(pos.offset < 1.0, "the initial viewport was not reached: {}", pos.offset);
+                }
+                assert_eq!(pos.sel, selection);
+
+                let (info, commands) = h.frame_with_commands(vec![Event::Copy]);
+                let mut copied = commands.iter().filter_map(|command| match command {
+                    egui::OutputCommand::CopyText(value) => Some(value.as_str()),
+                    _ => None,
+                });
+                assert_eq!(copied.next(), Some(text.as_str()));
+                assert_eq!(copied.next(), None);
+                assert_eq!(info.selection, 0..total);
+                assert_eq!(h.view.position_of(h.doc.id).unwrap().sel, selection);
+                assert_eq!(h.doc.text, text);
+                assert_eq!(h.doc.undo.version, version);
+            }
+        }
+
+        // A fresh caret edit at EOF and its Undo must target the full document,
+        // independent of previous offscreen/paint-only selection state.
+        h.view.docs.get_mut(&h.doc.id).unwrap().select(&h.ctx, id, Sel::caret(total));
+        h.frame(Vec::new());
+        h.frame(vec![Event::Text("X".into())]);
+        assert_eq!(h.doc.text, format!("{text}X"));
+        assert_eq!(h.view.position_of(h.doc.id).unwrap().sel, Sel::caret(total + 1));
+        h.undo();
+        assert_eq!(h.doc.text, text);
+        assert_eq!(h.view.position_of(h.doc.id).unwrap().sel, Sel::caret(total));
     }
 }
 
@@ -826,4 +913,257 @@ fn page_movement_uses_wrapped_rows_in_single_logical_line() {
     let selected = h.key_with(Key::PageDown, Modifiers::SHIFT);
     assert_eq!(selected.selection.start, 0);
     assert!(selected.selection.end > 50);
+}
+
+
+#[test]
+fn find_boundary_parity() {
+    let ctx = Context::default();
+    ctx.run_ui(RawInput::default(), |ui| {
+        for text in ["", "\n\n", "A\n", "alpha\n\n日🦀e\u{301}\t中\nlong wrapped row with the last word\n", "last"] {
+            for width in [f32::INFINITY, 35.0, 81.0] {
+                let g = ui.painter().layout(text.to_owned(), egui::FontId::monospace(14.0), egui::Color32::WHITE, width);
+                let rows = paint::Rows::new(&g);
+                for r in &g.rows {
+                    for y0 in [r.min_y(), r.max_y()] {
+                        for dy in [-8.0,-5.0,-0.1,0.0,0.1,5.0,8.0] {
+                            let y = y0+dy;
+                            assert_eq!(rows.right_edge_at_y(&g,y),g.cursor_from_pos(vec2(f32::MAX,y)).index.0,
+                                "text={text:?} width={width} y={y}");
+                        }
+                    }
+                }
+            }
+        }
+    }).textures_delta.clear();
+}
+#[test]
+fn host_undo_barrier_batch_preserves_text() {
+    let mut h=Harness::new("batch.txt","base");
+    let id=editor_id(0,h.doc.id);
+    h.ctx.memory_mut(|m| m.request_focus(id));
+    h.frame(Vec::new());
+    let event=Event::Key { key:Key::Z, physical_key:None, pressed:true, repeat:false,
+        modifiers:Modifiers {ctrl:true, command:true,..Modifiers::NONE} };
+    h.frame(vec![Event::Paste("日🦀".into()),event]);
+    assert_eq!(h.doc.text.as_str(),"base");
+    // Go through the normal host key path between exceptional widget batches.
+    h.frame(vec![Event::Text("B".into())]);
+    let before_second=h.doc.text.clone();
+    assert!(before_second.contains('B'));
+    h.time += 2.0;
+    h.frame(Vec::new());
+    h.frame(vec![Event::Paste("second".into()), Event::Key {
+        key: Key::Z, physical_key: None, pressed: true, repeat: false,
+        modifiers: Modifiers {ctrl:true, command:true, ..Modifiers::NONE},
+    }]);
+    assert_eq!(h.doc.text, before_second);
+    h.key_with(Key::Z, Modifiers {ctrl:true, command:true, ..Modifiers::NONE});
+    assert_eq!(h.doc.text, "base");
+    h.key_with(Key::Y, Modifiers {ctrl:true, command:true, ..Modifiers::NONE});
+    assert_eq!(h.doc.text, before_second);
+}
+
+
+#[test]
+fn minimap_keeps_offscreen_selection_color_and_global_copy() {
+    // The second fixture crosses the threshold for deferred compact rows.
+    for line_count in [300, 22_000] {
+        let text: String = (0..line_count).map(|i| {
+            format!("{i:05} Japanese 日 \t alpha beta gamma delta epsilon omega\n")
+        }).collect();
+        let mut h = Harness::new("selection.txt",&text);
+        h.screen = vec2(900.,500.);
+        h.capture_minimap = true;
+        let id = editor_id(0,h.doc.id);
+        h.ctx.memory_mut(|m| m.request_focus(id));
+        h.frame(Vec::new());
+        let foreground = h.ctx.global_style().visuals.selection.stroke.color.gamma_multiply(0.7);
+        h.key_with(Key::A,Modifiers::COMMAND);
+        let sel = Sel::new(text.chars().count(),0);
+        let view = h.view.docs.get_mut(&h.doc.id).unwrap();
+        view.select(&h.ctx,id,sel);
+        view.pending_scroll = Some(0.);
+        for _ in 0..3 {h.frame(Vec::new());}
+        assert!(h.view.position_of(h.doc.id).unwrap().offset < 1.);
+        let selected = h.minimap_ink.iter().filter(|(pos,c)| pos.y > 150. && *c == foreground).count();
+        assert!(selected>50,"expected many offscreen minimap vertices, got {selected} for {line_count}");
+        let (_, commands) = h.frame_with_commands(vec![Event::Copy]);
+        assert!(commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(s) if s==&text)));
+        assert_eq!(h.doc.text,text);
+        h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("other-widget")));
+        for _ in 0..3 {h.frame(Vec::new());}
+        assert_eq!(h.view.position_of(h.doc.id).unwrap().sel,sel);
+        assert_eq!(h.minimap_ink.iter().filter(|(pos,c)| pos.y>150. && *c==foreground).count(),0);
+    }
+}
+
+// Native Windows disables its IME when PlatformOutput::ime is None. A transient
+// scroll clip after an IME preedit replaces the entire document must not do that.
+#[cfg(target_os = "windows")]
+#[test]
+fn ime_output_survives_whole_selection_shrink_at_scrolled_eof() {
+    for wrap in [false, true] {
+        let text = (0..500).map(|n| format!("line {n:05} | {}\n", "wrapped text ".repeat(8))).collect::<String>();
+        let mut h = Harness::new("ime-scroll.txt", &text);
+        h.word_wrap = wrap;
+        h.screen = vec2(500.0, 340.0);
+        let id = editor_id(0, h.doc.id);
+        h.ctx.memory_mut(|m| m.request_focus(id));
+        h.frame(Vec::new());
+        h.key_with(Key::End, Modifiers::COMMAND);
+        let selection = Sel::new(0, text.chars().count());
+        for cancel in [true, false] {
+            // Select the whole document but leave the viewport at EOF. This is
+            // the normal state after Ctrl+End/Ctrl+A in the Windows editor.
+            h.key_with(Key::A, Modifiers::COMMAND);
+            assert_eq!(h.view.position_of(h.doc.id).unwrap().sel, selection);
+            h.view.docs.get_mut(&h.doc.id).unwrap().pending_scroll = Some(100_000.0);
+            for _ in 0..3 { h.frame(Vec::new()); }
+            assert!(h.view.position_of(h.doc.id).unwrap().offset > 2000.0);
+            assert!(h.last_ime.is_some());
+            let version = h.doc.undo.version;
+            h.frame(vec![ime_preedit("s")]);
+            assert!(h.last_ime.is_some(), "IME vanished on the first preedit after shrink, wrap={wrap}");
+            assert_eq!(h.doc.text, "s");
+            assert!(h.doc.undo.has_preedit());
+            h.frame(vec![ime_preedit("\u{3055}\u{304f}\u{3089}")]);
+            assert!(h.last_ime.is_some());
+            if cancel {
+                h.frame(vec![ime_preedit("")]);
+                assert_eq!(h.doc.text, text);
+                assert_eq!(h.doc.undo.version, version);
+            } else {
+                h.frame(vec![Event::Ime(ImeEvent::Commit("\u{685c}".into()))]);
+                h.frame(Vec::new());
+                assert_eq!(h.doc.text, "\u{685c}");
+                h.undo();
+                assert_eq!(h.doc.text, text);
+            }
+            assert!(!h.doc.undo.has_preedit());
+            h.key_with(Key::End, Modifiers::COMMAND);
+        }
+    }
+}
+
+#[test]
+fn hidden_layout_releases_only_reconstructible_state_on_tab_switch() {
+    let mut h = Harness::new("a.rs", &"let counter = Some((1, 2)); // note\n".repeat(2000));
+    let original = h.doc.text.clone();
+    h.request(EditorRequest::GotoPosition { line: 2001, col: 1 });
+    h.typed("cou");
+    assert!(h.view.docs[&1].suggest.is_open());
+    let expected_text = h.doc.text.clone();
+    let expected_sel = h.view.docs[&1].sel;
+    let expected_committed = h.view.docs[&1].committed_sel;
+    let expected_offset = h.view.docs[&1].offset;
+    let expected_version = h.doc.undo.version;
+    let prior = &h.view.docs[&1];
+    let analysis = std::rc::Rc::downgrade(&prior.analysis.as_ref().unwrap().1);
+    let job = &prior.layout.job.as_ref().unwrap().1;
+    let job_bytes = job.text.capacity() + job.sections.capacity() * std::mem::size_of::<LayoutSection>();
+    assert!(prior.layout.highlight.is_some());
+    assert!(job_bytes > original.len());
+
+    // Drive the real editor UI with a different active document, leaving the
+    // first one open. Returning must preserve its edit history and view state.
+    let mut second = Document::untitled(2, 2);
+    second.path = Some("b.txt".into());
+    second.text = "other tab\n".into();
+    std::mem::swap(&mut h.doc, &mut second);
+    h.frame(Vec::new());
+    let hidden = &h.view.docs[&1];
+    assert!(hidden.layout.job.is_none() && hidden.analysis.is_none());
+    assert!(analysis.upgrade().is_none());
+    assert!(hidden.layout.highlight.is_some());
+    assert!(hidden.suggest.is_open());
+    assert_eq!(hidden.sel, expected_sel);
+    assert_eq!(hidden.committed_sel, expected_committed);
+    assert_eq!(hidden.offset, expected_offset);
+    println!("hidden 2000-line LayoutJob payload released: {job_bytes} bytes");
+
+    // The other editor view is independent, including where the same document
+    // is visible in two split panes. A non-text tab also releases just the
+    // reconstructible data and must not change the recorded last text tab.
+    let other_analysis = std::rc::Rc::downgrade(&h.view.docs[&2].analysis.as_ref().unwrap().1);
+    h.view.release_hidden_layout();
+    assert_eq!(h.view.last_doc, Some(2));
+    assert!(other_analysis.upgrade().is_none());
+    std::mem::swap(&mut h.doc, &mut second);
+    h.ctx.memory_mut(|m| m.request_focus(editor_id(0, h.doc.id)));
+    h.frame(Vec::new());
+    assert_eq!(h.doc.text, expected_text);
+    assert_eq!(h.doc.undo.version, expected_version);
+    assert_eq!(h.view.docs[&1].sel, expected_sel);
+    assert!(h.view.docs[&1].analysis.is_some());
+    assert!(h.view.docs[&1].layout.job.is_some());
+    // 'cou' is one typing group; the existing document-owned history survives.
+    h.undo();
+    assert_eq!(h.doc.text, original);
+}
+
+#[test]
+fn closed_find_releases_cache_and_keeps_navigation() {
+    let mut h = Harness::new("a.txt", "dog 猫 dog 犬 dog\n");
+    h.request(EditorRequest::Find);
+    h.typed("dog");
+    assert_eq!(h.view.find.matches, [(0,3),(6,9),(12,15)]);
+    let selection = h.view.docs[&1].sel;
+    assert_eq!(selection.min()..selection.max(), 0..3);
+    h.view.find.replacement = "鳥".into();
+
+    // Esc while the query field owns focus uses the early close path.
+    h.key(Key::Escape);
+    assert!(!h.view.find.open);
+    assert_eq!(h.view.find.matches.capacity(), 0);
+    assert!(h.view.find.key.is_none() && h.view.find.matcher.is_none());
+    assert_eq!(h.view.find.query, "dog");
+    assert_eq!(h.view.find.replacement, "鳥");
+    h.frame(Vec::new());
+    let info = h.key(Key::F3);
+    assert_eq!(info.selection, 6..9);
+    h.ctx.memory_mut(|m| m.request_focus(editor_id(0, 1)));
+    // request_focus installs a fresh FocusWidget (including a default event
+    // filter), even when the editor already owns focus. Let the real TextEdit
+    // register its Escape filter before exercising the editor-focus close path.
+    h.frame(Vec::new());
+    h.frame(Vec::new());
+    assert!(h.ctx.memory(|m| m.has_focus(editor_id(0, 1))));
+    h.key(Key::Escape);
+    assert!(!h.view.find.open);
+    assert_eq!(h.view.find.matches.capacity(), 0);
+
+    // Shift-F3 after editor-focused Escape must navigate backward to the same
+    // previous range. Then exercise the close button's actual action handler.
+    assert_eq!(h.key_with(Key::F3, Modifiers::SHIFT).selection, 0..3);
+    let ctx = h.ctx.clone();
+    h.view.handle_find(&ctx, &mut h.doc, editor_id(0, 1), FindAction::Close);
+    assert_eq!(h.view.find.matches.capacity(), 0);
+    assert!(!h.view.find.open);
+    h.frame(Vec::new());
+    assert_eq!(h.key(Key::F3).selection, 6..9);
+    h.view.forget(99);
+    assert_eq!(h.view.find.matches.len(), 3);
+    h.view.forget(1);
+    assert_eq!(h.view.find.matches.capacity(), 0);
+    assert!(h.view.find.key.is_none() && h.view.find.matcher.is_none());
+    assert_eq!(h.view.find.query, "dog");
+    assert_eq!(h.doc.text, "dog 猫 dog 犬 dog\n");
+}
+
+#[test]
+fn large_search_cache_releases_measurable_range_payload() {
+    let mut view = EditorView::default();
+    let mut doc = Document::untitled(1, 1);
+    doc.text = "alpha beta gamma delta epsilon\n".repeat(100_000);
+    view.find.query = " ".into();
+    view.find.open = true;
+    view.update_matches(&doc);
+    assert_eq!(view.find.matches.len(), 400_000);
+    let payload = view.find.matches.capacity() * std::mem::size_of::<(usize, usize)>();
+    assert!(payload >= 400_000 * std::mem::size_of::<(usize, usize)>());
+    println!("400k Find ranges released: {payload} bytes");
+    view.handle_find(&Context::default(), &mut doc, Id::NULL, FindAction::Close);
+    assert_eq!(view.find.matches.capacity(), 0);
+    assert!(view.find.matcher.is_none() && view.find.key.is_none());
 }

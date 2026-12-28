@@ -661,11 +661,14 @@ impl Explorer {
     /// 読み込み済みのフォルダーを読み直す。
     pub fn refresh(&mut self, ctx: &egui::Context) {
         let Some(root) = self.root.clone() else { return };
+        let root_in_list = self.cache.contains_key(&root);
         let dirs: Vec<PathBuf> = self.cache.keys().cloned().collect();
         for dir in dirs {
             self.reload(&dir, &root, ctx);
         }
-        self.loader.request(&root, ctx);
+        // The cached root was requested in the loop. A separate watcher
+        // event or subsequent external refresh must still mark it dirty.
+        if !root_in_list { self.loader.request(&root, ctx); }
     }
 
     /// `status` はファイルやフォルダーの git の状態。
@@ -1418,6 +1421,21 @@ mod tests {
         assert!(err.to_string().contains("xdg-open"));
         let err = check_open_status(Err(std::io::ErrorKind::PermissionDenied.into())).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn workspace_refresh_requests_cached_root_once_and_preserves_later_rescan() {
+        let temp = crate::paths::TempDir::new("perf3-refresh");
+        let mut explorer = Explorer::default();
+        let root = temp.0.clone();
+        explorer.set_root(root.clone());
+        explorer.cache.insert(root.clone(), Ok(Vec::new()));
+        let ctx = egui::Context::default();
+        explorer.refresh(&ctx);
+        // Receivers are not drained here; a single fresh request has again=false.
+        assert_eq!(explorer.loader.pending.get(&root), Some(&false));
+        explorer.refresh(&ctx);
+        assert_eq!(explorer.loader.pending.get(&root), Some(&true));
     }
 
     #[test]

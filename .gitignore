@@ -21,3 +21,7 @@ __pycache__/
 
 # 手元だけの引き継ぎメモ(公開しない)
 HANDOVER.md
+
+# Vendored egui data is source code, not runtime app data.
+!/editor/vendor/egui-0.38.1/src/data/
+!/editor/vendor/egui-0.38.1/src/data/**

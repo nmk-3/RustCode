@@ -32,6 +32,14 @@ pub struct FindState {
 }
 
 impl FindState {
+    /// Free cached search results, not the remembered search or UI state.
+    /// Every navigation action revalidates/recomputes before using the list.
+    pub(super) fn release_matches(&mut self) {
+        self.matches = Vec::new();
+        self.matcher = None;
+        self.key = None;
+    }
+
     pub fn set_literal_query(&mut self, text: &str) {
         self.query = if self.options.regex { regex::escape(text) } else { text.to_owned() };
     }

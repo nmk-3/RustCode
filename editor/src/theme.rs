@@ -957,11 +957,12 @@ struct FontCache {
     loaded: std::collections::HashMap<String, Option<Arc<FontData>>>,
     // Different face or weight definitions may refer to the same font file.
     files: std::collections::HashMap<String, Blob>,
+    duplicate_mono: bool,
 }
 
 impl FontCache {
     fn new(dir: std::path::PathBuf) -> Self {
-        Self { dir, loaded: Default::default(), files: Default::default() }
+        Self { dir, loaded: Default::default(), files: Default::default(), duplicate_mono: false }
     }
 
     /// 候補から最初に読めたものを返す。読めなければ None(黙って飛ばす)。
@@ -976,9 +977,8 @@ impl FontCache {
                         if !has_face(blob.as_ref().as_ref(), *index) { return None }
                         Arc::clone(blob)
                     } else {
-                        let bytes = std::fs::read(dir.join(file)).ok()?;
-                        if !has_face(&bytes, *index) { return None }
-                        let blob: Blob = Arc::new(bytes);
+                        let blob = desktop::font_blob(&dir.join(file))?;
+                        if !has_face(blob.as_ref().as_ref(), *index) { return None }
                         files.insert((*file).to_owned(), Arc::clone(&blob));
                         blob
                     };
@@ -1010,6 +1010,21 @@ impl FontCache {
     }
 }
 
+// The same original open-source faces are embedded in every platform build.
+// FontData::from_static wraps the read-only executable bytes without copying
+// the font; rebuilding definitions after switching language clones only Arcs.
+static UI_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/selawk.ttf");
+static UI_SEMIBOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/selawksb.ttf");
+static MONO_BYTES: &[u8] = include_bytes!("../assets/fonts/CascadiaCode.ttf");
+
+fn primary_fonts() -> [(&'static str, Arc<FontData>); 3] {
+    use std::sync::LazyLock;
+    static UI: LazyLock<Arc<FontData>> = LazyLock::new(|| Arc::new(FontData::from_static(UI_REGULAR_BYTES)));
+    static HEADING: LazyLock<Arc<FontData>> = LazyLock::new(|| Arc::new(FontData::from_static(UI_SEMIBOLD_BYTES)));
+    static MONO: LazyLock<Arc<FontData>> = LazyLock::new(|| Arc::new(FontData::from_static(MONO_BYTES)));
+    [("ui", Arc::clone(&UI)), ("ui-semibold", Arc::clone(&HEADING)), ("mono", Arc::clone(&MONO))]
+}
+
 /// `language` 向けのフォント定義を作る。
 fn build_fonts(cache: &mut FontCache, language: &str, extras: &[Cjk]) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
@@ -1019,9 +1034,26 @@ fn build_fonts(cache: &mut FontCache, language: &str, extras: &[Cjk]) -> FontDef
         ..FontTweak::default()
     };
     let plain = FontTweak::default();
-    let ui = cache.add(&mut fonts, "ui", desktop::UI, &variable(400.0));
-    let semibold = cache.add(&mut fonts, "ui-semibold", desktop::SEMIBOLD, &variable(620.0));
-    let mono = cache.add(&mut fonts, "mono", desktop::MONO, &plain);
+    for (name, data) in primary_fonts() {
+        fonts.font_data.insert(name.into(), data);
+    }
+    // Selawik's glyph repertoire is intentionally small. Retain the old
+    // native UI, heading and editor faces *after* the common primary faces
+    // so Cyrillic/Greek and other scripts do not lose existing glyphs.
+    let ui = cache.add(&mut fonts, "ui-system", desktop::UI, &variable(400.0));
+    let semibold = cache.add(&mut fonts, "ui-semibold-system", desktop::SEMIBOLD, &variable(620.0));
+    let mono = if let Some(data) = cache.load("mono-system", desktop::MONO, &plain) {
+        if data.index == 0 && data.bytes() == MONO_BYTES {
+            // An installed byte-identical Cascadia contributes no new glyphs.
+            // Release this temporary OS snapshot and remember the redundant probe.
+            cache.loaded.insert("mono-system".into(), None);
+            cache.duplicate_mono = true;
+            false
+        } else {
+            fonts.font_data.insert("mono-system".into(), data);
+            true
+        }
+    } else { false };
 
     // CJK の字は、欧文の x 高さの中心より少し上に乗るので、わずかに下げて行の中で揃える。
     let cjk_tweak = |weight| {
@@ -1051,12 +1083,12 @@ fn build_fonts(cache: &mut FontCache, language: &str, extras: &[Cjk]) -> FontDef
         cache.add(&mut fonts, &name, desktop::cjk(*kind, true), &cjk_tweak(700.0)).then_some(name)
     });
 
-    if ui {
-        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".into());
-    }
-    if mono {
-        fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
-    }
+    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
+    if ui { proportional.insert(0, "ui-system".into()); }
+    proportional.insert(0, "ui".into());
+    let monospace = fonts.families.entry(FontFamily::Monospace).or_default();
+    if mono { monospace.insert(0, "mono-system".into()); }
+    monospace.insert(0, "mono".into());
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         fonts.families.entry(family).or_default().extend(fallbacks.iter().cloned());
     }
@@ -1065,8 +1097,9 @@ fn build_fonts(cache: &mut FontCache, language: &str, extras: &[Cjk]) -> FontDef
         heading.insert(0, name);
     }
     if semibold {
-        heading.insert(0, "ui-semibold".into());
+        heading.insert(0, "ui-semibold-system".into());
     }
+    heading.insert(0, "ui-semibold".into());
     fonts.families.insert(semibold_family(), heading);
     cache.retain_current(&fonts);
     fonts
@@ -1131,6 +1164,134 @@ fn has_face(bytes: &[u8], index: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_font_primary_bytes_and_shaping_are_pinned() {
+        let empty = crate::paths::TempDir::new("unified-font-empty-os");
+        let mut cache = FontCache::new(empty.0.clone());
+        let fonts = build_fonts(&mut cache, "en", &[]);
+        let rebuilt = build_fonts(&mut cache, "ru", &[]);
+        for (name, bytes, expected) in [
+            ("ui", UI_REGULAR_BYTES, "e9d98518d8ac2817782a9a382430463a2e0793ea68350b695bb727d9a830ee1c"),
+            ("ui-semibold", UI_SEMIBOLD_BYTES, "0a9e9d0549a10f24bef9b3a29e06fe6e0b5c21e7a784c503b048a307841a7783"),
+            ("mono", MONO_BYTES, "54eae6e26961e980eb3e1ec4ee30f6d3ba7a932a2028832baceb91cc65844a65"),
+        ] {
+            let d = &fonts.font_data[name];
+            assert!(std::ptr::eq(d.bytes().as_ptr(),bytes.as_ptr()), "{name}: font bytes must be static, not a copied buffer");
+            let digest = ring::digest::digest(&ring::digest::SHA256,d.bytes());
+            let actual: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(actual,expected,"{name}: exact unmodified Microsoft binary");
+            assert_eq!(d.index,0);
+            assert!(Arc::ptr_eq(d,&rebuilt.font_data[name]));
+        }
+        let identification = [
+            (FontId::proportional(14.0),"ui"),
+            (FontId::new(16.0,semibold_family()),"ui-semibold"),
+            (FontId::monospace(14.0),"mono"),
+        ];
+        for (id,name) in &identification {
+            assert_eq!(fonts.families[&id.family].first().map(String::as_str),Some(*name));
+        }
+        // Restrict the families to their actual embedded faces to prove the
+        // primary has Latin glyphs without any OS or built-in fallback.
+        let mut fonts = fonts;
+        for (id,name) in &identification {
+            fonts.families.insert(id.family.clone(),vec![(*name).into()]);
+        }
+        let ctx=egui::Context::default();
+        ctx.set_fonts(fonts);
+        ctx.run_ui(egui::RawInput::default(),|ui| {
+            ui.fonts_mut(|f| {
+                for (id,name) in &identification {
+                    let sample = "RustCode café Straße Español ação Öl 123 != ->";
+                    assert!(f.has_glyphs(id,sample),"{name}");
+                    assert_eq!(f.characters(&id.family)[&'A'][0],*name);
+                    let g = f.layout_no_wrap(sample.into(),id.clone(),Color32::WHITE);
+                    assert_eq!(g.text(),sample);
+                    assert_eq!(g.end().index.0,sample.chars().count());
+                    assert!(g.size().x > 0.0 && g.size().x.is_finite());
+                }
+                let id = FontId::monospace(14.0);
+                assert_eq!(f.glyph_width(&id,'i'),f.glyph_width(&id,'W'));
+                assert_eq!(f.glyph_width(&id,'0'),f.glyph_width(&id,'W'));
+            });
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn unified_fonts_preserve_glyph_coverage_of_official_language_packs() {
+        use std::collections::{BTreeMap,BTreeSet};
+        // Inspect the actual bundled pack text, not just a small English demo.
+        let packs = [
+            ("ja", include_str!("../../plugins/japanese-language-pack/i18n/ja.json"), "日本語の設定、保存"),
+            ("ko", include_str!("../../plugins/korean-language-pack/i18n/ko.json"), "한국어 설정 저장"),
+            ("zh-CN", include_str!("../../plugins/chinese-simplified-language-pack/i18n/zh-CN.json"), "简体中文设置保存"),
+            ("zh-TW", include_str!("../../plugins/chinese-traditional-language-pack/i18n/zh-TW.json"), "繁體中文設定儲存"),
+            ("fr", include_str!("../../plugins/french-language-pack/i18n/fr.json"), "Paramètres, édition, œuvre"),
+            ("de", include_str!("../../plugins/german-language-pack/i18n/de.json"), "Einstellungen, Größe, öffnen"),
+            ("es", include_str!("../../plugins/spanish-language-pack/i18n/es.json"), "Configuración, edición, español"),
+            ("pt-BR", include_str!("../../plugins/portuguese-brazil-language-pack/i18n/pt-BR.json"), "Configuração, edição, português"),
+            ("ru", include_str!("../../plugins/russian-language-pack/i18n/ru.json"), "Настройки, редактор, сохранить"),
+        ];
+        let extras = [Cjk::Japanese,Cjk::Korean,Cjk::SimplifiedChinese,Cjk::TraditionalChinese];
+        let mut cache=FontCache::new(desktop::font_dir());
+        let mut english=BTreeSet::new();
+        let mut scenarios=Vec::new();
+        for (lang,json,sample) in packs {
+            let messages: BTreeMap<String,String> = serde_json::from_str(json).expect("bundled language pack");
+            english.extend(messages.keys().flat_map(|s| s.chars()).filter(|c| !c.is_control() && !c.is_whitespace()));
+            let mut chars: BTreeSet<char> = messages.values().flat_map(|s| s.chars()).filter(|c| !c.is_control() && !c.is_whitespace()).collect();
+            chars.extend(sample.chars().filter(|c| !c.is_control() && !c.is_whitespace()));
+            scenarios.push((lang,chars,sample));
+        }
+        scenarios.push(("en",english,"RustCode editor settings"));
+        fn unsupported(f: FontDefinitions, chars:&BTreeSet<char>, sample:&str) -> Vec<(BTreeSet<char>,bool)> {
+            let ctx=egui::Context::default();
+            ctx.set_fonts(f);
+            let mut results=Vec::new();
+            ctx.run_ui(egui::RawInput::default(),|ui| {
+                ui.fonts_mut(|fonts| {
+                    for id in [FontId::proportional(14.0),FontId::new(16.0,semibold_family()),FontId::monospace(14.0)] {
+                        let absent=chars.iter().copied().filter(|&ch| !fonts.has_glyph(&id,ch)).collect();
+                        let covered=fonts.has_glyphs(&id,sample);
+                        let g=fonts.layout_no_wrap(sample.into(),id,Color32::WHITE);
+                        assert_eq!(g.text(),sample);
+                        assert!(g.size().x.is_finite() && g.size().x>0.0);
+                        results.push((absent,covered));
+                    }
+                });
+            }).textures_delta.clear();
+            results
+        }
+        for (lang,chars,sample) in scenarios {
+            let current=build_fonts(&mut cache,lang,&extras);
+            for (family,name) in [(FontFamily::Proportional,"ui"),(semibold_family(),"ui-semibold"),(FontFamily::Monospace,"mono")] {
+                assert_eq!(current.families[&family].first().map(String::as_str),Some(name),"{lang}");
+            }
+            let mut legacy=current.clone();
+            // Remove only the new faces, recovering exactly the original
+            // priority chain. If an identical system Cascadia was redundant,
+            // use that same embedded font for the equivalent old face.
+            for chain in legacy.families.values_mut() {
+                chain.retain(|name| !matches!(name.as_str(),"ui"|"ui-semibold"|"mono"));
+            }
+            if cache.duplicate_mono {
+                legacy.families.entry(FontFamily::Monospace).or_default().insert(0,"mono".into());
+            }
+            let old=unsupported(legacy,&chars,sample);
+            let new=unsupported(current,&chars,sample);
+            for (family,((old_missing,_),(new_missing,sample_covered))) in ["UI","heading","editor"].into_iter().zip(old.iter().zip(&new)) {
+                assert!(new_missing.is_subset(old_missing),"{} {lang}: new unsupported characters {:?}",family,new_missing.difference(old_missing).collect::<Vec<_>>());
+                // Minimal machines without the appropriate OS CJK font cannot
+                // prove native CJK glyph availability. Report baseline absence
+                // and compare loss exactly rather than silently claiming coverage.
+                if !matches!(lang,"ja"|"ko"|"zh-CN"|"zh-TW") {
+                    assert!(*sample_covered,"{lang} UI/editor sample lacks required glyphs");
+                }
+                eprintln!("unified {lang} family={family} chars={} before_missing={} after_missing={} sample={sample_covered}",chars.len(),old_missing.len(),new_missing.len());
+            }
+        }
+    }
 
     #[test]
     fn modal_backdrop_matches_dark_and_light_confirmation_colors() {
@@ -1302,6 +1463,44 @@ mod tests {
         assert!(weak.upgrade().is_none(), "inactive font bytes can now be released");
         let again = cache.load("current", &[("shared.ttc", 0)], &tweak).unwrap();
         assert!(Arc::ptr_eq(&again, &current.font_data["current"]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn snapshot_font_parity_over_languages_and_mixed_scripts() {
+        let mut cache = FontCache::new(desktop::font_dir());
+        let sample = "ASCII 中文 简体 繁體 日本語 かな カナ 한글 가나다 café é Ω";
+        let extras = [Cjk::Japanese, Cjk::Korean, Cjk::SimplifiedChinese, Cjk::TraditionalChinese];
+        fn shape(f: FontDefinitions, sample: &str) -> Vec<(bool, Arc<eframe::epaint::Galley>)> {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(f);
+            let mut out = Vec::new();
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.fonts_mut(|font| {
+                    for id in [FontId::proportional(16.0), FontId::monospace(14.0), FontId::new(16.0, semibold_family())] {
+                        let covered = font.has_glyphs(&id, sample);
+                        let g = font.layout_no_wrap(sample.into(), id, Color32::WHITE);
+                        out.push((covered, g));
+                    }
+                });
+            }).textures_delta.clear();
+            out
+        }
+        for language in ["en", "ja", "ko", "zh-CN", "zh-TW", "ja", "en"] {
+            let mapped = build_fonts(&mut cache, language, &extras);
+            let mut heap = mapped.clone();
+            for data in heap.font_data.values_mut() {
+                let inner = Arc::make_mut(data);
+                inner.font = Arc::new(inner.bytes().to_vec());
+            }
+            let a = shape(mapped, sample);
+            let b = shape(heap, sample);
+            assert_eq!(a, b, "{language}: same glyph coverage, text geometry, and mesh");
+            if cache.dir.join("ヒラギノ角ゴシック W3.ttc").is_file()
+                && cache.dir.join("AppleSDGothicNeo.ttc").is_file() {
+                assert!(a.iter().all(|(covered, _)| *covered), "installed CJK fonts should cover fixture");
+            }
+        }
     }
 
     #[test]

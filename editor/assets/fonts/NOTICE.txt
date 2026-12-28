@@ -1,0 +1,17 @@
+Embedded open-source primary fonts (unmodified upstream binaries).
+The fonts below are distributed under their accompanying SIL Open Font License 1.1; they are not licensed under RustCode's application source license.
+
+Release archive: https://github.com/microsoft/Selawik/releases/download/1.01/Selawik_Release.zip
+Tag 1.01 / commit b65ff9ce7c4673e75ec5c622924a6b6f61f2f876
+Release ZIP SHA-256: 3f62c51e05e3b5a1e6241cf92a371f0be2ea1183aa87b30718bbd40832a8d423
+Full license: Selawik-LICENSE.txt; SHA-256 77b7c2506d4efb22e09c8ccf10159f4956eab3ef7c007fef95de136bcf45300c
+  selawk.ttf -> selawk.ttf (44224 bytes, SHA-256 e9d98518d8ac2817782a9a382430463a2e0793ea68350b695bb727d9a830ee1c)
+  selawksb.ttf -> selawksb.ttf (44192 bytes, SHA-256 0a9e9d0549a10f24bef9b3a29e06fe6e0b5c21e7a784c503b048a307841a7783)
+
+Release archive: https://github.com/microsoft/cascadia-code/releases/download/v2407.24/CascadiaCode-2407.24.zip
+Tag v2407.24 / commit 56bcca3f2c1e4cb19458954f0e2bb4635960df91
+Release ZIP SHA-256: e67a68ee3386db63f48b9054bd196ea752bc6a4ebb4df35adce6733da50c8474
+Full license: Cascadia-LICENSE.txt; SHA-256 51882cd3cdba4e16f220f44ddb08a635c38c44ea6e0975db2574f4be6f958238
+  ttf/CascadiaCode.ttf -> CascadiaCode.ttf (736136 bytes, SHA-256 54eae6e26961e980eb3e1ec4ee30f6d3ba7a932a2028832baceb91cc65844a65)
+
+Selawik Regular and Selawik Semibold provide the common Latin UI faces. Cascadia Code is the standard, non-NF/non-Powerline variable TrueType font from the original release. Other scripts retain OS and built-in fallback chains; fonts are not installed on the host.

@@ -505,22 +505,28 @@ pub fn hover(result: &Value, lines: &LineIndex) -> Option<Hover> {
 }
 
 /// 定義の場所: (URI, LSP の範囲)。Location と LocationLink の両方を読む。
-pub fn locations(result: &Value) -> Vec<(String, Value)> {
-    let list = match result {
-        Value::Array(list) => list.iter().collect(),
-        Value::Object(_) => vec![result],
-        _ => Vec::new(),
+fn location_candidates(result: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    let list: &[Value] = match result {
+        Value::Array(items) => items.as_slice(),
+        Value::Object(_) => std::slice::from_ref(result),
+        _ => &[],
     };
-    list.into_iter()
-        .filter_map(|item| match item["targetUri"].as_str() {
-            Some(uri) => {
-                let selection = item.get("targetSelectionRange").filter(|r| !r.is_null());
-                let range = selection.unwrap_or(&item["targetRange"]);
-                Some((uri.to_owned(), range.clone()))
-            }
-            None => Some((item["uri"].as_str()?.to_owned(), item["range"].clone())),
-        })
-        .collect()
+    list.iter().filter_map(|item| match item["targetUri"].as_str() {
+        Some(uri) => {
+            let selection = item.get("targetSelectionRange").filter(|r| !r.is_null());
+            Some((uri, selection.unwrap_or(&item["targetRange"])))
+        }
+        None => Some((item["uri"].as_str()?, &item["range"])),
+    })
+}
+
+#[cfg(test)]
+pub fn locations(result: &Value) -> Vec<(String, Value)> {
+    location_candidates(result).map(|(uri, range)| (uri.to_owned(), range.clone())).collect()
+}
+
+pub(super) fn first_location<T>(result: &Value, mut resolve: impl FnMut(&str, &Value) -> Option<T>) -> Option<T> {
+    location_candidates(result).find_map(|(uri, range)| resolve(uri, range))
 }
 
 pub fn signature_help(result: &Value) -> Option<SignatureHelp> {
