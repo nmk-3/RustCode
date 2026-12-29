@@ -120,19 +120,6 @@ pub(super) fn utf16_positions(capabilities: &Value, legacy: Option<&Value>) -> b
         && utf16(legacy)
 }
 
-/// rust-analyzer の設定。
-pub fn rust_settings(linked_project: Option<&std::path::Path>) -> Value {
-    let mut settings = json!({
-        // 括弧だけを足す(引数の穴埋めは、Tab で移動できないので使わない)。
-        "completion": {"callable": {"snippets": "add_parentheses"}},
-        "files": {"watcher": "server"},
-    });
-    if let Some(manifest) = linked_project {
-        settings["linkedProjects"] = json!([manifest.to_string_lossy()]);
-    }
-    settings
-}
-
 pub fn initialize_params(root: &std::path::Path, options: Value, pull_diagnostics: bool) -> Value {
     let uri = super::text::path_to_uri(root);
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -148,7 +135,7 @@ pub fn initialize_params(root: &std::path::Path, options: Value, pull_diagnostic
             "general": {"positionEncodings": ["utf-16"]},
             "window": {"workDoneProgress": true},
             "workspace": {"configuration": true, "workspaceFolders": true,
-                "symbol": {}, "workspaceEdit": {"documentChanges": true, "resourceOperations": []}},
+                "symbol": {}, "didChangeWatchedFiles": {"dynamicRegistration": true}, "workspaceEdit": {"documentChanges": true, "resourceOperations": []}},
             "textDocument": {
                 "synchronization": {"didSave": true},
                 "publishDiagnostics": {"tagSupport": {"valueSet": [1, 2]}, "versionSupport": true},

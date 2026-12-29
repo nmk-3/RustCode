@@ -155,7 +155,6 @@ pub(crate) const MENUS: &[(&str, &[Entry])] = &[
             Item("run.test", mark("Test")),
             Separator,
             Item("preferences.toggleLsp", mark("Use Language Server")),
-            Item("lsp.setup", mark("Language Server Setup")),
             Item("lsp.restart", mark("Restart Language Server")),
         ],
     ),

@@ -1,0 +1,20 @@
+{
+  "rust":       ["Regex::new(r\"(\")", "Regex::new(r\"(ab)\")"],
+  "python":     ["re.compile(r\"(\")", "re.compile(r\"(?P<id>\\d+)\")"],
+  "javascript": ["const r = /(/;", "const r = /(?<=ab)c/ig;"],
+  "typescript": ["const r: RegExp = new RegExp('(');", "const r = new RegExp('a+', 'gi');"],
+  "c":          ["regcomp(&rx, \"(\", REG_EXTENDED);", "regcomp(&rx, \"(\", 0);"],
+  "cpp":        ["std::regex re(\"(\");", "std::regex re(R\"([0-9]+)\");"],
+  "go":         ["regexp.MustCompile(`(`)", "regexp.MustCompile(`(?P<id>\\d+)`)"],
+  "java":       ["Pattern.compile(\"(\");", "Pattern.compile(\"[a-z&&[^bc]]+\");"],
+  "csharp":     ["Regex.IsMatch(input, @\"(\");", "Regex.IsMatch(input, @\"\\(\");"],
+  "php":        ["preg_match('/(/', $s);", "preg_match('/(a)/i', $s);"],
+  "ruby":       ["rx = /(/", "rx = %r{(a)}i"],
+  "swift":      ["let r = #/(/#", "let r = try Regex(#\"(a)\"#)"],
+  "kotlin":     ["val re = Regex(\"(\")", "val re = \"(a)\".toRegex()"],
+  "bash":       ["[[ $x =~ ( ]]", "[[ $x =~ (foo|bar) ]]"],
+  "lua":        ["string.match(s, \"(\")", "string.match(s, \"%b()\")"],
+  "html":       ["<input pattern=\"(\">", "<input pattern=\"(a)\">"],
+  "css":        ["@-moz-document regexp(\"(\") {}", "@-moz-document regexp(\"(a)\") {}"],
+  "json":       ["{\"pattern\":\"(\"}", "{\"pattern\":\"(a)\"}"]
+}

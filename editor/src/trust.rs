@@ -355,7 +355,7 @@ pub fn prompt(ctx: &egui::Context, server: &str, root: &Path, theme: &crate::the
                     });
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(crate::i18n::tf(
-                    "The language server ({server}) may run project build scripts, macros and commands. Trusting this folder also lets Git run its hooks and filters without asking. Continue only if you trust its authors.",
+                    "The built-in language server ({server}) reads source files for code intelligence. Trusting this folder also lets Git run its hooks and filters without asking. Continue only if you trust its authors.",
                     &[("server", &server)],
                 )).color(theme.text)).wrap());
             });

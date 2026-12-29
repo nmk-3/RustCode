@@ -529,7 +529,7 @@ fn trust_and_destructive_prompts_are_locked() {
     for locked in [
         "Trust and Enable",
         "Not Now",
-        "The language server ({server}) may run project build scripts, macros and commands. Trusting this folder also lets Git run its hooks and filters without asking. Continue only if you trust its authors.",
+        "The built-in language server ({server}) reads source files for code intelligence. Trusting this folder also lets Git run its hooks and filters without asking. Continue only if you trust its authors.",
         "Plugin: {plugin} (ID: {id})",
         "Don't Save",
         "Quit Without Saving",

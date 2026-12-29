@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Align2, FontId, Id, Key, Layout, Rect, Sense, pos2, vec2};
-use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
+use notify::{EventKind, RecursiveMode, Watcher, event::{CreateKind, ModifyKind, RemoveKind, RenameMode}};
 
 use crate::commands::AppAction;
 use crate::git::GitState;
@@ -134,9 +134,143 @@ struct Touched {
 const SETTLE: Duration = Duration::from_millis(200);
 const RELOAD_INTERVAL: Duration = Duration::from_millis(700);
 
+/// One bounded, root-owned queue for rx-lsp, separate from the Explorer's
+/// structural listing dirtiness (which does not include content edits).
+const LSP_WATCH_MAX_PATHS: usize = 128;
+const LSP_WATCH_MAX_BYTES: usize = 64 * 1024;
+const LSP_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub(crate) struct LspWatchBatch {
+    pub(crate) changes: Vec<(PathBuf, u8)>,
+    pub(crate) rescan: bool,
+}
+
+#[derive(Default)]
+struct LspWatchQueue {
+    changes: HashMap<PathBuf, u8>,
+    bytes: usize,
+    rescan: bool,
+    at: Option<Instant>,
+    told: Option<Instant>,
+}
+
+// Match rx-lsp's workspace index exclusions. These paths cannot contain
+// indexed closed files, and build/dependency churn must not restart the server.
+fn lsp_excluded_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.starts_with('.') || matches!(n,
+        "node_modules" | "target" | "dist" | "build" | "out" | "vendor" |
+        "venv" | "__pycache__" | "bin" | "obj" | "coverage" | "Pods" |
+        "bower_components" | "site-packages"))
+}
+
+impl LspWatchQueue {
+    fn rescan(&mut self) {
+        self.rescan = true;
+        self.changes.clear();
+        self.bytes = 0;
+        self.at.get_or_insert_with(Instant::now);
+    }
+
+    fn record(&mut self, base: &WatchRoot, event: &notify::Result<notify::Event>) {
+        let Ok(event) = event else { self.rescan(); return };
+        if matches!(event.kind, EventKind::Access(_)) { return; }
+        if event.need_rescan() || event.paths.is_empty() || event.paths.len() > LSP_WATCH_MAX_PATHS {
+            self.rescan();
+            return;
+        }
+        if self.rescan { return; }
+        for (i, path) in event.paths.iter().enumerate() {
+            let Some(path) = base.display_path(path) else { continue };
+            let Ok(rel) = path.strip_prefix(&base.display) else { continue };
+            if rel.as_os_str().is_empty() {
+                self.rescan();
+                break;
+            }
+            if rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                continue;
+            }
+            if rel.parent().is_some_and(|p| p.components().any(|c| lsp_excluded_dir(c.as_os_str()))) {
+                continue;
+            }
+
+            if path.as_os_str().len() > 16 * 1024 {
+                self.rescan();
+                break;
+            }
+            let directory = matches!(event.kind,
+                EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder))
+                || matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)) |
+                    EventKind::Create(CreateKind::Any) | EventKind::Any | EventKind::Other)
+                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            let ambiguous_removal = matches!(event.kind, EventKind::Remove(RemoveKind::Any) |
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any | RenameMode::From | RenameMode::Both)))
+                && std::fs::symlink_metadata(&path).is_err();
+            let proven_file_rename = matches!(event.kind, EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                && event.paths.get(1).is_some_and(|new| {
+                    base.display_path(new).is_some_and(|new| {
+                        new.starts_with(&base.display) && std::fs::symlink_metadata(new).is_ok_and(|m| m.is_file())
+                    })
+                });
+            let supported = crate::lsp::language_id(&path).is_some();
+            // A moved/deleted directory may contain many indexed files. Never
+            // send a fictitious single file URI for it or scan it on the UI
+            // thread. A coarse rescan is safer when the old path is gone.
+            if directory || ambiguous_removal && !proven_file_rename {
+                if path.file_name().is_some_and(lsp_excluded_dir) && !supported { continue; }
+                self.rescan();
+                break;
+            }
+            if !supported { continue; }
+            let kind = match event.kind {
+                EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => 1,
+                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => 3,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if i == 0 => 3,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => 1,
+                _ => 2,
+            };
+            if let Some(previous) = self.changes.get_mut(path.as_ref()) {
+                // Preserve an outstanding create/delete across metadata and
+                // content-only changes. Rx refreshes the current on-disk file.
+                if kind != 2 { *previous = kind; }
+            } else {
+                let bytes = path.as_os_str().len();
+                if self.changes.len() >= LSP_WATCH_MAX_PATHS ||
+                    self.bytes.saturating_add(bytes) > LSP_WATCH_MAX_BYTES {
+                    self.rescan();
+                    break;
+                }
+                self.bytes += bytes;
+                self.changes.insert(path.into_owned(), kind);
+            }
+            self.at.get_or_insert_with(Instant::now);
+        }
+    }
+
+    fn take(&mut self, ctx: &egui::Context) -> Option<LspWatchBatch> {
+        let at = self.at?;
+        let mut wait = SETTLE.saturating_sub(at.elapsed());
+        if let Some(told) = self.told {
+            wait = wait.max(LSP_WATCH_INTERVAL.saturating_sub(told.elapsed()));
+        }
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait);
+            return None;
+        }
+        self.at = None;
+        self.told = Some(Instant::now());
+        self.bytes = 0;
+        Some(LspWatchBatch {
+            changes: self.changes.drain().collect(),
+            rescan: std::mem::take(&mut self.rescan),
+        })
+    }
+}
+
 struct Watch {
     _watcher: notify::RecommendedWatcher,
     dirty: Arc<Mutex<Dirty>>,
+    lsp_dirty: Arc<Mutex<LspWatchQueue>>,
 }
 
 // One installer per process. A folder switch drops the old receiver/touched state;
@@ -225,6 +359,12 @@ impl WatchRoot {
 impl Watch {
     fn start(root: &Path, ctx: &egui::Context, touched: Arc<Mutex<Touched>>) -> Option<Self> {
         let dirty = Arc::new(Mutex::new(Dirty::default()));
+        // Registration may race the server's first workspace scan. Seed
+        // a coarse refresh on the worker, before callbacks acquire the queue.
+        let mut lsp_queue = LspWatchQueue::default();
+        lsp_queue.rescan();
+        let lsp_dirty = Arc::new(Mutex::new(lsp_queue));
+        let lsp_events = lsp_dirty.clone();
         let base = WatchRoot {
             display: root.to_path_buf(),
             #[cfg(target_os = "macos")]
@@ -236,6 +376,10 @@ impl Watch {
         let watch_path = base.native().to_path_buf();
         let (shared, ctx) = (dirty.clone(), ctx.clone());
         let mut watcher = notify::RecommendedWatcher::new(move |event: notify::Result<notify::Event>| {
+            if let Ok(mut queue) = lsp_events.lock() {
+                queue.record(&base, &event);
+                if queue.at.is_some() { ctx.request_repaint_after(SETTLE); }
+            }
             // 開いているファイルの中身の変化は、一覧とは別に覚える。
             if let Ok(mut touched) = touched.lock()
                 && !touched.files.is_empty()
@@ -294,7 +438,7 @@ impl Watch {
             }
         }, notify::Config::default().with_follow_symlinks(false)).ok()?;
         watcher.watch(&watch_path, RecursiveMode::Recursive).ok()?;
-        Some(Self { _watcher: watcher, dirty })
+        Some(Self { _watcher: watcher, dirty, lsp_dirty })
     }
 }
 
@@ -753,6 +897,23 @@ impl Explorer {
         let keys = watch_file_keys(&self.watched_files);
         if let Ok(mut touched) = self.touched.lock() {
             touched.files = keys;
+        }
+    }
+
+    /// Drain independent of Explorer visibility. The app configures the
+    /// current workspace trust and language server before forwarding this.
+    /// Switching roots drops the old Watch and therefore all old queued paths.
+    pub(crate) fn take_lsp_watch(&mut self, ctx: &egui::Context) -> Option<LspWatchBatch> {
+        let watch = self.watch.as_ref()?;
+        match watch.lsp_dirty.try_lock() {
+            Ok(mut queue) => queue.take(ctx),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Native metadata calls can stall on a slow or disconnected
+                // volume. Never block the editor frame behind this queue.
+                ctx.request_repaint_after(SETTLE);
+                None
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => None,
         }
     }
 
@@ -1830,6 +1991,88 @@ mod tests {
         let keys = super::watch_file_keys(&[native.join("dir/name")]);
         assert!(root.touches(Path::new("/Volumes/actual/dir/name"), &keys));
         assert!(!root.touches(Path::new("/Volumes/actual/dir/another-link"), &keys));
+    }
+
+    #[test]
+    fn lsp_watch_batches_only_workspace_sources_and_bounds_memory() {
+        let root = crate::paths::TempDir::new("lsp-watch-queue");
+        let base = super::WatchRoot {
+            display: root.0.clone(),
+            #[cfg(target_os = "macos")]
+            physical: None,
+        };
+        let mut queue = super::LspWatchQueue::default();
+        let create = |path| Ok(notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path));
+        for file in ["src/one.rs", "src/two.py", "target/build.rs", ".git/tmp.rs", "notes.txt"] {
+            queue.record(&base, &create(root.0.join(file)));
+        }
+        queue.record(&base, &create(root.0.with_extension("rs")));
+        assert_eq!(queue.changes.len(), 2);
+        assert_eq!(queue.changes.get(&root.0.join("src/one.rs")), Some(&1));
+        // A write after create preserves the created state.
+        let write = Ok(notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.0.join("src/one.rs")));
+        queue.record(&base, &write);
+        assert_eq!(queue.changes.get(&root.0.join("src/one.rs")), Some(&1));
+        queue.record(&base, &Ok(notify::Event::new(EventKind::Remove(RemoveKind::File)).add_path(root.0.join("src/two.py"))));
+        assert_eq!(queue.changes.get(&root.0.join("src/two.py")), Some(&3));
+        let ctx = egui::Context::default();
+        queue.at = Some(Instant::now() - SETTLE);
+        let batch = queue.take(&ctx).unwrap();
+        assert!(!batch.rescan);
+        assert_eq!(batch.changes.len(), 2);
+        assert!(queue.take(&ctx).is_none());
+        for i in 0..=super::LSP_WATCH_MAX_PATHS {
+            queue.record(&base, &create(root.0.join(format!("src/{i}.rs"))));
+        }
+        assert!(queue.rescan);
+        assert!(queue.changes.is_empty());
+        assert_eq!(queue.bytes, 0);
+        queue.at = Some(Instant::now() - super::LSP_WATCH_INTERVAL);
+        queue.told = Some(Instant::now() - super::LSP_WATCH_INTERVAL);
+        assert!(queue.take(&ctx).unwrap().rescan);
+        queue.record(&base, &Ok(notify::Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(root.0.join("src"))));
+        assert!(queue.rescan);
+    }
+
+    #[test]
+    fn native_watcher_reports_closed_source_changes_without_explorer_rendering() {
+        let temp = crate::paths::TempDir::new("lsp-native-watch");
+        let root = temp.0.clone();
+        let mut explorer = Explorer::default();
+        let ctx = egui::Context::default();
+        explorer.set_root(root.clone());
+        let start = Instant::now();
+        while explorer.watch.is_none() {
+            explorer.start_watch(&root, &ctx);
+            assert!(start.elapsed() < Duration::from_secs(10), "watch registration");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let first = Instant::now();
+        while explorer.take_lsp_watch(&ctx).is_none() {
+            assert!(first.elapsed() < Duration::from_secs(10), "initial watch registration batch");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let path = root.join("closed.rs");
+        std::fs::write(&path, "fn first() {}").unwrap();
+        let wait = |explorer: &mut Explorer| {
+            let started = Instant::now();
+            loop {
+                if let Some(batch) = explorer.take_lsp_watch(&ctx)
+                    && (batch.rescan || batch.changes.iter().any(|(p, _)| *p == path))
+                {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(10), "closed-file watcher event");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait(&mut explorer);
+        std::fs::write(&path, "fn second() {}").unwrap();
+        wait(&mut explorer);
+        std::fs::remove_file(&path).unwrap();
+        wait(&mut explorer);
+        explorer.clear_root();
+        assert!(explorer.take_lsp_watch(&ctx).is_none());
     }
 
     #[test]

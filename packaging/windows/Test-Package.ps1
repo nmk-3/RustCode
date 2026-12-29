@@ -59,11 +59,15 @@ function Test-LanguageDefinitions {
 }
 Test-LanguageDefinitions
 $installerScript = Get-Content -LiteralPath "$PSScriptRoot\RustCode.iss" -Raw -Encoding UTF8
-if (!$installerScript.Contains('Name: "languageservers";') -or
-    !$installerScript.Contains("WizardIsTaskSelected('languageservers')") -or
-    !$installerScript.Contains('Parameters: "{code:LanguageServerLaunchParameters}"') -or
+if ($installerScript.Contains('Name: "languageservers";') -or
+    $installerScript.Contains('LanguageServerLaunchParameters') -or
+    $installerScript.Contains('--setup-language-servers') -or
     !$installerScript.Contains('Flags: nowait postinstall skipifsilent runasoriginaluser')) {
-    throw 'Language server setup must remain an opt-in review in the original user, never a silent install.'
+    throw 'Bundled rx-lsp must require no language-server installation task or launch download.'
+}
+function Test-BundledLsp([string] $Folder) {
+    python -B "$root\scripts\lsp\smoke-bundled-rx-lsp.py" "$Folder\rustcode.exe" "$Folder\THIRD-PARTY-NOTICES.txt"
+    if ($LASTEXITCODE -ne 0) { throw "Bundled rx-lsp smoke failed: $Folder" }
 }
 
 function Test-ArchiveOnlyFiles([string] $Folder, [switch] $Absent) {
@@ -247,6 +251,7 @@ try {
         throw 'The ZIP does not contain this build.'
     }
     Test-ArchiveOnlyFiles $portable
+    Test-BundledLsp $portable
     Write-Host "ZIP and checksums OK ($($files.Count) files, $($packs.Count) language packs)"
     $prior = ''
     $selected = 'ja'
@@ -283,6 +288,7 @@ try {
     Test-Shortcuts
     Test-InstallerPayload $portable $install $files $selected $preserved -Fresh:(!$UpgradeFrom)
     Test-UpgradeRecord $prior
+    Test-BundledLsp $install
     Write-Host 'Setup, registration, selected language, upgrade record and file comparison OK'
     if ($Launch) { Test-AppLaunch $install; Test-AppLaunch $portable }
 

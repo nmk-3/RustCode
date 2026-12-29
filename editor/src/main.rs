@@ -48,6 +48,21 @@ fn window_viewport() -> egui::ViewportBuilder {
 }
 
 fn main() -> eframe::Result {
+    // The bundled language server runs in a separate process of this same
+    // executable. Never run updater/profile/graphics startup in worker mode.
+    // Match exactly; malformed internal arguments must not open a UI.
+    let mut worker_args = std::env::args_os().skip(1);
+    if worker_args.next().as_deref() == Some(std::ffi::OsStr::new("--rx-lsp")) {
+        use std::io::IsTerminal;
+        if worker_args.next().is_some() || std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
+            std::process::exit(2);
+        }
+        let status = match rx_lsp::run_stdio() {
+            Ok(code) if code == std::process::ExitCode::SUCCESS => 0,
+            _ => 1,
+        };
+        std::process::exit(status);
+    }
     #[cfg(windows)]
     if let Some(code) = update::archive_helper_entry() {
         std::process::exit(code);
@@ -63,14 +78,10 @@ fn main() -> eframe::Result {
 
     // 引数にフォルダーやファイルを渡すと、それを開いて起動する。
     let arguments: Vec<_> = std::env::args_os().skip(1).take(2).collect();
-    let setup_mode = match arguments.as_slice() {
-        [arg] if arg == "--setup-language-servers" => app::StartupSetup::Show,
-        [arg] if arg == "--skip-language-server-setup" => app::StartupSetup::Skip,
-        _ => app::StartupSetup::Normal,
+    let initial: Option<std::path::PathBuf> = match arguments.as_slice() {
+        [arg] if arg == "--setup-language-servers" || arg == "--skip-language-server-setup" => None,
+        _ => arguments.into_iter().next().map(Into::into),
     };
-    let initial: Option<std::path::PathBuf> = if setup_mode == app::StartupSetup::Normal {
-        arguments.into_iter().next().map(Into::into)
-    } else { None };
     let options = eframe::NativeOptions {
         viewport: window_viewport(),
         centered: true,
@@ -88,10 +99,7 @@ fn main() -> eframe::Result {
             let restore_workspace = !documents.has_pending();
             #[cfg(not(target_os = "macos"))]
             let restore_workspace = true;
-            let mut app = app::App::new(cc, initial, restore_workspace && setup_mode == app::StartupSetup::Normal);
-            if restore_workspace || setup_mode != app::StartupSetup::Normal {
-                app.setup_language_servers_at_launch(&cc.egui_ctx, setup_mode);
-            }
+            let app = app::App::new(cc, initial, restore_workspace);
             #[cfg(target_os = "macos")]
             let app = {
                 documents.connect(cc);

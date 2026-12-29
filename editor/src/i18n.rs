@@ -133,9 +133,9 @@ pub const LOCKED_KEYS: &[&str] = &[
     "Do you trust this repository?",
     "Trust and Run",
     "{path}\nThis operation may run the following programs specified inside the repository.\nContinue only if you trust its author.",
-    "Trusting a folder lets language servers (including build scripts and macros) and git hooks and filters run without asking. Only trust folders whose authors you trust.",
+    "Trusting a folder enables the built-in language server and lets Git run its hooks and filters without asking. Only trust folders whose authors you trust.",
     // 言語サーバーの信頼の確認(trust.rs)。
-    "The language server ({server}) may run project build scripts, macros and commands. Trusting this folder also lets Git run its hooks and filters without asking. Continue only if you trust its authors.",
+    "The built-in language server ({server}) reads source files for code intelligence. Trusting this folder also lets Git run its hooks and filters without asking. Continue only if you trust its authors.",
     "Trust and Enable",
     "Not Now",
     // プラグインのダイアログが、どのプラグインのものかと、入力の行き先。

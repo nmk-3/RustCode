@@ -5,19 +5,6 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
-    inputs:
-      enable_go_companion:
-        description: Enable only with verified matching companion release artifacts
-        type: boolean
-        default: false
-      enable_ruby_macos_companion:
-        description: Enable only same-tag native Ruby runtime and matching sources
-        type: boolean
-        default: false
-      enable_kotlin_intel_review:
-        description: Enable Intel Kotlin only after same-run target-native proof
-        type: boolean
-        default: false
 permissions:
   contents: read
 jobs:
@@ -43,14 +30,15 @@ jobs:
           test "$(uname -m)" = "${{ matrix.arch }}"
           rustup update stable --no-self-update
           rustup default stable
-          rustup component add clippy rust-analyzer rust-src
-          rust-analyzer --version
+          rustup component add clippy
           python3 --version
           node --version
           git --version
           mkdir -p "$RUNNER_TEMP/rustcode-python"
           ln -s "$(command -v python3)" "$RUNNER_TEMP/rustcode-python/python"
           echo "$RUNNER_TEMP/rustcode-python" >> "$GITHUB_PATH"
+      - name: Verify bundled rx-lsp source pins
+        run: python3 -B scripts/lsp/verify-bundled-rx-lsp.py
       - name: SDK regression tests
         run: |
           node --test sdk/tests/json-tools.test.js
@@ -58,59 +46,14 @@ jobs:
       - name: Clippy
         working-directory: editor
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Bundled rx-lsp unit tests
+        working-directory: editor
+        run: cargo test -p rx-lsp --locked -- --test-threads=5
       - name: Tests
         working-directory: editor
         env:
           RUSTCODE_I18N_STRICT: "1"
         run: cargo test --locked -- --test-threads=5
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ inputs.enable_go_companion }}
-        with:
-          name: RustCode-Go-companions
-          path: ${{ runner.temp }}/rustcode-go-companions
-      - name: Bind macOS companion to this production release
-        if: ${{ inputs.enable_go_companion }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF_TYPE" = tag
-          directory="$RUNNER_TEMP/rustcode-go-companions"
-          python3 scripts/lsp/verify_gopls_companion.py "$directory" --tag "$GITHUB_REF_NAME"
-          case "${{ matrix.arch }}" in
-            arm64) target=aarch64 ;;
-            x86_64) target=x86_64 ;;
-            *) exit 1 ;;
-          esac
-          printf '%s\n' "RUSTCODE_RELEASE_TAG=$GITHUB_REF_NAME" "RUSTCODE_GO_COMPANION_TAG=$GITHUB_REF_NAME"             "RUSTCODE_GO_COMPANION_FILE=$directory/RustCode-gopls-v0.24.0-go1.27.5-macos-$target.zip" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ inputs.enable_ruby_macos_companion }}
-        with:
-          name: Ruby-macos-${{ matrix.arch }}-companion
-          path: ${{ runner.temp }}/rustcode-ruby-macos-companion
-      - name: Bind target-native Mac Ruby companion and matching source/proof
-        if: ${{ inputs.enable_ruby_macos_companion }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF_TYPE" = tag
-          target="macos-${{ matrix.arch }}"
-          directory="$RUNNER_TEMP/rustcode-ruby-macos-companion"
-          python3 -B scripts/lsp/verify_ruby_macos_release_assets.py "$directory" --target "$target" --tag "$GITHUB_REF_NAME"
-          base="$directory/RustCode-Ruby-3.4.13-$target"
-          printf '%s\n' "RUSTCODE_RELEASE_TAG=$GITHUB_REF_NAME" "RUSTCODE_RUBY_COMPANION_TAG=$GITHUB_REF_NAME" "RUSTCODE_RUBY_COMPANION_FILE=$base.tar.gz" "RUSTCODE_RUBY_COMPANION_SOURCE_FILE=$base-source.zip" "RUSTCODE_RUBY_COMPANION_MANIFEST_FILE=$base.tar.gz.manifest.json" "RUSTCODE_RUBY_COMPANION_NATIVE_PROOF_FILE=$base.native-proof.json" >> "$GITHUB_ENV"
-      - name: Native Intel Kotlin proof for this exact release
-        if: ${{ inputs.enable_kotlin_intel_review && matrix.arch == 'x86_64' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF_TYPE" = tag
-          directory="$RUNNER_TEMP/rustcode-kotlin-intel-review"
-          mkdir -m 700 "$directory"
-          archive="$directory/kotlin-server-271.6135.0.sit"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 900 --max-filesize 372512259 -o "$archive" 'https://download.jetbrains.com/language-server/kotlin-server/271.6135.0/kotlin-server-271.6135.0.sit'
-          proof="$directory/kotlin-macos-x86_64.native-proof.json"
-          python3 -B scripts/lsp/verify-kotlin-macos-native.py --target macos-x86_64 --archive "$archive" --pins editor/src/lsp/jvm_pins/kotlin-mac-x64.tsv --aliases editor/src/lsp/jvm_pins/kotlin-mac-x64.aliases.tsv --tag "$GITHUB_REF_NAME" --proof "$proof"
-          printf '%s\n' "RUSTCODE_RELEASE_TAG=$GITHUB_REF_NAME" "RUSTCODE_KOTLIN_MACOS_INTEL_RECEIPT=$proof" >> "$GITHUB_ENV"
       - name: Package native macOS bundle
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then export RUSTCODE_RELEASE_TAG="$GITHUB_REF_NAME"; fi
@@ -128,6 +71,7 @@ jobs:
           test "$(lipo -archs "$app/Contents/MacOS/rustcode")" = "${{ matrix.arch }}"
           test "$(find "$app/Contents/Resources/plugins" -name plugin.toml | wc -l | tr -d ' ')" = 9
           test -s "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+          python3 -B scripts/lsp/smoke-bundled-rx-lsp.py "$app/Contents/MacOS/rustcode" "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
       - name: Attempt native app startup smoke
         run: |
           set -euo pipefail

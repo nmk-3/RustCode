@@ -66,6 +66,10 @@ impl DocumentScope {
             }
             Err(_) => return false,
         };
+        // rx-lsp indexes physical paths. An alternative symlink/case spelling
+        // cannot be sent as a second document identity; reject rather than
+        // merge unrelated URI entries or let a re-pointed path reuse a buffer.
+        if super::text::normalize(&real) != super::text::normalize(path) { return false; }
         // On macOS, also recognize case/normalization aliases by actual directory identity.
         #[cfg(target_os = "macos")]
         { crate::plugin::inside(&real, root) }

@@ -1,5 +1,56 @@
 # Changelog
 
+## v1.1.0
+
+**RustCode 1.1.0 brings built-in language intelligence, code folding, and reviewed workspace-wide editing without a separate language-server installation.**
+
+### Update summary (en)
+
+- **Built-in rx-lsp**: One lightweight, on-demand language-server process for 18 languages and formats, with no external server download or installation.
+- **Navigation & symbols**: Find references, browse document and workspace symbols, and rename identifiers with safeguards against ambiguous or stale edits.
+- **Editing & search**: Fold and unfold code blocks, and review and apply selected replacements across workspace files.
+- **Reliability & localization**: Track closed-file changes, preserve workspace trust and edit validation, and update all nine bundled language packs.
+
+### Update summary (ja)
+
+- **内蔵 rx-lsp**: 18言語・形式を必要時に起動する1つの軽量言語サーバーで処理。外部言語サーバーのダウンロードやインストールは不要です。
+- **ナビゲーション・シンボル**: 参照検索、ファイル内・ワークスペース内のシンボル一覧、曖昧な対象や古い編集内容を確認する名前変更に対応。
+- **編集・検索**: コードの折りたたみ・展開、ワークスペース内の置換内容を確認して選択した箇所に適用できる機能を追加。
+- **信頼性・翻訳**: 閉じたファイルの変更監視、ワークスペースの信頼確認と編集検証を維持し、同梱9言語パックを更新。
+
+### What's changed
+
+- **Language intelligence**: The application now includes [rx-lsp 1.0.0](https://github.com/nmk-3/rx-lsp), written in Rust. A single shared worker starts when a supported file is opened in a trusted workspace. It supports Rust, Python, JavaScript, TypeScript, C, C++, Go, Java, C#, PHP, Ruby, Swift, Kotlin, Bash, Lua, HTML, CSS and JSON. Completion, hover, definitions, references, signature help, outline, rename, folding and diagnostics depend on language and construct.
+- **No separate installation**: Removed the external language-server setup flow and automatic provider discovery. Existing downloaded language-server directories are not deleted or used automatically. Building/running a project still requires its own compiler or interpreter. The built-in server uses static analysis and does not execute project code or regular expressions or use the network. It is not a full type checker; compiler-grade diagnostics, general formatting and code actions are not provided by rx-lsp. Unsupported features are unavailable rather than simulated.
+- **Navigation and editing**: Reference results and document/workspace symbols provide navigation across the workspace. Rename uses checked edit ranges and confirmation when appropriate; uncertain references can be refused. Code folding is available from the gutter and keyboard commands. Replace in Files (`Ctrl+Shift+H`) shows a review of matches and lets you select a file or occurrence before applying changes as unsaved, undoable editor buffers. Stale or unsafe edits are refused. Review edits before saving.
+- **Migration and safety**: Existing workspace trust and permission rules remain in effect. The server retires when no longer needed; bounded file watching updates its index. Language intelligence does not require network access, but trusting a folder still permits Git hooks and filters to run. The nine bundled language packs reflect the new interface; downloadable official packs target the exact core version.
+
+### Install or update
+
+Use Help → Check for Updates or the verified package for your operating system. Save your work, back up settings and personal plugins before manual replacement, and verify the corresponding SHA-256 file.
+
+- Windows 10/11 x64: `RustCode-v1.1.0-windows-x64-setup.exe` or `RustCode-v1.1.0-windows-x64.zip`.
+- Linux x86-64: `RustCode-v1.1.0-linux-x86_64.tar.xz` (Ubuntu Desktop 24.04 tested; glibc 2.39+).
+- macOS 14 or later: `RustCode-v1.1.0-macos-arm64-preview.zip` for Apple Silicon or `RustCode-v1.1.0-macos-x86_64-preview.zip` for Intel. **Physical Intel Mac operation remains unverified.** The historical ZIP names remain unchanged for updater compatibility.
+
+Keep operating-system security protections enabled. Automatic archive updates remain limited to verified supported installation locations. Previously installed external language-server data is left untouched.
+
+### 日本語での変更点・更新方法
+
+内蔵 rx-lsp 1.0.0 は独自の静的解析により18言語・形式を処理します。外部言語サーバーの追加導入は不要です。既存の外部言語サーバー保存先は削除せず、自動使用もしません。プロジェクトの実行・ビルドに必要なコンパイラや実行環境は別途必要です。完全な型検査、コンパイラ相当の診断、一般的な整形やコードアクションは対象外です。
+
+参照検索・シンボル一覧・名前変更・コード折りたたみを追加しました。ファイルを横断して置換（`Ctrl+Shift+H`）では選択したファイルや一致箇所の変更をレビューし、未保存でUndo可能な編集として適用します。曖昧な参照や安全性を確認できない変更は拒否する場合があります。
+
+ヘルプから更新を確認するか、対応する配布物とSHA-256を照合して手動更新してください。Apple Silicon・IntelのMac版を用意しますが、**Intel Mac実機での動作は未検証です。** OSの保護機能は無効にしないでください。
+
+### Verification and limitations / 検証範囲
+
+The integrated pre-release source was tested on Ubuntu Linux x86-64 (1,303 successful Rust tests) and macOS Apple Silicon (1,327 successful Rust tests), with zero failures and strict Clippy checks on both platforms. Native same-executable worker tests covered all 18 listed languages/formats. Windows and Intel macOS release-package CI, installation, upgrade/restart, and physical Intel Mac operation remain separate verification requirements. These results do not guarantee every filesystem, desktop, input method or language construct.
+
+統合ソース候補はUbuntu Linux x86-64で1,303件、Apple Silicon macOSで1,327件のRustテストに成功し、失敗0件、両OSで厳格なClippy検証に成功しました。実際の同一実行ファイルの言語サーバーで18言語・形式の通信も確認しています。WindowsおよびIntel Macの配布CI、インストール、更新・再起動経路、Intel Mac実機の確認は別途必要です。すべてのファイルシステム・デスクトップ・入力方式・言語構文の動作を保証するものではありません。
+
+[Full changelog](https://github.com/nmk-3/RustCode/compare/v1.0.1...v1.1.0) · [日本語の使い方](https://github.com/nmk-3/RustCode/blob/v1.1.0/README.ja.md) · [Report a bug](https://github.com/nmk-3/RustCode/issues/new/choose)
+
 ## v1.0.1
 
 **RustCode 1.0.1 reduces memory use and improves rendering and reliability across Windows, macOS and Linux.**

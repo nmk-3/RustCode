@@ -18,14 +18,13 @@ impl TempDir {
         let dir = std::env::temp_dir().join(format!("rustcode-lsp-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(dir.canonicalize().unwrap())
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
         crate::paths::remove_dir_retrying(&self.0);
-        let _ = std::fs::remove_dir_all(super::discover::cargo_target_dir(&self.0));
     }
 }
 
@@ -417,12 +416,23 @@ fn files_are_matched_to_servers() {
     assert_eq!(kind("a.hpp"), Some((ServerKind::Clang, "cpp")));
     assert_eq!(kind("a.txt"), None);
     assert_eq!(kind("Makefile"), None);
+    for (file, language) in [("a.js","javascript"),("a.jsx","javascriptreact"),("a.h","cpp"),("a.c","c"),("a.go","go"),("a.html","html"),("a.scss","css"),("a.json5","json5"),("a.java","java"),("a.cs","csharp"),("a.php","php"),("Gemfile","ruby"),("a.swift","swift"),("a.kt","kotlin"),("a.sh","shellscript"),("a.lua","lua"),("a.regex","regex")] {
+        assert_eq!(kind(file).map(|(_,id)|id),Some(language));
+    }
+    for file in ["go.mod","go.work","a.less","a.ru"] { assert_eq!(kind(file),None); }
+    let specs=discover::discover();
+    assert_eq!(specs.len(),1);
+    assert_eq!(specs[0].kind,ServerKind::Rx);
+    assert!(discover::validate_bundled(&specs[0].program));
+    let mut altered=specs[0].program.clone();
+    altered.args.push("--other".into());
+    assert!(!discover::validate_bundled(&altered));
 }
 
 fn fake(program: &str, args: &[&str]) -> ServerSpec {
     ServerSpec {
         managed: false,
-        kind: ServerKind::Rust,
+        kind: ServerKind::Rx,
         name: "fake",
         program: Program {
             program: program.into(),
@@ -471,7 +481,7 @@ fn lsp_only_admits_documents_of_the_current_workspace() {
     let outside = neighbor.join("main.rs");
     let ctx = egui::Context::default();
     let mut service = LanguageService::default();
-    service.specs.found.insert(ServerKind::Rust, fake("unused", &[]));
+    service.specs.found.insert(ServerKind::Rx, fake("unused", &[]));
     service.configure(true, Some(&root), &ctx);
     assert!(service.handles(&here));
     assert!(!service.handles(&outside));
@@ -499,14 +509,14 @@ fn lsp_rechecks_document_membership_for_links_before_accepting_text() {
     symlink(&here, &link).unwrap();
     let mut service = LanguageService::default();
     service.configure(true, Some(&root), &egui::Context::default());
-    service.specs.found.insert(ServerKind::Rust, fake("unused", &[]));
-    assert!(service.handles(&link));
-    service.did_open(&link, 1, "inside");
+    service.specs.found.insert(ServerKind::Rx, fake("unused", &[]));
+    assert!(!service.handles(&link));
+    assert!(!service.did_open(&link, 1, "inside"));
     std::fs::remove_file(&link).unwrap();
     symlink(&outside, &link).unwrap();
     // The UI's previous positive result cannot authorize new content.
     assert!(!service.did_change(&link, 2, "external buffer"));
-    assert_eq!(service.docs[&key(&link)].text.as_str(), "inside");
+    assert!(service.docs.is_empty());
     service.did_close(&link);
     service.did_open(&link, 1, "external buffer");
     assert!(service.docs.is_empty());
@@ -544,7 +554,7 @@ fn without_discovery_or_a_folder_nothing_is_started() {
     let file = file.as_path();
     service.configure(true, Some(&temp.0), &ctx);
     assert!(!service.handles(file));
-    service.specs.found.insert(ServerKind::Rust, fake("no-such-program", &[]));
+    service.specs.found.insert(ServerKind::Rx, fake("no-such-program", &[]));
     assert!(service.handles(file));
     service.configure(true, None, &ctx);
     assert!(!service.handles(file), "フォルダーを開いていなければ扱わない");
@@ -554,77 +564,48 @@ fn without_discovery_or_a_folder_nothing_is_started() {
 }
 
 #[test]
-fn on_demand_servers_keep_same_kind_documents_and_retire_only_unused_kinds() {
-    let temp = TempDir::new("demand");
+fn on_demand_bundled_server_is_shared_and_retires_only_when_unused() {
+    let temp = TempDir::new("shared-rx");
     let go = temp.0.join("main.go");
-    let second = temp.0.join("other.go");
-    let third = temp.0.join("third.go");
     let lua = temp.0.join("init.lua");
     let mut service = LanguageService::default();
     service.require_trust();
-    service.configure(true, Some(&temp.0), &egui::Context::default());
-    service.specs.found.insert(ServerKind::Go, silent_server(ServerKind::Go));
-    service.specs.found.insert(ServerKind::Lua, silent_server(ServerKind::Lua));
+    service.configure(true,Some(&temp.0),&egui::Context::default());
+    let kind=ServerKind::Rx;
+    service.specs.found.insert(kind,silent_server(kind));
+    assert!(!service.handles(&go));
+    assert!(service.did_open(&go,1,"package main"));
     service.poll(None);
     assert!(service.servers.is_empty());
-    assert!(!service.handles(&go));
-    assert!(!service.handles(&temp.0.join("missing.java")));
-    service.did_open(&go, 1, "package main");
-    service.poll(None);
-    assert!(service.servers.is_empty(), "untrusted workspace");
     service.trust.grant(&temp.0).unwrap();
     service.poll(None);
-    assert!(service.servers.contains_key(&ServerKind::Go));
-    assert!(!service.servers.contains_key(&ServerKind::Lua), "installed but unused");
-    let go_generation = service.servers[&ServerKind::Go].generation;
-    let old_stop = service.servers[&ServerKind::Go].link.stop_handle();
-    service.did_open(&second, 1, "package main");
-    service.did_open(&lua, 1, "return 1");
+    let generation=service.servers[&kind].generation;
+    let old_stop=service.servers[&kind].link.stop_handle();
+    assert!(service.did_open(&lua,1,"return 1"));
     service.poll(None);
-    assert_eq!(service.servers.len(), 2);
-    let lua_generation = service.servers[&ServerKind::Lua].generation;
-
+    assert_eq!(service.servers.len(),1);
+    assert_eq!(service.servers[&kind].generation,generation);
+    assert_eq!(service.docs[&key(&go)].language,"go");
+    assert_eq!(service.docs[&key(&lua)].language,"lua");
     service.did_close(&go);
     service.poll(None);
-    assert_eq!(service.servers[&ServerKind::Go].generation, go_generation);
-    service.did_close(&second);
-    service.did_open(&third, 1, "package main");
+    assert_eq!(service.servers[&kind].generation,generation);
+    service.did_close(&lua);
     service.poll(None);
-    assert_eq!(service.servers[&ServerKind::Go].generation, go_generation, "same frame close/open");
-
-    let diag = |file: &Path| json!({"uri":path_to_uri(file),"diagnostics":[{
-        "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},
-        "severity":1,"message":"test",
-    }]});
-    service.publish(ServerKind::Go, &diag(&third), None);
-    service.publish(ServerKind::Lua, &diag(&lua), None);
-    assert_eq!(service.counts(), (2, 0));
-    service.did_close(&third);
-    service.poll(None);
-    assert!(!service.servers.contains_key(&ServerKind::Go));
-    assert_eq!(service.servers[&ServerKind::Lua].generation, lua_generation);
-    assert!(service.diagnostics(&third).is_empty());
-    assert_eq!(service.diagnostics(&lua).len(), 1);
-    // The detached generation cannot restore its old diagnostics.
-    service.sender.send((go_generation, Incoming::Diagnostics { params: diag(&third), disk: None })).unwrap();
-    service.poll(None);
-    assert!(service.diagnostics(&third).is_empty());
-    assert!(poll_until(&mut service, 10, |s, _| !s.retiring.contains_key(&ServerKind::Go)));
-
-    // A deterministic retirement barrier: a fast reopen must not start another process yet.
-    let (finished, waiting) = channel();
-    service.retiring.insert(ServerKind::Go, Retirement { done: waiting, stop: old_stop });
-    service.did_open(&go, 1, "package main");
-    service.poll(None);
-    assert!(!service.servers.contains_key(&ServerKind::Go));
-    finished.send(()).unwrap();
-    service.poll(None);
-    assert!(service.servers[&ServerKind::Go].generation > go_generation);
-    assert_eq!(service.servers[&ServerKind::Lua].generation, lua_generation);
-    service.configure(false, Some(&temp.0), &egui::Context::default());
     assert!(service.servers.is_empty());
-    assert!(poll_until(&mut service, 10, |s, _| s.retiring.is_empty()));
+    assert!(poll_until(&mut service,10,|s,_|s.retiring.is_empty()));
+    let (done,waiting)=channel();
+    service.retiring.insert(kind,Retirement{done:waiting,stop:old_stop});
+    service.did_open(&go,2,"package main");
+    service.poll(None);
+    assert!(service.servers.is_empty());
+    done.send(()).unwrap();
+    service.poll(None);
+    assert!(service.servers[&kind].generation>generation);
+    service.configure(false,Some(&temp.0),&egui::Context::default());
+    assert!(poll_until(&mut service,10,|s,_|s.retiring.is_empty()));
 }
+
 
 #[test]
 fn quitting_immediately_also_cancels_a_retiring_server() {
@@ -632,16 +613,16 @@ fn quitting_immediately_also_cancels_a_retiring_server() {
     let file = temp.0.join("test.go");
     let mut service = LanguageService::default();
     service.configure(true, Some(&temp.0), &egui::Context::default());
-    service.specs.found.insert(ServerKind::Go, silent_server(ServerKind::Go));
+    service.specs.found.insert(ServerKind::Rx, silent_server(ServerKind::Rx));
     service.did_open(&file, 1, "package main");
     service.poll(None);
-    let server = service.servers.get_mut(&ServerKind::Go).unwrap();
+    let server = service.servers.get_mut(&ServerKind::Rx).unwrap();
     // Exercise graceful retirement with an inert child that cannot answer shutdown.
     server.ready = true;
     let stop = server.link.stop_handle();
     service.did_close(&file);
     service.poll(None);
-    assert!(service.retiring.contains_key(&ServerKind::Go));
+    assert!(service.retiring.contains_key(&ServerKind::Rx));
     let started = Instant::now();
     drop(service);
     assert!(stop.cancellation_requested());
@@ -654,10 +635,10 @@ fn disabled_sync_never_uses_a_new_local_buffer_as_the_server_version() {
     let file = temp.0.join("test.go");
     let mut service = LanguageService::default();
     service.configure(true, Some(&temp.0), &egui::Context::default());
-    service.specs.found.insert(ServerKind::Go, silent_server(ServerKind::Go));
+    service.specs.found.insert(ServerKind::Rx, silent_server(ServerKind::Rx));
     service.did_open(&file, 1, "old😀");
     service.poll(None);
-    let server = service.servers.get_mut(&ServerKind::Go).unwrap();
+    let server = service.servers.get_mut(&ServerKind::Rx).unwrap();
     server.ready = true;
     server.capabilities = Capabilities::read(&json!({
         "textDocumentSync":{"openClose":true,"change":0}, "completionProvider":{},
@@ -681,7 +662,7 @@ fn a_server_that_cannot_start_is_reported_once() {
     let ctx = egui::Context::default();
     let mut service = LanguageService::default();
     service.configure(true, Some(&temp.0), &ctx);
-    service.specs.found.insert(ServerKind::Rust, fake("rustcode-no-such-program", &[]));
+    service.specs.found.insert(ServerKind::Rx, fake("rustcode-no-such-program", &[]));
     service.did_open(&temp.0.join("main.rs"), 1, "fn main() {}");
     let mut messages = Vec::new();
     poll_until(&mut service, 3, |_, events| {
@@ -706,7 +687,7 @@ fn a_crashing_server_is_restarted_and_then_given_up() {
     let crashing = fake("cmd.exe", &["/c", "exit 3"]);
     #[cfg(unix)]
     let crashing = fake("/bin/sh", &["-c", "exit 3"]);
-    service.specs.found.insert(ServerKind::Rust, crashing);
+    service.specs.found.insert(ServerKind::Rx, crashing);
     service.did_open(&temp.0.join("main.rs"), 1, "fn main() {}");
     let mut messages = Vec::new();
     let gave_up = poll_until(&mut service, 40, |service, events| {
@@ -714,7 +695,7 @@ fn a_crashing_server_is_restarted_and_then_given_up() {
             LspEvent::Message(m) => Some(m.clone()),
             _ => None,
         }));
-        service.slots.get(&ServerKind::Rust).is_some_and(|s| s.failed)
+        service.slots.get(&ServerKind::Rx).is_some_and(|s| s.failed)
     });
     assert!(gave_up, "{:?}", service.status());
     assert_eq!(service.generation, MAX_CRASHES as u64);
@@ -731,16 +712,16 @@ fn initialization_timeout_stops_once_without_waiting_for_reader_eof() {
     let temp = TempDir::new("init-timeout");
     let mut service = LanguageService::default();
     service.configure(true, Some(&temp.0), &egui::Context::default());
-    service.specs.found.insert(ServerKind::Rust, silent_server(ServerKind::Rust));
+    service.specs.found.insert(ServerKind::Rx, silent_server(ServerKind::Rx));
     service.did_open(&temp.0.join("main.rs"), 1, "fn main() {}");
     service.poll(None);
     let generation = service.generation;
-    let server = service.servers.get_mut(&ServerKind::Rust).unwrap();
+    let server = service.servers.get_mut(&ServerKind::Rx).unwrap();
     server.started = Instant::now() - START_TIMEOUT - Duration::from_secs(1);
     service.poll(None);
-    assert!(service.slots[&ServerKind::Rust].failed);
-    assert!(!service.servers.contains_key(&ServerKind::Rust));
-    assert!(poll_until(&mut service, 10, |s, _| !s.retiring.contains_key(&ServerKind::Rust)));
+    assert!(service.slots[&ServerKind::Rx].failed);
+    assert!(!service.servers.contains_key(&ServerKind::Rx));
+    assert!(poll_until(&mut service, 10, |s, _| !s.retiring.contains_key(&ServerKind::Rx)));
     assert_eq!(service.generation, generation);
     service.restart();
     service.poll(None);
@@ -758,7 +739,7 @@ fn a_silent_server_can_be_stopped() {
     let silent = fake("cmd.exe", &["/c", "more > nul"]);
     #[cfg(unix)]
     let silent = fake("/bin/sh", &["-c", "cat > /dev/null"]);
-    service.specs.found.insert(ServerKind::Rust, silent);
+    service.specs.found.insert(ServerKind::Rx, silent);
     service.did_open(&temp.0.join("main.rs"), 1, "fn main() {}");
     service.poll(None);
     assert_eq!(service.status(), Some("fake: Starting…"));
@@ -783,8 +764,8 @@ fn diagnostics_are_kept_per_file_and_move_with_edits() {
     let publish = |path: &Path, line: u32| {
         json!({"uri": path_to_uri(path), "diagnostics": [{"range": range(line), "severity": 1, "message": "m"}]})
     };
-    service.publish(ServerKind::Rust, &publish(&file, 1), None);
-    service.publish(ServerKind::Rust, &publish(&closed, 0), Some("let 😀 = 2;".into()));
+    service.publish(ServerKind::Rx, &publish(&file, 1), None);
+    service.publish(ServerKind::Rx, &publish(&closed, 0), Some("let 😀 = 2;".into()));
     assert_eq!(service.counts(), (2, 0));
     // "let 😀 = " の後ろは、UTF-16 で 7、文字では 7 文字目(列 7)。
     assert_eq!(service.diagnostics(&file)[0].span.start, Pos { line: 2, col: 7 });
@@ -792,118 +773,119 @@ fn diagnostics_are_kept_per_file_and_move_with_edits() {
     service.did_change(&file, 2, "a\n\n\nlet 😀 = 1;\n");
     assert_eq!(service.diagnostics(&file)[0].span.start, Pos { line: 4, col: 7 });
     let empty = json!({"uri": path_to_uri(&file), "diagnostics": []});
-    service.publish(ServerKind::Rust, &empty, None);
+    service.publish(ServerKind::Rx, &empty, None);
     assert_eq!(service.counts(), (1, 0));
     assert_eq!(service.all_diagnostics().count(), 1);
 }
 
-/// 同梱の rust-analyzer を実際に起動して、ひととおり問い合わせる。
+/// Exercise the same 18 formats as the upstream communication suite together
+/// in one actual RustCode self-worker, plus JSX and regex document IDs.
 #[test]
-fn rust_analyzer_answers_about_a_small_project() {
-    if !discover::discover().iter().any(|s| s.kind == ServerKind::Rust) {
-        eprintln!("rust-analyzer がないので省略");
-        return;
+fn bundled_rx_answers_mixed_language_requests_when_executable_supplied() {
+    let Some(binary)=std::env::var_os("RUSTCODE_RX_SMOKE_EXE") else { return };
+    let temp=TempDir::new("real-rx");
+    let samples = [
+        ("main.go", "go", "package main\nfunc value() int { return 42 }\nfunc main() { _ = value() }\n"),
+        ("example.py", "python", "answer = 42\nprint(answer)\n"),
+        ("main.rs", "rust", "fn value() -> i32 { 1 }\nfn main() { value(); }\n"),
+        ("app.js", "javascript", "const value = 1;\n"),
+        ("app.ts", "typescript", "const value: number = 1;\n"),
+        ("main.c", "c", "int value(void) { return 1; }\n"),
+        ("main.cpp", "cpp", "int value() { return 1; }\n"),
+        ("Main.java", "java", "class Main { int value() { return 1; } }\n"),
+        ("Main.cs", "csharp", "class Main { int Value() { return 1; } }\n"),
+        ("main.php", "php", "<?php function value() { return 1; }\n"),
+        ("main.rb", "ruby", "def value\n  1\nend\n"),
+        ("main.swift", "swift", "func value() -> Int { return 1 }\n"),
+        ("main.kt", "kotlin", "fun value(): Int { return 1 }\n"),
+        ("main.sh", "shellscript", "value=1\nprintf '%s' \"$value\"\n"),
+        ("main.lua", "lua", "local value = 1\nreturn value\n"),
+        ("index.html", "html", "<main id=\"sample\">Example</main>\n"),
+        ("main.css", "css", ".sample { color: red; }\n"),
+        ("main.json", "json", "{\"sample\": 1}\n"),
+        ("view.tsx", "typescriptreact", "const View = () => <div/>;\n"),
+        ("pattern.regex", "regex", "(ab)+"),
+    ];
+    let mut service=LanguageService::default();
+    service.use_test_rx_executable(Path::new(&binary));
+    service.configure(true,Some(&temp.0),&egui::Context::default());
+    let files: Vec<_> = samples.iter().map(|(name,language,source)| {
+        let file = temp.0.join(name);
+        std::fs::write(&file,source).unwrap();
+        assert!(service.did_open(&file,1,source));
+        (file,*language,*source)
+    }).collect();
+    assert!(poll_until(&mut service,20,|s,_|files.iter().all(|(file,_,_)|s.is_ready(file))));
+    assert_eq!(service.servers.len(),1);
+    let generation=service.servers[&ServerKind::Rx].generation;
+    assert_eq!(service.docs.len(),files.len());
+    for (file,language,source) in &files {
+        let doc=&service.docs[&key(file)];
+        assert_eq!(doc.kind,ServerKind::Rx);
+        assert_eq!(doc.language,*language);
+        assert_eq!(doc.opened,Some(generation));
+        assert_eq!(doc.sent.as_str(),*source);
     }
-    let temp = TempDir::new("real");
-    let root = temp.0.clone();
-    std::fs::create_dir_all(root.join("src")).unwrap();
-    std::fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
-    )
-    .unwrap();
-    let helper = root.join("src").join("helper.rs");
-    std::fs::write(&helper, "/// 二つの数を足す😀\npub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
-    let main = root.join("src").join("main.rs");
-    let text = "mod helper;\n\nfn main() {\n    let 挨拶 = \"こんにちは😀\"; let _数: i32 = 挨拶;\n    helper::add(1, 2);\n}\n";
-    std::fs::write(&main, text).unwrap();
-
-    let ctx = egui::Context::default();
-    let mut service = LanguageService::default();
-    service.enable_discovery();
-    service.configure(true, Some(&root), &ctx);
-    assert!(poll_until(&mut service, 30, |s, _| {
-        s.configure(true, Some(&root), &ctx);
-        s.handles(&main)
-    }));
-    service.did_open(&main, 1, text);
-
-    // 絵文字と日本語の後ろの型の間違いが、正しい文字の列で届く。
-    let wanted = text.lines().nth(3).unwrap().split("= 挨拶").next().unwrap().chars().count() + 3;
-    let found = poll_until(&mut service, 180, |s, _| {
-        s.diagnostics(&main).iter().any(|d| d.span.start == Pos { line: 4, col: wanted })
-    });
-    assert!(found, "{:?} {:?}", service.diagnostics(&main), service.status());
-    assert!(service.counts().0 >= 1);
-    assert!(poll_until(&mut service, 120, |s, _| s.is_ready(&main)));
-
-    let wait = |service: &mut LanguageService, id: RequestId| -> LspEvent {
-        let mut answer = None;
-        poll_until(service, 60, |_, events| {
-            answer = events
-                .iter()
-                .find(|e| match e {
-                    LspEvent::Completion { id: i, .. }
-                    | LspEvent::Resolved { id: i, .. }
-                    | LspEvent::Hover { id: i, .. }
-                    | LspEvent::Definition { id: i, .. }
-                    | LspEvent::SignatureHelp { id: i, .. }
-                    | LspEvent::Formatting { id: i, .. } => *i == id,
-                    _ => false,
-                })
-                .cloned();
-            answer.is_some()
-        });
-        answer.expect("返事がない")
-    };
-
-    // 5 行目の `add` の上。
-    let on_add = Pos { line: 5, col: 13 };
-    let id = service.definition(&main, on_add).expect("definition");
-    let LspEvent::Definition { locations, .. } = wait(&mut service, id) else { panic!() };
-    assert_eq!(key(&locations[0].path), key(&helper));
-    assert_eq!(locations[0].span.start, Pos { line: 2, col: 8 });
-
-    let id = service.hover(&main, on_add).expect("hover");
-    let LspEvent::Hover { hover, .. } = wait(&mut service, id) else { panic!() };
-    let contents = hover.expect("hover contents").contents;
-    assert!(contents.contains("fn add") && contents.contains("足す😀"), "{contents}");
-
-    let id = service.signature_help(&main, Pos { line: 5, col: 20 }).expect("signature");
-    let LspEvent::SignatureHelp { help, .. } = wait(&mut service, id) else { panic!() };
-    let help = help.expect("signature help");
-    let (a, b) = help.active.expect("active parameter");
-    assert_eq!(help.label.chars().skip(a).take(b - a).collect::<String>(), "b: i32");
-
-    // 入力の途中(未保存)の本文で補完する。
-    let edited = text.replace("helper::add(1, 2);", "let 名 = String::new(); 名.le");
-    service.did_change(&main, 2, &edited);
-    let caret = Pos { line: 5, col: edited.lines().nth(4).unwrap().chars().count() + 1 };
-    let id = service.completion(&main, caret, None).expect("completion");
-    let LspEvent::Completion { items, .. } = wait(&mut service, id) else { panic!() };
-    let len = items.iter().find(|i| i.filter_text == "len").expect("len");
-    assert_eq!(len.replace.map(|r| (r.start.col, r.end.col)), Some((caret.col - 2, caret.col)));
-
-    // use の自動追加は、詳しく聞くと分かる。
-    let edited = text.replace("helper::add(1, 2);", "HashMa");
-    service.did_change(&main, 3, &edited);
-    let id = service.completion(&main, Pos { line: 5, col: 11 }, None).expect("completion");
-    let LspEvent::Completion { items, .. } = wait(&mut service, id) else { panic!() };
-    let map = items.iter().find(|i| i.filter_text == "HashMap").expect("HashMap");
-    let id = service.resolve(&main, map).expect("resolve");
-    let LspEvent::Resolved { item, .. } = wait(&mut service, id) else { panic!() };
-    let imports = item.expect("resolved").extra_edits;
-    assert!(imports.iter().any(|e| e.new_text.contains("use std::collections::HashMap")), "{imports:?}");
-
-    service.did_change(&main, 4, "fn main(){let a=1;}\n");
-    let id = service.format(&main, 4, true).expect("format");
-    let LspEvent::Formatting { edits, .. } = wait(&mut service, id) else { panic!() };
-    assert!(!edits.is_empty());
-
-    let started = Instant::now();
-    drop(service);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let go=&files[0].0;
+    let python=&files[1].0;
+    assert!(service.format(go,4,true).is_none());
+    assert!(service.feature(python,FeatureKind::Actions,Pos{line:2,col:8},"").is_none());
+    assert!(!service.servers[&ServerKind::Rx].capabilities.kotlin_apply);
+    assert!(service.servers[&ServerKind::Rx].capabilities.pull.is_none());
+    for (file,pos) in [(go,Pos{line:3,col:20}),(python,Pos{line:2,col:8})] {
+        let id=service.definition(file,pos).expect("definition capability");
+        assert!(poll_until(&mut service,10,|_,events| {
+            events.iter().any(|e|matches!(e,LspEvent::Definition{id:seen,locations} if *seen==id && locations.iter().any(|loc|loc.path==*file)))
+        }));
+    }
+    let json_file=&files[17].0;
+    let id=service.feature(json_file,FeatureKind::DocumentSymbols,Pos{line:1,col:1},"").expect("outline capability");
+    assert!(poll_until(&mut service,10,|_,events|events.iter().any(|e|matches!(e,
+        LspEvent::Feature{id:seen, result:Some(value), ..} if *seen==id && value.as_array().is_some_and(|items|!items.is_empty())))));
+    for (file,_,_) in &files[..10] { service.did_close(file); }
+    service.poll(None);
+    assert_eq!(service.servers.len(),1);
+    assert_eq!(service.servers[&ServerKind::Rx].generation,generation);
+    assert!(!service.is_ready(go));
+    for (file,_,_) in &files[10..] { service.did_close(file); }
+    service.poll(None);
+    assert!(service.servers.is_empty());
+    assert!(poll_until(&mut service,10,|s,_|s.retiring.is_empty()));
 }
+
+#[test]
+fn startup_watcher_replays_actual_changes_after_ready() {
+    let temp=TempDir::new("watch-startup");
+    let path=temp.0.join("closed.rs");
+    std::fs::write(&path,"fn old() {}\n").unwrap();
+    let mut service=LanguageService::default();
+    service.configure(true,Some(&temp.0),&egui::Context::default());
+    let (link,outbound)=process::test_selected_link();
+    service.servers.insert(ServerKind::Rx,Server {
+        name:"rx-lsp",generation:1,link,ready:false,started:Instant::now(),
+        capabilities:Capabilities::default(),pending:HashMap::new(),pull:None,pull_timeout:None,
+        kotlin:kotlin::State::default(),progress:BTreeMap::new(),quiescent:true,unhealthy:false,
+    });
+    std::fs::write(&path,"fn new() {}\n").unwrap();
+    service.did_change_watched_files(&[(path.clone(),2)]);
+    assert!(outbound.try_recv().is_err());
+    assert_eq!(service.watch_pending.len(),1);
+    service.receive(ServerKind::Rx,Incoming::Ready(json!({"textDocumentSync":{"openClose":true,"change":2}})));
+    let msg=outbound.try_recv().unwrap();
+    assert_eq!(msg["method"],"workspace/didChangeWatchedFiles");
+    assert_eq!(msg["params"]["changes"],json!([{"uri":path_to_uri(&path),"type":2}]));
+    assert!(service.watch_pending.is_empty());
+    assert_eq!(service.watch_pending_bytes,0);
+    service.servers.get_mut(&ServerKind::Rx).unwrap().ready=false;
+    service.invalidate_watched_files();
+    service.invalidate_watched_files();
+    assert!(service.watch_rescan_on_ready);
+    assert!(service.servers.contains_key(&ServerKind::Rx));
+    service.receive(ServerKind::Rx,Incoming::Ready(json!({"textDocumentSync":{"openClose":true,"change":2}})));
+    assert!(service.servers.is_empty());
+    assert!(!service.watch_rescan_on_ready);
+}
+
 
 #[test]
 fn nothing_is_started_until_the_folder_is_trusted() {
@@ -916,7 +898,7 @@ fn nothing_is_started_until_the_folder_is_trusted() {
     let silent = fake("cmd.exe", &["/c", "more > nul"]);
     #[cfg(unix)]
     let silent = fake("/bin/sh", &["-c", "cat > /dev/null"]);
-    service.specs.found.insert(ServerKind::Rust, silent);
+    service.specs.found.insert(ServerKind::Rx, silent);
     let file = temp.0.join("main.rs");
     assert!(!service.handles(&file));
     // 通知を受けても、起動はしない。
@@ -960,7 +942,7 @@ fn diagnostics_for_the_previous_version_use_the_previous_text() {
     let range = json!({"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 6}});
     let params = json!({"uri": path_to_uri(&file), "version": 1,
         "diagnostics": [{"range": range, "severity": 1, "message": "m"}]});
-    service.publish(ServerKind::Rust, &params, None);
+    service.publish(ServerKind::Rx, &params, None);
     assert_eq!(service.diagnostics(&file)[0].span.start, Pos { line: 2, col: 4 });
 }
 
@@ -983,14 +965,14 @@ fn diagnostics_from_other_kinds_do_not_overwrite_open_document_versions() {
     service.publish(ServerKind::Lua, &params(json!(2), diag.clone()), None);
     assert!(service.docs[&key(&path)].latest_diagnostic_version.is_none());
     assert!(service.diagnostics(&path).is_empty());
-    service.publish(ServerKind::Go, &params(json!(1), diag.clone()), None);
+    service.publish(ServerKind::Rx, &params(json!(1), diag.clone()), None);
     service.publish(ServerKind::Lua, &params(json!(2), json!([])), None);
     assert_eq!(service.docs[&key(&path)].latest_diagnostic_version, Some(1));
     assert_eq!(service.diagnostics(&path).len(), 1);
     service.did_close(&path);
     service.publish(ServerKind::Lua, &params(Value::Null, json!([])), None);
     assert_eq!(service.diagnostics(&path).len(), 1);
-    service.publish(ServerKind::Go, &params(Value::Null, json!([])), None);
+    service.publish(ServerKind::Rx, &params(Value::Null, json!([])), None);
     assert!(service.diagnostics(&path).is_empty());
 }
 
@@ -1005,7 +987,7 @@ fn diagnostics_ignore_unmappable_and_out_of_order_versions_even_after_clear() {
     let diagnostic = json!([{"range": {"start": {"line": 0, "character": 0},
         "end": {"line": 0, "character": 1}}, "message": "active"}]);
     let publish = |svc: &mut LanguageService, version: Value, diagnostics: Value| {
-        svc.publish(ServerKind::Rust, &json!({"uri": path_to_uri(&path), "version": version,
+        svc.publish(ServerKind::Rx, &json!({"uri": path_to_uri(&path), "version": version,
             "diagnostics": diagnostics}), None);
     };
     publish(&mut service, json!(3), diagnostic.clone());
@@ -1021,85 +1003,8 @@ fn diagnostics_ignore_unmappable_and_out_of_order_versions_even_after_clear() {
 
 /// 実サーバーは、明示的に指定した検証環境だけで起動する。
 /// RUSTCODE_LSP_NATIVE_SMOKE=go / swift / all
-#[test]
-fn opt_in_native_go_and_swift_servers() {
-    let mode = std::env::var("RUSTCODE_LSP_NATIVE_SMOKE").unwrap_or_default();
-    if mode.is_empty() { return; }
-    assert!(matches!(mode.as_str(), "go" | "swift" | "all"));
-    let installed = discover::discover();
-    for kind in [ServerKind::Go, ServerKind::Swift] {
-        let selected = if kind == ServerKind::Go { "go" } else { "swift" };
-        if mode != "all" && mode != selected { continue; }
-        let temp = TempDir::new(if kind == ServerKind::Go { "go-smoke" } else { "swift-smoke" });
-        let mut spec = installed.iter().find(|s| s.kind == kind).expect("requested server not installed").clone();
-        let tool_cache = tempfile::tempdir().unwrap();
-        let (file, text, at) = if kind == ServerKind::Go {
-            std::fs::write(temp.0.join("go.mod"), "module example.com/rustcode-smoke\n\ngo 1.21\n").unwrap();
-            // ローカルの Go ツールチェーンだけで外部依存のないプロジェクトを使う。
-            for (name, value) in [
-                ("GOPROXY", "off"), ("GOSUMDB", "off"), ("GOTOOLCHAIN", "local"),
-                ("GOWORK", "off"), ("GOENV", "off"), ("GOFLAGS", ""), ("GOPACKAGESDRIVER", "off"),
-            ] {
-                spec.program.env.retain(|(key, _)| key != name);
-                spec.program.env.push((name.into(), value.into()));
-            }
-            for (name, relative) in [("GOMODCACHE", "modcache"), ("GOPATH", "gopath"), ("GOCACHE", "buildcache")] {
-                spec.program.env.retain(|(key, _)| key != name);
-                let path = tool_cache.path().join(relative);
-                std::fs::create_dir(&path).unwrap();
-                spec.program.env.push((name.into(), path.into_os_string()));
-            }
-            (temp.0.join("main.go"), "package main\n\nfunc value() int { return 42 }\n\nfunc main() { _ = value() }\n",
-                Pos { line: 5, col: 20 })
-        } else {
-            // 外部パッケージのない最小 SwiftPM プロジェクト。
-            std::fs::write(temp.0.join("Package.swift"), "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"RustCodeSmoke\", targets: [.executableTarget(name: \"Smoke\")])\n").unwrap();
-            std::fs::create_dir_all(temp.0.join("Sources/Smoke")).unwrap();
-            (temp.0.join("Sources/Smoke/main.swift"), "let answer: Int = 42\nprint(answer)\n",
-                Pos { line: 2, col: 8 })
-        };
-        std::fs::write(&file, text).unwrap();
-        let mut service = LanguageService::default();
-        service.specs.found.insert(kind, spec);
-        service.configure(true, Some(&temp.0), &egui::Context::default());
-        service.poll(None);
-        assert!(service.servers.is_empty());
-        assert!(service.handles(&file));
-        assert!(service.did_open(&file, 1, text));
-        assert!(poll_until(&mut service, 90, |s, _| s.is_ready(&file)), "{kind:?}: {:?}", service.status());
-        let generation = service.servers[&kind].generation;
-        assert_eq!(service.servers.len(), 1);
-        // 実際の文書で hover が返ることを確認する。索引の初回作成が終わるまで再試行する。
-        let mut answered = false;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !answered && Instant::now() < deadline {
-            if let Some(id) = service.hover(&file, at) {
-                poll_until(&mut service, 10, |_, events| {
-                    if let Some(LspEvent::Hover { hover, .. }) = events.iter().find(|e| matches!(e, LspEvent::Hover { id: seen, .. } if *seen == id)) {
-                        answered = hover.as_ref().is_some_and(|hover| !hover.contents.is_empty());
-                        return true;
-                    }
-                    false
-                });
-            }
-            if !answered { std::thread::sleep(Duration::from_millis(200)); }
-        }
-        assert!(answered, "{kind:?}: actual hover returned no information");
-        service.did_close(&file);
-        service.poll(None);
-        assert!(!service.servers.contains_key(&kind));
-        assert!(poll_until(&mut service, 10, |s, _| !s.retiring.contains_key(&kind)));
-        assert!(service.did_open(&file, 2, text));
-        assert!(poll_until(&mut service, 90, |s, _| s.is_ready(&file)));
-        assert!(service.servers[&kind].generation > generation);
-        service.did_close(&file);
-        service.poll(None);
-        assert!(poll_until(&mut service, 10, |s, _| s.retiring.is_empty()));
-        eprintln!("{kind:?}: ready, real hover, retirement and reopen passed");
-    }
-}
 
-/// 起動が終わる前に止めても、終了は必ず知らされる(知らせがないと「起動中」のまま残る)。
+
 #[test]
 fn a_server_killed_while_it_is_starting_still_reports_its_exit() {
     use super::process::{LaunchRequest, launch};
@@ -1107,7 +1012,7 @@ fn a_server_killed_while_it_is_starting_still_reports_its_exit() {
     let (events, inbox) = channel();
     let request = LaunchRequest {
         managed: false,
-        kind: ServerKind::Go, program: silent_server(ServerKind::Go).program,
+        kind: ServerKind::Rx, program: silent_server(ServerKind::Rx).program,
         cwd: temp.0.clone(), canonical_root: temp.0.canonicalize().unwrap(),
         trust: Trust::default(), initialize: Value::Null, settings: Value::Null,
     };
@@ -1127,7 +1032,7 @@ fn a_queued_launch_rechecks_the_reviewed_workspace() {
     let (events, inbox) = channel();
     let request = LaunchRequest {
         managed: false,
-        kind: ServerKind::Go, program: silent_server(ServerKind::Go).program,
+        kind: ServerKind::Rx, program: silent_server(ServerKind::Rx).program,
         cwd: other.0.clone(), canonical_root: root.0.canonicalize().unwrap(),
         trust: Trust::default(), initialize: Value::Null, settings: Value::Null,
     };
@@ -1147,7 +1052,7 @@ fn pull_diagnostics_are_opt_in_and_reject_invalid_full_reports() {
     assert!(Capabilities::read(&json!({})).pull.is_none());
     assert!(Capabilities::read(&json!({"diagnosticProvider":true})).pull.is_none());
     assert!(pull_kind(ServerKind::Ruby) && pull_kind(ServerKind::Kotlin));
-    assert!(!pull_kind(ServerKind::Rust) && !pull_kind(ServerKind::Go));
+    assert!(!pull_kind(ServerKind::Rx));
     let no_pull = protocol::initialize_params(&temp.0, Value::Null, false);
     let pull = protocol::initialize_params(&temp.0, Value::Null, true);
     assert!(no_pull["capabilities"]["textDocument"]["diagnostic"].is_null());
@@ -1175,10 +1080,10 @@ fn pull_diagnostics_coalesce_and_reject_stale_reopened_documents() {
     let other = temp.0.join("other.rb");
     let mut service = LanguageService::default();
     service.configure(true, Some(&temp.0), &egui::Context::default());
-    service.specs.found.insert(ServerKind::Ruby, silent_server(ServerKind::Ruby));
+    service.specs.found.insert(ServerKind::Rx, silent_server(ServerKind::Rx));
     service.did_open(&file, 1, "abc");
     service.poll(None);
-    let kind = ServerKind::Ruby;
+    let kind = ServerKind::Rx;
     let server = service.servers.get_mut(&kind).unwrap();
     server.ready = true;
     server.capabilities = Capabilities::read(&json!({
@@ -1290,7 +1195,7 @@ fn overdue_pull_response_cannot_update_diagnostics() {
     let file = temp.0.join("example.rb");
     let mut service = LanguageService::default();
     service.configure(true, Some(&temp.0), &egui::Context::default());
-    let kind = ServerKind::Ruby;
+    let kind = ServerKind::Rx;
     service.specs.found.insert(kind, silent_server(kind));
     service.did_open(&file, 1, "abc");
     service.poll(None);
@@ -1384,7 +1289,7 @@ fn timed_out_pull_does_not_keep_old_text_or_confuse_reopened_document() {
     let other = temp.0.join("other.rb");
     let key = key(&file);
     let other_key = super::text::key(&other);
-    let kind = ServerKind::Ruby;
+    let kind = ServerKind::Rx;
     let mut service = LanguageService::default();
     service.configure(true, Some(&temp.0), &egui::Context::default());
     service.specs.found.insert(kind, silent_server(kind));
@@ -1439,7 +1344,7 @@ fn timed_out_pull_is_retired_on_restart_and_cannot_release_a_new_generation() {
     let temp = TempDir::new("pull-timeout-restart");
     let file = temp.0.join("example.rb");
     let key = key(&file);
-    let kind = ServerKind::Ruby;
+    let kind = ServerKind::Rx;
     let mut service = LanguageService::default();
     service.configure(true, Some(&temp.0), &egui::Context::default());
     service.specs.found.insert(kind, silent_server(kind));
@@ -1488,7 +1393,7 @@ fn pull_response_during_unsent_edit_recovers_once_after_revert() {
     let temp = TempDir::new("pull-in-time-revert");
     let file = temp.0.join("example.rb");
     let key = key(&file);
-    let kind = ServerKind::Ruby;
+    let kind = ServerKind::Rx;
     let mut service = LanguageService::default();
     service.configure(true, Some(&temp.0), &egui::Context::default());
     service.specs.found.insert(kind, silent_server(kind));
@@ -1575,7 +1480,7 @@ fn evening_review_formatter_eof_reply_applies_through_editor_and_saves_utf8() {
     let mut doc=Document::open(1,&file).unwrap();
     let ctx=egui::Context::default();
     let mut service=LanguageService::default();
-    let kind=ServerKind::Python;
+    let kind=ServerKind::Rx;
     service.configure(true,Some(&temp.0),&ctx);
     service.specs.found.insert(kind,silent_server(kind));
     assert!(service.did_open(&file,1,original));
@@ -1655,7 +1560,7 @@ fn evening_review_case_only_rename_closes_the_exact_old_document() {
     std::fs::write(&old,"fn main() {}\n").unwrap();
     let mut service=LanguageService::default();
     service.configure(true,Some(&temp.0),&egui::Context::default());
-    let kind=ServerKind::Rust;
+    let kind=ServerKind::Rx;
     service.specs.found.insert(kind,silent_server(kind));
     assert!(service.did_open(&old,1,"fn main() {}\n"));
     service.poll(None);

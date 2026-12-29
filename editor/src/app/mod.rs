@@ -13,8 +13,6 @@ mod files;
 mod git_glue;
 mod groups;
 mod lsp_glue;
-mod lsp_install;
-pub(crate) use lsp_install::StartupSetup;
 mod lsp_features;
 mod plugins;
 #[cfg(test)]
@@ -162,7 +160,6 @@ pub struct App {
     pub(crate) palette: Palette,
     pub(crate) git: GitState,
     pub(crate) lsp: LanguageService,
-    lsp_provision: lsp_install::Session,
     pub(crate) sidebar: Option<View>,
     pub(crate) bottom_open: bool,
     pub(crate) bottom_tab: BottomTab,
@@ -352,24 +349,6 @@ impl App {
         app
     }
 
-    /// Installer launches the same screen; portable first launch offers it
-    /// once on Welcome, without intercepting direct-open and restored sessions.
-    pub(crate) fn setup_language_servers_at_launch(&mut self, ctx: &egui::Context, mode: lsp_install::StartupSetup) {
-        use lsp_install::StartupSetup;
-        if self.settings_broken { return; }
-        if mode == StartupSetup::Skip {
-            self.settings.lsp_setup_seen = true;
-            self.save_settings();
-            return;
-        }
-        if (mode == StartupSetup::Show || !self.settings.lsp_setup_seen && self.settings.lsp_enabled
-            && self.explorer.root().is_none() && self.docs.is_empty())
-            && self.dialog.is_none() && !cfg!(test)
-        {
-            self.dialog = Some(Dialog::LanguageServers(Box::new(lsp_install::Panel::onboarding(ctx))));
-        }
-    }
-
     /// 読めない設定ファイルは、直して保存するまで上書きしない(起動直後にフォルダーを開くだけでも保存が走る)。
     fn note_broken_settings(&mut self, backup: Option<PathBuf>) {
         // 控えを書けなかった場合も守れるように、ファイルそのものを調べる。
@@ -429,7 +408,6 @@ impl App {
             palette: Palette::default(),
             git,
             lsp,
-            lsp_provision: Default::default(),
             sidebar: Some(View::Explorer),
             bottom_open: false,
             bottom_tab: BottomTab::Terminal,
@@ -1035,14 +1013,6 @@ impl App {
         self.plugins.poll_runtime_updates(&ctx, self.settings.auto_update && !self.settings_broken);
         self.flush_plugin_settings(&ctx);
         self.git_frame(&ctx);
-        if let Some(summary) = self.lsp_provision.poll() {
-            if summary.installed != 0 {
-                self.restart_lsp();
-                self.lsp.invalidate_discovery();
-            }
-            self.notify(tf("Language server setup finished: {installed} installed, {failed} incomplete.", &[
-                ("installed", &summary.installed), ("failed", &summary.failed)]));
-        }
         self.lsp_frame(&ctx, intel, ui_action);
         self.plugin_frame(&ctx);
 

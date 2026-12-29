@@ -42,7 +42,7 @@ pub struct Settings {
     /// フォルダーの名前で色を分ける（既定はオフ）。
     pub colored_folders: bool,
     pub lsp_enabled: bool,
-    /// One-time startup setup decision; no automatic downloads on decline.
+    /// Legacy setup preference retained for compatibility with existing profiles; no longer used.
     pub lsp_setup_seen: bool,
     /// 安定版の更新を確認する。アーカイブ版のダウンロードには毎回の同意が必要。
     pub auto_update: bool,

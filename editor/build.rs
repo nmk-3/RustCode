@@ -1,17 +1,6 @@
 use std::path::PathBuf;
-#[path = "build_ruby_companion.rs"]
-mod build_ruby_companion;
-#[path = "build_kotlin_review.rs"]
-mod build_kotlin_review;
-#[path = "build_kotlin_macos_review.rs"]
-mod build_kotlin_macos_review;
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    configure_gopls_release();
-    build_ruby_companion::configure();
-    build_kotlin_review::configure();
-    build_kotlin_macos_review::configure();
     println!("cargo:rerun-if-changed=assets/rustcode.ico");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // プラグインが非常に深い入れ子の値を作っても落ちにくいように、主スレッドのスタックを 32MB にする。
@@ -22,106 +11,6 @@ fn main() {
         std::fs::write(&res, resource(&ico)).expect("write icon.res");
         println!("cargo:rustc-link-arg-bins={}", res.display());
     }
-}
-
-/// A normal app build cannot advertise an unpublished Go companion. The
-/// release pipeline supplies a verified actual file, not only a hash/URL.
-fn configure_gopls_release() {
-    use std::io::Read;
-    for key in [
-        "RUSTCODE_GO_COMPANION_TAG",
-        "RUSTCODE_GO_COMPANION_FILE",
-        "RUSTCODE_RELEASE_TAG",
-    ] {
-        println!("cargo:rerun-if-env-changed={key}");
-    }
-    println!("cargo:rerun-if-changed=src/lsp/go_pins/companion-release.tsv");
-    let out =
-        PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("gopls_release_gate.rs");
-    let tag = std::env::var("RUSTCODE_GO_COMPANION_TAG").ok();
-    let file = std::env::var_os("RUSTCODE_GO_COMPANION_FILE").map(PathBuf::from);
-    let source = match (tag, file) {
-        (None, None) => "pub const GO_COMPANION_TAG: Option<&str> = None;\n".to_string(),
-        (Some(tag), Some(file)) => {
-            let version = std::env::var("CARGO_PKG_VERSION").unwrap();
-            let numbers: Vec<u16> = version
-                .split('.')
-                .map(|n| n.parse().expect("stable numeric release"))
-                .collect();
-            assert!(
-                numbers.len() == 3 && numbers.as_slice() > [1, 0, 1].as_slice(),
-                "Go companion needs a new stable release after v1.0.1"
-            );
-            assert_eq!(
-                tag,
-                format!("v{version}"),
-                "Go companion tag/version mismatch"
-            );
-            assert_eq!(
-                std::env::var("RUSTCODE_RELEASE_TAG").as_deref(),
-                Ok(tag.as_str()),
-                "release tag missing or mismatched"
-            );
-            assert_eq!(
-                std::env::var("PROFILE").as_deref(),
-                Ok("release"),
-                "Go companion requires a production release profile"
-            );
-            let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
-            let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-            let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-            assert!(
-                (os == "linux" && arch == "x86_64" && target_env == "gnu")
-                    || (os == "windows" && arch == "x86_64" && target_env == "msvc")
-                    || (os == "macos" && (arch == "aarch64" || arch == "x86_64")),
-                "unsupported Go companion target"
-            );
-            let target = format!("{os}-{arch}");
-            let row = include_str!("src/lsp/go_pins/companion-release.tsv")
-                .lines()
-                .find(|line| line.split('\t').next() == Some(target.as_str()))
-                .expect("Go companion pin missing");
-            let fields: Vec<_> = row.split('\t').collect();
-            assert_eq!(fields.len(), 4);
-            let expected_name = fields[1];
-            let expected_size: u64 = fields[2].parse().expect("companion size");
-            assert_eq!(
-                file.file_name().and_then(|n| n.to_str()),
-                Some(expected_name),
-                "companion filename mismatch"
-            );
-            println!("cargo:rerun-if-changed={}", file.display());
-            let meta = std::fs::symlink_metadata(&file).expect("companion was not produced");
-            assert!(
-                meta.is_file() && !meta.is_symlink() && meta.len() == expected_size,
-                "companion missing/invalid size"
-            );
-            let mut f = std::fs::File::open(&file).expect("read companion");
-            let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-            let mut buffer = [0u8; 65536];
-            let mut total = 0u64;
-            loop {
-                let n = f.read(&mut buffer).expect("read companion");
-                if n == 0 {
-                    break;
-                }
-                total = total.checked_add(n as u64).expect("size overflow");
-                assert!(total <= expected_size, "companion grew");
-                context.update(&buffer[..n]);
-            }
-            assert_eq!(total, expected_size, "companion truncated");
-            let actual: String = context
-                .finish()
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            assert_eq!(actual, fields[3], "companion archive digest mismatch");
-            format!("pub const GO_COMPANION_TAG: Option<&str> = Some({tag:?});\n")
-        }
-        _ => panic!("incomplete Go companion release gate"),
-    };
-    std::fs::write(out, source).expect("write Go companion release gate");
 }
 
 /// ICO の中身と Cargo のバージョンから .res を作る。

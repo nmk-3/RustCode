@@ -31,7 +31,7 @@ Open [Releases](https://github.com/nmk-3/RustCode/releases) and choose a downloa
 
 - **Windows:** The installer and editor are unsigned, so Windows SmartScreen may show a warning. Compare downloads against their `.sha256` file in PowerShell with `Get-FileHash .\filename.exe -Algorithm SHA256`. GitHub’s **Source code** archives require [building from source](#building-from-source).
 - **Linux:** On X11, install `libxkbcommon-x11-0`. File dialogs require a working `xdg-desktop-portal` file chooser backend or `zenity`. Linux is stable from v0.3.4; Ubuntu Desktop 24.04 x86-64 is the tested baseline. Other glibc 2.39+ distributions and desktop environments have not all been tested; actual Japanese IME conversion remains unverified in the audit VM. See the [Linux notes](packaging/linux/README.md).
-- **macOS:** Check **Apple menu → About This Mac** for **Chip** (Apple Silicon) or **Processor** (Intel). Select the matching ZIP and verify the `.sha256` file with `shasum -a 256 -c RustCode-v1.0.1-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; adjust the version to match the download). Both builds target macOS 14.0 and later. Apple Silicon is tested in an ARM64 macOS VM and has been stable since v0.3.2. **Intel distribution resumes in v1.0.0, but operation on a physical Intel Mac has not been verified.** Intel CI builds and automated tests are required before publication; they are not a substitute for desktop testing. The historical `-preview.zip` filenames are retained for updater compatibility. The app is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may block launch. See the [macOS notes](packaging/macos/README.md).
+- **macOS:** Check **Apple menu → About This Mac** for **Chip** (Apple Silicon) or **Processor** (Intel). Select the matching ZIP and verify the `.sha256` file with `shasum -a 256 -c RustCode-v1.1.0-macos-arm64-preview.zip.sha256` (Intel: replace `arm64` with `x86_64`; adjust the version to match the download). Both builds target macOS 14.0 and later. Apple Silicon is tested in an ARM64 macOS VM and has been stable since v0.3.2. **Intel distribution resumed in v1.0.0, but operation on a physical Intel Mac has not been verified.** Intel CI builds and automated tests are required before publication; they are not a substitute for desktop testing. The historical `-preview.zip` filenames are retained for updater compatibility. The app is ad-hoc signed, not Developer ID signed or notarized, so Gatekeeper may block launch. See the [macOS notes](packaging/macos/README.md).
 
 **First project** · Press `Ctrl+Shift+O` (`⌘⇧O` on Mac) to open a folder, `Ctrl+P` (`⌘P`) to find a file, or `Ctrl+Shift+P` (`⌘⇧P`) to browse commands. Only trust folders whose contents you know.
 
@@ -61,8 +61,8 @@ Replace the placeholder with the full path of the affected cache. Do not move th
 
 ## Features
 
-- **Editor** — split view, draggable tabs, multiple selections, regex find/replace, minimap, breadcrumbs, sticky headings, Markdown preview.
-- **Language support** — completions, hover, go to definition, diagnostics and formatting through language servers.
+- **Editor** — split view, draggable tabs, multiple selections, regex find/replace, reviewed Replace in Files, code folding, minimap, breadcrumbs, sticky headings, Markdown preview.
+- **Language support** — built-in rx-lsp 1.0.0 provides completion, hover, definition, references, document/workspace symbols, rename and diagnostics in supported files, without separate language-server installation.
 - **Git** — stage (whole files or hunks), commit, branches, stash, side-by-side diffs, fetch / pull / push.
 - **Terminal and run** — integrated terminal (PowerShell on Windows; your shell on macOS/Linux); F5 runs the open file or project.
 - **Plugins** — commands, panels, themes, languages and snippets, with explicit permissions.
@@ -70,37 +70,29 @@ Replace the placeholder with the full path of the affected cache. Do not move th
 - **9 display languages** besides English.
 - **Safe by default** — folders you have not trusted open in Restricted Mode.
 
-## Optional tools
+## Built-in language support
 
-| For | Install / launcher |
+RustCode includes **rx-lsp 1.0.0**, a Rust language server using its own lexer and declaration analysis. One shared worker starts on demand for supported files in a trusted workspace. Nothing needs to be downloaded or installed separately for language intelligence; external compilers and runtimes are not needed for rx-lsp.
+
+| Language or format | Supported file types |
 |---|---|
-| Source control | `git` on PATH |
-| Rust | `rustup component add rust-analyzer rust-src` |
-| Python | `pylsp` or `pyright` |
-| JavaScript / TypeScript | `typescript-language-server` |
-| C / C++ | `clangd` |
-| Go (`.go`, `go.mod`, `go.work`) | [gopls](https://go.dev/gopls/) (`gopls serve`) |
-| HTML / CSS (SCSS, Less) / JSON (JSONC) | [VS Code language servers](https://github.com/hrsh7th/vscode-langservers-extracted) (`npm install -g vscode-langservers-extracted`); `vscode-html-language-server`, `vscode-css-language-server` and `vscode-json-language-server` with `--stdio` |
-| Java | [Eclipse JDT LS](https://github.com/eclipse-jdtls/eclipse.jdt.ls#running-from-command-line-with-wrapper-script) (`jdtls`; a native `jdtls.exe` launcher is required on Windows). Use a compatible JDK and wrapper. RustCode supplies separate temporary configuration and workspace-data directories for each JDT LS session; unsafe or inaccessible temporary locations are refused. |
-| C# | [csharp-ls](https://github.com/razzmatazz/csharp-language-server), version 0.30.0 or later supporting `csharp-ls server --stdio` (0.30.0 requires the .NET 11 SDK) |
-| PHP | [Phpactor](https://phpactor.readthedocs.io/en/master/usage/standalone.html) (`phpactor language-server`; compatible PHP runtime) |
-| Ruby | [Ruby LSP](https://shopify.github.io/ruby-lsp/editors.html) (`ruby-lsp`; compatible Ruby and project gems; Ruby files, `Gemfile` and `Rakefile`) |
-| Swift | [SourceKit-LSP](https://github.com/swiftlang/sourcekit-lsp) (`sourcekit-lsp`; compatible Swift toolchain or Xcode) |
-| Kotlin | [Official Kotlin LSP](https://github.com/Kotlin/kotlin-lsp#install-kotlin-lsp-cli) (`intellij-server --stdio`, falling back to an installed `kotlin-lsp --stdio` alias); obtain the compatible standalone server and runtime under its own terms |
-| Bash | [Bash Language Server](https://github.com/bash-lsp/bash-language-server) (`bash-language-server start`; Node.js, optional ShellCheck) |
-| Lua | [LuaLS](https://luals.github.io/wiki/usage/) (`lua-language-server`; complete distribution) |
+| Rust | `.rs` |
+| Python | `.py`, `.pyi`, `.pyw` |
+| JavaScript / TypeScript | `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.jsx`, `.tsx` |
+| C / C++ | `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx` |
+| Go / Java / C# | `.go`, `.java`, `.cs` |
+| PHP / Ruby | `.php`, `.rb`, `.rake`, `.gemspec`, `Gemfile`, `Rakefile` |
+| Swift / Kotlin | `.swift`, `.kt`, `.kts` |
+| Bash / Lua | `.sh`, `.bash`, `.lua` |
+| HTML / CSS / JSON | `.html`, `.htm`, `.css`, `.scss`, `.json`, `.jsonc`, `.json5` |
 
-The additional language servers are optional external tools: RustCode does not bundle, download or install them. Install their launchers and required runtimes separately according to the linked instructions, put their absolute installation directories on PATH, then restart RustCode. It launches only the server needed for an opened supported file in a trusted workspace, and stops it when the last open file of that server kind is closed. External servers run with the user's permissions and may build or index projects, restore dependencies, or access the network; Ruby LSP may also update its own bundle. Only trust projects and scripts you know. JSON schema lookup is configured for local files, not automatic HTTP downloads.
+Completion, hover, definition, references, signature help, outline, rename and diagnostics vary by language and construct. rx-lsp is not a compiler or full type checker. It provides structural and regular-expression diagnostics, not compiler-grade analysis or general formatting. It avoids guessing a rename when references are uncertain; review proposed edits before applying them. Workspace indexing is bounded and skips symbolic links and generated/dependency directories. The built-in language server does not execute source, build scripts, macros, or regular expressions, and does not use the network.
 
-Available language features depend on the server, toolchain, and project configuration. In addition to earlier `rust-analyzer` validation, real-server checks have covered the new launchers on these platforms (not a complete GUI or feature audit):
+Enable or disable language support with **Run → Use Language Server**, or restart it with **Run → Restart Language Server**. The existing workspace trust requirement remains: Git hooks and filters may run in trusted projects.
 
-- **macOS Apple Silicon:** Go and Swift (hover); Java and Lua (completion and diagnostics); Ruby and Kotlin (completion and unsaved syntax diagnostics).
-- **Windows:** HTML, CSS, JSON and C# (completion and diagnostics); Bash (completion only; ShellCheck was not installed).
-- **Ubuntu 24.04:** an independent audit of the pre-fix build connected all 12 new server kinds, including Phpactor, verified their on-demand start, diagnostics, stop and reopen, and identified completion acceptance issues in HTML, CSS, PHP and Kotlin.
+### Optional development tools
 
-Targeted follow-up checks verified HTML/CSS completion acceptance via Enter and Tab on Windows, and the simple `gre` → `greet()` Kotlin completion (including undo, caret placement and cancellation) in an isolated macOS candidate. On an integrated Ubuntu 24.04 release candidate (before subsequent non-completion fixes), real Phpactor completion accepted `$fo` and `$` as `$foobar` via both Enter and Tab. The same GUI test verified default CSS completions for `font-size` and `background-color`, and HTML `aria-label` via Enter. All seven cases confirmed the expected saved text, cursor placement and exact restoration with one Undo. These checks do not imply that every language or OS configuration has passed the final integrated build.
-
-For command-dependent Kotlin completion, RustCode accepts only a simple ASCII identifier suffix and optional empty parentheses from the selected latest candidate, as a single insertion in the same document at its unchanged version and cursor. Arbitrary server commands, general workspace edits, imports, edits to other files and complex command-based edits are not allowed.
+Git integration still needs `git` on PATH. Running and building projects still requires the appropriate compiler, interpreter or toolchain for that project. These are separate from built-in language intelligence.
 
 ## Keyboard shortcuts
 
@@ -115,7 +107,10 @@ The table lists Windows/Linux defaults. On macOS, use `⌘` instead of `Ctrl` fo
 | `Ctrl+F` / `Ctrl+H` | Find / replace |
 | `Ctrl+B` / `Ctrl+J` | Toggle sidebar / terminal |
 | `Ctrl+\` | Split editor |
-| `F12` | Go to definition |
+| `F12` / `Shift+F12` | Go to definition / Find references |
+| `F2` | Rename symbol |
+| `Ctrl+Shift+H` | Replace in Files |
+| `Ctrl+Shift+[` / `Ctrl+Shift+]` | Fold / unfold code |
 | `F5` / `Ctrl+Shift+B` | Run / build |
 | `Ctrl+,` | Settings |
 

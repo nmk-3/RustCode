@@ -175,7 +175,6 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("editor.quickFix", mark("Edit: Quick Fix / Refactor"), "Ctrl+."),
     ("editor.nextProblem", mark("Go: Go to Next Problem"), "F8"),
     ("editor.previousProblem", mark("Go: Go to Previous Problem"), "Shift+F8"),
-    ("lsp.setup", mark("Language Server: Setup"), ""),
     ("lsp.restart", mark("Language Server: Restart"), ""),
     ("preferences.toggleLsp", mark("Language Server: Toggle Enabled"), ""),
     // ---- プラグイン ------------------------------------------------------

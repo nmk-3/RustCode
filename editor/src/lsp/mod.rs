@@ -1,4 +1,4 @@
-//! 言語サーバー(rust-analyzer など)との連携(担当: lsp エージェント)。
+//! Bundled rx-lsp client, one lazy worker for the current trusted workspace.
 //!
 //! アプリとの約束:
 //! - `App` が `LanguageService` を持ち、毎フレーム `configure` と `poll` を呼ぶ。
@@ -12,24 +12,11 @@
 mod discover;
 mod features;
 pub(crate) use features::{FeatureKind, FeatureRow, FeatureEdit, parse_rows, parse_edit, parse_actions, checked_ranges, checked_position, strict_local_uri};
-mod go_provider;
-mod jvm;
 mod kotlin;
-#[cfg(target_os = "macos")]
-mod mac_sourcekit;
-pub(crate) mod managed;
-mod native_provider;
-mod node_provider;
-mod phpantom_provider;
-mod pinned_archive;
-pub(crate) mod provision;
-mod provision_ruby_php;
-mod ruby_runtime;
 mod problems;
 mod process;
 mod protocol;
 mod scope;
-mod swift_provider;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -45,7 +32,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use serde_json::{Value, json};
 
-pub(crate) use self::discover::ServerKind;
+use self::discover::ServerKind;
 use self::discover::{ServerSpec, language_of};
 use self::process::{Incoming, Link};
 use self::text::{LineIndex, LineShift};
@@ -343,6 +330,9 @@ pub struct LanguageService {
     /// 直前の `poll` で、確認を待っていたサーバー。
     blocked: Option<ServerKind>,
     trust_review: Option<trust::FolderReview>,
+    watch_pending: Vec<Value>,
+    watch_pending_bytes: usize,
+    watch_rescan_on_ready: bool,
 }
 
 impl Default for LanguageService {
@@ -373,6 +363,9 @@ impl Default for LanguageService {
             asked: Cell::new(None),
             blocked: None,
             trust_review: None,
+            watch_pending: Vec::new(),
+            watch_pending_bytes: 0,
+            watch_rescan_on_ready: false,
         }
     }
 }
@@ -428,7 +421,8 @@ impl LanguageService {
         if !self.enabled || self.root.is_none() {
             return false;
         }
-        let Some((kind, _)) = language_of(path) else { return false };
+        if language_of(path).is_none() || !discover::rx_path(path) { return false; }
+        let kind = ServerKind::Rx;
         if !self.specs.found.contains_key(&kind) || !self.scope.contains_cached(path) {
             return false;
         }
@@ -491,7 +485,9 @@ impl LanguageService {
     }
 
     pub fn did_open(&mut self, path: &Path, version: i32, text: &str) -> bool {
-        let Some((kind, language)) = language_of(path) else { return false };
+        let Some((_, language)) = language_of(path) else { return false };
+        if !discover::rx_path(path) { return false; }
+        let kind = ServerKind::Rx;
         if !self.scope.contains_now(path) { return false; }
         let key = text::key(path);
         if self.docs.contains_key(&key) {
@@ -527,6 +523,7 @@ impl LanguageService {
     }
 
     fn send_open(&mut self, key: &str) {
+        if !self.trusted() { return; }
         let Some(doc) = self.docs.get_mut(key) else { return };
         let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready) else { return };
         if doc.opened == Some(server.generation) || !self.scope.contains_now(&doc.path) {
@@ -597,6 +594,7 @@ impl LanguageService {
 
     /// 待たせている変更を今すぐ送る。
     fn flush(&mut self, key: &str) {
+        if !self.trusted() { return; }
         let Some(doc) = self.docs.get_mut(key) else { return };
         if doc.changed.take().is_none() {
             return;
@@ -724,30 +722,11 @@ impl LanguageService {
         };
         let Ok(canonical_root) = root.canonicalize() else { return };
         if !self.trust.trusted_now(&root) || !self.scope.same_root(&canonical_root) { return; }
-        let Some(first) = self.docs.values().find(|d| d.kind == kind && self.scope.contains_now(&d.path)) else { return };
+        if !discover::rx_identity(&root) || !self.docs.values().any(|d| d.kind == kind && self.scope.contains_now(&d.path)) { return; }
         let name = spec.name;
-        let mut program = spec.program.clone();
-        let mut options = kind.initialization_options();
-        let mut settings = kind.workspace_settings();
-        if kind == ServerKind::Rust {
-            let target = discover::cargo_target_dir(&root).into_os_string();
-            program.env.push(("CARGO_TARGET_DIR".into(), target));
-            let linked = discover::detached_cargo_project(&root, &first.path)
-                .filter(|manifest| self.scope.contains_now(manifest));
-            options = protocol::rust_settings(linked.as_deref());
-            settings = json!({ "rust-analyzer": options.clone() });
-        } else if spec.managed && kind == ServerKind::TypeScript {
-            // The verified private Node package includes this exact TypeScript
-            // server. Do not load a workspace-supplied compiler or auto-install
-            // npm typings. The worker re-verifies the entire managed tree.
-            let Some(tsserver) = program.args.first().map(Path::new)
-                .filter(|p|p.is_absolute())
-                .and_then(|p|p.parent()?.parent()?.parent())
-                .map(|modules|modules.join("typescript/lib/tsserver.js")) else { return };
-            options = json!({"disableAutomaticTypingAcquisition":true,"plugins":[],"tsserver":{"path":tsserver}});
-        } else if spec.managed && kind == ServerKind::Bash {
-            options = json!({"explainshellEndpoint":"","shellcheckPath":"","shfmt":{"path":""}});
-        }
+        let program = spec.program.clone();
+        let options = Value::Null;
+        let settings = json!({});
         self.generation += 1;
         let initialize = protocol::initialize_params(&root, options, pull_kind(kind));
         let request = process::LaunchRequest {
@@ -776,6 +755,7 @@ impl LanguageService {
 
     /// サーバーを取り外した後、終了を別スレッドで待つ。起動途中の競合にも対応する。
     fn retire_server(&mut self, kind: ServerKind, mut server: Server) {
+        if kind == ServerKind::Rx { self.clear_pending_watch(); }
         self.events.extend(server.kotlin.finish(&server.link));
         for (id, pending) in server.pending {
             self.events.push(pending.request.empty(id));
@@ -843,14 +823,6 @@ impl LanguageService {
         self.told.clear();
     }
 
-    /// A successful managed installation must not restart an old discovered
-    /// executable while the fresh discovery worker is still running.
-    pub(crate) fn invalidate_discovery(&mut self) {
-        self.specs.found.clear();
-        self.specs.searching = None;
-        self.specs.wanted = !cfg!(test);
-    }
-
     pub fn restart(&mut self) {
         self.stop_all();
         // 信頼が取り消されると、呼び出し側は閉じたことを伝えてこないので、ここで忘れる。
@@ -867,6 +839,61 @@ impl LanguageService {
         if let Some(ctx) = &self.ctx {
             ctx.request_repaint();
         }
+    }
+
+    fn clear_pending_watch(&mut self) {
+        self.watch_pending.clear();
+        self.watch_pending_bytes = 0;
+        self.watch_rescan_on_ready = false;
+    }
+
+    /// Forward actual watcher events, never read or execute outside scope.
+    pub(crate) fn did_change_watched_files(&mut self, changes: &[(PathBuf, u8)]) {
+        if !self.enabled || !self.trusted() { return; }
+        let Some(ready) = self.servers.get(&ServerKind::Rx).map(|s| s.ready) else { return };
+        if self.watch_rescan_on_ready { return; }
+        if changes.len() > 512 { self.invalidate_watched_files(); return; }
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
+        for (path, kind) in changes {
+            if !matches!(kind, 1..=3) || language_of(path).is_none() { continue; }
+            if !discover::rx_path(path) || !self.scope.contains_now(path) {
+                // A removed directory/alias may conceal missed closed files.
+                self.invalidate_watched_files(); return;
+            }
+            let uri = text::path_to_uri(path);
+            bytes = bytes.saturating_add(uri.len());
+            if bytes > 64 * 1024 { self.invalidate_watched_files(); return; }
+            batch.push(json!({"uri": uri, "type": kind}));
+        }
+        if batch.is_empty() { return; }
+        if ready {
+            self.servers[&ServerKind::Rx].link.notify("workspace/didChangeWatchedFiles", json!({"changes":batch}));
+        } else if self.watch_pending.len().saturating_add(batch.len()) <= 512
+            && self.watch_pending_bytes.saturating_add(bytes) <= 64 * 1024
+        {
+            // initialize begins the root scan before Ready. A closed-file change
+            // in that interval must be replayed after initialized, not dropped.
+            self.watch_pending.extend(batch);
+            self.watch_pending_bytes += bytes;
+        } else {
+            self.invalidate_watched_files();
+        }
+    }
+
+    /// A lossy watcher notification must not leave the old closed-file index authoritative.
+    pub(crate) fn invalidate_watched_files(&mut self) {
+        if !self.enabled || !self.trusted() { return; }
+        let Some(server) = self.servers.get(&ServerKind::Rx) else { return };
+        if !server.ready {
+            // Coalesce all startup overflow/rescan events into a single restart
+            // once initialized. Avoid repeatedly cancelling an in-flight start.
+            self.clear_pending_watch();
+            self.watch_rescan_on_ready = true;
+            return;
+        }
+        self.stop_all();
+        if let Some(ctx) = &self.ctx { ctx.request_repaint(); }
     }
 
     /// 届いた結果を取り出す。
@@ -916,6 +943,17 @@ impl LanguageService {
                     server.ready = true;
                     server.capabilities = Capabilities::read(&capabilities);
                     if !pull_kind(kind) { server.capabilities.pull = None; }
+                }
+                if kind == ServerKind::Rx {
+                    if self.watch_rescan_on_ready {
+                        self.invalidate_watched_files();
+                        return;
+                    }
+                    let batch = std::mem::take(&mut self.watch_pending);
+                    self.watch_pending_bytes = 0;
+                    if !batch.is_empty() && self.trusted() && let Some(server) = self.servers.get(&kind) {
+                        server.link.notify("workspace/didChangeWatchedFiles", json!({"changes":batch}));
+                    }
                 }
                 let keys: Vec<String> =
                     self.docs.iter().filter(|(_, d)| d.kind == kind).map(|(k, _)| k.clone()).collect();
@@ -1133,7 +1171,7 @@ impl LanguageService {
         if self.finish_kotlin_response(kind, id) { return; }
         // A bare or ambiguous ID is not a completed diagnostic request. Keep
         // the slot fenced until a result or an actual RPC error acknowledges it.
-        if pull_kind(kind) && self.servers.get(&kind).is_some_and(|server| {
+        if self.servers.get(&kind).is_some_and(|server| {
             server.pull.as_ref().is_some_and(|p| p.id == id)
                 || server.pull_timeout.as_ref().is_some_and(|p| p.id == id)
         }) {
@@ -1376,7 +1414,7 @@ impl LanguageService {
         request: Request,
         params: impl FnOnce(&Capabilities, String, &LineIndex) -> Value,
     ) -> Option<RequestId> {
-        if !self.enabled || self.docs.is_empty() || !self.scope.contains_now(path) { return None; }
+        if !self.enabled || !self.trusted() || self.docs.is_empty() || !self.scope.contains_now(path) { return None; }
         let key = text::key(path);
         self.flush(&key);
         let doc = self.docs.get(&key)?;
@@ -1583,22 +1621,23 @@ impl LanguageService {
         self.trust = Trust::load(None);
     }
 
-    /// テスト用: 実際のサーバーを探して使えるようにする。
+    /// Only test harnesses may provide an explicit executable for a real self-mode smoke.
     #[cfg(test)]
-    pub(crate) fn enable_discovery(&mut self) {
-        self.specs.wanted = true;
-    }
-
-    /// テスト用: このフォルダーのビルド先(後片付けに使う)。
-    #[cfg(test)]
-    pub(crate) fn build_dir(root: &Path) -> PathBuf {
-        discover::cargo_target_dir(root)
+    pub(crate) fn use_test_rx_executable(&mut self, path: &Path) {
+        assert!(path.is_absolute() && path.is_file());
+        self.specs.found.insert(ServerKind::Rx, ServerSpec { kind: ServerKind::Rx,
+            managed: false, name: "rx-lsp", program: process::Program { program:path.to_owned(),
+            args:vec!["--rx-lsp".into()], env:Vec::new() }});
+        self.specs.wanted = false;
     }
 
     /// テスト用: このファイルのサーバーが準備できているか。
     #[cfg(test)]
     pub(crate) fn is_ready(&self, path: &Path) -> bool {
-        language_of(path).and_then(|(k, _)| self.servers.get(&k)).is_some_and(|s| s.ready && s.quiescent)
+        self.docs.get(&text::key(path)).is_some_and(|doc| {
+            self.servers.get(&doc.kind).is_some_and(|server| server.ready && server.quiescent
+                && doc.opened == Some(server.generation) && doc.sent == doc.text)
+        })
     }
 }
 

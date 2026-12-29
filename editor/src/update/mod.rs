@@ -62,15 +62,6 @@ fn new_state_dirs_are_private_under_common_umasks() {
     }
 }
 
-// Reuse the archive updater's exact directory and redirect policies for
-// explicitly installed, pinned language server binaries.
-pub(crate) fn ensure_managed_directory(path: &std::path::Path) -> std::io::Result<()> {
-    archive_apply::ensure_dir(path).map_err(|_| std::io::Error::other("Unsafe managed language server directory"))
-}
-pub(crate) fn official_asset_redirect(url: &str) -> bool {
-    archive_release::github_asset(url)
-}
-
 // Shared checks for owner-controlled plugin update storage.
 pub(crate) fn trusted_data_ancestor(path: &std::path::Path) -> bool {
     archive_apply::trusted_data_ancestor(path).is_ok()

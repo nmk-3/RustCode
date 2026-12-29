@@ -63,6 +63,13 @@ fn version(revision: u64) -> i32 {
 impl App {
     pub(crate) fn lsp_frame(&mut self, ctx: &egui::Context, requests: IntelRequests, ui_action: bool) {
         self.lsp.configure(self.settings.lsp_enabled, self.explorer.root(), ctx);
+        if let Some(batch) = self.explorer.take_lsp_watch(ctx) {
+            if batch.rescan {
+                self.lsp.invalidate_watched_files();
+            } else {
+                self.lsp.did_change_watched_files(&batch.changes);
+            }
+        }
         self.lsp_sync();
         if ui_action || !Self::quiet_native_search_input(ctx) {
             // Use unconsumed raw-frame input; Escape or move-and-return may leave
@@ -366,7 +373,6 @@ impl App {
             "editor.formatDocument" => self.request(EditorRequest::Intel(IntelCommand::FormatDocument)),
             "editor.nextProblem" => self.jump_to_problem(false),
             "editor.previousProblem" => self.jump_to_problem(true),
-            "lsp.setup" => self.dialog = Some(super::Dialog::LanguageServers(Box::new(super::lsp_install::Panel::new(ctx)))),
             "lsp.restart" => {
                 self.restart_lsp();
                 self.notify(t("Restarting the language server"));
@@ -466,15 +472,6 @@ mod tests {
         assert!(!h.app.definition_origin_is_active(salt, original));
     }
 
-    struct Project(PathBuf);
-
-    impl Drop for Project {
-        fn drop(&mut self) {
-            crate::paths::remove_dir_retrying(&self.0);
-            let _ = std::fs::remove_dir_all(LanguageService::build_dir(&self.0));
-        }
-    }
-
     /// `done` になるまで、実時間を進めながらフレームを回す。
     fn until(h: &mut Harness, seconds: u64, mut done: impl FnMut(&mut Harness) -> bool) -> bool {
         let start = Instant::now();
@@ -493,81 +490,70 @@ mod tests {
         h.idle();
     }
 
-    /// 画面を出さずに、エディターから rust-analyzer までをつないで操作する。
+    /// Exercise the actual bundled server through the editor using a built
+    /// application binary. The test harness itself is not the packaged binary.
     #[test]
     fn completion_and_definition_work_through_the_editor() {
-        let project = Project(std::env::temp_dir().join(format!("rustcode-glue-{}", std::process::id())));
-        let root = project.0.clone();
-        let _ = std::fs::remove_dir_all(&root);
+        let Some(exe) = std::env::var_os("RUSTCODE_RX_SMOKE_EXE").map(PathBuf::from) else {
+            eprintln!("RUSTCODE_RX_SMOKE_EXE not supplied; packaged rx-lsp smoke runs separately");
+            return;
+        };
+        assert!(exe.is_absolute() && exe.is_file(), "{exe:?}");
+        let project = crate::paths::TempDir::new("rx-glue");
+        let root = project.0.canonicalize().unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("src/helper.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
-        let main = root.join("src").join("main.rs");
-        let text = "mod helper;\n\nfn main() {\n    helper::add(1, 2);\n    let 名前 = String::new(); 名前.\n}\n";
+        let helper = root.join("src/helper.rs");
+        std::fs::write(&helper, "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        let main = root.join("src/main.rs");
+        let text = "mod helper;\n\nfn main() {\n    let answer = 42;\n    let copied = ans;\n    helper::add(1, 2);\n}\n";
         std::fs::write(&main, text).unwrap();
 
         let mut h = Harness::new();
-        h.app.lsp.enable_discovery();
+        h.app.lsp.use_test_rx_executable(&exe);
         h.app.explorer.set_root(root.clone());
         assert!(h.app.open_file(&main));
         h.idle();
-        if !until(&mut h, 30, |h| h.app.lsp.handles(&main)) {
-            eprintln!("rust-analyzer がないので省略");
-            return;
-        }
-        assert!(
-            until(&mut h, 180, |h| h.app.lsp.is_ready(&main) && !h.app.lsp.diagnostics(&main).is_empty()),
-            "{:?}",
-            h.app.lsp.status()
-        );
+        assert!(until(&mut h, 30, |h| h.app.lsp.is_ready(&main)), "{:?}", h.app.lsp.status());
 
-        // `名前.` の後ろで打つと、候補が出て Enter で確定できる。
-        let col = text.lines().nth(4).unwrap().chars().count() + 1;
+        // Complete a statically declared local rather than compiler-provided
+        // methods such as String.len(), which rx-lsp does not infer.
+        let col = text.lines().nth(4).unwrap().find("ans;").unwrap() + 4;
         h.app.request(EditorRequest::GotoPosition { line: 5, col });
         h.idle();
-        for c in ["l", "e", "n"] {
-            h.text(c);
-            h.idle();
-        }
-        // 負荷が高いと、読み込みの途中で空の返事が来ることがある。候補が出るまで聞き直す。
-        let mut asked = Instant::now();
-        let shown = until(&mut h, 90, |h| {
-            if h.app.group().editor.selected_completion().is_some_and(|label| label.starts_with("len")) {
-                return true;
-            }
-            if h.app.lsp_glue.pending.is_empty() && asked.elapsed() > Duration::from_secs(2) {
-                h.app.run_command("editor.triggerSuggest", Some(&h.ctx.clone()));
-                asked = Instant::now();
-            }
-            false
-        });
-        assert!(shown, "{:?}", h.app.group().editor.selected_completion());
+        h.app.run_command("editor.triggerSuggest", Some(&h.ctx.clone()));
+        assert!(until(&mut h, 15, |h| h.app.group().editor.selected_completion() == Some("answer")));
         h.press(Key::Enter, Modifiers::NONE);
-        // 詳しい情報を待ってから確定することがある。
         let active = h.app.active_text_doc().unwrap();
-        let accepted = until(&mut h, 30, |h| h.doc(active).contains("名前.len()\n"));
-        assert!(accepted, "{}", h.doc(active));
+        assert!(until(&mut h, 10, |h| h.doc(active).contains("let copied = answer;")), "{}", h.doc(active));
 
-        // Shift+F1 でホバー、F12 で別のファイルの定義へ。
-        h.app.request(EditorRequest::GotoPosition { line: 4, col: 13 });
+        // Closed-file external rewrite must be visible to navigation without
+        // opening that file first or invoking an installation/refresh screen.
+        // Allow registration and the bounded native watcher debounce to settle.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            h.idle();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(&helper, "\n\npub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            h.idle();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(until(&mut h, 20, |h| h.app.lsp.is_ready(&main)));
+        h.app.request(EditorRequest::GotoPosition { line: 6, col: 13 });
         h.idle();
         h.app.run_command("editor.showHover", Some(&h.ctx.clone()));
         h.idle();
         settle(&mut h);
         h.app.run_command("editor.goToDefinition", Some(&h.ctx.clone()));
         h.idle();
-        let jumped = until(&mut h, 30, |h| {
+        assert!(until(&mut h, 30, |h| {
             h.app.active_file_doc().is_some_and(|i| h.app.docs[i].name() == "helper.rs")
-        });
-        assert!(jumped, "{:?}", h.app.toasts);
+        }), "{:?}", h.app.toasts);
         h.idle();
         let cursor = &h.app.group().cursor;
-        assert_eq!((cursor.line, cursor.col), (1, 8));
-
+        assert_eq!((cursor.line, cursor.col), (3, 8));
         h.app.run_command("view.problems", Some(&h.ctx.clone()));
         h.idle();
     }
