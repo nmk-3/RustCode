@@ -6,16 +6,46 @@ on:
 permissions:
   contents: read
 jobs:
+  go-companion:
+    uses: ./.github/workflows/gopls-companion.yml
+    with:
+      release_tag: ${{ github.ref_name }}
+  ruby-companion:
+    uses: ./.github/workflows/ruby-companion.yml
+    with:
+      release_tag: ${{ github.ref_name }}
+  ruby-windows-companion:
+    uses: ./.github/workflows/ruby-windows-companion-review.yml
+    with:
+      release_tag: ${{ github.ref_name }}
   verify:
+    needs: [go-companion, ruby-companion, ruby-windows-companion]
     uses: ./.github/workflows/ci.yml
+    with:
+      enable_go_companion: true
+      enable_ruby_companion: true
+      enable_ruby_windows_companion: true
+      enable_kotlin_windows_review: true
+  ruby-macos-companions:
+    uses: ./.github/workflows/ruby-macos-companions.yml
+    with:
+      release_tag: ${{ github.ref_name }}
   verify-macos:
+    needs: [go-companion, ruby-macos-companions]
     uses: ./.github/workflows/macos-preview.yml
+    with:
+      enable_go_companion: true
+      enable_ruby_macos_companion: true
+      enable_kotlin_intel_review: true
   draft:
-    needs: [verify, verify-macos]
+    needs: [go-companion, ruby-companion, ruby-windows-companion, ruby-macos-companions, verify, verify-macos]
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: RustCode-windows-x64
@@ -32,6 +62,30 @@ jobs:
         with:
           name: RustCode-macos-x86_64-preview
           path: dist/macos-x86_64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: RustCode-Go-companions
+          path: dist/gopls
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: RustCode-Ruby-companion
+          path: dist/ruby
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Ruby-Windows-review-companion
+          path: dist/ruby-windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Ruby-Windows-native-proof
+          path: dist/ruby-windows-proof
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Ruby-macos-arm64-companion
+          path: dist/ruby-macos-arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Ruby-macos-x86_64-companion
+          path: dist/ruby-macos-x86_64
       - name: Create draft release
         shell: pwsh
         env:
@@ -47,6 +101,36 @@ jobs:
             if ($record -ine "$hash  $leaf") { throw "Invalid SHA256 record for $leaf" }
             $package
             "$package.sha256"
+          }
+          python scripts/lsp/verify_gopls_companion.py dist/gopls --tag $tag
+          if ($LASTEXITCODE -ne 0) { throw 'Go companion release verification failed.' }
+          foreach ($pin in (Get-Content -LiteralPath 'editor/src/lsp/go_pins/companion-release.tsv')) {
+            $fields = $pin.Split([char]9)
+            if ($fields.Count -ne 4) { throw 'Invalid reviewed companion pin' }
+            $companion = "dist/gopls/$($fields[1])"
+            $assets += $companion
+            $assets += "$companion.sha256"
+          }
+          python scripts/lsp/verify_ruby_companion.py dist/ruby --tag $tag
+          if ($LASTEXITCODE -ne 0) { throw 'Ruby companion and corresponding source verification failed.' }
+          foreach ($companion in @('dist/ruby/RustCode-Ruby-3.4.13-linux-x86_64.tar.gz', 'dist/ruby/RustCode-Ruby-3.4.13-linux-x86_64-source.zip')) {
+            $assets += $companion
+            $assets += "$companion.sha256"
+          }
+          python scripts/lsp/verify_ruby_windows_companion.py dist/ruby-windows --tag $tag --require-native-proof dist/ruby-windows-proof/ruby-windows-native-proof.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Ruby companion native proof and paired asset verification failed.' }
+          foreach ($companion in @('dist/ruby-windows/RustCode-Ruby-3.4.13-windows-x86_64.zip', 'dist/ruby-windows/RustCode-Ruby-3.4.13-windows-x86_64-source.zip')) {
+            $assets += $companion
+            $assets += "$companion.sha256"
+          }
+          foreach ($target in @('macos-arm64','macos-x86_64')) {
+            $directory = "dist/ruby-$target"
+            python scripts/lsp/verify_ruby_macos_release_assets.py $directory --target $target --tag $tag
+            if ($LASTEXITCODE -ne 0) { throw "Mac Ruby companion verification failed: $target" }
+            foreach ($companion in @("$directory/RustCode-Ruby-3.4.13-$target.tar.gz", "$directory/RustCode-Ruby-3.4.13-$target-source.zip")) {
+              $assets += $companion
+              $assets += "$companion.sha256"
+            }
           }
           if (!(Test-Path -LiteralPath 'dist/RELEASE_NOTES.md' -PathType Leaf)) { throw 'Missing release notes' }
           gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "RustCode $tag" --notes-file dist/RELEASE_NOTES.md

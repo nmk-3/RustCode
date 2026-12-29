@@ -10,11 +10,26 @@
 //! サーバーは、扱うファイルを最初に開いたときに起動する。フォルダーを開いていなければ起動しない。
 //! サーバーはプロジェクトのプログラムを実行するので、信頼されていないフォルダーでも起動しない(`trust`)。
 mod discover;
+mod features;
+pub(crate) use features::{FeatureKind, FeatureRow, FeatureEdit, parse_rows, parse_edit, parse_actions, checked_ranges, checked_position, strict_local_uri};
+mod go_provider;
+mod jvm;
 mod kotlin;
+#[cfg(target_os = "macos")]
+mod mac_sourcekit;
+pub(crate) mod managed;
+mod native_provider;
+mod node_provider;
+mod phpantom_provider;
+mod pinned_archive;
+pub(crate) mod provision;
+mod provision_ruby_php;
+mod ruby_runtime;
 mod problems;
 mod process;
 mod protocol;
 mod scope;
+mod swift_provider;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -30,7 +45,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use serde_json::{Value, json};
 
-use self::discover::{ServerKind, ServerSpec, language_of};
+pub(crate) use self::discover::ServerKind;
+use self::discover::{ServerSpec, language_of};
 use self::process::{Incoming, Link};
 use self::text::{LineIndex, LineShift};
 
@@ -175,6 +191,7 @@ enum Request {
     Definition,
     SignatureHelp,
     Formatting,
+    Feature(FeatureKind),
 }
 
 impl Request {
@@ -186,6 +203,7 @@ impl Request {
             Self::Definition => "textDocument/definition",
             Self::SignatureHelp => "textDocument/signatureHelp",
             Self::Formatting => "textDocument/formatting",
+            Self::Feature(kind) => kind.method(),
         }
     }
 
@@ -198,6 +216,7 @@ impl Request {
             Self::Definition => LspEvent::Definition { id, locations: Vec::new() },
             Self::SignatureHelp => LspEvent::SignatureHelp { id, help: None },
             Self::Formatting => LspEvent::Formatting { id, edits: Vec::new(), success: false },
+            Self::Feature(kind) => LspEvent::Feature { id, kind, result: None },
         }
     }
 }
@@ -221,6 +240,7 @@ struct Capabilities {
     definition: bool,
     signature: bool,
     formatting: bool,
+    features: features::FeatureCapabilities,
     pull: Option<PullOptions>,
     kotlin_apply: bool,
 }
@@ -242,6 +262,7 @@ impl Capabilities {
             definition: provides("definitionProvider"),
             signature: provides("signatureHelpProvider"),
             formatting: provides("documentFormattingProvider"),
+            features: features::FeatureCapabilities::read(value),
             pull: PullOptions::read(&value["diagnosticProvider"]),
             kotlin_apply: value["executeCommandProvider"]["commands"].as_array()
                 .is_some_and(|commands| commands.iter().any(|command| command == kotlin::COMMAND)),
@@ -715,11 +736,22 @@ impl LanguageService {
                 .filter(|manifest| self.scope.contains_now(manifest));
             options = protocol::rust_settings(linked.as_deref());
             settings = json!({ "rust-analyzer": options.clone() });
+        } else if spec.managed && kind == ServerKind::TypeScript {
+            // The verified private Node package includes this exact TypeScript
+            // server. Do not load a workspace-supplied compiler or auto-install
+            // npm typings. The worker re-verifies the entire managed tree.
+            let Some(tsserver) = program.args.first().map(Path::new)
+                .filter(|p|p.is_absolute())
+                .and_then(|p|p.parent()?.parent()?.parent())
+                .map(|modules|modules.join("typescript/lib/tsserver.js")) else { return };
+            options = json!({"disableAutomaticTypingAcquisition":true,"plugins":[],"tsserver":{"path":tsserver}});
+        } else if spec.managed && kind == ServerKind::Bash {
+            options = json!({"explainshellEndpoint":"","shellcheckPath":"","shfmt":{"path":""}});
         }
         self.generation += 1;
         let initialize = protocol::initialize_params(&root, options, pull_kind(kind));
         let request = process::LaunchRequest {
-            kind, program, cwd: root, canonical_root, trust: self.trust.clone(), initialize, settings,
+            kind, program, managed: spec.managed, cwd: root, canonical_root, trust: self.trust.clone(), initialize, settings,
         };
         let link = process::launch(request, self.generation, self.sender.clone(), ctx);
         self.slots.entry(kind).or_default().name = name;
@@ -809,6 +841,14 @@ impl LanguageService {
         self.counts = (0, 0);
         self.status = None;
         self.told.clear();
+    }
+
+    /// A successful managed installation must not restart an old discovered
+    /// executable while the fresh discovery worker is still running.
+    pub(crate) fn invalidate_discovery(&mut self) {
+        self.specs.found.clear();
+        self.specs.searching = None;
+        self.specs.wanted = !cfg!(test);
     }
 
     pub fn restart(&mut self) {
@@ -1154,6 +1194,7 @@ impl LanguageService {
             Request::SignatureHelp => {
                 LspEvent::SignatureHelp { id, help: protocol::signature_help(&result) }
             }
+            Request::Feature(kind) => LspEvent::Feature { id, kind, result: has_result.then_some(result) },
             Request::Formatting => {
                 let changes = if has_result { protocol::text_changes(&result, &lines) } else { None };
                 let success = changes.is_some();
@@ -1353,6 +1394,7 @@ impl LanguageService {
             Request::Definition => caps.definition,
             Request::SignatureHelp => caps.signature,
             Request::Formatting => caps.formatting,
+            Request::Feature(feature) => caps.features.supports(feature),
         };
         if !supported || doc.opened != Some(server.generation)
             || !caps.sync.open_close || doc.sent != doc.text
@@ -1363,6 +1405,11 @@ impl LanguageService {
         // 古い整形の返事が、後で頼んだ整形として使われないようにする。
         if request == Request::Formatting {
             server.pending.retain(|_, p| p.request != Request::Formatting);
+        }
+        // Explicit picker requests and the lazily opened Outline can coexist.
+        // Still coalesce superseded requests of the same feature kind.
+        if matches!(request, Request::Feature(_)) {
+            server.pending.retain(|_, p| p.request != request);
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -1438,7 +1485,58 @@ impl LanguageService {
         self.send_at(path, Request::Definition, pos, None)
     }
 
-    pub fn signature_help(&mut self, path: &Path, pos: Pos) -> Option<RequestId> {
+    /// Explicit feature requests never advertise server-initiated edits or commands.
+    pub(crate) fn feature(&mut self, path: &Path, kind: FeatureKind, pos: Pos, input: &str) -> Option<RequestId> {
+        if !self.trusted() || input.len() > 1024 { return None; }
+        let diagnostics: Vec<_> = if kind == FeatureKind::Actions {
+            self.diagnostics(path).iter().filter(|d| d.span.start <= pos && pos <= d.span.end).take(32).cloned().collect()
+        } else { Vec::new() };
+        self.send(path, Request::Feature(kind), |_, uri, lines| {
+            let (line, character) = lines.lsp(pos);
+            let at = json!({"line":line,"character":character});
+            match kind {
+                FeatureKind::References => json!({"textDocument":{"uri":uri},"position":at,"context":{"includeDeclaration":true}}),
+                FeatureKind::DocumentSymbols => json!({"textDocument":{"uri":uri}}),
+                FeatureKind::WorkspaceSymbols => json!({"query":input}),
+                FeatureKind::Rename => json!({"textDocument":{"uri":uri},"position":at,"newName":input}),
+                FeatureKind::Actions => {
+                    let diagnostics: Vec<_> = diagnostics.iter().map(|d| {
+                        let (sl, sc) = lines.lsp(d.span.start);
+                        let (el, ec) = lines.lsp(d.span.end);
+                        let severity = match d.severity { Severity::Error => 1, Severity::Warning => 2, Severity::Info => 3, Severity::Hint => 4 };
+                        let mut value = json!({"range":{"start":{"line":sl,"character":sc},"end":{"line":el,"character":ec}},"message":d.message,"severity":severity});
+                        if !d.source.is_empty() { value["source"] = json!(d.source); }
+                        if !d.code.is_empty() { value["code"] = json!(d.code); }
+                        value
+                    }).collect();
+                    json!({"textDocument":{"uri":uri},"range":{"start":at,"end":at},"context":{"diagnostics":diagnostics,"only":["quickfix","refactor","source.organizeImports"],"triggerKind":1}})
+                }
+            }
+        })
+    }
+
+    /// Recheck current workspace trust and physical scope for every explicit target.
+    pub(crate) fn feature_uri(path: &Path) -> String { text::path_to_uri(path) }
+
+    pub(crate) fn feature_path(&self, uri: &str) -> Option<PathBuf> {
+        if !self.enabled || !self.trusted() { return None; }
+        let path = features::strict_local_uri(uri)?;
+        let root = self.root.as_deref()?;
+        if !self.trust.trusted_now(root) { return None; }
+        let anchor = if path.starts_with(root) { root.to_owned() } else { root.canonicalize().ok()? };
+        let (_, real)=crate::plugin::verified_under(&anchor, &path).ok()?;
+        self.scope.contains_now(&path).then_some(real)
+    }
+
+    pub(crate) fn feature_origin(&self, path: &Path) -> Option<(u64, i32)> {
+        if !self.enabled || !self.trusted() || !self.scope.contains_now(path) { return None; }
+        let doc = self.docs.get(&text::key(path))?;
+        let server = self.servers.get(&doc.kind)?;
+        (server.ready && doc.opened == Some(server.generation) && doc.sent == doc.text)
+            .then_some((server.generation, doc.version))
+    }
+
+    pub(crate) fn signature_help(&mut self, path: &Path, pos: Pos) -> Option<RequestId> {
         self.send_at(path, Request::SignatureHelp, pos, Some(json!({"triggerKind": 1, "isRetrigger": false})))
     }
 

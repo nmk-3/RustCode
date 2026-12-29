@@ -56,6 +56,11 @@ pub(crate) struct FileState {
 }
 
 impl FileState {
+    /// A reviewed workspace edit changes buffers only, even with Auto Save on.
+    pub(super) fn feature_edit_unsaved(&mut self, id: u64, revision: u64) {
+        self.auto_save.insert(id, AutoSave { revision, since: Instant::now(), done: true, swallow: false });
+    }
+
     pub(super) fn forget_auto_save(&mut self, id: u64) {
         self.auto_save.remove(&id);
         #[cfg(any(target_os = "macos", windows))]
@@ -194,6 +199,100 @@ impl App {
         }
         let real = path.canonicalize().ok()?;
         others.find(|d| d.path.as_ref().is_some_and(|p| p.canonicalize().is_ok_and(|p| p == real))).map(|d| d.id)
+    }
+
+    /// Preflight every selected target before changing any buffer. The
+    /// confirmed plan never writes files; normal explicit Save/Save All keeps
+    /// the ordinary conflict detection, encoding, metadata and recovery rules.
+    pub(super) fn apply_workspace_replace(&mut self, mut plan: crate::search::replace::Plan, ctx: &egui::Context) {
+        use crate::search::replace::verify_file;
+        if self.settings.auto_save {
+            self.notify(t("Turn off Auto Save before applying replacements."));
+            return;
+        }
+        if !self.can_save_text() { return; }
+        if !plan.valid_root(self.explorer.root()) || !self.trust.trusted_now(&plan.root) {
+            self.notify(t("Workspace changed or is not trusted. Create a new preview."));
+            return;
+        }
+        // Capture/revalidate the actual opened Document bytes, not just a
+        // timestamp, and never replace another tab's unapplied or dirty text.
+        let mut staged = Vec::new();
+        let mut next_id = self.next_id;
+        for (file_index, file) in plan.files.iter().enumerate().filter(|(_, f)| f.selected) {
+            let invalid = || crate::tr!("Cannot apply replacement to {path}. Create a new preview.", path = file.path.display());
+            if !plan.file_unchanged(file) {
+                self.notify(invalid());
+                return;
+            }
+            let id = self.doc_of_file(&file.path, None);
+            let (index, opened) = match id.and_then(|id| self.index_of(id)) {
+                Some(i) => {
+                    let doc = &self.docs[i];
+                    if self.changed_after_save(i) {
+                        self.notify(crate::tr!("Unsaved editor: {path}. Deselect it or save first.", path = file.path.display()));
+                        return;
+                    }
+                    if !doc.matches_disk_digest(&file.digest) || doc.conflict_before_save()
+                        || !doc.path.as_ref().is_some_and(|path| verify_file(&plan.root, &plan.real_root, path)
+                            .is_ok_and(|(physical, identity)| physical == file.physical && identity == file.identity)) {
+                        self.notify(invalid());
+                        return;
+                    }
+                    (Some(i), None)
+                }
+                None => {
+                    let Ok(doc) = Document::open(next_id, &file.path) else {
+                        self.notify(invalid());
+                        return;
+                    };
+                    if !doc.matches_disk_digest(&file.digest) || doc.lsp_source.as_deref() != Some(file.physical.as_path()) {
+                        self.notify(invalid());
+                        return;
+                    }
+                    next_id += 1;
+                    (None, Some(doc))
+                }
+            };
+            if !plan.file_unchanged(file) {
+                self.notify(invalid());
+                return;
+            }
+            staged.push((index, opened, file_index));
+        }
+        if staged.is_empty() { return; }
+        // A long preflight must not allow a root move, revoked trust or an
+        // earlier file to change before the first in-memory edit is applied.
+        if !plan.valid_root(self.explorer.root()) || !self.trust.trusted_now(&plan.root)
+            || staged.iter().any(|(_, _, i)| !plan.file_unchanged(&plan.files[*i])) {
+            self.notify(t("Workspace changed. Create a new preview."));
+            return;
+        }
+        let count = staged.len();
+        let time = ctx.input(|i| i.time);
+        self.next_id = next_id;
+        for (index, opened, file_index) in staged {
+            let file = &mut plan.files[file_index];
+            let text = std::mem::take(&mut file.text);
+            if let Some(index) = index {
+                let doc = &mut self.docs[index];
+                doc.apply_workspace_edit(text, time);
+                self.files.feature_edit_unsaved(doc.id, doc.revision);
+            } else if let Some(mut doc) = opened {
+                // Batch opens are deliberately not plugin on_open callbacks:
+                // those could change the reviewed text before it is applied.
+                doc.apply_workspace_edit(text, time);
+                let id = doc.id;
+                self.files.feature_edit_unsaved(id, doc.revision);
+                #[cfg(any(target_os = "macos", windows))]
+                self.files.remember_spelling(id, &file.path);
+                self.push_document(doc);
+                self.add_tab(TabContent::Text(id));
+            }
+        }
+        self.notify_as(crate::ui::icons::Icon::Info,
+            crate::tr!("Applied replacements to {count} unsaved editors.", count = count));
+        ctx.request_repaint();
     }
 
     /// 別名で保存した先を開いたままの(未編集の)ドキュメントは閉じる。

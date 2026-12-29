@@ -211,6 +211,12 @@ fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
+/// Reuse the editor Find widget's established replacement icons in the
+/// workspace search sidebar, without changing either icon's appearance.
+pub(crate) fn paint_replace_icon(painter: &Painter, rect: Rect, all: bool, color: Color32) {
+    paint_icon(painter, rect, if all { Icon::ReplaceAll } else { Icon::Replace }, color);
+}
+
 struct ButtonSpec<'a> {
     id: Id,
     icon: Icon,

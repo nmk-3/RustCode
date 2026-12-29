@@ -64,6 +64,24 @@ impl UndoState {
         });
     }
 
+    /// Record one sealed external edit, independent of whether its tab has
+    /// a painted view. Preserve any preceding unrecorded typing as a separate
+    /// undo step. The caller has preflighted IME composition.
+    pub(crate) fn record_external(&mut self, old: &str, new: &str, time: f64) {
+        if old == new { return; }
+        debug_assert!(!self.has_preedit());
+        self.history.seal();
+        let before = Sel::caret(0);
+        if let Some(baseline) = self.baseline.as_ref().filter(|baseline| baseline.as_str() != old) {
+            self.history.record(baseline, old, before, before, time);
+            self.history.seal();
+        }
+        self.history.record(old, new, before, before, time);
+        self.history.seal();
+        self.replace_baseline(new);
+        self.version += 1;
+    }
+
     // The opened file can use the existing immutable revision. Once editing begins,
     // keep a reusable private buffer; never clone the old shared text just to overwrite it.
     pub(super) fn replace_baseline(&mut self, text: &str) {

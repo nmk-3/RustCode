@@ -13,7 +13,7 @@ mod datetime;
 #[cfg(test)]
 mod foundation_tests;
 mod guard;
-pub(crate) use guard::{inside, private_write_lock, probe_is_safe, settings_path, verified_under};
+pub(crate) use guard::{entry_id, inside, private_write_lock, probe_is_safe, settings_path, verified_under};
 mod host;
 mod install;
 mod log;

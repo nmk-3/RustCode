@@ -66,7 +66,7 @@ pub(super) fn char_at(frame: &IntelFrame, pointer: Pos2) -> Option<usize> {
     let local = pointer - frame.origin;
     let index = frame.galley.rows.partition_point(|r| r.max_y() <= local.y);
     let row = frame.galley.rows.get(index)?;
-    if local.y < row.min_y() {
+    if row.folded || local.y < row.min_y() {
         return None;
     }
     let x = local.x - row.pos.x;
@@ -119,7 +119,7 @@ pub(super) fn squiggles(painter: &egui::Painter, frame: &IntelFrame, lines: &Lin
         let color = severity_color(diagnostic.severity, frame.theme);
         rects.clear();
         frame.rows.range_rects(frame.galley, frame.origin, &visible, start..end, &mut rects);
-        if rects.is_empty() {
+        if rects.is_empty() && !frame.galley.rows.get(frame.rows.row_of(start)).is_some_and(|r| r.folded) {
             // 行末(改行やファイルの終わり)の診断。
             let caret = cursor_rect(frame, start);
             rects.push(Rect::from_min_size(caret.min, vec2(7.0, caret.height())));

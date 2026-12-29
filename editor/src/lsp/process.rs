@@ -33,6 +33,7 @@ pub struct Program {
 
 pub(super) struct LaunchRequest {
     pub kind: ServerKind,
+    pub managed: bool,
     pub program: Program,
     pub cwd: PathBuf,
     pub canonical_root: PathBuf,
@@ -377,6 +378,60 @@ struct Session {
     ctx: egui::Context,
 }
 
+fn managed_go_env(key:&std::ffi::OsStr)->bool {
+    let upper=key.to_string_lossy().to_ascii_uppercase();
+    // Go variables set by the provider are restored explicitly after this
+    // step; never inherit a toolchain override or user executable wrapper.
+    upper.starts_with("GOPLS") || upper.starts_with("CGO_") ||
+        matches!(upper.as_str(),"GOROOT"|"GOTOOLDIR"|"GOENV"|"GOFLAGS"|"GOTOOLCHAIN"|"GOPATH"|"GOMODCACHE"|"GOCACHE"|"GOTMPDIR"|"GOWORK"|"GOPROXY"|"GOSUMDB"|"GOPRIVATE"|"GONOPROXY"|"GONOSUMDB"|"GOINSECURE"|"GOVCS"|"GOOS"|"GOARCH"|"GOEXPERIMENT"|"GOAMD64"|"GOARM64"|"GOBIN"|"GODEBUG"|"GO111MODULE"|"GO_TELEMETRY_CHILD"|"GO_TELEMETRY_CHILD_UPLOAD"|"CC"|"CXX"|"CGO_ENABLED")
+}
+
+
+fn managed_ruby_env(key: &std::ffi::OsStr) -> bool {
+    let upper=key.to_string_lossy().to_ascii_uppercase();
+    upper.starts_with("RUBY") || upper.starts_with("OPENSSL_") || matches!(upper.as_str(),"SSL_CERT_FILE" | "SSL_CERT_DIR")
+}
+
+#[cfg(test)]
+#[test]
+fn managed_ruby_env_filters_native_loader_and_cert_hooks() {
+    use std::ffi::OsStr;
+    for key in ["RUBY_DLL_PATH","RUBYOPT","RUBYLIB_PREFIX","OPENSSL_MODULES","OPENSSL_CONF","SSL_CERT_FILE","SSL_CERT_DIR"] {
+        assert!(managed_ruby_env(OsStr::new(key)), "{key}");
+    }
+    for key in ["PATH","HOME","USERPROFILE","SYSTEMROOT"] {
+        assert!(!managed_ruby_env(OsStr::new(key)), "{key}");
+    }
+}
+
+fn managed_injection_env(key: &std::ffi::OsStr) -> bool {
+    let upper = key.to_string_lossy().to_ascii_uppercase();
+    matches!(upper.as_str(),
+        "NODE_OPTIONS" | "NODE_PATH" | "RUBYOPT" | "RUBYLIB" | "RUBYGEMS_GEMDEPS" | "PHPRC" | "PHP_INI_SCAN_DIR"
+        | "IJ_JAVA_OPTIONS" | "_JDK" | "_VM_OPTIONS" | "_PROPERTIES" | "JDK_HOME" | "MSBUILD_EXE_PATH" | "MSBUILDSDKSPATH" | "MSBUILDADDITIONALSDKRESOLVERSFOLDER"
+        | "JAVA_TOOL_OPTIONS" | "_JAVA_OPTIONS" | "JDK_JAVA_OPTIONS" | "CLASSPATH"
+        | "DOTNET_STARTUP_HOOKS" | "DOTNET_ADDITIONAL_DEPS" | "DOTNET_SHARED_STORE"
+        | "COREHOST_TRACEFILE" | "PYTHONPATH" | "PYTHONHOME" | "PYTHONSTARTUP" | "PYTHONINSPECT"
+        | "SDKROOT" | "TOOLCHAINS" | "CC" | "CXX" | "CPATH" | "LIBRARY_PATH"
+        | "C_INCLUDE_PATH" | "CPLUS_INCLUDE_PATH" | "COMPILER_PATH" | "GCC_EXEC_PREFIX"
+        | "LD_PRELOAD" | "LD_LIBRARY_PATH" | "LD_AUDIT" | "DYLD_INSERT_LIBRARIES"
+        | "DYLD_LIBRARY_PATH" | "DYLD_FRAMEWORK_PATH")
+        || ["NODE_", "NPM_", "GEM_", "BUNDLE_", "BUNDLER_", "PYTHON", "DOTNET_", "NUGET_", "COMPLUS_", "COREHOST_", "LD_", "DYLD_", "IJ_", "IDEA_", "JETBRAINS_", "SWIFT_", "SOURCEKIT_", "IDEA_", "INTELLIJ_", "REMOTE_DEV_", "JB_", "MSBUILD_"].iter().any(|prefix| upper.starts_with(prefix))
+}
+
+#[cfg(test)]
+#[test]
+fn managed_launch_env_filters_interpreter_and_loader_hooks() {
+    use std::ffi::OsStr;
+    for key in ["node_options","NODE_PATH","RUBYOPT","RUBYGEMS_GEMDEPS","GEM_HOME","BUNDLE_GEMFILE",
+        "PYTHONPATH","JDK_JAVA_OPTIONS","DOTNET_STARTUP_HOOKS","COMPlus_StartupHooks","LD_PRELOAD","DYLD_LIBRARY_PATH","IJ_JAVA_OPTIONS","_JDK","_VM_OPTIONS","INTELLIJ_JDK","JDK_HOME","MSBuildSDKsPath"] {
+        assert!(managed_injection_env(OsStr::new(key)), "{key}");
+    }
+    for key in ["PATH","HOME","RUSTUP_HOME","CARGO_HOME","LANG","JAVA_HOME"] {
+        assert!(!managed_injection_env(OsStr::new(key)), "{key}");
+    }
+}
+
 impl Session {
     fn emit(&self, event: Incoming) {
         let _ = self.events.send((self.generation, event));
@@ -388,6 +443,9 @@ impl Session {
         let cancelled = || failed(crate::i18n::t("Operation cancelled").into_owned());
         if self.cancelled.load(Ordering::Acquire) || !request.authorized() {
             return self.emit(cancelled());
+        }
+        if request.managed && !super::provision::validate_launch(request.kind, &request.program, &request.cwd) {
+            return self.emit(failed(crate::i18n::t("Managed language server verification failed").into_owned()));
         }
         // JDTLS の作業領域は起動ごとに独立させる。プロセスの読み取りと終了処理が済むまで保持する。
         let _java_cache = if request.kind == ServerKind::Java {
@@ -401,6 +459,16 @@ impl Session {
             None
         };
         let mut command = Command::new(&request.program.program);
+        if request.managed && cfg!(any(windows, target_os = "macos")) && request.kind == ServerKind::Kotlin {
+            // The native Windows/macOS reviews use precisely this private allowlist.
+            // No ambient launcher, loader, profile or Java configuration survives.
+            command.env_clear();
+        } else if request.managed {
+            // Explicit provider env is applied after removing ambient hooks.
+            for (key, _) in std::env::vars_os() {
+                if managed_injection_env(&key) || request.kind == ServerKind::Go && managed_go_env(&key) || request.kind == ServerKind::Ruby && managed_ruby_env(&key) { command.env_remove(key); }
+            }
+        }
         command
             .args(&request.program.args)
             .envs(request.program.env.iter().map(|(k, v)| (k, v)))

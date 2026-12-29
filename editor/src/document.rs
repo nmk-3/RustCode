@@ -315,6 +315,18 @@ impl Document {
         self.undo.begin(&self.text, &self.seen_text);
     }
 
+    pub(crate) fn matches_disk_digest(&self, digest: &[u8; 32]) -> bool {
+        self.disk_digest.as_ref().is_some_and(|stored| stored.as_ref() == digest)
+    }
+
+    /// The caller has preflighted the reviewed source and selected files.
+    /// This is an unsaved one-step editor edit; never writes to the filesystem.
+    pub(crate) fn apply_workspace_edit(&mut self, text: String, time: f64) {
+        self.undo.record_external(&self.text, &text, time);
+        self.text = text;
+        self.sync_revision();
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.text != *self.saved_text || Some((self.encoding, self.crlf)) != self.saved_format
     }

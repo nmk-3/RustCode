@@ -1,5 +1,6 @@
 //! ワークスペース全体の検索(担当: workbench エージェント)。
 mod engine;
+pub(crate) mod replace;
 
 pub(crate) use engine::{fold, is_generated};
 
@@ -17,6 +18,7 @@ use crate::explorer::icons;
 use crate::theme::Theme;
 use crate::ui::widgets;
 use engine::{Match, Msg, Needle};
+use replace::Scope;
 
 const ROW_HEIGHT: f32 = 22.0;
 /// 入力が止まってから検索を始めるまでの時間。
@@ -71,6 +73,10 @@ pub fn query_id() -> Id {
     Id::unique("search_query")
 }
 
+pub(crate) fn replacement_id() -> Id {
+    Id::unique("workspace_replace_text")
+}
+
 #[derive(Default)]
 pub struct SearchPanel {
     query: String,
@@ -91,7 +97,17 @@ pub struct SearchPanel {
     capped: bool,
     /// 検索を最後まで終えたか。
     finished: bool,
+    search_complete: bool,
     selected: Option<(usize, usize)>,
+    replacing: bool,
+    replacement: String,
+    replace_preview: Option<replace::Plan>,
+    replace_job: Option<ReplaceJob>,
+    replace_error: Option<String>,
+    replace_edited: Option<Instant>,
+    replace_focus_requested: bool,
+    confirm_scope: Option<Scope>,
+    saved_replace_selection: Vec<replace::SavedSelection>,
 }
 
 /// Coalesce superseded requests instead of spawning unbounded readers on slow mounts.
@@ -128,6 +144,14 @@ impl Drop for Job {
     }
 }
 
+struct ReplaceJob {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Result<replace::Plan, String>>,
+}
+impl Drop for ReplaceJob {
+    fn drop(&mut self) { self.cancel.store(true, Ordering::Relaxed); }
+}
+
 struct FileResult {
     path: PathBuf,
     name: String,
@@ -160,21 +184,47 @@ fn visible_result_rows(files: &[FileResult], range: Range<usize>) -> impl Iterat
 
 impl SearchPanel {
     pub(crate) fn query_text(&self) -> &str { &self.query }
+    pub(crate) fn replacement_text(&self) -> Option<&str> {
+        self.replacing.then_some(self.replacement.as_str())
+    }
+    pub(crate) fn reviewing_replacements(&self) -> bool {
+        self.replace_preview.is_some() || self.replace_job.is_some()
+    }
+
+    fn clear_replacement(&mut self) {
+        self.replace_job = None;
+        if let Some(plan) = self.replace_preview.take() {
+            self.saved_replace_selection = plan.save_selection();
+        }
+        self.replace_error = None;
+        self.replace_edited = Some(Instant::now());
+        self.confirm_scope = None;
+    }
 
     /// 次の描画で検索ボックスにフォーカスする。
     pub fn focus(&mut self) {
         self.focus_requested = true;
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, theme: &Theme, root: Option<&Path>) -> Vec<AppAction> {
+    pub(crate) fn focus_replace(&mut self) {
+        if !self.replacing {
+            self.replacing = true;
+            self.clear_replacement();
+        }
+        self.focus_requested = true;
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, theme: &Theme, root: Option<&Path>,
+        trusted: bool, auto_save: bool, dirty: &[PathBuf]) -> Vec<AppAction> {
         let mut actions = Vec::new();
         if self.root.as_deref() != root {
             self.root = root.map(Path::to_path_buf);
             self.clear();
+            self.saved_replace_selection.clear();
             self.edited = Some(Instant::now());
         }
         let ctx = ui.ctx().clone();
-        let enter = self.inputs(ui, theme);
+        let enter = self.inputs(ui, theme, trusted, auto_save);
 
         if root.is_none() {
             ui.add_space(8.0);
@@ -197,53 +247,93 @@ impl SearchPanel {
         }
         self.receive(&ctx);
         self.status(ui, theme);
+        if self.replacing && self.replace_ui(ui, theme, trusted, auto_save, dirty, &mut actions) {
+            return actions;
+        }
         self.result_list(ui, theme, &mut actions);
         actions
     }
 
-    /// 検索欄を描く。Enter が押されたら true。
-    fn inputs(&mut self, ui: &mut egui::Ui, theme: &Theme) -> bool {
+    /// VS Code-like compact search widget: the existing search options
+    /// remain next to the query, and a disclosure opens the replace field.
+    fn inputs(&mut self, ui: &mut egui::Ui, theme: &Theme, trusted: bool, auto_save: bool) -> bool {
+        use crate::i18n::t;
+        use crate::ui::icons::Icon;
         let id = query_id();
         let mut enter = false;
-        let edit = egui::TextEdit::singleline(&mut self.query)
-            .id(id)
-            .hint_text(crate::i18n::t("Search"))
-            .margin(vec2(8.0, 4.0))
-            .desired_width(f32::INFINITY);
-        let mut output = crate::ui::search_menu_edit::show(ui, id, edit);
-        let response = &output.response.response;
-        if std::mem::take(&mut self.focus_requested) {
-            response.request_focus();
-            use egui::text::{CCursor, CCursorRange};
-            let end = CCursor::new(self.query.chars().count());
-            output.state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), end)));
-            output.state.clone().store(ui.ctx(), id);
-        }
-        if response.changed() {
-            self.edited = Some(Instant::now());
-        }
-        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            enter = true;
-            response.request_focus();
-        }
-
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let icon = if self.replacing { Icon::ChevronDown } else { Icon::ChevronRight };
+            let tip = if self.replacing { t("Hide Replace") } else { t("Show Replace") };
+            if widgets::sized_icon_button(ui, theme, icon, &tip, vec2(18.0, 24.0), false).clicked() {
+                self.replacing = !self.replacing;
+                self.replace_focus_requested = self.replacing && !self.query.is_empty();
+                self.clear_replacement();
+            }
+
+            let width = (ui.available_width() - 70.0).max(32.0);
+            let edit = egui::TextEdit::singleline(&mut self.query)
+                .id(id).hint_text(t("Search")).margin(vec2(6.0, 4.0)).desired_width(width);
+            let mut output = crate::ui::search_menu_edit::show(ui, id, edit);
+            let response = &output.response.response;
+            if std::mem::take(&mut self.focus_requested) {
+                response.request_focus();
+                use egui::text::{CCursor, CCursorRange};
+                let end = CCursor::new(self.query.chars().count());
+                output.state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), end)));
+                output.state.clone().store(ui.ctx(), id);
+            }
+            if response.changed() {
+                self.clear_replacement();
+                self.saved_replace_selection.clear();
+                self.edited = Some(Instant::now());
+            }
+            if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                enter = true;
+                response.request_focus();
+            }
+
             for (index, (value, option, tip)) in [
                 (&mut self.case_sensitive, SearchOption::Case, crate::i18n::mark("Match Case")),
                 (&mut self.whole_word, SearchOption::Word, crate::i18n::mark("Match Whole Word")),
                 (&mut self.use_regex, SearchOption::Regex, crate::i18n::mark("Use Regular Expression")),
             ].into_iter().enumerate() {
-                let (_, rect) = ui.allocate_space(vec2(22.0, 20.0));
+                let (_, rect) = ui.allocate_space(vec2(21.0, 22.0));
                 if option_button(ui, rect, theme, id.with(("option", index)), option, &crate::i18n::t_dyn(tip), *value) {
                     *value = !*value;
                     changed = true;
                 }
             }
         });
+        if self.replacing {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.add_space(20.0);
+                let id = replacement_id();
+                let width = (ui.available_width() - 26.0).max(32.0);
+                let edit = egui::TextEdit::singleline(&mut self.replacement)
+                    .id(id).hint_text(t("Replace"))
+                    .margin(vec2(6.0, 4.0)).desired_width(width).char_limit(4096);
+                let output = crate::ui::search_menu_edit::show(ui, id, edit);
+                if std::mem::take(&mut self.replace_focus_requested) {
+                    output.response.response.request_focus();
+                }
+                if output.response.response.changed() { self.clear_replacement(); }
+                // This button only asks for scope confirmation. Actual edits
+                // cannot be applied from an incomplete or stale input state.
+                let can_confirm = trusted && !auto_save && self.confirm_scope.is_none()
+                    && self.replace_preview.as_ref().is_some_and(|p| p.selected_counts().0 != 0);
+                let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                if replacement_button(ui, theme, rect, id.with("replace-selected"), true,
+                    &t("Replace Selected"), can_confirm) {
+                    self.confirm_scope = Some(Scope::Selected);
+                }
+            });
+        }
         if changed {
             self.clear();
+            self.saved_replace_selection.clear();
             self.edited = Instant::now().checked_sub(DEBOUNCE);
             ui.ctx().request_repaint();
         }
@@ -251,11 +341,13 @@ impl SearchPanel {
     }
 
     fn clear(&mut self) {
+        self.clear_replacement();
         self.job = None;
         self.results.clear();
         self.total = 0;
         self.capped = false;
         self.finished = false;
+        self.search_complete = false;
         self.selected = None;
         self.error = None;
     }
@@ -311,6 +403,7 @@ impl SearchPanel {
                 Ok(Msg::Done { capped }) => {
                     self.capped = capped;
                     self.finished = true;
+                    self.search_complete = true;
                     self.job = None;
                     return;
                 }
@@ -356,6 +449,9 @@ impl SearchPanel {
                     for result in &mut self.results {
                         result.collapsed = !collapsed;
                     }
+                    if let Some(plan) = &mut self.replace_preview {
+                        for result in &mut plan.files { result.collapsed = !collapsed; }
+                    }
                 }
             }
         });
@@ -367,9 +463,247 @@ impl SearchPanel {
             ui.label(egui::RichText::new(notice).small().color(ui.visuals().warn_fg_color));
         }
         if refresh {
+            self.clear_replacement();
             self.edited = Instant::now().checked_sub(DEBOUNCE);
             ui.ctx().request_repaint();
         }
+    }
+
+
+    /// Automatically preview saved-file replacement matches after typing
+    /// pauses. The list stays in the search sidebar, not a second screen.
+    fn replace_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, trusted: bool, auto_save: bool,
+        dirty: &[PathBuf], actions: &mut Vec<AppAction>) -> bool {
+        use crate::i18n::{t, tf};
+        let can_preview = self.search_complete && self.edited.is_none() && self.error.is_none()
+            && !self.results.is_empty() && !self.capped
+            && !crate::ui::search_menu_edit::composing(ui.ctx(), query_id())
+            && !crate::ui::search_menu_edit::composing(ui.ctx(), replacement_id());
+        if can_preview && self.replace_preview.is_none() && self.replace_job.is_none() && self.replace_error.is_none() {
+            if self.replace_edited.is_none_or(|at| at.elapsed() >= DEBOUNCE) {
+                self.start_replacement(ui.ctx());
+            } else if let Some(at) = self.replace_edited {
+                ui.ctx().request_repaint_after(DEBOUNCE.saturating_sub(at.elapsed()));
+            }
+        }
+        if self.capped {
+            ui.label(egui::RichText::new(t("Refine the search before replacing.")).small().color(theme.text_dim));
+        }
+        if let Some(job) = &self.replace_job {
+            match job.rx.try_recv() {
+                Ok(Ok(mut plan)) => {
+                    for file in &mut plan.files {
+                        file.collapsed = self.results.iter().find(|r| r.path == file.path).is_some_and(|r| r.collapsed);
+                    }
+                    plan.restore_selection(&self.saved_replace_selection);
+                    self.replace_preview = Some(plan);
+                    self.replace_job = None;
+                }
+                Ok(Err(error)) => { self.replace_error = Some(error); self.replace_job = None; }
+                Err(TryRecvError::Disconnected) => {
+                    self.replace_error = Some(t("Replacement preview failed.").into_owned());
+                    self.replace_job = None;
+                }
+                Err(TryRecvError::Empty) => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(egui::RichText::new(t("Preview Replacements")).small().color(theme.text_dim));
+                    });
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    return false;
+                }
+            }
+        }
+        if let Some(error) = &self.replace_error {
+            ui.label(egui::RichText::new(error).small().color(theme.error));
+        }
+        let Some(plan) = &mut self.replace_preview else { return false };
+        let dirty_file = |file: &replace::FileChange| dirty.iter().any(|path| path == &file.path || path == &file.physical);
+        let blocked_file = |file: &replace::FileChange| file.stale || dirty_file(file);
+        let mut selection_changed = false;
+        for file in &mut plan.files {
+            if blocked_file(file) && file.selected_count() != 0 {
+                file.select_all(false);
+                selection_changed = true;
+            }
+        }
+        if selection_changed { self.confirm_scope = None; }
+
+        let eligible = trusted && !auto_save && can_preview;
+        let confirming = self.confirm_scope.is_some();
+        let selectable: usize = plan.files.iter().filter(|f| !blocked_file(f)).map(|f| f.matches.len()).sum();
+        let (_, selected_hits) = plan.selected_counts();
+        ui.horizontal_wrapped(|ui| {
+            let mut all = selected_hits == selectable && selectable > 0;
+            if ui.add_enabled(!confirming && selectable > 0, egui::Checkbox::new(&mut all, t("Select all"))
+                    .indeterminate(selected_hits > 0 && selected_hits < selectable)).changed() {
+                for file in &mut plan.files { file.select_all(all && !blocked_file(file)); }
+            }
+            ui.label(egui::RichText::new(replace::summary(plan, Scope::Selected)).small().color(theme.text_dim));
+        });
+        if !trusted {
+            ui.label(egui::RichText::new(t("Trust this folder to apply replacements.")).small().color(theme.error));
+        }
+        if auto_save {
+            ui.label(egui::RichText::new(t("Turn off Auto Save before applying replacements.")).small().color(theme.error));
+        }
+
+        // The compact confirmation is bound to the chosen scope and current
+        // preview. While it is visible, selection controls cannot broaden it.
+        if let Some(scope) = self.confirm_scope {
+            let (files, hits) = plan.scope_counts(scope);
+            let scope_ok = match scope {
+                Scope::Selected => plan.files.iter().all(|f| f.selected_count() == 0 || !blocked_file(f)),
+                Scope::File(f) | Scope::Match(f, _) => plan.files.get(f).is_some_and(|file| !blocked_file(file)),
+            };
+            let mut apply = false;
+            let mut cancel = false;
+            egui::Frame::new().fill(theme.widget_bg).stroke(egui::Stroke::new(1.0, theme.widget_border))
+                .corner_radius(4.0).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
+                    ui.label(egui::RichText::new(t("Replacement preview")).strong().color(theme.text));
+                    ui.label(egui::RichText::new(replace::summary(plan, scope)).small().color(theme.text));
+                    if let Scope::File(file_index) | Scope::Match(file_index, _) = scope
+                        && let Some(file) = plan.files.get(file_index) {
+                        let display = file.path.strip_prefix(&plan.root).unwrap_or(&file.path).display().to_string();
+                        ui.add(egui::Label::new(egui::RichText::new(&display).small().strong()).truncate()).on_hover_text(&display);
+                        if let Scope::Match(_, m) = scope && let Some(row) = file.matches.get(m) {
+                            ui.label(egui::RichText::new(tf("Ln {line}, Col {col}", &[("line", &row.line), ("col", &row.col)])).small().color(theme.text_dim));
+                        }
+                    }
+                    ui.label(egui::RichText::new(t("Changes open as unsaved editors. Review them, then Save or Save All.")).small().color(theme.text_dim));
+                    ui.horizontal_wrapped(|ui| {
+                        apply = ui.add_enabled_ui(eligible && scope_ok && files > 0 && hits > 0, |ui|
+                            widgets::compact_button_variant(ui, theme, &t("Apply to Unsaved Editors"), widgets::Variant::Primary)).inner.clicked();
+                        cancel = widgets::compact_button_variant(ui, theme, &t("Cancel"), widgets::Variant::Secondary).clicked();
+                    });
+                });
+            if cancel { self.confirm_scope = None; }
+            if apply {
+                match plan.prepare_scope(scope) {
+                    Ok(review) => {
+                        // Keep the visible list and other choices. Submitted
+                        // targets become stale immediately, even if preflight
+                        // later refuses them, and must be explicitly refreshed.
+                        plan.mark_submitted(&review);
+                        self.confirm_scope = None;
+                        actions.push(AppAction::ApplyWorkspaceReplace(Box::new(review)));
+                        return true;
+                    }
+                    Err(error) => { self.confirm_scope = None; self.replace_error = Some(error); }
+                }
+            }
+        }
+
+        let mut requested = None;
+        let row_count = plan.files.iter().map(|f| 1 + if f.collapsed { 0 } else { f.matches.len() }).sum::<usize>() + plan.excluded.len();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().id_salt("search_results").auto_shrink(false)
+            .show_rows(ui, ROW_HEIGHT, row_count, |ui, range| {
+                let mut first = 0;
+                for (f, file) in plan.files.iter_mut().enumerate() {
+                    let end = first + 1 + if file.collapsed { 0 } else { file.matches.len() };
+                    let blocked = blocked_file(file);
+                    let id = Id::unique(("replace_file", &file.path));
+                    for row in range.start.max(first)..range.end.min(end) {
+                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
+                        let y = rect.center().y;
+                        let x = rect.left();
+                        let right = rect.right();
+                        let painter = ui.painter();
+                        if ui.rect_contains_pointer(rect) {
+                            painter.rect_filled(rect, 2.0, theme.hover);
+                        }
+                        let button = egui::Rect::from_center_size(pos2(right - 10.0, y), vec2(20.0, ROW_HEIGHT));
+                        if row == first {
+                            if replacement_button(ui, theme, button, id.with("replace-file"), true, &t("Replace in File"),
+                                eligible && !blocked && !confirming) { requested = Some(Scope::File(f)); }
+                            let toggle = egui::Rect::from_min_max(rect.min, pos2(x + 14.0, rect.bottom()));
+                            let resp = ui.interact(toggle, id.with("collapse"), Sense::click());
+                            icons::chevron(ui.painter(), pos2(x + 6.0, y), !file.collapsed, theme.text_dim);
+                            if resp.clicked() { file.collapsed = !file.collapsed; }
+                            let mut all = file.selected_count() == file.matches.len();
+                            let mixed = file.selected_count() > 0 && !all;
+                            let check = egui::Rect::from_center_size(pos2(x + 22.0, y), vec2(18.0, ROW_HEIGHT));
+                            if replacement_checkbox(ui, theme, check, id.with("select-file"),
+                                (all, mixed), !confirming && !blocked, &t("Select file")) {
+                                all = !all;
+                                file.select_all(all);
+                            }
+                            let relative = file.path.strip_prefix(&plan.root).unwrap_or(&file.path);
+                            let name = relative.file_name().unwrap_or_default().to_string_lossy();
+                            let dir = relative.parent().map(|p| p.to_string_lossy()).unwrap_or_default();
+                            let title = if file.stale { format!("{name}  ·  {}", t("Refresh required")) }
+                                else if blocked { format!("{name}  ·  {}", t("Unsaved editor")) }
+                                else if dir.is_empty() { name.to_string() } else { format!("{name}  {dir}") };
+                            let cx = right - 35.0;
+                            icons::file(ui.painter(), pos2(x + 40.0, y), &name);
+                            let label_x = x + 51.0;
+                            let label = widgets::fit(ui.painter(), &title, FontId::proportional(12.5),
+                                if blocked || !file.selected { theme.text_dim } else { theme.text }, (cx - 13.0 - label_x).max(1.0));
+                            ui.painter().galley(pos2(label_x, y - label.size().y / 2.0), label, theme.text);
+                            widgets::badge(ui.painter(), pos2(cx, y), file.matches.len(), theme.badge_bg, theme.badge_fg);
+                            let title_rect = egui::Rect::from_min_max(pos2(x + 34.0, rect.top()), pos2(cx + 11.0, rect.bottom()));
+                            let response = ui.interact(title_rect, id.with("title"), Sense::click()).on_hover_text(relative.display().to_string());
+                            if response.clicked() { file.collapsed = !file.collapsed; }
+                        } else {
+                            let m = row - first - 1;
+                            if replacement_button(ui, theme, button, id.with(("replace-match", m)), false, &t("Replace this Match"),
+                                eligible && !blocked && !confirming) { requested = Some(Scope::Match(f, m)); }
+                            let mut selected = file.selected && file.matches[m].selected;
+                            let check = egui::Rect::from_center_size(pos2(x + 34.0, y), vec2(18.0, ROW_HEIGHT));
+                            if replacement_checkbox(ui, theme, check, id.with(("select-match", m)),
+                                (selected, false), !confirming && !blocked, &t("Select match")) {
+                                selected = !selected;
+                                file.matches[m].selected = selected;
+                                file.selected = file.matches.iter().any(|r| r.selected);
+                            }
+                            let item = &file.matches[m];
+                            let content = egui::Rect::from_min_max(pos2(x + 46.0, rect.top()), pos2(button.left() - 2.0, rect.bottom()));
+                            let galley = inline_replace_galley(ui.painter(), theme, file, item, selected, content.width().max(1.0));
+                            let at = pos2(content.left(), y - galley.size().y / 2.0);
+                            ui.painter().with_clip_rect(content.intersect(ui.clip_rect())).galley(at, galley, theme.text);
+                            let resp = ui.interact(content, id.with(("navigate-match", m)), if file.stale { Sense::hover() } else { Sense::click() }).on_hover_ui(|ui| {
+                                ui.label(tf("Ln {line}, Col {col}", &[("line", &item.line), ("col", &item.col)]));
+                                ui.label(egui::RichText::new(&item.before).color(theme.git_deleted));
+                                ui.label(egui::RichText::new(&item.after).color(theme.git_added));
+                            });
+                            if !file.stale && resp.clicked() {
+                                actions.push(AppAction::OpenFileAt { path: file.path.clone(), line: item.line, col: item.col });
+                            }
+                        }
+                    }
+                    first = end;
+                }
+                for (index, (path, reason)) in plan.excluded.iter().enumerate() {
+                    if !range.contains(&(first + index)) { continue; }
+                    let name = replace::visible_text(&path.strip_prefix(&plan.root).unwrap_or(path).to_string_lossy());
+                    ui.add(egui::Label::new(egui::RichText::new(tf("Skipped {file}: {reason}",
+                        &[("file", &name), ("reason", reason)])).small().color(theme.text_dim)).truncate());
+                }
+            });
+        for preview in &plan.files {
+            if let Some(result) = self.results.iter_mut().find(|r| r.path == preview.path) { result.collapsed = preview.collapsed; }
+        }
+        if let Some(scope) = requested { self.confirm_scope = Some(scope); }
+        true
+    }
+
+    fn start_replacement(&mut self, ctx: &egui::Context) {
+        self.clear_replacement();
+        self.replace_edited = None;
+        let Some(root) = self.root.clone() else { return };
+        let Ok(needle) = Needle::with_options(&self.query, self.case_sensitive, self.whole_word, self.use_regex) else { return };
+        let paths = self.results.iter().map(|f| f.path.clone()).collect();
+        let replacement = self.replacement.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (flag, ctx) = (cancel.clone(), ctx.clone());
+        let (tx, rx) = channel();
+        schedule_search(&self.workers, move || {
+            let result = replace::build(root, paths, &needle, &replacement, &flag);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.replace_job = Some(ReplaceJob { cancel, rx });
     }
 
     fn result_list(&mut self, ui: &mut egui::Ui, theme: &Theme, actions: &mut Vec<AppAction>) {
@@ -452,6 +786,97 @@ impl SearchPanel {
         }
         ui.ctx().request_repaint();
     }
+}
+
+fn replacement_button(ui: &mut egui::Ui, theme: &Theme, rect: egui::Rect, id: Id,
+    all: bool, tip: &str, enabled: bool) -> bool {
+    let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() })
+        .on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let color = if !enabled { theme.text_dim.gamma_multiply(0.4) }
+        else if response.hovered() { theme.text } else { theme.text_dim };
+    if enabled && response.hovered() { ui.painter().rect_filled(rect.shrink(1.0), 3.0, theme.selection); }
+    crate::editor::paint_replace_icon(ui.painter(), rect, all, color);
+    if response.has_focus() { widgets::focus_ring(ui.painter(), theme, rect.shrink(2.0), 3.0); }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip));
+    enabled && response.clicked()
+}
+
+fn replacement_checkbox(ui: &mut egui::Ui, theme: &Theme, rect: egui::Rect, id: Id,
+    state: (bool, bool), enabled: bool, tip: &str) -> bool {
+    let (checked, mixed) = state;
+    let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() })
+        .on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let square = egui::Rect::from_center_size(rect.center(), vec2(12.0, 12.0));
+    let color = if enabled { theme.text } else { theme.text_dim };
+    let fill = if response.hovered() && enabled { theme.hover } else { theme.widget_bg };
+    let painter = ui.painter();
+    painter.rect(square, 2.0, fill, egui::Stroke::new(1.0, theme.widget_border), egui::StrokeKind::Inside);
+    if checked || mixed {
+        let at = square.center();
+        let stroke = egui::Stroke::new(1.3, color);
+        if mixed { painter.line_segment([at - vec2(3.0, 0.0), at + vec2(3.0, 0.0)], stroke); }
+        else {
+            painter.line_segment([at + vec2(-3.0, 0.0), at + vec2(-0.8, 2.4)], stroke);
+            painter.line_segment([at + vec2(-0.8, 2.4), at + vec2(3.5, -2.8)], stroke);
+        }
+    }
+    if response.has_focus() { widgets::focus_ring(painter, theme, square, 2.0); }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, checked, tip));
+    enabled && response.clicked()
+}
+
+fn inline_piece(text: &str, limit: usize) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    for c in chars.by_ref().take(limit) {
+        match c {
+            '\n' => out.push('↵'),
+            '\t' => out.push('⇥'),
+            c if c.is_control() || crate::i18n::is_hidden(c) => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    if chars.next().is_some() { out.push('…'); }
+    out
+}
+
+fn inline_replace_galley(painter: &egui::Painter, theme: &Theme, file: &replace::FileChange,
+    row: &replace::PreviewRow, selected: bool, width: f32) -> Arc<egui::Galley> {
+    let before = &file.original[..row.old_span.start];
+    let begin = before.char_indices().rev().take_while(|(_, c)| *c != '\n').take(22)
+        .last().map_or(before.len(), |(i, _)| i);
+    let after = &file.original[row.old_span.end..];
+    let context = after.char_indices().take_while(|(_, c)| *c != '\n').take(65)
+        .last().map_or("", |(i, c)| &after[..i + c.len_utf8()]);
+    let mut prefix = inline_piece(&before[begin..], 22);
+    if begin > 0 && !before[..begin].ends_with('\n') { prefix.insert(0, '…'); }
+    let removed = inline_piece(&file.original[row.old_span.clone()], 80);
+    let inserted = inline_piece(&file.text[row.new_span.clone()], 80);
+    let suffix = inline_piece(context, 65);
+    let font = FontId::proportional(12.5);
+    let plain = format(font.clone(), theme.text_dim);
+    let old_color = if selected { theme.git_deleted } else { theme.text_dim };
+    let new_color = if selected { theme.git_added } else { theme.text_dim };
+    let mut old = format(font.clone(), old_color);
+    old.strikethrough = egui::Stroke::new(1.0, old_color);
+    if selected { old.background = old_color.gamma_multiply(0.14); }
+    let mut new = format(font.clone(), new_color);
+    if selected { new.background = new_color.gamma_multiply(0.16); }
+    let center = painter.layout_no_wrap(format!("{removed}{inserted}"), font.clone(), theme.text);
+    let prefix_width = painter.layout_no_wrap(prefix.clone(), font.clone(), theme.text_dim).size().x;
+    let reserve = (width - center.size().x - 8.0).max(0.0);
+    if prefix_width > reserve {
+        // In a narrow sidebar keep the pending edit at the left, not hidden
+        // behind context. The full before/after pair is always hoverable.
+        prefix.clear();
+    }
+    let mut job = LayoutJob::default();
+    job.append(&prefix, 0.0, plain.clone());
+    job.append(&removed, 0.0, old);
+    if !inserted.is_empty() { job.append(&inserted, 2.0, new); }
+    job.append(&suffix, 0.0, plain);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    painter.layout_job(job)
 }
 
 fn match_galley(painter: &egui::Painter, theme: &Theme, hit: &Match, width: f32) -> Arc<egui::Galley> {

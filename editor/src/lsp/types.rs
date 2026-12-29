@@ -116,6 +116,7 @@ pub enum LspEvent {
     Definition { id: RequestId, locations: Vec<Location> },
     SignatureHelp { id: RequestId, help: Option<SignatureHelp> },
     Formatting { id: RequestId, edits: Vec<TextChange>, success: bool },
+    Feature { id: RequestId, kind: super::features::FeatureKind, result: Option<serde_json::Value> },
     /// A selected Kotlin completion has offered one insertion; the editor still decides.
     KotlinEdit { id: RequestId },
     KotlinDone { id: RequestId },

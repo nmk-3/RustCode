@@ -748,6 +748,7 @@ fn rows_from_paragraphs(
                     size: vec2(0.0, paragraph.empty_paragraph_height),
                 }),
                 ends_with_newline: !is_last_paragraph,
+                folded: false,
             });
         } else {
             // Use precise cursor position for width instead of pixel-snapped
@@ -766,6 +767,7 @@ fn rows_from_paragraphs(
                         size: vec2(paragraph_width, 0.0),
                     }),
                     ends_with_newline: !is_last_paragraph,
+                    folded: false,
                 });
             } else {
                 line_break(&paragraph, job, &mut rows, elided);
@@ -829,6 +831,7 @@ fn line_break(
                         size: Vec2::ZERO,
                     }),
                     ends_with_newline: false,
+                    folded: false,
                 });
                 row_start_x += first_row_indentation;
                 first_row_indentation = 0.0;
@@ -856,6 +859,7 @@ fn line_break(
                         size: vec2(paragraph_max_x, 0.0),
                     }),
                     ends_with_newline: false,
+                    folded: false,
                 });
 
                 // Start a new row:
@@ -902,6 +906,7 @@ fn line_break(
                     size: vec2(paragraph_max_x - paragraph_min_x, 0.0),
                 }),
                 ends_with_newline: false,
+                folded: false,
             });
         }
     }
@@ -1306,6 +1311,7 @@ impl Galley {
         let formats = format_summary(&out.job);
         let mut scratch = BackgroundScratch::default();
         for placed in &mut out.rows {
+            if placed.folded { continue; }
             let ink = placed.visuals.mesh_bounds;
             let min_y = placed.pos.y + 0.0_f32.min(ink.min.y);
             let max_y = placed.pos.y + placed.size.y.max(ink.max.y);
@@ -1315,7 +1321,11 @@ impl Galley {
                 // Rebuild only visible paragraphs (also cached by egui). Keep
                 // authoritative global PlacedRow positions/newlines unchanged.
                 let Some(actual) = reconstructed_row(placed,&out.job,fonts) else {
-                    *galley = fonts.layout_job((*out.job).clone());
+                    let eager = fonts.layout_job((*out.job).clone());
+                    let folded = out.folded_editor_lines();
+                    *galley = if folded.is_empty() { eager } else {
+                        Arc::new(eager.fold_editor_lines(&folded))
+                    };
                     return;
                 };
                 out.num_vertices += actual.visuals.mesh.vertices.len();

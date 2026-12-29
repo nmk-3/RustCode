@@ -5,6 +5,23 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      enable_go_companion:
+        description: Enable only with verified matching companion release artifacts
+        type: boolean
+        default: false
+      enable_ruby_companion:
+        description: Enable only verified matching Linux Ruby runtime and corresponding sources
+        type: boolean
+        default: false
+      enable_ruby_windows_companion:
+        description: Enable only verified matching Windows Ruby runtime, source and native proof
+        type: boolean
+        default: false
+      enable_kotlin_windows_review:
+        description: Enable Windows Kotlin only after same-tag hosted native review
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -87,6 +104,57 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.enable_go_companion }}
+        with:
+          name: RustCode-Go-companions
+          path: ${{ runner.temp }}/rustcode-go-companions
+      - name: Bind Windows companion to this production release
+        if: ${{ inputs.enable_go_companion }}
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { throw 'Go companion is release-tag-only.' }
+          $directory = Join-Path $env:RUNNER_TEMP 'rustcode-go-companions'
+          python scripts/lsp/verify_gopls_companion.py $directory --tag $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) { throw 'Go companion verification failed.' }
+          "RUSTCODE_RELEASE_TAG=$env:GITHUB_REF_NAME" >> $env:GITHUB_ENV
+          "RUSTCODE_GO_COMPANION_TAG=$env:GITHUB_REF_NAME" >> $env:GITHUB_ENV
+          "RUSTCODE_GO_COMPANION_FILE=$(Join-Path $directory 'RustCode-gopls-v0.24.0-go1.27.5-windows-x86_64.zip')" >> $env:GITHUB_ENV
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.enable_ruby_windows_companion }}
+        with:
+          name: Ruby-Windows-review-companion
+          path: ${{ runner.temp }}/rustcode-ruby-windows-companion
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.enable_ruby_windows_companion }}
+        with:
+          name: Ruby-Windows-native-proof
+          path: ${{ runner.temp }}/rustcode-ruby-windows-proof
+      - name: Bind Windows Ruby companion and native proof to this production release
+        if: ${{ inputs.enable_ruby_windows_companion }}
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { throw 'Ruby companion is release-tag-only.' }
+          $directory = Join-Path $env:RUNNER_TEMP 'rustcode-ruby-windows-companion'
+          $proof = Join-Path $env:RUNNER_TEMP 'rustcode-ruby-windows-proof/ruby-windows-native-proof.txt'
+          python scripts/lsp/verify_ruby_windows_companion.py $directory --tag $env:GITHUB_REF_NAME --require-native-proof $proof
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Ruby companion verification failed.' }
+          "RUSTCODE_RELEASE_TAG=$env:GITHUB_REF_NAME" >> $env:GITHUB_ENV
+          "RUSTCODE_RUBY_COMPANION_TAG=$env:GITHUB_REF_NAME" >> $env:GITHUB_ENV
+          "RUSTCODE_RUBY_COMPANION_FILE=$(Join-Path $directory 'RustCode-Ruby-3.4.13-windows-x86_64.zip')" >> $env:GITHUB_ENV
+          "RUSTCODE_RUBY_COMPANION_SOURCE_FILE=$(Join-Path $directory 'RustCode-Ruby-3.4.13-windows-x86_64-source.zip')" >> $env:GITHUB_ENV
+          "RUSTCODE_RUBY_COMPANION_MANIFEST_FILE=$(Join-Path $directory 'manifest.json')" >> $env:GITHUB_ENV
+          "RUSTCODE_RUBY_COMPANION_NATIVE_PROOF_FILE=$proof" >> $env:GITHUB_ENV
+      - name: Verify exact Windows Kotlin runtime natively before release build
+        if: ${{ inputs.enable_kotlin_windows_review }}
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { throw 'Kotlin native release review requires a tag.' }
+          $directory = Join-Path $env:RUNNER_TEMP 'RustCode Kotlin native review'
+          python -B scripts/lsp/smoke_kotlin_windows_review.py $directory --release-tag $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Kotlin native release review failed.' }
+          "RUSTCODE_RELEASE_TAG=$env:GITHUB_REF_NAME" >> $env:GITHUB_ENV
+          "RUSTCODE_KOTLIN_WINDOWS_RECEIPT=$(Join-Path $directory 'kotlin-native-review.txt')" >> $env:GITHUB_ENV
       - name: Build Windows x64 packages
         shell: pwsh
         run: |
@@ -126,6 +194,34 @@ jobs:
             mesa-vulkan-drivers libgl1-mesa-dri libegl1 libgl1 xvfb xauth xdotool
           rustup update stable --no-self-update
           rustup default stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.enable_go_companion }}
+        with:
+          name: RustCode-Go-companions
+          path: ${{ runner.temp }}/rustcode-go-companions
+      - name: Bind Linux companion to this production release
+        if: ${{ inputs.enable_go_companion }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_TYPE" = tag
+          directory="$RUNNER_TEMP/rustcode-go-companions"
+          python3 scripts/lsp/verify_gopls_companion.py "$directory" --tag "$GITHUB_REF_NAME"
+          printf '%s\n' "RUSTCODE_RELEASE_TAG=$GITHUB_REF_NAME" "RUSTCODE_GO_COMPANION_TAG=$GITHUB_REF_NAME"             "RUSTCODE_GO_COMPANION_FILE=$directory/RustCode-gopls-v0.24.0-go1.27.5-linux-x86_64.zip" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.enable_ruby_companion }}
+        with:
+          name: RustCode-Ruby-companion
+          path: ${{ runner.temp }}/rustcode-ruby-companion
+      - name: Bind Linux Ruby companion and corresponding sources to this production release
+        if: ${{ inputs.enable_ruby_companion }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_TYPE" = tag
+          directory="$RUNNER_TEMP/rustcode-ruby-companion"
+          python3 scripts/lsp/verify_ruby_companion.py "$directory" --tag "$GITHUB_REF_NAME"
+          printf '%s\n' "RUSTCODE_RELEASE_TAG=$GITHUB_REF_NAME" "RUSTCODE_RUBY_COMPANION_TAG=$GITHUB_REF_NAME" "RUSTCODE_RUBY_COMPANION_FILE=$directory/RustCode-Ruby-3.4.13-linux-x86_64.tar.gz" >> "$GITHUB_ENV"
       - name: Build Linux x86-64 portable archive
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then export RUSTCODE_RELEASE_TAG="$GITHUB_REF_NAME"; fi

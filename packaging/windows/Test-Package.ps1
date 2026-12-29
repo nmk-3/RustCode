@@ -58,6 +58,13 @@ function Test-LanguageDefinitions {
     }
 }
 Test-LanguageDefinitions
+$installerScript = Get-Content -LiteralPath "$PSScriptRoot\RustCode.iss" -Raw -Encoding UTF8
+if (!$installerScript.Contains('Name: "languageservers";') -or
+    !$installerScript.Contains("WizardIsTaskSelected('languageservers')") -or
+    !$installerScript.Contains('Parameters: "{code:LanguageServerLaunchParameters}"') -or
+    !$installerScript.Contains('Flags: nowait postinstall skipifsilent runasoriginaluser')) {
+    throw 'Language server setup must remain an opt-in review in the original user, never a silent install.'
+}
 
 function Test-ArchiveOnlyFiles([string] $Folder, [switch] $Absent) {
     foreach ($relative in $archiveOnlyFiles) {

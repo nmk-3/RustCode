@@ -28,6 +28,12 @@ impl Lang {
         offside: false,
     };
 
+    /// Folding uses matched lexical braces or existing offside scopes, not
+    /// arbitrary braces in plain text or Markdown prose.
+    pub fn folding_supported(&self) -> bool {
+        self.offside || self.block == Some(("/*", "*/"))
+    }
+
     /// `key` は拡張子(なければファイル名)の小文字。
     pub fn for_key(key: &str) -> Self {
         const C_LIKE: Lang = Lang { line: &["//"], block: Some(("/*", "*/")), quotes: b"\"'", ..Lang::PLAIN };

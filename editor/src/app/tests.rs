@@ -1534,3 +1534,97 @@ fn review_plugin_a2_1_diagnostic_open_normalizes_only_safe_physical_spelling() {
         assert_ne!(physical.canonicalize().unwrap(), unrelated.canonicalize().unwrap());
     }
 }
+
+#[test]
+fn workspace_replace_selected_buffers_are_unsaved_and_undoable() {
+    use crate::commands::AppAction;
+    let fixtures = TempDir::new("batch-replace");
+    let a = fixtures.file("a.txt", "foo\r\nfoo\r\n");
+    let b = fixtures.file("b.txt", "foo");
+    let c = fixtures.file("c.txt", "foo");
+    let mut h = Harness::new();
+    h.app.explorer.set_root(fixtures.0.clone());
+    h.app.open_file(&a);
+    h.idle();
+    let mut plan = crate::search::replace::fixture_plan(fixtures.0.clone(), vec![a.clone(), b.clone(), c.clone()]);
+    plan.files[2].selected = false;
+    h.app.handle_action(AppAction::ApplyWorkspaceReplace(Box::new(plan)), &h.ctx);
+    h.idle();
+    let find = |h: &Harness, path: &std::path::Path| h.app.docs.iter().position(|d| d.path.as_deref() == Some(path));
+    let i = find(&h, &a).unwrap();
+    let j = find(&h, &b).unwrap();
+    assert_eq!(h.doc(i), "bar\nbar\n");
+    assert_eq!(h.doc(j), "bar");
+    assert!(find(&h, &c).is_none());
+    assert!(h.app.docs[i].is_dirty() && h.app.docs[j].is_dirty());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "foo\r\nfoo\r\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "foo");
+    // The explicitly reviewed external edit must not become a disk write
+    // just because Auto Save is enabled after applying the preview.
+    h.app.settings.auto_save = true;
+    std::thread::sleep(Duration::from_millis(1100));
+    h.idle();
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "foo\r\nfoo\r\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "foo");
+    h.app.settings.auto_save = false;
+    assert!(h.app.save_all());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "bar\r\nbar\r\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "bar");
+    assert_eq!(std::fs::read_to_string(&c).unwrap(), "foo");
+    let id = h.app.docs[i].id;
+    h.app.activate_doc(id);
+    h.idle();
+    h.press(Key::Z, CTRL);
+    h.idle();
+    assert_eq!(h.doc(i), "foo\nfoo\n");
+}
+
+#[test]
+fn workspace_replace_refuses_entire_selection_on_stale_disk_dirty_buffer_or_autosave() {
+    use crate::commands::AppAction;
+    for scenario in ["disk", "dirty", "autosave", "trust"] {
+        let fixtures = TempDir::new("batch-replace-safety");
+        let a = fixtures.file("a.txt", "foo");
+        let b = fixtures.file("b.txt", "foo");
+        let mut h = Harness::new();
+        h.app.explorer.set_root(fixtures.0.clone());
+        h.app.open_file(&b);
+        h.idle();
+        let plan = crate::search::replace::fixture_plan(fixtures.0.clone(), vec![a.clone(), b.clone()]);
+        match scenario {
+            "disk" => std::fs::write(&b, "new").unwrap(),
+            "dirty" => h.app.docs[1].text = "unsaved".to_owned(),
+            "autosave" => h.app.settings.auto_save = true,
+            "trust" => h.app.trust = crate::trust::Trust::load(None),
+            _ => unreachable!(),
+        }
+        h.app.handle_action(AppAction::ApplyWorkspaceReplace(Box::new(plan)), &h.ctx);
+        assert_eq!(h.app.docs.len(), 2, "{scenario}");
+        assert_eq!(h.doc(1), if scenario == "dirty" { "unsaved" } else { "foo" }, "{scenario}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "foo", "{scenario}");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), if scenario == "disk" { "new" } else { "foo" }, "{scenario}");
+    }
+}
+
+#[test]
+fn workspace_replace_one_hit_applies_only_the_reviewed_occurrence() {
+    use crate::commands::AppAction;
+    use crate::search::replace::Scope;
+    let dir = TempDir::new("workspace-replace-one-hit");
+    let a = dir.file("a.txt", "foo foo\nfoo");
+    let b = dir.file("b.txt", "foo");
+    let mut h = Harness::new();
+    h.app.explorer.set_root(dir.0.clone());
+    h.app.open_file(&a);
+    h.idle();
+    let plan = crate::search::replace::fixture_plan(dir.0.clone(), vec![a.clone(), b.clone()]);
+    let chosen = plan.prepare_scope(Scope::Match(0, 1)).unwrap();
+    h.app.handle_action(AppAction::ApplyWorkspaceReplace(Box::new(chosen)), &h.ctx);
+    h.idle();
+    assert_eq!(h.doc(1), "foo bar\nfoo");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "foo foo\nfoo");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "foo");
+    assert!(h.app.save_all());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "foo bar\nfoo");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "foo");
+}

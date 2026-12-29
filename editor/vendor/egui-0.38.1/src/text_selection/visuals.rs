@@ -68,6 +68,7 @@ fn paint_selection_rows(
 
     for ri in min.row..=max.row {
         let placed_row = &mut galley.rows[ri];
+        if placed_row.folded { continue; }
         if let Some((top, bottom)) = clip_y {
             // Include both the full-height selection background and any glyph
             // or decoration overhang before making a private copy of the row.

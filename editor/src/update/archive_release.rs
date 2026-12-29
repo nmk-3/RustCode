@@ -157,7 +157,7 @@ pub(super) fn latest(current: &str, kind: ArchiveKind) -> Result<Option<ArchiveR
     parse(&json, current, kind)
 }
 
-fn github_asset(location: &str) -> bool {
+pub(super) fn github_asset(location: &str) -> bool {
     location.parse::<ureq::http::Uri>().is_ok_and(|uri| {
         uri.scheme_str() == Some("https")
             && uri

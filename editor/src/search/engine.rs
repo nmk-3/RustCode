@@ -67,6 +67,7 @@ pub struct Needle {
     /// 単語単位や正規表現の検索。Some のときはこちらで探す。
     pattern: Option<regex::Regex>,
     whole_word: bool,
+    is_regex: bool,
 }
 
 /// 文字数が変わらない簡易的な小文字化(列番号がずれないようにする)。
@@ -83,13 +84,14 @@ impl Needle {
         } else {
             text.to_owned()
         };
-        Self { case_sensitive, text, folded, pattern: None, whole_word: false }
+        Self { case_sensitive, text, folded, pattern: None, whole_word: false, is_regex: false }
     }
 
     /// 単語単位・正規表現の指定を反映する。正規表現が不正なら理由を返す。
     pub fn with_options(text: &str, case_sensitive: bool, whole_word: bool, is_regex: bool) -> Result<Self, String> {
         let mut needle = Self::new(text, case_sensitive);
         needle.whole_word = whole_word;
+        needle.is_regex = is_regex;
         if text.is_empty() || (!whole_word && !is_regex) {
             return Ok(needle);
         }
@@ -165,6 +167,81 @@ impl Needle {
             }
         }
     }
+}
+
+
+/// Exactly the workspace search engine's line-local and non-overlapping match
+/// semantics, with bounded expansion and a before/after preview per match.
+pub(super) fn replacement_text(
+    text: &str, needle: &Needle, replacement: &str, limit: usize, cancel: &AtomicBool,
+) -> Result<(String, Vec<super::replace::PreviewRow>), String> {
+    const MAX: usize = crate::document::MAX_FILE_BYTES as usize;
+    let normalized = needle.pattern.as_ref().filter(|_| needle.is_regex)
+        .map(|regex| crate::editor::normalize_replacement(replacement, regex));
+    let mut out = String::with_capacity(text.len());
+    let mut rows = Vec::new();
+    let mut scratch = Vec::new();
+    let mut hits = Vec::new();
+    let mut total_hits = 0usize;
+    let mut line_start = 0;
+    let append = |out: &mut String, s: &str| {
+        if s.len() > MAX.saturating_sub(out.len()) {
+            return Err(t("Replacement would create an unsupported or oversized file.").into_owned());
+        }
+        out.push_str(s);
+        Ok(())
+    };
+    for (index, line) in text.split('\n').enumerate() {
+        if cancel.load(Ordering::Relaxed) { return Err(t("Cancelled").into_owned()); }
+        if index != 0 { append(&mut out, "\n")?; }
+        needle.find(line, limit.saturating_sub(total_hits), &mut scratch, &mut hits, cancel);
+        total_hits += hits.len();
+        if total_hits >= limit { return Err(t("Too many results. Refine your search.").into_owned()); }
+        if cancel.load(Ordering::Relaxed) { return Err(t("Cancelled").into_owned()); }
+        let mut byte = 0;
+        let mut chars = 0;
+        for &(start, len) in &hits {
+            if rows.len() >= limit { return Err(t("Too many results. Refine your search.").into_owned()); }
+            let at = byte + line[byte..].char_indices().nth(start - chars).map_or(line.len() - byte, |(i, _)| i);
+            let end = at + line[at..].char_indices().nth(len).map_or(line.len() - at, |(i, _)| i);
+            append(&mut out, &line[byte..at])?;
+            let mut expanded = String::new();
+            let value = if let (Some(pattern), Some(normalized)) = (&needle.pattern, &normalized) {
+                // Bound allocation BEFORE captures.expand (one group may be
+                // referenced repeatedly, even when the template is short).
+                if normalized.len().saturating_mul(end - at + 1) > MAX {
+                    return Err(t("Replacement would create an unsupported or oversized file.").into_owned());
+                }
+                let caps = pattern.captures_at(line, at).ok_or_else(|| t("File changed during preview.").into_owned())?;
+                if caps.get(0).is_none_or(|m| m.start() != at || m.end() != end) {
+                    return Err(t("File changed during preview.").into_owned());
+                }
+                caps.expand(normalized, &mut expanded);
+                expanded.as_str()
+            } else { replacement };
+            let target_start = out.len();
+            append(&mut out, value)?;
+            if &line[at..end] != value {
+                let (before, _) = preview(line, at, start, len, (0, 0));
+                let prefix = line[..at].char_indices().rev().nth(PREVIEW_BEFORE - 1).map_or(0, |(i, _)| i);
+                let mut after = if prefix > 0 { String::from("…") } else { String::new() };
+                let mut rest = line[prefix..at].chars().chain(value.chars()).chain(line[end..].chars());
+                for c in rest.by_ref().take(PREVIEW_CHARS) {
+                    after.push(match c { '\n' => '↵', '\t' => '⇥', c if c.is_control() => ' ', c => c });
+                }
+                if rest.next().is_some() { after.push('…'); }
+                rows.push(super::replace::PreviewRow { line: index + 1, col: start + 1,
+                    old_span: line_start + at..line_start + end, new_span: target_start..out.len(),
+                    before: super::replace::visible_text(&before), after: super::replace::visible_text(&after),
+                    selected: true });
+            }
+            byte = end;
+            chars = start + len;
+        }
+        append(&mut out, &line[byte..])?;
+        line_start += line.len() + 1;
+    }
+    Ok((out, rows))
 }
 
 /// Compute the indentation once per matching line, never beyond its last match.
@@ -476,5 +553,32 @@ mod option_tests {
         assert!(Needle::with_options("foo)(bar", false, true, true).is_err());
         assert!(Needle::with_options("foo|bar", false, true, true).is_ok());
         assert!(decode(b"\xEF\xBB\xBF\x82\xa0").is_none());
+    }
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+    #[test]
+    fn workspace_regex_replacement_matches_search_and_expands_groups() {
+        let text = "日本 a12 b345\ncat concat cat\n";
+        let needle = Needle::with_options(r"([a-z])(\d+)", true, false, true).unwrap();
+        let (new, rows) = replacement_text(text, &needle, "$2-$1", 2001, &AtomicBool::new(false)).unwrap();
+        assert_eq!(new, "日本 12-a 345-b\ncat concat cat\n");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].before.contains("a12") && rows[0].after.contains("12-a"));
+        let needle = Needle::with_options("cat", true, true, false).unwrap();
+        let (new, rows) = replacement_text(text, &needle, "$1", 2001, &AtomicBool::new(false)).unwrap();
+        assert_eq!(new, "日本 a12 b345\n$1 concat $1\n");
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn workspace_replacement_caps_regex_expansion_and_match_count() {
+        let needle = Needle::with_options("(.+)", true, false, true).unwrap();
+        let text = "a".repeat(1024 * 1024);
+        assert!(replacement_text(&text, &needle, &"$1".repeat(100), 2001, &AtomicBool::new(false)).is_err());
+        let needle = Needle::new("a", true);
+        assert!(replacement_text("aaaa", &needle, "b", 4, &AtomicBool::new(false)).is_err());
     }
 }

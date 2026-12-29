@@ -34,11 +34,20 @@ impl App {
                 Frame::new().inner_margin(margin).show(ui, |ui| {
                     actions.extend(match view {
                         View::Explorer => {
+                            self.outline_sidebar(ui);
                             self.explorer.plugin_menus = self.plugins.menus();
                             self.explorer.diagnostics = self.diagnostic_marks();
                             self.explorer.ui(ui, &self.theme, active.as_deref(), &mut self.git, self.settings.colored_folders)
                         }
-                        View::Search => self.search.ui(ui, &self.theme, self.explorer.root()),
+                        View::Search => {
+                            let reviewing = self.search.reviewing_replacements();
+                            let dirty = if reviewing {
+                                self.docs.iter().enumerate().filter(|(i, _)| self.changed_after_save(*i))
+                                    .filter_map(|(_, doc)| doc.path.clone()).collect::<Vec<_>>()
+                            } else { Vec::new() };
+                            let trusted = reviewing && self.explorer.root().is_some_and(|root| self.trust.trusted(root));
+                            self.search.ui(ui, &self.theme, self.explorer.root(), trusted, self.settings.auto_save, &dirty)
+                        },
                         View::Scm => self.git.sidebar_ui(ui, &self.theme),
                         View::Extensions => self.plugins.extensions_ui(ui, &self.theme),
                         View::Plugin(key) => self.plugin_view_ui(ui, key),

@@ -87,6 +87,7 @@ impl Rows {
                 break;
             }
             let row = &galley.rows[i];
+            if row.folded { continue; }
             let count = row.char_count_excluding_newline().0;
             let from = range.start.saturating_sub(start).min(count);
             let to = (range.end - start).min(count);
@@ -120,7 +121,7 @@ pub fn gutter(
 ) {
     let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
     for i in Rows::visible(galley, origin, rect) {
-        if i > 0 && rows.lines[i - 1] == rows.lines[i] {
+        if galley.rows[i].folded || (i > 0 && rows.lines[i - 1] == rows.lines[i]) {
             continue;
         }
         let line = rows.lines[i];
@@ -150,6 +151,7 @@ pub fn line_markers(
     }
     let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
     for i in Rows::visible(galley, origin, rect) {
+        if galley.rows[i].folded { continue; }
         let line = rows.lines[i] + 1;
         let first_row = i == 0 || rows.lines[i - 1] != rows.lines[i];
         let row = galley.rows[i].rect().translate(origin.to_vec2());
@@ -185,6 +187,7 @@ pub struct Scroll {
     pub offset: f32,
     pub view: f32,
     pub content: f32,
+    pub folded: bool,
 }
 
 /// Layout row/column endpoints captured at the actual clipped text paint,
@@ -249,7 +252,13 @@ pub(super) fn minimap(
 ) -> Option<f32> {
     let response = ui.interact(rect, ui.scope_id().with("rustcode-minimap"), Sense::click_and_drag());
     let max_scroll = (scroll.content - scroll.view).max(0.0);
-    let content = galley.rows.len() as f32 * MINI_ROW;
+    let visible_rows = scroll.folded.then(|| {
+        galley.rows.iter().enumerate().filter_map(|(i,r)| (!r.folded).then_some(i)).collect::<Vec<_>>()
+    });
+    let row_count = visible_rows.as_ref().map_or(galley.rows.len(), Vec::len);
+    let source_row = |i| visible_rows.as_ref().map_or(i, |rows| rows[i]);
+    let mapped = |i| visible_rows.as_ref().map_or(i, |rows| rows.partition_point(|r| *r < i));
+    let content = row_count as f32 * MINI_ROW;
     let overflow = (content - rect.height()).max(0.0);
     let ratio = if max_scroll > 0.0 { (scroll.offset / max_scroll).clamp(0.0, 1.0) } else { 0.0 };
     let shift = ratio * overflow;
@@ -258,12 +267,12 @@ pub(super) fn minimap(
 
     let painter = ui.painter_at(rect);
     let first = (shift / MINI_ROW) as usize;
-    let last = (first + (rect.height() / MINI_ROW) as usize + 2).min(galley.rows.len());
+    let last = (first + (rect.height() / MINI_ROW) as usize + 2).min(row_count);
     let scale = 1.0 / char_width.max(1.0);
     let mut mesh = Mesh::default();
     for (rows, color) in highlights {
-        let from = rows.start.max(first);
-        let to = rows.end.min(last);
+        let from = mapped(rows.start).max(first);
+        let to = mapped(rows.end).min(last);
         if from < to {
             let top = rect.top() + from as f32 * MINI_ROW - shift;
             let bottom = rect.top() + to as f32 * MINI_ROW - shift;
@@ -271,8 +280,10 @@ pub(super) fn minimap(
         }
     }
     let mut fallback_galley = None;
-    for (i, row) in galley.rows.iter().enumerate().take(last).skip(first) {
-        let y = rect.top() + i as f32 * MINI_ROW - shift;
+    for visual in first..last {
+        let i = source_row(visual);
+        let row = &galley.rows[i];
+        let y = rect.top() + visual as f32 * MINI_ROW - shift;
         // 同じ色で続く文字は 1 つの矩形にまとめる。
         let mut run: Option<(f32, f32, Color32)> = None;
         let mut flush = |run: Option<(f32, f32, Color32)>| {
@@ -626,7 +637,7 @@ fn evening_review_real_minimap_mesh_matches_eager_for_rich_rows() {
                 if selected { paint_text_selection(&mut galley,&visuals,&range,None); }
                 None
             };
-            let scroll=Scroll{offset,view:80.,content:galley.size().y};
+            let scroll=Scroll{offset,view:80.,content:galley.size().y,folded:false};
             minimap(ui,rect,theme,&galley,scroll,19.0,8.0,&mut None,&[],painted);
         });
         // The test compares mesh geometry without a renderer to apply font textures.

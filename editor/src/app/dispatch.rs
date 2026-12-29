@@ -45,7 +45,7 @@ impl App {
         let handled = self.run_app_command(id, ctx)
             || self.run_editor_command(id)
             || self.run_git_command(id, ctx)
-            || self.run_lsp_command(id);
+            || self.run_lsp_command(id, ctx);
         if !handled {
             self.notify(tf("Unknown command: {id}", &[("id", &id)]));
         }
@@ -301,6 +301,10 @@ impl App {
                 self.sidebar = Some(View::Search);
                 self.search.focus();
             }
+            "view.replace" => {
+                self.sidebar = Some(View::Search);
+                self.search.focus_replace();
+            }
             "view.scm" => self.sidebar = Some(View::Scm),
             "view.extensions" => self.sidebar = Some(View::Extensions),
             "view.problems" => self.show_panel(BottomTab::Problems),
@@ -453,6 +457,7 @@ impl App {
                     self.request(EditorRequest::GotoPosition { line, col });
                 }
             }
+            AppAction::ApplyWorkspaceReplace(plan) => self.apply_workspace_replace(*plan, ctx),
             AppAction::OpenPluginDiagnosticAt { path, line, col } => {
                 if self.open_plugin_diagnostic(&path) {
                     self.request(EditorRequest::GotoPosition { line, col });
@@ -511,7 +516,7 @@ impl App {
 
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let key_down = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
-        if !key_down || self.dialog.is_some() {
+        if !key_down || self.dialog.is_some() || self.lsp_feature_blocks_editor() {
             return;
         }
         // エクスプローラーの削除確認のような、ほかのモーダルの下でも効かせない。

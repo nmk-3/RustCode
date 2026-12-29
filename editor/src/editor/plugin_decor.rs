@@ -75,7 +75,7 @@ pub(super) fn visible<'a>(
 fn line_rects<'p, 'a>(page: &'p Page<'a>, lines: (usize, usize)) -> impl Iterator<Item = Rect> + use<'p, 'a> {
     page.visible
         .clone()
-        .filter(move |&i| (lines.0..=lines.1).contains(&page.rows.lines[i]))
+        .filter(move |&i| !page.galley.rows[i].folded && (lines.0..=lines.1).contains(&page.rows.lines[i]))
         .map(|i| {
             let row = page.galley.rows[i].rect().translate(page.origin.to_vec2());
             Rect::from_x_y_ranges(page.clip.x_range(), row.y_range())
@@ -111,7 +111,7 @@ pub(super) fn background(shapes: &mut Vec<Shape>, page: &Page, theme: &Theme, pl
 
 /// その論理行の、最初(`last` なら最後)の表示行の矩形。
 fn row_of_line(page: &Page, line: usize, last: bool) -> Option<Rect> {
-    let mut rows = page.visible.clone().filter(|&i| page.rows.lines[i] == line);
+    let mut rows = page.visible.clone().filter(|&i| !page.galley.rows[i].folded && page.rows.lines[i] == line);
     let row = if last { rows.next_back() } else { rows.next() }?;
     // 折り返した行の途中が画面の端にある場合は、最初や最後の行ではない。
     let outer = if last { row + 1 } else { row.wrapping_sub(1) };

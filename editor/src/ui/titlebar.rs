@@ -205,7 +205,9 @@ impl App {
             "file.save" | "file.saveAs" => has_file,
             "file.close" | "file.closeAll" => has_tabs,
             "file.closeFolder" | "run.build" | "run.test" => has_folder,
-            "markdown.preview" | "editor.goToDefinition" | "editor.formatDocument" => has_text,
+            "markdown.preview" | "editor.goToDefinition" | "editor.formatDocument"
+            | "editor.findReferences" | "editor.documentSymbols" | "editor.workspaceSymbols"
+            | "editor.renameSymbol" | "editor.quickFix" => has_text,
             id if id.starts_with("edit.") => has_text || id == "edit.copy" || id == "edit.paste",
             _ => true,
         }

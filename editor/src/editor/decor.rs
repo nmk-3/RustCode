@@ -102,12 +102,21 @@ pub fn indent_guides(
     char_width: f32,
     theme: &Theme,
 ) {
-    let Some((first, last)) = page.lines() else { return };
+    if page.lines().is_none() { return; }
     let active = active_guide(analysis, text, caret_line, tab_size, offside);
-    let depths: Vec<usize> = (first..=last).map(|l| depth(analysis, text, l, tab_size, offside)).collect();
+    // Hidden rows may span thousands of logical lines in one small viewport.
+    // Compute indentation only for the visible rows, reusing wrapped lines.
+    let mut previous = None;
     for i in page.visible.clone() {
+        if page.galley.rows[i].folded { continue; }
         let line = page.rows.lines[i];
-        let Some(&width) = depths.get(line - first) else { continue };
+        let width = if let Some((_,w)) = previous.filter(|(l,_)| *l == line) {
+            w
+        } else {
+            let w = depth(analysis, text, line, tab_size, offside);
+            previous = Some((line,w));
+            w
+        };
         let row = page.galley.rows[i].rect().translate(page.origin.to_vec2());
         for column in (0..width).step_by(tab_size.max(1)) {
             let x = (page.origin.x + page.galley.rows[i].pos.x + column as f32 * char_width).round() + 0.5;
@@ -135,6 +144,7 @@ pub fn whitespace(
     let stroke = Stroke::new(1.0, theme.whitespace);
     for i in page.visible.clone() {
         let row = &page.galley.rows[i];
+        if row.folded { continue; }
         let start = page.rows.start_of(i);
         let origin = page.origin + vec2(row.pos.x, row.pos.y);
         let y = origin.y + row.size.y / 2.0;

@@ -23,6 +23,7 @@ pub(crate) enum Dialog {
     /// プラグインの権限の確認。`since` は出した時刻。
     Permission { request: ReviewRequest, since: f64 },
     About,
+    LanguageServers(Box<super::lsp_install::Panel>),
     /// フォルダーを信頼するかの確認。
     Trust(crate::trust::FolderReview),
 }
@@ -368,7 +369,7 @@ impl App {
 
     /// パレットやダイアログを閉じたら、出す前に使っていた欄へフォーカスを戻す。
     pub(crate) fn restore_focus(&mut self, ctx: &egui::Context, focus_before: Option<egui::Id>) {
-        if self.palette.is_open() || self.dialog.is_some() || self.git.dialog_open() || self.plugins.has_dialog() {
+        if self.palette.is_open() || self.dialog.is_some() || self.git.dialog_open() || self.plugins.has_dialog() || self.lsp_feature_blocks_editor() {
             self.overlay.get_or_insert(focus_before);
             return;
         }
@@ -447,7 +448,7 @@ impl App {
             .frame(frame)
             .backdrop_color(theme.modal_backdrop())
             .show(ctx, |ui| {
-                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => (ctx.content_rect().width() - 40.0).clamp(1.0, 430.0), Dialog::RuntimePluginUpdate { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 380.0), Dialog::UpdateConfirm { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 360.0), Dialog::UpdateChangelog(_) => super::changelog::width(ctx), Dialog::Quit => 356.0, Dialog::Shortcut(_) => 368.0, Dialog::ResetShortcuts => 330.0, _ => 420.0 });
+                ui.set_width(match &dialog { Dialog::CloseDirty(_) | Dialog::Overwrite { .. } | Dialog::Trust(_) => 330.0, Dialog::Permission { .. } => (ctx.content_rect().width() - 40.0).clamp(1.0, 430.0), Dialog::RuntimePluginUpdate { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 380.0), Dialog::UpdateConfirm { .. } => (ctx.content_rect().width() - 48.0).clamp(1.0, 360.0), Dialog::UpdateChangelog(_) => super::changelog::width(ctx), Dialog::LanguageServers(_) => (ctx.content_rect().width() - 48.0).clamp(1.0, 590.0), Dialog::Quit => 356.0, Dialog::Shortcut(_) => 368.0, Dialog::ResetShortcuts => 330.0, _ => 420.0 });
                 match &mut dialog {
                     Dialog::CloseDirty(id) => {
                         let id = *id;
@@ -668,6 +669,18 @@ impl App {
                             None => {}
                         }
                     }
+                    Dialog::LanguageServers(panel) => {
+                        let (open, installed, resolved) = panel.show(&mut self.lsp_provision, ui, &theme, ctx);
+                        keep = open;
+                        if resolved && !self.settings.lsp_setup_seen {
+                            self.settings.lsp_setup_seen = true;
+                            self.save_settings();
+                        }
+                        if installed {
+                            self.restart_lsp();
+                            self.lsp.invalidate_discovery();
+                        }
+                    }
                     Dialog::NewPlugin(form) => keep = self.new_plugin_dialog(ui, &theme, ctx, form),
                     Dialog::Shortcut(form) => keep = self.shortcut_dialog(ui, &theme, ctx, form),
                     Dialog::ResetShortcuts => {
@@ -754,6 +767,10 @@ impl App {
                     }
                 }
                 Dialog::UpdateChangelog(_) => { self.updates.acknowledge_changelog(); }
+                Dialog::LanguageServers(panel) if panel.onboarding && !self.settings.lsp_setup_seen => {
+                    self.settings.lsp_setup_seen = true;
+                    self.save_settings();
+                }
                 _ => {}
             }
         }

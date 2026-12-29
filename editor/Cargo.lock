@@ -3338,6 +3338,7 @@ dependencies = [
  "base64",
  "eframe",
  "encoding_rs",
+ "flate2",
  "ignore",
  "libc",
  "log",

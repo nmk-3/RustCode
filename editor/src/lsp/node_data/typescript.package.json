@@ -1,0 +1,9 @@
+{
+  "name": "rustcode-managed-typescript",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "typescript-language-server": "6.1.0",
+    "typescript": "6.0.3"
+  }
+}

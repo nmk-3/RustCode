@@ -12,6 +12,7 @@ pub enum AppAction {
     OpenFile(PathBuf),
     /// line / col は 1 始まり。col は文字数。
     OpenFileAt { path: PathBuf, line: usize, col: usize },
+    ApplyWorkspaceReplace(Box<crate::search::replace::Plan>),
     /// A path published by a plugin is not an ordinary user/LSP open request.
     OpenPluginDiagnosticAt { path: PathBuf, line: usize, col: usize },
     FileRenamed { from: PathBuf, to: PathBuf },
@@ -70,6 +71,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     // ---- 表示 -----------------------------------------------------------
     ("view.explorer", mark("View: Explorer"), "Ctrl+Shift+E"),
     ("view.search", mark("View: Search"), "Ctrl+Shift+F"),
+    ("view.replace", mark("View: Replace in Files"), "Ctrl+Shift+H"),
     ("view.scm", mark("View: Source Control"), "Ctrl+Shift+G"),
     ("view.extensions", mark("View: Extensions"), "Ctrl+Shift+X"),
     ("view.problems", mark("View: Problems"), "Ctrl+Shift+M"),
@@ -133,6 +135,9 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("edit.selectLine", mark("Selection: Select Line"), "Ctrl+L"),
     ("edit.selectNextOccurrence", mark("Selection: Add Next Occurrence"), "Ctrl+D"),
     ("edit.jumpToBracket", mark("Go: Go to Matching Bracket"), "Ctrl+Shift+\\"),
+    ("edit.foldCode", mark("Edit: Fold Code Block"), "Ctrl+Shift+["),
+    ("edit.unfoldCode", mark("Edit: Unfold Code Block"), "Ctrl+Shift+]"),
+    ("edit.unfoldAllCode", mark("Edit: Unfold All Code Blocks"), ""),
     ("edit.indentLines", mark("Edit: Indent Line"), "Ctrl+]"),
     ("edit.outdentLines", mark("Edit: Outdent Line"), "Ctrl+["),
     ("edit.joinLines", mark("Edit: Join Lines"), ""),
@@ -163,8 +168,14 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("editor.formatDocument", mark("Edit: Format Document"), "Shift+Alt+F"),
     ("editor.showHover", mark("View: Show Hover"), "Shift+F1"),
     ("editor.goToDefinition", mark("Go: Go to Definition"), "F12"),
+    ("editor.findReferences", mark("Go: Find All References"), "Shift+F12"),
+    ("editor.documentSymbols", mark("Go: Document Symbols / Outline"), "Ctrl+Alt+O"),
+    ("editor.workspaceSymbols", mark("Go: Workspace Symbols"), "Ctrl+T"),
+    ("editor.renameSymbol", mark("Edit: Rename Symbol"), "F2"),
+    ("editor.quickFix", mark("Edit: Quick Fix / Refactor"), "Ctrl+."),
     ("editor.nextProblem", mark("Go: Go to Next Problem"), "F8"),
     ("editor.previousProblem", mark("Go: Go to Previous Problem"), "Shift+F8"),
+    ("lsp.setup", mark("Language Server: Setup"), ""),
     ("lsp.restart", mark("Language Server: Restart"), ""),
     ("preferences.toggleLsp", mark("Language Server: Toggle Enabled"), ""),
     // ---- プラグイン ------------------------------------------------------
@@ -184,6 +195,9 @@ pub const EDITOR_KEY_COMMANDS: &[&str] = &[
     "edit.selectLine",
     "edit.selectNextOccurrence",
     "edit.jumpToBracket",
+    "edit.foldCode",
+    "edit.unfoldCode",
+    "edit.unfoldAllCode",
     "edit.indentLines",
     "edit.outdentLines",
     "edit.joinLines",
@@ -193,6 +207,11 @@ pub const EDITOR_KEY_COMMANDS: &[&str] = &[
     "edit.trimTrailingWhitespace",
     "editor.triggerSuggest",
     "editor.formatDocument",
+    "editor.findReferences",
+    "editor.documentSymbols",
+    "editor.workspaceSymbols",
+    "editor.renameSymbol",
+    "editor.quickFix",
 ];
 
 /// 画面に表示するショートカット。入力欄が自分で処理するキーは `BUILTIN_COMMANDS` に

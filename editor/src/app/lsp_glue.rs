@@ -26,6 +26,8 @@ pub(crate) struct LspGlue {
     pending: HashMap<RequestId, Pending>,
     kotlin: Option<KotlinOrigin>,
     kotlin_interaction: u64,
+    pub(super) feature: Option<super::lsp_features::Panel>,
+    pub(super) outline: super::lsp_features::OutlineState,
 }
 
 struct KotlinOrigin {
@@ -123,6 +125,7 @@ impl App {
                         None => {}
                     }
                 }
+                LspEvent::Feature { id, kind, result } => self.feature_reply(id, kind, result),
                 LspEvent::KotlinEdit { id } => self.lsp_apply_kotlin(ctx, id),
                 LspEvent::KotlinDone { id } => {
                     self.lsp_glue.kotlin.take_if(|origin| origin.request == id);
@@ -339,12 +342,14 @@ impl App {
     pub(crate) fn restart_lsp(&mut self) {
         self.lsp.restart();
         // 待っている依頼は残す。停止で積まれた空の返事を届けて、エディター側の待ちを終わらせる。
+        self.lsp_glue.feature = None;
+        self.lsp_glue.outline.clear();
         self.lsp_glue.synced.clear();
         self.lsp_glue.pending.values_mut().for_each(|p| p.cancelled = true);
     }
 
     /// 言語サーバーのコマンドなら実行して true。
-    pub(crate) fn run_lsp_command(&mut self, id: &str) -> bool {
+    pub(crate) fn run_lsp_command(&mut self, id: &str, ctx: &egui::Context) -> bool {
         // 使えないファイル(無題や未対応の言語)では、黙って無視せず理由を知らせる。
         if matches!(id, "editor.showHover" | "editor.goToDefinition" | "editor.formatDocument")
             && let Some(i) = self.active_text_doc()
@@ -353,6 +358,7 @@ impl App {
             self.notify_lsp_unavailable();
             return true;
         }
+        if self.run_lsp_feature_command(id, ctx) { return true; }
         match id {
             "editor.triggerSuggest" => self.request(EditorRequest::Intel(IntelCommand::TriggerSuggest)),
             "editor.showHover" => self.request(EditorRequest::Intel(IntelCommand::ShowHover)),
@@ -360,6 +366,7 @@ impl App {
             "editor.formatDocument" => self.request(EditorRequest::Intel(IntelCommand::FormatDocument)),
             "editor.nextProblem" => self.jump_to_problem(false),
             "editor.previousProblem" => self.jump_to_problem(true),
+            "lsp.setup" => self.dialog = Some(super::Dialog::LanguageServers(Box::new(super::lsp_install::Panel::new(ctx)))),
             "lsp.restart" => {
                 self.restart_lsp();
                 self.notify(t("Restarting the language server"));

@@ -444,7 +444,7 @@ pub(super) fn verify_parent(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_dir(path: &Path) -> Result<()> {
+pub(super) fn ensure_dir(path: &Path) -> Result<()> {
     #[cfg(windows)]
     create_private_windows_dir(path)?;
     #[cfg(unix)]

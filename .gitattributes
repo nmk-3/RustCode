@@ -10,3 +10,9 @@
 
 # Font notice hashes describe the exact upstream license bytes.
 editor/assets/fonts/*-LICENSE.txt -text
+
+# Managed JVM package manifests retain LF across checkouts.
+editor/src/lsp/jvm_pins/*.tsv text eol=lf
+
+# Swift generated immutable manifest source uses LF.
+editor/src/lsp/swift_pins/*.tsv text eol=lf

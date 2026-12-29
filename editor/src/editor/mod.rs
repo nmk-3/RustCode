@@ -5,6 +5,7 @@
 mod analysis;
 mod decor;
 mod find;
+mod folding;
 mod highlight;
 mod history;
 pub mod intel;
@@ -34,6 +35,7 @@ use syntect::parsing::SyntaxReference;
 
 use self::analysis::{Analysis, Lang};
 use self::find::{FindAction, FindState, GotoResult, GotoState};
+pub(crate) use self::find::paint_replace_icon;
 use self::highlight::HighlightCache;
 pub(crate) use self::highlight::{diff_syntax_theme, syntax_set as builtin_syntax_set};
 pub use self::highlight::{code_job, language_names, language_of_token};
@@ -50,6 +52,7 @@ pub use self::line_ops::EditCommand;
 pub(crate) use self::line_ops::whole_word_at;
 pub(crate) use self::ops::index_of_line_col;
 use self::matcher::Matcher;
+pub(crate) use self::matcher::normalize as normalize_replacement;
 use self::ops::{Edit, Indent, Sel};
 use self::suggest::Suggest;
 use crate::document::Document;
@@ -110,6 +113,9 @@ pub struct CursorInfo {
     /// このファイルで使っている字下げ: 1 段の幅と、空白かタブか。
     pub indent_size: usize,
     pub insert_spaces: bool,
+    // Same-frame caret and text viewport, used by the explicit rename popup.
+    // No galley/text allocation is retained by this small snapshot.
+    pub(crate) rename_anchor: Option<(Rect, Rect)>,
 }
 
 /// Resolve a document's language before its first drawing pass, including plugin languages.
@@ -125,6 +131,8 @@ pub enum EditorRequest {
     Replace,
     GotoLineDialog,
     ToggleComment,
+    FoldCode(bool),
+    UnfoldAll,
     /// 行の移動や複製などの編集。
     Edit(EditCommand),
     /// line / col は 1 始まり。対象行を画面内へスクロールする。
@@ -194,6 +202,7 @@ struct DocView {
     /// `syntax` を決めたときの、プラグインが足した言語の版。
     contrib_rev: u64,
     layout: LayoutCache,
+    folds: folding::Folds,
     layout_safety: layout_guard::Cache,
     composing: bool,
     /// カーソルが見える位置へスクロールする(Some(align))。
@@ -450,6 +459,12 @@ impl DocView {
         state.store(ctx, id);
     }
 
+    fn sync_folds(&mut self, doc: &Document) {
+        if self.folds.is_current(doc.undo.version) { return; }
+        let analysis = (!self.folds.is_empty()).then(|| self.analyze(doc));
+        self.folds.sync(doc.undo.version, doc.undo.baseline.as_ref(), analysis.as_deref());
+    }
+
     /// 本文を変えずに選択だけを移す。
     fn select(&mut self, ctx: &egui::Context, id: Id, sel: Sel) {
         self.sel = sel;
@@ -469,7 +484,7 @@ impl DocView {
         let (line, col) = ops::line_col(&doc.text, self.sel.head);
         CursorInfo {
             line, col, selection: self.sel.min()..self.sel.max(),
-            language: syntax.name.clone(), indent_size: indent.size, insert_spaces: indent.spaces,
+            language: syntax.name.clone(), indent_size: indent.size, insert_spaces: indent.spaces, rename_anchor: None,
         }
     }
 
@@ -883,8 +898,9 @@ fn wrapped_page_target(ui: &mut egui::Ui, view: &mut DocView, doc: &Document, he
     let width = how.full.width();
     let char_width = ui.fonts_mut(|f| f.glyph_width(&how.style.font, '0'));
     let digits = view.layout.logical_lines(&doc.text).to_string().len().max(3);
+    let fold_extra = if Lang::for_key(&view.file_key()).folding_supported() { folding::GUTTER_EXTRA } else { 0.0 };
     let overhead = |w: f32| {
-        digits as f32 * char_width + 32.0
+        digits as f32 * char_width + 32.0 + fold_extra
             + if w > 320.0 { RULER_WIDTH } else { 0.0 }
             + if how.minimap && w > 420.0 { MINIMAP_WIDTH } else { 0.0 }
     };
@@ -1119,6 +1135,13 @@ impl EditorView {
         }
     }
 
+    /// Reveal a caret without moving the user's selection.
+    pub(crate) fn reveal_rename_caret(&mut self, doc_id: u64) {
+        if let Some(view) = self.docs.get_mut(&doc_id) {
+            view.scroll_to_cursor = Some(None);
+        }
+    }
+
     /// 他に入力先がなければ、本文へフォーカスを戻す。
     pub fn focus_if_free(&mut self) {
         self.want_focus = 3;
@@ -1226,6 +1249,7 @@ impl EditorView {
             view.layout.job = None;
             view.layout.plain = None;
             view.analysis = None;
+            view.folds.release_layout();
         }
         self.row_index = Default::default();
     }
@@ -1267,6 +1291,27 @@ impl EditorView {
                     self.find.had_focus = false;
                     self.goto = Some(GotoState::new(self.salt));
                     self.want_focus = 0;
+                }
+                EditorRequest::FoldCode(collapse) => {
+                    if !view.busy(&doc.undo) && Lang::for_key(&view.file_key()).folding_supported() {
+                        view.sync_folds(doc);
+                        let a = view.analyze(doc);
+                        let line = a.line_of(view.sel.head);
+                        if let Some(scope) = view.folds.set_at(line, &a.scopes, collapse)
+                            && collapse && folding::Folds::hide_contains(scope, view.sel, &a)
+                        {
+                            view.select(&ctx,id,Sel::caret(a.line_start(scope.header)));
+                        }
+                        view.folds.remember_source(doc.undo.baseline.as_ref());
+                        self.force_focus |= take_focus;
+                        ctx.request_repaint();
+                    }
+                }
+                EditorRequest::UnfoldAll => {
+                    view.folds.reset();
+                    view.scroll_to_cursor = Some(None);
+                    self.force_focus |= take_focus;
+                    ctx.request_repaint();
                 }
                 EditorRequest::ToggleComment => {
                     if view.busy(&doc.undo) {
@@ -1481,6 +1526,7 @@ impl EditorView {
             }));
             view.detected = analysis::detect_indent(&doc.text);
             view.analysis = None;
+            view.folds.reset();
         }
         if std::mem::take(&mut view.restore) {
             view.store_sel(&ctx, id);
@@ -1618,6 +1664,39 @@ impl EditorView {
             handle_keys(ui, view, id, doc, &how);
         }
 
+        // Fold ranges belong to the exact committed revision. Plain text
+        // insertion can keep unrelated unchanged scopes; more complex key
+        // batches, deletion, paste, Undo, and IME conservatively reveal first.
+        view.sync_folds(doc);
+        if !view.folds.is_empty() {
+            let input = focused && ui.input(|i| {
+                let typing = i.events.iter().any(|e| matches!(e, Event::Text(s) if !s.is_empty() && !s.contains(['\n','\r'])));
+                let pure_typing = typing && i.events.iter().all(|event| match event {
+                    Event::Text(s) => !s.contains(['\n','\r']),
+                    Event::Key { pressed: true, key, modifiers, .. } => !(modifiers.command || modifiers.ctrl || modifiers.alt)
+                        && !matches!(key, Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight |
+                            Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::Escape | Key::Backspace |
+                            Key::Delete | Key::Tab | Key::Enter),
+                    Event::Paste(_) | Event::Cut | Event::Ime(_) | Event::MiddleClickPaste { .. } => false,
+                    _ => true,
+                });
+                !pure_typing && i.events.iter().any(|event| match event {
+                    Event::Key { pressed: true, key, .. } => !matches!(key,
+                        Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight |
+                        Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::Escape),
+                    Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_) => true,
+                    _ => false,
+                })
+            });
+            if input || view.busy(&doc.undo) {
+                view.folds.reset();
+                view.scroll_to_cursor = Some(None);
+            } else {
+                let a = view.analyze(doc);
+                if view.folds.reveal(view.sel, &a) { view.scroll_to_cursor = Some(None); }
+            }
+        }
+
         // ---- 配置 -------------------------------------------------------
         // Check again after requests, Undo and specialized key handling. The
         // TextEdit guard handles the remaining primitive edits inside relayout.
@@ -1653,7 +1732,9 @@ impl EditorView {
         let (char_width, space_width) = ui.fonts_mut(|f| (f.glyph_width(&font, '0'), f.glyph_width(&font, ' ')));
         let line_count = view.layout.logical_lines(&doc.text);
         let digits = line_count.to_string().len().max(3);
-        let gutter_width = digits as f32 * char_width + 32.0;
+        let can_fold = Lang::for_key(&view.file_key()).folding_supported();
+        let fold_extra = if can_fold { folding::GUTTER_EXTRA } else { 0.0 };
+        let gutter_width = digits as f32 * char_width + 32.0 + fold_extra;
         let ruler_width = if full.width() > 320.0 { RULER_WIDTH } else { 0.0 };
         let minimap_width = if opts.minimap && full.width() > 420.0 { MINIMAP_WIDTH } else { 0.0 };
         let gutter_rect = Rect::from_min_max(full.min, pos2((full.left() + gutter_width).min(full.right()), full.bottom()));
@@ -1689,10 +1770,22 @@ impl EditorView {
         let deadline = Instant::now() + if typing { TYPING_BUDGET } else { HIGHLIGHT_BUDGET };
         let wrap = opts.word_wrap;
         let cache = &mut view.layout;
+        let folded_source = (!view.folds.is_empty()).then(|| doc.undo.baseline.clone()).flatten();
+        let folds = &mut view.folds;
         let mut last_wrap_width = None;
         let mut layouter = |ui: &egui::Ui, buffer: &dyn TextBuffer, wrap_width: f32| {
             if wrap && wrap_width.is_finite() { last_wrap_width = Some((full.width(), wrap_width)); }
-            cache.editor_galley(ui, buffer.as_str(), &style, deadline, if wrap { wrap_width } else { f32::INFINITY })
+            let full = cache.editor_galley(ui, buffer.as_str(), &style, deadline, if wrap { wrap_width } else { f32::INFINITY });
+            // A pointer-originated PRIMARY paste or accessibility edit may
+            // re-layout inside TextEdit. Retain the correct initial hit-test
+            // coordinates, then immediately discard stale ranges on mutation.
+            if !folds.is_empty() && folded_source.as_ref().is_none_or(|s| s.as_str() != buffer.as_str()) {
+                // Do not use old line coordinates on a relayout inside an
+                // edit event. Revalidate the exact unchanged spans at the
+                // committed revision below, then draw them on the next frame.
+                return full;
+            }
+            folds.layout(full)
         };
 
         let mut area = egui::ScrollArea::new([!wrap, true])
@@ -1888,6 +1981,14 @@ impl EditorView {
             view.layout_safety.verified(render_rows, key);
         }
         let analysis = view.analyze(doc);
+        let had_folds = !view.folds.is_empty();
+        let was_folded = had_folds && galley.rows.iter().any(|r| r.folded);
+        view.sync_folds(doc);
+        let redrawn_after_edit = had_folds && !was_folded && !view.folds.is_empty();
+        if view.folds.reveal(sel, &analysis) || (had_folds && view.folds.is_empty()) || redrawn_after_edit {
+            view.scroll_to_cursor = Some(None);
+            ctx.request_repaint();
+        }
         let rows = self.row_index.get(&galley);
         let visible = paint::Rows::visible(&galley, origin, clip);
         let page = decor::Page { galley: &galley, rows: &rows, origin, clip, visible: visible.clone() };
@@ -1920,7 +2021,7 @@ impl EditorView {
         plugin_decor::background(&mut shapes, &page, theme, &placed);
         let mut rects = Vec::new();
         let finding = self.find.open && !self.find.matches.is_empty();
-        if !finding && !view.composing {
+        if !finding && !view.composing && !was_folded {
             for range in decor::occurrences(&page, &analysis, &doc.text, sel, has_focus) {
                 page.rects(range, &mut rects);
                 let fill = theme.selection.gamma_multiply(0.45);
@@ -1959,6 +2060,7 @@ impl EditorView {
             shapes.extend(rects.iter().map(|&r| Shape::rect_filled(r, 0.0, color)));
         }
         painter.set(background, Shape::Vec(shapes));
+        if was_folded { folding::markers(&painter, &page, &view.folds, theme); }
 
         // 全角空白は、文章以外では常に見えるようにする。
         let key = view.file_key();
@@ -1970,11 +2072,12 @@ impl EditorView {
 
         // ---- 固定表示の見出し ---------------------------------------------
         let top_row = (visible.start..visible.end)
-            .find(|&r| origin.y + galley.rows[r].max_y() > clip.top() + 1.0)
+            .find(|&r| !galley.rows[r].folded && origin.y + galley.rows[r].max_y() > clip.top() + 1.0)
             .unwrap_or(visible.start);
         let top_line = rows.lines.get(top_row).copied().unwrap_or(0);
         let max = ((clip.height() / line_height) as usize / 3).min(MAX_STICKY);
         let mut headers = analysis::sticky_lines(&analysis.scopes, top_line, max);
+        headers.retain(|&line| !view.folds.is_collapsed(line));
         // Sticky headers are arbitrary off-screen lines, not covered by the
         // consecutive visible-row budget. Omit abnormally large header copies.
         headers.retain(|line| analysis.line(&doc.text, *line).len() <= 4096);
@@ -1998,7 +2101,8 @@ impl EditorView {
 
         // ---- 行番号 -------------------------------------------------------
         let gutter_clip = Rect::from_x_y_ranges(gutter_rect.x_range(), clip.y_range());
-        paint::gutter(ui.painter(), gutter_clip, theme, &font, &galley, &rows, origin, current_line - 1);
+        let number_gutter = gutter_clip.with_max_x((gutter_clip.right()-fold_extra).max(gutter_clip.left()));
+        paint::gutter(ui.painter(), number_gutter, theme, &font, &galley, &rows, origin, current_line - 1);
         paint::line_markers(ui.painter(), gutter_clip, theme, &galley, &rows, origin, opts.line_markers);
         // プラグインの行番号の印・行末の文字。吹き出しは、ポインターが他の部品の上にあるときは出さない。
         let (hovers, after) = plugin_decor::overlay(ui.painter(), gutter_clip, &page, theme, opts.font_size, &placed);
@@ -2013,12 +2117,18 @@ impl EditorView {
             plugin_decor::tooltip(ui, id.with("plugin-hover"), pointer.filter(|&p| shown(p)), &hovers);
         }
         // 行番号を押すと行を選ぶ。ドラッグで複数行。
-        let gutter = ui.interact(gutter_clip, id.with("gutter"), Sense::click_and_drag());
+        let gutter_select = if can_fold {
+            gutter_clip.with_max_x((gutter_clip.right()-folding::CONTROL_LANE).max(gutter_clip.left()))
+        } else { gutter_clip };
+        let gutter = ui.interact(gutter_select, id.with("gutter"), Sense::click_and_drag());
         let pressed = gutter.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
         match gutter.interact_pointer_pos().filter(|_| pressed) {
             Some(pointer) => {
                 let y = pointer.y - origin.y;
-                let row = galley.rows.partition_point(|r| r.max_y() < y).min(galley.rows.len() - 1);
+                let row = galley.rows.partition_point(|r| r.max_y() <= y).min(galley.rows.len() - 1);
+                let row = (row..galley.rows.len()).find(|i| !galley.rows[*i].folded).unwrap_or_else(|| {
+                    (0..row).rfind(|i| !galley.rows[*i].folded).unwrap_or(row)
+                });
                 let line = rows.lines[row];
                 let shift = ui.input(|i| i.modifiers.shift);
                 let anchor = *view
@@ -2034,11 +2144,26 @@ impl EditorView {
             None => view.gutter_anchor = None,
         }
 
+        if can_fold {
+            let control_clip = gutter_clip.with_min_y((gutter_clip.top()+sticky_height).min(gutter_clip.bottom()));
+            if let Some(scope) = folding::gutter(ui,id,gutter_clip,control_clip,&galley,&rows,origin,&analysis.scopes,
+                &view.folds,theme,modal_free && !view.busy(&doc.undo))
+            {
+                let collapsing = !view.folds.is_collapsed(scope.header);
+                view.folds.toggle(scope);
+                view.folds.remember_source(doc.undo.baseline.as_ref());
+                if collapsing && folding::Folds::hide_contains(scope, view.sel, &analysis) {
+                    view.select(&ctx,id,Sel::caret(analysis.line_start(scope.header)));
+                }
+                ctx.request_repaint();
+            }
+        }
+
         let sticky = decor::Sticky {
             theme,
             font: &font,
             line_height,
-            gutter: gutter_clip,
+            gutter: number_gutter,
             text: Rect::from_x_y_ranges(text_rect.x_range(), clip.y_range()),
             text_x: origin.x,
             salt,
@@ -2176,6 +2301,7 @@ impl EditorView {
                 offset: scrolled.state.clamped_offset().y,
                 view: clip.height(),
                 content: scrolled.content_size.y,
+                folded: was_folded,
             };
             if let Some(offset) = paint::minimap(
                 ui,
@@ -2213,8 +2339,19 @@ impl EditorView {
             let cursor = std::iter::once((view.sel.head, view.sel.head));
             marks_for(&rows, cursor, decor::Lane::Full, theme.text_dim, &mut marks);
             let area = Rect::from_x_y_ranges(ruler_rect.x_range(), clip.y_range());
-            if let Some(row) = decor::overview_ruler(ui, area, theme, galley.rows.len(), &marks, salt) {
-                let y = galley.rows.get(row).map_or(0.0, |r| r.min_y());
+            let visible_rows = was_folded.then(|| galley.rows.iter().enumerate()
+                .filter_map(|(i,r)| (!r.folded).then_some(i)).collect::<Vec<_>>());
+            let total = visible_rows.as_ref().map_or(galley.rows.len(), Vec::len);
+            if let Some(rows) = &visible_rows {
+                for mark in &mut marks {
+                    let start = rows.partition_point(|r| *r <= mark.rows.start).saturating_sub(1);
+                    let end = rows.partition_point(|r| *r < mark.rows.end).max(start+1);
+                    mark.rows = start..end;
+                }
+            }
+            if let Some(row) = decor::overview_ruler(ui, area, theme, total, &marks, salt) {
+                let source = visible_rows.as_ref().map_or(row, |rows| rows[row]);
+                let y = galley.rows.get(source).map_or(0.0, |r| r.min_y());
                 view.pending_scroll = Some((y - clip.height() / 2.0).max(0.0));
                 ctx.request_repaint();
             }
@@ -2283,6 +2420,7 @@ impl EditorView {
         ui.advance_cursor_after_rect(full);
 
         // 置換などで変わっていることがあるので、最後の状態を返す。
+        let painted_sel=sel;
         let sel = self.docs.get(&doc.id).map_or(sel, |v| v.sel);
         let (line, col) = ops::line_col(&doc.text, sel.head);
         let cursor = CursorInfo {
@@ -2292,6 +2430,7 @@ impl EditorView {
             language: syntax.name.clone(),
             indent_size: indent.size,
             insert_spaces: indent.spaces,
+            rename_anchor: (painted_sel.head==sel.head && caret.is_finite() && clip.is_positive()).then_some((caret,clip)),
         };
         EditorResponse { cursor, intel, menu, command, notice }
     }

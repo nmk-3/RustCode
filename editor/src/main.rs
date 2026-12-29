@@ -62,7 +62,15 @@ fn main() -> eframe::Result {
     }
 
     // 引数にフォルダーやファイルを渡すと、それを開いて起動する。
-    let initial: Option<std::path::PathBuf> = std::env::args_os().nth(1).map(Into::into);
+    let arguments: Vec<_> = std::env::args_os().skip(1).take(2).collect();
+    let setup_mode = match arguments.as_slice() {
+        [arg] if arg == "--setup-language-servers" => app::StartupSetup::Show,
+        [arg] if arg == "--skip-language-server-setup" => app::StartupSetup::Skip,
+        _ => app::StartupSetup::Normal,
+    };
+    let initial: Option<std::path::PathBuf> = if setup_mode == app::StartupSetup::Normal {
+        arguments.into_iter().next().map(Into::into)
+    } else { None };
     let options = eframe::NativeOptions {
         viewport: window_viewport(),
         centered: true,
@@ -80,7 +88,10 @@ fn main() -> eframe::Result {
             let restore_workspace = !documents.has_pending();
             #[cfg(not(target_os = "macos"))]
             let restore_workspace = true;
-            let app = app::App::new(cc, initial, restore_workspace);
+            let mut app = app::App::new(cc, initial, restore_workspace && setup_mode == app::StartupSetup::Normal);
+            if restore_workspace || setup_mode != app::StartupSetup::Normal {
+                app.setup_language_servers_at_launch(&cc.egui_ctx, setup_mode);
+            }
             #[cfg(target_os = "macos")]
             let app = {
                 documents.connect(cc);

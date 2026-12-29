@@ -867,6 +867,11 @@ pub struct PlacedRow {
     /// so that text that ends with `\n` has an empty [`PlacedRow`] last.
     /// This also implies that the last [`PlacedRow`] in a [`Galley`] always has `ends_with_newline == false`.
     pub ends_with_newline: bool,
+
+    /// Editor-only view metadata: retain the source row and character offsets
+    /// while omitting it from layout height, hit-testing, and paint.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub folded: bool,
 }
 
 impl PlacedRow {
@@ -874,11 +879,12 @@ impl PlacedRow {
     ///
     /// This ignores / includes the `LayoutSection::leading_space`.
     pub fn rect(&self) -> Rect {
-        Rect::from_min_size(self.pos, self.row.size)
+        Rect::from_min_size(self.pos, if self.folded { Vec2::ZERO } else { self.row.size })
     }
 
     /// Same as [`Self::rect`] but excluding the `LayoutSection::leading_space`.
     pub fn rect_without_leading_space(&self) -> Rect {
+        if self.folded { return Rect::from_min_size(self.pos, Vec2::ZERO); }
         let x = self.pos.x + self.cell_metrics().next().map_or(0.0, |g| g.1);
         let right = self.pos.x + self.size.x;
         Rect::from_min_max(
@@ -1335,6 +1341,59 @@ impl Galley {
         }
     }
 
+    /// Collapse whole logical line ranges in a private editor layout.
+    /// Every source character and row remains in its original index order;
+    /// only the positioned row geometry and visible mesh counts change.
+    pub fn fold_editor_lines(&self, hidden: &[Range<usize>]) -> Self {
+        let mut result = self.clone();
+        result.viewport_source = None;
+        result.mesh_bounds = Rect::NOTHING;
+        result.num_vertices = 0;
+        result.num_indices = 0;
+        let mut removed = 0.0;
+        let mut line = 0;
+        let mut range = 0;
+        let mut right = self.rect.left();
+        for row in &mut result.rows {
+            while hidden.get(range).is_some_and(|r| r.end <= line) {
+                range += 1;
+            }
+            row.pos.y -= removed;
+            row.folded = hidden.get(range).is_some_and(|r| r.contains(&line));
+            if row.folded {
+                removed += row.size.y;
+            } else {
+                right = right.max(row.rect().right());
+                result.mesh_bounds |= row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+                result.num_vertices += row.visuals.mesh.vertices.len();
+                result.num_indices += row.visuals.mesh.indices.len();
+            }
+            line += usize::from(row.ends_with_newline);
+        }
+        result.rect.max.y = (self.rect.max.y - removed).max(0.0);
+        result.rect.max.x = right.max(result.rect.min.x);
+        result.intrinsic_size = result.rect.size();
+        result
+    }
+
+    /// The current hidden logical line ranges, also used to retain folding if
+    /// the compact-row renderer must reconstruct an eager fallback layout.
+    pub(crate) fn folded_editor_lines(&self) -> Vec<Range<usize>> {
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        let mut line = 0;
+        for row in &self.rows {
+            if row.folded {
+                if let Some(last) = ranges.last_mut().filter(|r| r.end >= line) {
+                    last.end = line + 1;
+                } else {
+                    ranges.push(line..line + 1);
+                }
+            }
+            line += usize::from(row.ends_with_newline);
+        }
+        ranges
+    }
+
     /// Append each galley under the previous one.
     pub fn concat(job: Arc<LayoutJob>, galleys: &[Arc<Self>], pixels_per_point: f32) -> Self {
         Self::concat_parts(job, galleys.iter().map(|g| ConcatPart::from_galley(g)), pixels_per_point)
@@ -1382,6 +1441,7 @@ impl Galley {
                         pos: new_pos,
                         row: Arc::clone(&placed_row.row),
                         ends_with_newline,
+                        folded: false,
                     }
                 }));
 
@@ -1504,6 +1564,10 @@ impl Galley {
         let mut ccursor_index = CharIndex::ZERO;
 
         for row in &self.rows {
+            if row.folded {
+                ccursor_index += row.char_count_including_newline();
+                continue;
+            }
             let min_y = row.min_y();
             let max_y = row.max_y();
 
@@ -1658,7 +1722,9 @@ impl Galley {
         if layout_cursor.row == 0 {
             (CCursor::default(), None)
         } else {
-            let new_row = layout_cursor.row - 1;
+            let Some(new_row) = (0..layout_cursor.row).rfind(|&i| !self.rows[i].folded) else {
+                return (CCursor::default(), None);
+            };
 
             let new_layout_cursor = {
                 // keep same X coord
@@ -1681,7 +1747,9 @@ impl Galley {
         let layout_cursor = self.layout_from_cursor(*cursor);
         let h_pos = h_pos.unwrap_or_else(|| self.pos_from_layout_cursor(&layout_cursor).center().x);
         if layout_cursor.row + 1 < self.rows.len() {
-            let new_row = layout_cursor.row + 1;
+            let Some(new_row) = (layout_cursor.row + 1..self.rows.len()).find(|&i| !self.rows[i].folded) else {
+                return (self.end(), None);
+            };
 
             let new_layout_cursor = {
                 // keep same X coord

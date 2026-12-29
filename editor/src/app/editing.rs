@@ -19,6 +19,7 @@ impl App {
     pub(crate) fn modal_open(&self, ctx: &egui::Context) -> bool {
         self.palette.is_open()
             || self.dialog.is_some()
+            || self.lsp_feature_blocks_editor()
             || self.git.dialog_open()
             || self.plugins.has_dialog()
             || ctx.memory(|m| m.top_modal_layer().is_some())
@@ -72,6 +73,9 @@ impl App {
             "edit.replace" => self.request(EditorRequest::Replace),
             "edit.gotoLine" => self.request(EditorRequest::GotoLineDialog),
             "edit.toggleComment" => self.request(EditorRequest::ToggleComment),
+            "edit.foldCode" => self.request(EditorRequest::FoldCode(true)),
+            "edit.unfoldCode" => self.request(EditorRequest::FoldCode(false)),
+            "edit.unfoldAllCode" => self.request(EditorRequest::UnfoldAll),
             "view.toggleRenderWhitespace" => self.toggle_setting(|s| &mut s.render_whitespace),
             "view.toggleIndentGuides" => self.toggle_setting(|s| &mut s.indent_guides),
             "markdown.preview" => self.open_preview(),

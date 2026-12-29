@@ -1,0 +1,89 @@
+name: Review-only Windows Ruby companion
+# A release can rely on this workflow only after both target-native tests
+# succeed and a native proof bound to the exact future tag is uploaded.
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Exact new stable RustCode release tag
+        required: true
+        type: string
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Repack signed-package-matched Windows runtime and corresponding source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/lsp/build_ruby_windows_companion.py "$RUNNER_TEMP/ruby-win-review"
+          python3 scripts/lsp/verify_ruby_windows_companion.py "$RUNNER_TEMP/ruby-win-review" --write-sidecars
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Ruby-Windows-review-companion
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          # Runtime must always travel with matching source/license archive.
+          path: |
+            ${{ runner.temp }}/ruby-win-review/RustCode-Ruby-3.4.13-windows-x86_64.zip
+            ${{ runner.temp }}/ruby-win-review/RustCode-Ruby-3.4.13-windows-x86_64.zip.sha256
+            ${{ runner.temp }}/ruby-win-review/RustCode-Ruby-3.4.13-windows-x86_64-source.zip
+            ${{ runner.temp }}/ruby-win-review/RustCode-Ruby-3.4.13-windows-x86_64-source.zip.sha256
+            ${{ runner.temp }}/ruby-win-review/manifest.json
+  native:
+    needs: [repack]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Ruby-Windows-review-companion
+          path: ${{ runner.temp }}/ruby-win-review
+      - name: Verify exact matching runtime/source pair
+        shell: pwsh
+        env:
+          COMPANION_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if ($env:COMPANION_RELEASE_TAG) {
+            if ($env:GITHUB_REF_TYPE -ne 'tag' -or $env:GITHUB_REF_NAME -ne $env:COMPANION_RELEASE_TAG) { throw 'Wrong release ref.' }
+            python scripts/lsp/verify_ruby_windows_companion.py "$env:RUNNER_TEMP/ruby-win-review" --tag "$env:COMPANION_RELEASE_TAG"
+          } else {
+            python scripts/lsp/verify_ruby_windows_companion.py "$env:RUNNER_TEMP/ruby-win-review"
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Ruby paired asset verification failed.' }
+      - name: Native relocated Ruby ABI capability and immutable tree
+        shell: pwsh
+        run: |
+          python scripts/lsp/smoke_ruby_windows_review.py "$env:RUNNER_TEMP/ruby-win-review"
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows Ruby ABI review failed.' }
+      - name: Actual isolated frozen Ruby LSP and process-tree cleanup
+        shell: pwsh
+        run: |
+          python scripts/lsp/smoke_ruby_windows_lsp.py "$env:RUNNER_TEMP/ruby-win-review"
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows Ruby LSP review failed.' }
+
+      - name: Emit native proof only after both target-native tests passed
+        if: ${{ inputs.release_tag != '' }}
+        shell: pwsh
+        env:
+          COMPANION_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python scripts/lsp/verify_ruby_windows_companion.py "$env:RUNNER_TEMP/ruby-win-review" --tag "$env:COMPANION_RELEASE_TAG" --write-native-proof "$env:RUNNER_TEMP/ruby-windows-native-proof.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Native Ruby release proof failed.' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ inputs.release_tag != '' }}
+        with:
+          name: Ruby-Windows-native-proof
+          if-no-files-found: error
+          path: ${{ runner.temp }}/ruby-windows-native-proof.txt

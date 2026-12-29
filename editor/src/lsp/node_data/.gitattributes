@@ -1,0 +1,3 @@
+# Embedded supplemental notices have fixed SHA-256 byte pins.
+*.MIT-LICENSE.txt -text
+*.tsv text eol=lf

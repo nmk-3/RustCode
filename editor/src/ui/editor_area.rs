@@ -167,6 +167,7 @@ impl App {
         actions: &mut Vec<AppAction>,
         intel: &mut IntelRequests,
     ) {
+        self.reference_peek_ui(ui,g);
         let active = self.groups[g].active;
         let salt = self.groups[g].salt;
         let doc_id = match self.groups[g].tabs.get(active).map(|t| &t.content) {

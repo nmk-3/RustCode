@@ -147,7 +147,8 @@ pub fn initialize_params(root: &std::path::Path, options: Value, pull_diagnostic
         "capabilities": {
             "general": {"positionEncodings": ["utf-16"]},
             "window": {"workDoneProgress": true},
-            "workspace": {"configuration": true, "workspaceFolders": true},
+            "workspace": {"configuration": true, "workspaceFolders": true,
+                "symbol": {}, "workspaceEdit": {"documentChanges": true, "resourceOperations": []}},
             "textDocument": {
                 "synchronization": {"didSave": true},
                 "publishDiagnostics": {"tagSupport": {"valueSet": [1, 2]}, "versionSupport": true},
@@ -176,6 +177,11 @@ pub fn initialize_params(root: &std::path::Path, options: Value, pull_diagnostic
                     },
                 },
                 "formatting": {},
+                "references": {},
+                "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+                "rename": {"prepareSupport": false},
+                "codeAction": {"codeActionLiteralSupport": {"codeActionKind":{"valueSet":["quickfix","refactor","source.organizeImports"]}}},
+
             },
             "experimental": {"serverStatusNotification": true},
         },

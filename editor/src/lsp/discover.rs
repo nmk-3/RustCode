@@ -119,6 +119,7 @@ pub fn language_of(path: &Path) -> Option<(ServerKind, &'static str)> {
 #[derive(Clone, Debug)]
 pub struct ServerSpec {
     pub kind: ServerKind,
+    pub managed: bool,
     pub name: &'static str,
     pub program: Program,
 }
@@ -140,6 +141,52 @@ pub fn discover() -> Vec<ServerSpec> {
         .collect()
 }
 
+/// Deterministic environment construction for managed programs. Provider
+/// overrides replace the corresponding base key, never create duplicate
+/// or conflicting environment entries.
+fn managed_environment(
+    kind: ServerKind,
+    dirs: &[PathBuf],
+    provider: &[(String, std::ffi::OsString)],
+    #[cfg(windows)] app_root: Option<&Path>,
+) -> Option<Vec<(String, std::ffi::OsString)>> {
+    #[cfg(not(windows))]
+    let _ = kind;
+    let dirs: Vec<_> = dirs.iter().filter(|dir| dir.is_absolute()).collect();
+    if dirs.is_empty() { return None; }
+    let mut env = vec![("PATH".to_owned(), std::env::join_paths(&dirs).ok()?)];
+    #[cfg(windows)]
+    if kind == ServerKind::Rust && let Some((root, bin)) = app_root.and_then(bundled_toolchain) {
+        let owned: Vec<_> = dirs.iter().map(|p| (*p).clone()).collect();
+        env = toolchain_env(&root, &bin, &owned)?;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (key, value) in provider {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') ||
+            value.as_encoded_bytes().contains(&0) {
+            return None;
+        }
+        let identity = if cfg!(windows) { key.to_ascii_uppercase() } else { key.clone() };
+        if !seen.insert(identity) { return None; }
+        if key.eq_ignore_ascii_case("PATH")
+            && (value.is_empty() || std::env::split_paths(value).any(|p| !p.is_absolute())) {
+            return None;
+        }
+        env.retain(|(old,_)| if cfg!(windows) { !old.eq_ignore_ascii_case(key) } else { old != key });
+        env.push((key.clone(),value.clone()));
+    }
+    Some(env)
+}
+
+pub(super) fn current_managed_environment(kind: ServerKind, provider: &[(String, std::ffi::OsString)])
+    -> Option<Vec<(String, std::ffi::OsString)>>
+{
+    let dirs = vcs_lsp::tool_path();
+    #[cfg(windows)]
+    let current = std::env::current_exe().ok();
+    managed_environment(kind, &dirs, provider, #[cfg(windows)] current.as_deref().and_then(Path::parent))
+}
+
 fn find(kind: ServerKind, dirs: &[PathBuf], #[cfg(windows)] app_root: Option<&Path>) -> Option<ServerSpec> {
     // サーバーと、そのサーバーが使う Node/Java 等の探索先をそろえる。
     // 作業フォルダー相対の PATH は、どの OS でも子プロセスへ引き継がない。
@@ -149,10 +196,26 @@ fn find(kind: ServerKind, dirs: &[PathBuf], #[cfg(windows)] app_root: Option<&Pa
     )];
     let spec = |name, program: PathBuf, args: &[&str]| ServerSpec {
         kind,
+        managed: false,
         name,
         program: Program { program, args: args.iter().map(|&a| a.to_owned()).collect(), env: env.clone() },
     };
     let installed = |name: &'static str, args: &[&str]| Some(spec(name, on_path(name, dirs)?, args));
+    if let Some(program) = super::provision::program(kind) {
+        let name = match kind {
+            ServerKind::Rust => "rust-analyzer", ServerKind::Python => "pyright",
+            ServerKind::TypeScript => "typescript", ServerKind::Clang => "clangd",
+            ServerKind::Go => "gopls", ServerKind::Html => "vscode-html-language-server",
+            ServerKind::Css => "vscode-css-language-server", ServerKind::Json => "vscode-json-language-server",
+            ServerKind::Java => "jdtls", ServerKind::CSharp => "csharp-ls",
+            ServerKind::Php => "phpantom", ServerKind::Ruby => "ruby-lsp", ServerKind::Swift => "sourcekit-lsp",
+            ServerKind::Kotlin => "kotlin-lsp", ServerKind::Bash => "bash-language-server", ServerKind::Lua => "lua-language-server",
+        };
+        let launch_env = managed_environment(kind, dirs, &program.env, #[cfg(windows)] app_root)?;
+        return Some(ServerSpec { kind, name, managed: true,
+            program: Program { env:launch_env, ..program } });
+    }
+    if super::provision::managed_present(kind) { return None; }
     match kind {
         ServerKind::Rust => {
             #[cfg(windows)]
@@ -161,7 +224,9 @@ fn find(kind: ServerKind, dirs: &[PathBuf], #[cfg(windows)] app_root: Option<&Pa
                 found.program.env = toolchain_env(&root, &bin, dirs)?;
                 return Some(found);
             }
-            installed("rust-analyzer", &[])
+            let path = vcs_lsp::executables_on_path(dirs, "rust-analyzer", &[".exe", ".cmd", ".bat"])
+                .find(|path| !super::managed::path_is_managed(path))?;
+            Some(spec("rust-analyzer", path, &[]))
         }
         ServerKind::Python => on_path("pylsp", dirs)
             .map(|p| spec("pylsp", p, &[]))
@@ -176,13 +241,28 @@ fn find(kind: ServerKind, dirs: &[PathBuf], #[cfg(windows)] app_root: Option<&Pa
         ServerKind::Json => installed("vscode-json-language-server", &["--stdio"]),
         ServerKind::Java => {
             // Java にはセッションごとのパス引数を渡すため、Windows は .exe のランチャーだけ。
-            let launcher = vcs_lsp::executables_on_path(dirs, "jdtls", &[".exe"]).next()?;
+            let launcher = vcs_lsp::executables_on_path(dirs, "jdtls", &[".exe"]).find(|p| !super::managed::path_is_managed(p))?;
             Some(spec("jdtls", launcher, &[]))
         }
         ServerKind::CSharp => installed("csharp-ls", &["server", "--stdio"]),
         ServerKind::Php => installed("phpactor", &["language-server"]),
         ServerKind::Ruby => installed("ruby-lsp", &[]),
-        ServerKind::Swift => installed("sourcekit-lsp", &[]),
+        ServerKind::Swift => {
+            if let Some(spec) = installed("sourcekit-lsp", &[]) {
+                return Some(spec);
+            }
+            #[cfg(target_os = "macos")]
+            if let Some((path, developer)) = super::mac_sourcekit::existing() {
+                let mut discovered = spec("sourcekit-lsp", path, &[]);
+                let toolchain = developer.join("Toolchains/XcodeDefault.xctoolchain");
+                if toolchain.is_dir() && toolchain.canonicalize().ok().as_ref() == Some(&toolchain) {
+                    discovered.program.env.push(("SOURCEKIT_TOOLCHAIN_PATH".into(), toolchain.into_os_string()));
+                }
+                discovered.program.env.push(("DEVELOPER_DIR".into(), developer.into_os_string()));
+                return Some(discovered);
+            }
+            None
+        },
         ServerKind::Kotlin => on_path("intellij-server", dirs)
             .map(|p| spec("intellij-server", p, &["--stdio"]))
             .or_else(|| Some(spec("kotlin-lsp", on_path("kotlin-lsp", dirs)?, &["--stdio"]))),
@@ -198,7 +278,7 @@ fn exe(name: &str) -> String {
 
 fn on_path(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     // npm で入れたものは .cmd。
-    vcs_lsp::executables_on_path(dirs, name, &[".exe", ".cmd", ".bat"]).next()
+    vcs_lsp::executables_on_path(dirs, name, &[".exe", ".cmd", ".bat"]).find(|p| !super::managed::path_is_managed(p))
 }
 
 /// アプリと同じ場所にある Rust ツールチェーン: (`rustup` を含むフォルダー, ツールチェーンの bin)。
@@ -525,6 +605,18 @@ mod registry_tests {
         for name in ["config.mod", "x.work", "test.ps1", "test.zsh", "test.fish", "x.cshtml", "FILE.GEMFILE"] {
             assert_eq!(language_of(Path::new(name)), None, "{name}");
         }
+    }
+
+    #[test]
+    fn managed_environment_replaces_path_and_rejects_ambiguous_values() {
+        let temp = crate::paths::TempDir::new("managed-env");
+        let dirs = vec![temp.0.clone()];
+        let explicit = vec![("PATH".into(), temp.0.join("private-bin").into_os_string()), ("JAVA_HOME".into(), temp.0.join("jdk").into_os_string())];
+        let env = managed_environment(ServerKind::Java, &dirs, &explicit, #[cfg(windows)] None).unwrap();
+        assert_eq!(env, explicit);
+        assert!(managed_environment(ServerKind::Java,&dirs,&[("PATH".into(),"relative".into())],#[cfg(windows)]None).is_none());
+        assert!(managed_environment(ServerKind::Java,&dirs,&[("JAVA_HOME".into(),"a".into()),("JAVA_HOME".into(),"b".into())],#[cfg(windows)]None).is_none());
+        assert!(managed_environment(ServerKind::Java,&dirs,&[("BAD=NAME".into(),"a".into())],#[cfg(windows)]None).is_none());
     }
 
     #[test]

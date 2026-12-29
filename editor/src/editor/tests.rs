@@ -1334,3 +1334,85 @@ fn evening_review_split_ime_cancellation_invalidates_other_view_analysis() {
     let other = h.same_document_other.as_mut().unwrap();
     assert_eq!(other.docs.get_mut(&h.doc.id).unwrap().analyze(&h.doc).line_start(1),4);
 }
+
+#[test]
+fn folded_navigation_search_edit_and_undo_preserve_source_bytes() {
+    let source = "fn first() {\n  let 日本語 = 1;\n  let other = 2;\n}\nfn second() {\n  test();\n}\n";
+    let mut h = Harness::new("fold.rs",source);
+    let version = h.doc.undo.version;
+    h.request(EditorRequest::FoldCode(true));
+    assert!(h.view.docs[&h.doc.id].folds.is_collapsed(0));
+    assert_eq!(h.doc.text,source);
+    assert_eq!(h.doc.undo.version,version);
+    // Arrow-down follows the next visible row instead of walking hidden text.
+    let down = h.key(Key::ArrowDown);
+    assert_eq!(down.line,4);
+    assert!(h.view.docs[&h.doc.id].folds.is_collapsed(0));
+    // A hidden source position must unfold its ancestor before scrolling.
+    let at = h.request(EditorRequest::GotoPosition {line:2,col:3});
+    assert_eq!((at.line,at.col),(2,3));
+    assert!(h.view.docs[&h.doc.id].folds.is_empty());
+    assert_eq!(h.doc.text,source);
+    h.request(EditorRequest::FoldCode(true));
+    assert!(h.view.docs[&h.doc.id].folds.is_collapsed(0));
+    let caret = h.view.docs[&h.doc.id].sel.head;
+    h.typed("z");
+    assert_ne!(h.doc.text,source);
+    assert!(h.view.docs[&h.doc.id].folds.is_empty());
+    let mut expected = source.to_owned();
+    expected.insert(ops::byte_of(source,caret),'z');
+    assert_eq!(h.doc.text,expected);
+    h.undo();
+    assert_eq!(h.doc.text,source);
+}
+
+#[test]
+fn folded_regions_survive_unrelated_plain_text_and_line_insertions() {
+    let source = "// intro\nfn first() {\n  let x = 1;\n}\nfn second() {\n  test();\n}\n";
+    let mut h = Harness::new("fold.rs",source);
+    h.request(EditorRequest::GotoPosition {line:2,col:1});
+    h.request(EditorRequest::FoldCode(true));
+    assert!(h.view.docs[&h.doc.id].folds.is_collapsed(1));
+    h.request(EditorRequest::GotoPosition {line:5,col:1});
+    h.typed("z");
+    assert!(h.view.docs[&h.doc.id].folds.is_collapsed(1));
+    h.request(EditorRequest::GotoPosition {line:1,col:1});
+    h.request(EditorRequest::ReplaceSelection("// added\n".into()));
+    assert!(h.view.docs[&h.doc.id].folds.is_collapsed(2));
+    assert!(!h.view.docs[&h.doc.id].folds.is_collapsed(1));
+    h.request(EditorRequest::GotoPosition {line:3,col:1});
+    h.typed("q");
+    assert!(h.view.docs[&h.doc.id].folds.is_empty());
+}
+
+#[test]
+fn external_batch_edits_invalidate_or_shift_folds_and_undo_without_losing_text() {
+    let source = "// intro\nfn first() {\n  let foo = 1;\n}\nfn second() {\n  let other = 2;\n}\n";
+    let mut h = Harness::new("fold.rs", source);
+    h.request(EditorRequest::GotoPosition { line: 2, col: 1 });
+    h.request(EditorRequest::FoldCode(true));
+    assert!(h.view.docs[&h.doc.id].folds.is_collapsed(1));
+    let old_revision = h.doc.revision;
+    let changed = source.replace("foo", "longer_name");
+    // This same external-edit entry point is used by both LSP rename/code
+    // actions and workspace replace. A hidden edited region must unfold.
+    h.doc.apply_workspace_edit(changed.clone(), h.time + 1.0);
+    assert_ne!(h.doc.revision, old_revision);
+    h.frame(Vec::new());
+    assert!(h.view.docs[&h.doc.id].folds.is_empty());
+    assert_eq!(h.doc.text, changed);
+    h.undo();
+    assert_eq!(h.doc.text, source);
+    // A complete unchanged code block shifted by an external edit above
+    // it may stay collapsed; its source line number must shift with it.
+    h.request(EditorRequest::GotoPosition { line: 2, col: 1 });
+    h.request(EditorRequest::FoldCode(true));
+    let shifted = format!("// added\n{source}");
+    h.doc.apply_workspace_edit(shifted.clone(), h.time + 1.0);
+    h.frame(Vec::new());
+    assert!(h.view.docs[&h.doc.id].folds.is_collapsed(2));
+    assert!(!h.view.docs[&h.doc.id].folds.is_collapsed(1));
+    assert_eq!(h.doc.text, shifted);
+    h.undo();
+    assert_eq!(h.doc.text, source);
+}

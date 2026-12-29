@@ -44,8 +44,31 @@ Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
 Name: "ptBR"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
+[CustomMessages]
+en.LanguageServerGroup=Language server setup
+en.SetupLanguageServers=Review and download supported language servers after installation
+ja.LanguageServerGroup=言語サーバーのセットアップ
+ja.SetupLanguageServers=インストール後に対応言語サーバーを確認してダウンロードする
+zhCN.LanguageServerGroup=语言服务器设置
+zhCN.SetupLanguageServers=安装后查看并下载受支持的语言服务器
+zhTW.LanguageServerGroup=語言伺服器設定
+zhTW.SetupLanguageServers=安裝後檢視並下載支援的語言伺服器
+ko.LanguageServerGroup=언어 서버 설정
+ko.SetupLanguageServers=설치 후 지원되는 언어 서버를 검토하고 다운로드
+fr.LanguageServerGroup=Configuration des serveurs de langage
+fr.SetupLanguageServers=Vérifier et télécharger les serveurs de langage pris en charge après installation
+de.LanguageServerGroup=Sprachserver-Einrichtung
+de.SetupLanguageServers=Unterstützte Sprachserver nach der Installation prüfen und herunterladen
+es.LanguageServerGroup=Configuración de servidores de lenguaje
+es.SetupLanguageServers=Revisar y descargar servidores de lenguaje compatibles después de instalar
+ptBR.LanguageServerGroup=Configuração de servidores de linguagem
+ptBR.SetupLanguageServers=Revisar e baixar servidores de linguagem compatíveis após a instalação
+ru.LanguageServerGroup=Настройка языковых серверов
+ru.SetupLanguageServers=Просмотреть и загрузить поддерживаемые языковые серверы после установки
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "languageservers"; Description: "{cm:SetupLanguageServers}"; GroupDescription: "{cm:LanguageServerGroup}"
 
 [Dirs]
 ; The app uses this root even when English needs no external language pack.
@@ -71,7 +94,7 @@ Name: "{userprograms}\RustCode"; Filename: "{app}\rustcode.exe"; WorkingDir: "{a
 Name: "{userdesktop}\RustCode"; Filename: "{app}\rustcode.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\rustcode.exe"; Description: "{cm:LaunchProgram,RustCode}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\rustcode.exe"; Parameters: "{code:LanguageServerLaunchParameters}"; Description: "{cm:LaunchProgram,RustCode}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 const
@@ -79,6 +102,14 @@ const
 
 var
   PriorVersion: String;
+
+function LanguageServerLaunchParameters(Param: String): String;
+begin
+  if WizardIsTaskSelected('languageservers') then
+    Result := '--setup-language-servers'
+  else
+    Result := '--skip-language-server-setup';
+end;
 
 // Require path, registered version and actual executable version to agree.
 function RegisteredVersionAtTarget(var Installed: String): Boolean;

@@ -2288,7 +2288,7 @@ impl Tessellator {
         let rotator = Rot2::from_angle(*angle);
 
         for row in &galley.rows {
-            if row.visuals.mesh.is_empty() {
+            if row.folded || row.visuals.mesh.is_empty() {
                 continue;
             }
 

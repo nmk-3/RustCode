@@ -142,6 +142,7 @@ impl TextShape {
             pos,
             row,
             ends_with_newline: _,
+            folded: _,
         } in rows
         {
             *pos *= transform.scaling;

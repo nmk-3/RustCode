@@ -421,6 +421,7 @@ fn files_are_matched_to_servers() {
 
 fn fake(program: &str, args: &[&str]) -> ServerSpec {
     ServerSpec {
+        managed: false,
         kind: ServerKind::Rust,
         name: "fake",
         program: Program {
@@ -1105,6 +1106,7 @@ fn a_server_killed_while_it_is_starting_still_reports_its_exit() {
     let temp = TempDir::new("cancel-start");
     let (events, inbox) = channel();
     let request = LaunchRequest {
+        managed: false,
         kind: ServerKind::Go, program: silent_server(ServerKind::Go).program,
         cwd: temp.0.clone(), canonical_root: temp.0.canonicalize().unwrap(),
         trust: Trust::default(), initialize: Value::Null, settings: Value::Null,
@@ -1124,6 +1126,7 @@ fn a_queued_launch_rechecks_the_reviewed_workspace() {
     let other = TempDir::new("launch-other");
     let (events, inbox) = channel();
     let request = LaunchRequest {
+        managed: false,
         kind: ServerKind::Go, program: silent_server(ServerKind::Go).program,
         cwd: other.0.clone(), canonical_root: root.0.canonicalize().unwrap(),
         trust: Trust::default(), initialize: Value::Null, settings: Value::Null,

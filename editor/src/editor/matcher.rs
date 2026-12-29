@@ -104,7 +104,7 @@ impl Matcher {
 }
 
 /// VS Code と同じ書き方(`$1abc`、`$&`、`\n`、`\t`)を regex クレートの書式にする。
-fn normalize(replacement: &str, regex: &Regex) -> String {
+pub(crate) fn normalize(replacement: &str, regex: &Regex) -> String {
     let names: std::collections::HashSet<_> = regex.capture_names().flatten().collect();
     let exists = |name: &str| name.parse::<usize>().map_or_else(
         |_| names.contains(name),
