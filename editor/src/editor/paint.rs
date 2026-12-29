@@ -607,7 +607,7 @@ fn evening_review_real_minimap_mesh_matches_eager_for_rich_rows() {
         let ctx=egui::Context::default();
         let rect=Rect::from_min_size(pos2(10.,10.),vec2(84.,176.));
         let raw=egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(700.,400.))),..Default::default()};
-        let output=ctx.run_ui(raw,|ui|{
+        let mut output=ctx.run_ui(raw,|ui|{
             let full=ui.fonts_mut(|f| f.layout_job(job.clone()));
             let range=CCursorRange::two(CCursor::new(0),full.end());
             let visuals=if theme.dark {egui::Visuals::dark()} else {egui::Visuals::light()};
@@ -629,6 +629,8 @@ fn evening_review_real_minimap_mesh_matches_eager_for_rich_rows() {
             let scroll=Scroll{offset,view:80.,content:galley.size().y};
             minimap(ui,rect,theme,&galley,scroll,19.0,8.0,&mut None,&[],painted);
         });
+        // The test compares mesh geometry without a renderer to apply font textures.
+        output.textures_delta.clear();
         let mesh=output.shapes.into_iter().find_map(|s| {
             if s.clip_rect==rect && let egui::Shape::Mesh(mesh)=s.shape { Some(mesh) } else { None }
         }).expect("actual minimap ink mesh");

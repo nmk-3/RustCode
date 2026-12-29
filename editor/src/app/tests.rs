@@ -1502,7 +1502,23 @@ fn review_plugin_a2_1_diagnostic_open_normalizes_only_safe_physical_spelling() {
     h.app.handle_action(crate::commands::AppAction::OpenPluginDiagnosticAt { path: path.clone(), line: 1, col: 1 }, &h.ctx);
     assert!(h.app.editor_context().plugin_opened);
     #[cfg(windows)]
-    assert_eq!(h.app.editor_context().file_path, Some(path));
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::path::{Component, PathBuf, Prefix};
+
+        // Temporary directories may have a DOS short-name ancestor on CI.
+        // Require the ordinary spelling of the physical file, not the input alias.
+        let physical = file.canonicalize().unwrap();
+        assert!(matches!(physical.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))));
+        let wide: Vec<u16> = physical.as_os_str().encode_wide().collect();
+        let ordinary = wide.strip_prefix(&[92, 92, 63, 92]).expect("verbatim DOS prefix");
+        let expected = PathBuf::from(std::ffi::OsString::from_wide(ordinary));
+        assert!(matches!(expected.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))));
+        assert_eq!(expected.canonicalize().unwrap(), physical);
+        assert_eq!(h.app.editor_context().file_path, Some(expected));
+    }
     #[cfg(unix)]
     {
         // Alias display is a separate issue; don't allow the opened tab to
