@@ -752,7 +752,10 @@ fn timers_fire_once_or_repeatedly_until_cancelled() {
     let mut counts = Vec::new();
     let end = Instant::now() + Duration::from_secs(10);
     while counts.len() < 3 && Instant::now() < end {
-        while let Some(c) = h.services.tasks.next() {
+        // Cancel after exactly three deliveries, even if more ticks were queued
+        // while the test thread was descheduled.
+        while counts.len() < 3 {
+            let Some(c) = h.services.tasks.next() else { break };
             assert_eq!(c.task, task);
             assert!(!c.done);
             counts.push(c.result.unwrap());

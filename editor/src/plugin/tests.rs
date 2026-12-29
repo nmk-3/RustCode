@@ -1045,19 +1045,29 @@ fn scripts_make_http_requests_to_a_local_server() {
 fn timers_and_cancel_work_from_scripts() {
     let script = r#"
         fn act() {
-            after(30, "once");
+            after(ONCE_DELAY, "once");
             let t = every(100, "tick");
             store_value("t", t);
         }
-        fn once(r) { notify("once"); }
+        fn once(r) { notify(`once:${r.value}:${r.done}:${r.ok}`); }
         fn tick(r) {
-            notify(`tick:${r.value}`);
-            if r.value >= 2 { cancel_task(load_value("t")); }
+            notify(`tick:${r.value}:${r.done}:${r.ok}`);
+            if r.value >= 2 { notify(`cancel:${cancel_task(load_value("t"))}`); }
         }
     "#;
-    let mut rig = Rig::new(&[], script);
-    assert_eq!(Rig::notes(&rig.act()), ["once", "tick:1", "tick:2"]);
-    assert_eq!(rig.host.services.borrow().tasks.running(), 0);
+    // Independent timer workers may deliver in either order. Exercise both
+    // relative delays without requiring their callbacks to arrive in that order.
+    for delay in [30, 300] {
+        let mut rig = Rig::new(&[], &script.replace("ONCE_DELAY", &delay.to_string()));
+        let notes = Rig::notes(&rig.act());
+        eprintln!("timer callback order ({delay}ms): {notes:?}");
+        assert_eq!(notes.iter().filter(|n| n.as_str() == "once:1:true:true").count(), 1, "{notes:?}");
+        let ticks = notes.iter().filter(|n| n.as_str() != "once:1:true:true").map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(ticks, ["tick:1:false:true", "tick:2:false:true", "cancel:true"]);
+        assert_eq!(rig.host.services.borrow().tasks.running(), 0);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(rig.host.next_delivery().is_none(), "timer callback after completion or cancellation");
+    }
 }
 
 #[test]
