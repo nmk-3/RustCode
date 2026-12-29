@@ -639,7 +639,33 @@ mod registry_tests {
         ];
         assert_eq!(ServerKind::ALL, cases.map(|(kind, _, _)| kind));
         for (kind, name, args) in cases {
-            assert!(spec_in(kind, &dirs).is_none(), "{name} absent");
+            let absent = spec_in(kind, &dirs);
+            // On macOS, no explicit PATH fixture does not mean Swift is
+            // absent: a trusted, already-installed Apple SDK may supply it.
+            // Keep deterministic PATH-absence coverage and check the actual
+            // fallback contract when this particular host has one.
+            if cfg!(target_os = "macos") && kind == Swift {
+                assert!(on_path(name, &dirs).is_none(), "{name} absent from fixture PATH");
+                if let Some(system) = absent {
+                    assert_eq!(system.kind, Swift);
+                    assert_eq!(system.name, name);
+                    assert!(!system.managed);
+                    assert!(system.program.args.is_empty());
+                    let developer = system.program.env.iter().find_map(|(key, value)|
+                        (key == "DEVELOPER_DIR").then_some(Path::new(value))).expect("verified Apple developer directory");
+                    assert!(developer.is_absolute());
+                    let toolchain = developer.join("Toolchains/XcodeDefault.xctoolchain");
+                    assert!(system.program.program == developer.join("usr/bin/sourcekit-lsp")
+                        || system.program.program == toolchain.join("usr/bin/sourcekit-lsp"));
+                    assert_eq!(system.program.env.iter().find(|(key, _)| key == "PATH").map(|(_, value)| value),
+                        Some(&std::env::join_paths([&dir]).unwrap()));
+                    if let Some((_, value)) = system.program.env.iter().find(|(key, _)| key == "SOURCEKIT_TOOLCHAIN_PATH") {
+                        assert_eq!(Path::new(value), toolchain);
+                    }
+                }
+            } else {
+                assert!(absent.is_none(), "{name} absent");
+            }
             let expected = fixture_tool(&dir, name);
             let found = spec_in(kind, &dirs).unwrap();
             assert_eq!(found.kind, kind);
