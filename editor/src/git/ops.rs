@@ -596,7 +596,7 @@ fn overwrites_ignored(dir: &Path, head: &str, upstream: &str, divergent: bool, r
     for path in candidates {
         let path = path.as_str();
         if let Some(parent) = blocker(dir, path)? {
-            let parent = parent.strip_prefix(dir).map_or_else(|_| Cow::Borrowed(path), |p| p.to_string_lossy());
+            let parent = parent.strip_prefix(dir).map_or(Cow::Borrowed(path), |p| p.to_string_lossy());
             #[cfg(windows)]
             let parent = parent.replace('\\', "/");
             if !tracked(&parent) { return Ok(Some(parent.to_string())); }
