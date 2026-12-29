@@ -7,7 +7,7 @@ Windows 上で、安定版 Rust（x86_64 MSVC）、Visual Studio C++ ビルド�
 ## ビルドと検証
 
 ```powershell
-rustup component add clippy rust-analyzer rust-src
+rustup component add clippy
 cd editor
 cargo clippy --locked --all-targets -- -D warnings
 $env:RUSTCODE_I18N_STRICT = '1'
@@ -75,7 +75,7 @@ Windows バイナリは未署名です。macOS バンドルはアドホック署
 Linux x86_64 は v0.3.4 から正式版です。検証済みの基準は Ubuntu Desktop 24.04 とし、未検証の環境は区別して報告してください。インストーラーではなく、ポータブルな tar.xz を配布します。Ubuntu のネイティブ依存は [CI の Linux ジョブ](../.github/workflows/ci.yml) とそろえてください。Rust の安定版、Git、Node.js、Python 3 を使用します。
 
 ```sh
-rustup component add clippy rust-analyzer rust-src
+rustup component add clippy
 cargo clippy --manifest-path editor/Cargo.toml --locked --all-targets -- -D warnings
 RUSTCODE_I18N_STRICT=1 cargo test --manifest-path editor/Cargo.toml --locked
 cargo run --manifest-path editor/Cargo.toml --locked

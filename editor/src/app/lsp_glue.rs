@@ -418,6 +418,7 @@ mod tests {
 
     use crate::app::tests::Harness;
     use crate::editor::EditorRequest;
+    #[cfg(unix)]
     use crate::lsp::LanguageService;
 
     #[test]

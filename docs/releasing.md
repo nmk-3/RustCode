@@ -7,7 +7,7 @@ Run these commands from the repository root on Windows with stable Rust (x86_64 
 ## Build and verify
 
 ```powershell
-rustup component add clippy rust-analyzer rust-src
+rustup component add clippy
 cd editor
 cargo clippy --locked --all-targets -- -D warnings
 $env:RUSTCODE_I18N_STRICT = '1'
@@ -92,22 +92,22 @@ See [Official plugins](official-plugins.md) for the distribution trust model.
 ## Publish from GitHub
 
 1. Commit the changes and push `main`. Wait for the **check**, **check-linux**, **package**, and **package-linux** jobs in [CI](https://github.com/nmk-3/RustCode/actions/workflows/ci.yml). Also wait for both native [macOS (Apple Silicon and Intel)](../.github/workflows/macos-preview.yml) matrix jobs. Each architecture builds a separate artifact.
-2. Before creating a new tag, run the manual native **Ruby Windows companion review**, **Native macOS Ruby companions**, and **Native Windows and Intel Mac Kotlin review** workflows on the matching source commit. These reviews do not create release-eligible proofs. They must pass on the actual target CPU and approved installed Xcode profile, with no Rosetta substitution or SDK install. If a runner image changes or any review fails, correct the candidate or explicitly omit that managed provider before tagging; its external setup remains available. Then, in GitHub Desktop, open **History**, right-click the tested commit, choose **Create Tag** and enter the tag matching the new version. Push the tag to origin.
+2. In GitHub Desktop, open **History**, right-click the tested commit, choose **Create Tag** and enter the tag matching the new version. Push the tag to origin.
 3. [Release](https://github.com/nmk-3/RustCode/actions/workflows/release.yml) repeats Windows/Linux CI and runs both native macOS jobs on the tag. Once they pass, it creates a **draft** using the tested artifacts. A mismatched version or a failed job stops the release.
-4. Open [Releases](https://github.com/nmk-3/RustCode/releases) and inspect the draft. Count **34 uploaded assets**: 10 core assets consisting of Windows Setup and portable ZIP, Linux tarball, and separate Apple Silicon and Intel macOS ZIPs, each with its matching `.sha256`, plus 8 version-matched Go companions/checksums and 16 Linux/Windows/Apple Silicon/Intel Mac Ruby runtime/corresponding-source archives/checksums. GitHub-generated source archives are not counted. Verify the sidecars against the downloads. Test on a clean Windows account, an Ubuntu 24.04 desktop, and an Apple Silicon Mac or native ARM64 VM; report what was actually tested. Intel physical Mac operation is unverified; require its CI build, tests and package checks to pass and keep this limitation prominent. Preserve historical releases. For a stable release leave the GitHub prerelease checkbox clear. Then choose **Publish release**.
+4. Open [Releases](https://github.com/nmk-3/RustCode/releases) and inspect the draft. Count **10 uploaded assets**: Windows Setup and portable ZIP, Linux tarball, and separate Apple Silicon and Intel macOS ZIPs, each with its matching `.sha256`. GitHub-generated source archives are not counted. Verify the sidecars against the downloads. Test on a clean Windows account, an Ubuntu 24.04 desktop, and an Apple Silicon Mac or native ARM64 VM; report what was actually tested. Intel physical Mac operation is unverified; require its CI build, tests and package checks to pass and keep this limitation prominent. Preserve historical releases. For a stable release leave the GitHub prerelease checkbox clear. Then choose **Publish release**.
 
 The Windows binaries are unsigned. macOS bundles are ad-hoc signed, not Developer ID signed or notarized. Gatekeeper may block downloaded apps. Compare checksums with the files from the **same build**. If signing is added later, sign before calculating hashes and testing the packages. Keep the Inno Setup `AppId` unchanged across upgrades.
 
 ## Pre-publication checklist
 
-Tag a commit on `main` that has passed Windows and Linux CI and both macOS architecture jobs, using a tag matching `editor/Cargo.toml`. Push the tag to trigger the Release workflow; it verifies the build again and creates a draft. Download and verify all five distribution packages and their respective `.sha256` files (10 assets), plus the four matching Go companion ZIPs and sidecars (8 assets) and the Linux and two macOS Ruby runtime tar.gz archives, Windows Ruby runtime ZIP, each matching corresponding-source ZIP and all eight sidecars (16 assets). Require the same-tag hosted Windows and macOS Ruby native proofs, plus Windows and Intel Mac Kotlin reviews, to pass before any draft is created. Do not publish any partial companion set. Apple Silicon has been stable since v0.3.2; Linux x86-64 is stable from v0.3.4. Intel distribution resumes with v1.0.0 and is subject to passing CI, but physical Intel Mac operation is not verified. Keep that warning in release notes and documentation. Preserve old releases.
+Tag a commit on `main` that has passed Windows and Linux CI and both macOS architecture jobs, using a tag matching `editor/Cargo.toml`. Push the tag to trigger the Release workflow; it verifies the build again and creates a draft. Download and verify all five distribution packages and their respective `.sha256` files (10 assets). Require the same-tag Windows/Linux CI and both native macOS architecture jobs to pass before any draft is created. Apple Silicon has been stable since v0.3.2; Linux x86-64 is stable from v0.3.4. Intel distribution resumes with v1.0.0 and is subject to passing CI, but physical Intel Mac operation is not verified. Keep that warning in release notes and documentation. Preserve old releases.
 
 ## Linux development build
 
 Linux x86_64 is a stable distribution from v0.3.4. Ubuntu Desktop 24.04 is the tested baseline; report untested configurations separately. It is distributed as a portable tar.xz archive instead of an installer. Match Ubuntu's native dependencies to [the Linux CI job](../.github/workflows/ci.yml). Use stable Rust, Git, Node.js and Python 3.
 
 ```sh
-rustup component add clippy rust-analyzer rust-src
+rustup component add clippy
 cargo clippy --manifest-path editor/Cargo.toml --locked --all-targets -- -D warnings
 RUSTCODE_I18N_STRICT=1 cargo test --manifest-path editor/Cargo.toml --locked
 cargo run --manifest-path editor/Cargo.toml --locked
