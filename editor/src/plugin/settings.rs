@@ -34,6 +34,37 @@ impl Drop for OwnerScan {
     }
 }
 
+/// A short exclusive owner-change transaction. Release at its logical end,
+/// including error returns, before the descriptor is closed.
+struct OwnerChangeLock<'a>(Option<&'a File>);
+
+impl<'a> OwnerChangeLock<'a> {
+    fn acquire(file: Option<&'a File>) -> io::Result<Self> {
+        if let Some(file) = file {
+            file.try_lock().map_err(io::Error::other)?;
+        }
+        Ok(Self(file))
+    }
+
+    fn release(mut self) -> io::Result<()> {
+        if let Some(file) = self.0 {
+            file.unlock()?;
+            self.0 = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OwnerChangeLock<'_> {
+    fn drop(&mut self) {
+        // As with OwnerScan, closing our descriptor alone can leave a Unix
+        // open file description alive briefly during concurrent process launch.
+        if let Some(file) = self.0 {
+            let _ = file.unlock();
+        }
+    }
+}
+
 fn read_values(path: &Path) -> io::Result<Values> {
     match File::open(path) {
         Ok(file) => Ok(serde_json::from_reader(io::BufReader::new(file))?),
@@ -163,7 +194,7 @@ impl PluginSettings {
         let lease = path.as_ref().map(|path| open_owner_lock(&path.with_extension("owner-lock"))).transpose()?;
 
         if changed {
-            if let Some(file) = &lease { file.try_lock().map_err(io::Error::other)?; }
+            let transaction = OwnerChangeLock::acquire(lease.as_ref())?;
             let archived = if retired && let Some(path) = &path { archive_storage(path)? } else { None };
             let owners = self.values.entry(OWNERS.to_owned()).or_default();
             let old_owner = match &folder {
@@ -201,7 +232,7 @@ impl PluginSettings {
                 }
                 return Err(e);
             }
-            if let Some(file) = &lease { file.unlock()?; }
+            transaction.release()?;
         }
         if folder.is_none() { return Ok((None, retired)); }
         if let Some(file) = &lease { file.try_lock_shared().map_err(io::Error::other)?; }
@@ -342,21 +373,49 @@ mod rollback_tests {
         let file = dir.0.join("settings.json");
         let mut settings = PluginSettings::load(file.clone());
         let scan = settings.begin_scan().unwrap();
-        drop(settings.claim(&scan, Some(&dir.0), "sample", Some("first")).unwrap().0);
+        let (initial, _) = settings.claim(&scan, Some(&dir.0), "sample", Some("first")).unwrap();
+        initial.unwrap().unlock().unwrap();
         let store = crate::plugin::api::storage_path(&dir.0, "sample");
         fs::write(&store, "original").unwrap();
         let fail = |_: &PluginSettings| Err(io::Error::other("fixture write failure"));
-        assert!(settings.claim_with_writer(&scan, Some(&dir.0), "sample", Some("next"), fail).is_err());
+        let err = settings.claim_with_writer(&scan, Some(&dir.0), "sample", Some("next"), fail).unwrap_err();
+        assert_eq!(err.to_string(), "fixture write failure");
         assert_eq!(fs::read_to_string(&store).unwrap(), "original");
         assert_eq!(read_values(&file).unwrap()[OWNERS]["sample"], "first");
+        let mut writer_called = false;
         let err = settings.claim_with_writer(&scan, Some(&dir.0), "sample", Some("next"), |_| {
+            writer_called = true;
             fs::write(&store, "other writer")?;
             Err(io::Error::other("fixture write failure"))
         }).unwrap_err();
+        assert!(writer_called, "the injected writer must have run: {err}");
         assert_eq!(fs::read_to_string(&store).unwrap(), "other writer");
         let msg = err.to_string();
+        assert!(msg.starts_with("fixture write failure; could not restore storage: "), "{msg}");
         let (_, recovery) = msg.split_once("recovery copy: ").unwrap();
         assert_eq!(fs::read_to_string(recovery).unwrap(), "original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_change_unlocks_at_transaction_end_with_retained_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.owner-lock");
+        let file = open_owner_lock(&path).unwrap();
+        let transaction = OwnerChangeLock::acquire(Some(&file)).unwrap();
+        let retained = file.try_clone().unwrap();
+        let next = open_owner_lock(&path).unwrap();
+        assert!(OwnerChangeLock::acquire(Some(&next)).is_err());
+        // Dropping on an error path must end the transaction immediately.
+        drop(transaction);
+        drop(file);
+        let second = OwnerChangeLock::acquire(Some(&next)).expect("previous transaction retained its lock");
+        let third = open_owner_lock(&path).unwrap();
+        assert!(OwnerChangeLock::acquire(Some(&third)).is_err());
+        drop(retained);
+        assert!(OwnerChangeLock::acquire(Some(&third)).is_err());
+        second.release().unwrap();
+        assert!(OwnerChangeLock::acquire(Some(&third)).is_ok());
     }
 
     #[test]
