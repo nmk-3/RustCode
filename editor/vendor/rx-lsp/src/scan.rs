@@ -3,6 +3,7 @@ mod extra;
 mod jsx;
 #[path = "scan/literal.rs"]
 mod literal;
+pub(crate) use literal::RUBY_HEREDOC_LOOKAHEAD_LINES;
 use literal::{Block, Token};
 use Lang::*;
 
@@ -526,6 +527,7 @@ fn constructor_flags(tail: &str, end: usize) -> Option<(&str, usize)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Scanner {
     block: Option<Block>,
+    ruby_skip_lines: usize,
     comments: usize,
     argument: Option<&'static str>,
     // Two pending calls cover nested pattern APIs without a heap stack.
@@ -563,7 +565,17 @@ impl Scanner {
         n
     }
 
-    pub fn line<'a>(&mut self, lang: Lang, s: &'a str, mut emit: impl FnMut(Pattern<'a>)) {
+    pub fn line<'a>(&mut self, lang: Lang, s: &'a str, emit: impl FnMut(Pattern<'a>)) {
+        self.line_with_following(lang, s, "", emit);
+    }
+
+    pub(super) fn line_with_following<'a>(
+        &mut self,
+        lang: Lang,
+        s: &'a str,
+        following: &str,
+        mut emit: impl FnMut(Pattern<'a>),
+    ) {
         if lang == Bash {
             return extra::bash(s, emit);
         }
@@ -579,6 +591,13 @@ impl Scanner {
             });
             return;
         }
+        // Ruby heredoc prose is data, not slash/constructor regex syntax.
+        if lang == Ruby && self.ruby_skip_lines > 0 {
+            self.ruby_skip_lines -= 1;
+            return;
+        }
+        let mut ruby_heredocs = literal::RubyHeredocs::new(following);
+        let mut ruby_percent_budget = literal::RUBY_PERCENT_BYTES_PER_LINE;
         let mut i = 0;
         let jsx = lang == Jsx;
         let lang = if jsx { JS } else { lang };
@@ -688,6 +707,26 @@ impl Scanner {
                 self.block = Some(Block::Fixed("\"\"\""));
                 i += 3;
                 continue;
+            }
+            if lang == Ruby && rest.starts_with("<<") {
+                if let Some(n) = ruby_heredocs.header(&s[..i], rest) {
+                    self.ruby_skip_lines = ruby_heredocs.skipped;
+                    // The body starts only after this header line. Continue
+                    // scanning the remaining expression for more headers.
+                    self.argument = None;
+                    self.second = [None; 2];
+                    i += n;
+                    continue;
+                }
+            }
+            if lang == Ruby {
+                if let Some(n) =
+                    literal::ruby_nonregex_literal(&s[..i], rest, &mut ruby_percent_budget)
+                {
+                    self.argument = None;
+                    i += n;
+                    continue;
+                }
             }
             if lang == Php && rest.starts_with("<<<") {
                 if let Some(block) = Block::heredoc(rest) {

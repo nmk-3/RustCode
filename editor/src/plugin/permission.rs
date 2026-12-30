@@ -124,6 +124,31 @@ fn read_store(path: &Path) -> io::Result<Grants> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Holds the permission transaction lock for the entire read/edit/write scope.
+struct PermissionWriteLock {
+    _file: std::fs::File,
+}
+
+impl PermissionWriteLock {
+    fn acquire(file: &Path) -> io::Result<Self> {
+        // Never unlink this sidecar: all instances must lock the same object
+        // even when the JSON file itself is atomically replaced.
+        let lock = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+            .open(file.with_extension("json.lock"))?;
+        lock.try_lock().map_err(io::Error::other)?;
+        Ok(Self { _file: lock })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PermissionWriteLock {
+    fn drop(&mut self) {
+        // A simultaneous fork can briefly keep the file description alive
+        // despite CLOEXEC. End the exclusive lock with the transaction scope.
+        let _ = self._file.unlock();
+    }
+}
+
 #[derive(Default)]
 pub struct PermissionStore {
     /// None is the intentionally nonpersistent store used by tests.
@@ -199,11 +224,7 @@ impl PermissionStore {
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            // Never unlink this sidecar: all instances must lock the same object
-            // even when the JSON file itself is atomically replaced.
-            let lock = std::fs::File::options().read(true).write(true).create(true).truncate(false)
-                .open(file.with_extension("json.lock"))?;
-            lock.try_lock().map_err(io::Error::other)?;
+            let _lock = PermissionWriteLock::acquire(file)?;
             let mut grants = read_store(file)?;
             if edit(&mut grants) {
                 let bytes = serde_json::to_vec_pretty(&grants)?;
@@ -218,5 +239,26 @@ impl PermissionStore {
             Ok(grants) => { self.grants = grants; Ok(()) }
             Err(e) => { self.refresh(); Err(crate::tr!("Cannot save the permission approval: {error}", error = e)) }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_write_lock_releases_at_end_of_scope_even_with_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("permissions.json");
+        let first = PermissionWriteLock::acquire(&path).unwrap();
+        let inherited = first._file.try_clone().unwrap();
+        assert!(PermissionWriteLock::acquire(&path).is_err());
+        drop(first);
+        let second = PermissionWriteLock::acquire(&path).expect("completed permission write retained its lock");
+        assert!(PermissionWriteLock::acquire(&path).is_err());
+        drop(inherited);
+        assert!(PermissionWriteLock::acquire(&path).is_err());
+        drop(second);
+        assert!(PermissionWriteLock::acquire(&path).is_ok());
     }
 }

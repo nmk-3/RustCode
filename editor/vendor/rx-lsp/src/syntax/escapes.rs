@@ -72,8 +72,53 @@ impl Parser<'_> {
         let e = self
             .next()
             .ok_or((i, "文字クラス内のエスケープが不完全です"))?;
+        // Class octal escapes are character atoms, not backreferences. Consume
+        // the whole language-specific escape before comparing range endpoints.
+        if e.is_ascii_digit() && matches!(self.lang, Python | Java | Ruby) {
+            if self.lang == Java {
+                if e != '0' {
+                    return Err((i, "文字クラス内ではこの数値参照を使用できません"));
+                }
+                // Java \0n, \0nn, \0mnn with m in 0..=3. The initial
+                // zero is the introducer, unlike Python/Ruby's first digit.
+                let first = self.rest().as_bytes().first().copied();
+                let width = match first {
+                    Some(b'0'..=b'3') => 3,
+                    Some(b'4'..=b'7') => 2,
+                    _ => return Err((i, "8進数のエスケープが不完全です")),
+                };
+                let digits = self
+                    .rest()
+                    .bytes()
+                    .take(width)
+                    .take_while(|b| matches!(b, b'0'..=b'7'))
+                    .count();
+                let value = u32::from_str_radix(&self.rest()[..digits], 8).unwrap();
+                self.at += digits;
+                return Ok(Some(value));
+            }
+            if matches!(e, '0'..='7') {
+                let digits = self
+                    .rest()
+                    .bytes()
+                    .take(2)
+                    .take_while(|b| matches!(b, b'0'..=b'7'))
+                    .count();
+                let value = u32::from_str_radix(&self.s[self.at - 1..self.at + digits], 8).unwrap();
+                self.at += digits;
+                if value > 0o377 {
+                    return Err((i, "8進数のエスケープが範囲外です"));
+                }
+                // Ruby non-ASCII octal bytes depend on the regexp encoding and
+                // can be part of one multibyte atom. Do not invent scalar order.
+                return Ok((self.lang != Ruby || value <= 0x7f).then_some(value));
+            }
+            if self.lang == Python {
+                return Err((i, "文字クラス内ではこの数値参照を使用できません"));
+            }
+        }
         if e == '0'
-            && matches!(self.lang, JS | Python | Php | Go | Ruby | CSharp)
+            && matches!(self.lang, JS | Php | Go | CSharp)
             && !self.rest().starts_with(|c: char| c.is_ascii_digit())
         {
             return Ok(Some(0));
@@ -87,6 +132,37 @@ impl Parser<'_> {
             return Ok(None);
         }
         self.value(i, e, true)
+    }
+
+    /// Ruby's braced Unicode escape can contain a whitespace-separated list
+    /// of scalar values. The caller has consumed `u{`; return first and last
+    /// atoms so range ordering follows expansion rather than literal braces.
+    pub(super) fn ruby_unicode_class(&mut self, i: usize) -> Result<(u32, u32, bool)> {
+        let Some((raw, _)) = self.rest().split_once('}') else {
+            return Err((i, "Unicode のエスケープを } で閉じてください"));
+        };
+        let mut first = None;
+        let mut last = 0;
+        let mut multiple = false;
+        for digits in raw.split_ascii_whitespace() {
+            if digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err((i, "無効な Unicode エスケープです"));
+            }
+            let value = u32::from_str_radix(digits, 16)
+                .map_err(|_| (i, "無効な Unicode エスケープです"))?;
+            if char::from_u32(value).is_none() {
+                return Err((i, "Unicode の範囲外です"));
+            }
+            if first.is_some() {
+                multiple = true;
+            } else {
+                first = Some(value);
+            }
+            last = value;
+        }
+        let first = first.ok_or((i, "Unicode エスケープが空です"))?;
+        self.at += raw.len() + 1;
+        Ok((first, last, multiple))
     }
 
     // A class escape such as \d denotes a set and has no scalar value.
@@ -209,6 +285,8 @@ impl Parser<'_> {
                 }
                 return Ok(Some(code as u32 % 32));
             }
+            'a' if class && matches!(self.lang, Python | Java | Ruby) => '\x07',
+            'e' if class && matches!(self.lang, Java | Ruby) => '\x1b',
             'n' => '\n',
             'r' => '\r',
             'f' => '\x0c',

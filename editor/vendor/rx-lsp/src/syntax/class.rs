@@ -73,7 +73,20 @@ impl Parser<'_> {
             }
             // POSIX does not assign portable character values to escapes
             // inside bracket expressions. Avoid ordering guesses for them.
-            let value = if c == '\\' && matches!(self.lang, C | Bash) {
+            let mut suffix = None;
+            let value = if c == '\\' && self.lang == Ruby && self.eat("u{") {
+                let (first, last, multiple) = self.ruby_unicode_class(i)?;
+                // A list expands into successive literals. For a pending range
+                // the first closes it; subsequent literals remain available.
+                if dash.is_some() {
+                    if multiple {
+                        suffix = Some(last);
+                    }
+                    Some(first)
+                } else {
+                    Some(last)
+                }
+            } else if c == '\\' && matches!(self.lang, C | Bash) {
                 if !self.rest().starts_with(']') {
                     self.next();
                 }
@@ -100,7 +113,7 @@ impl Parser<'_> {
                 } else if matches!(self.lang, Python | Java) || self.unicode {
                     return Err((pos, "文字範囲の端には単一の文字が必要です"));
                 }
-                previous = None;
+                previous = suffix;
             } else {
                 previous = value
             }

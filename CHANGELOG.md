@@ -21,7 +21,7 @@
 ### What's changed
 
 - **Language intelligence**: The application now includes [rx-lsp 1.0.0](https://github.com/nmk-3/rx-lsp), written in Rust. A single shared worker starts when a supported file is opened in a trusted workspace. It supports Rust, Python, JavaScript, TypeScript, C, C++, Go, Java, C#, PHP, Ruby, Swift, Kotlin, Bash, Lua, HTML, CSS and JSON. Completion, hover, definitions, references, signature help, outline, rename, folding and diagnostics depend on language and construct.
-- **No separate installation**: Removed the external language-server setup flow and automatic provider discovery. Existing downloaded language-server directories are not deleted or used automatically. Building/running a project still requires its own compiler or interpreter. The built-in server uses static analysis and does not execute project code or regular expressions or use the network. It is not a full type checker; compiler-grade diagnostics, general formatting and code actions are not provided by rx-lsp. Unsupported features are unavailable rather than simulated.
+- **No separate installation**: Removed the external language-server setup flow and automatic provider discovery. Existing downloaded language-server directories are not deleted or used automatically. Building/running a project still requires its own compiler or interpreter. The built-in server uses static analysis and does not execute project code or regular expressions or use the network. It is not a full type checker; bounded semantic diagnostics and full-document formatting for supported syntax subsets are available, but compiler-grade diagnostics, arbitrary formatting and general code actions are not provided. Unsupported features are unavailable rather than simulated.
 - **Navigation and editing**: Reference results and document/workspace symbols provide navigation across the workspace. Rename uses checked edit ranges and confirmation when appropriate; uncertain references can be refused. Code folding is available from the gutter and keyboard commands. Replace in Files (`Ctrl+Shift+H`) shows a review of matches and lets you select a file or occurrence before applying changes as unsaved, undoable editor buffers. Stale or unsafe edits are refused. Review edits before saving.
 - **Migration and safety**: Existing workspace trust and permission rules remain in effect. The server retires when no longer needed; bounded file watching updates its index. Language intelligence does not require network access, but trusting a folder still permits Git hooks and filters to run. The nine bundled language packs reflect the new interface; downloadable official packs target the exact core version.
 
@@ -37,7 +37,7 @@ Keep operating-system security protections enabled. Automatic archive updates re
 
 ### 日本語での変更点・更新方法
 
-内蔵 rx-lsp 1.0.0 は独自の静的解析により18言語・形式を処理します。外部言語サーバーの追加導入は不要です。既存の外部言語サーバー保存先は削除せず、自動使用もしません。プロジェクトの実行・ビルドに必要なコンパイラや実行環境は別途必要です。完全な型検査、コンパイラ相当の診断、一般的な整形やコードアクションは対象外です。
+内蔵 rx-lsp 1.0.0 は独自の静的解析により18言語・形式を処理します。外部言語サーバーの追加導入は不要です。既存の外部言語サーバー保存先は削除せず、自動使用もしません。プロジェクトの実行・ビルドに必要なコンパイラや実行環境は別途必要です。対応構文に限定した意味解析・診断やドキュメント全体のコード整形に対応しますが、完全な型検査、コンパイラ相当の診断、任意の構文の整形、一般的なコードアクションは対象外です。
 
 参照検索・シンボル一覧・名前変更・コード折りたたみを追加しました。ファイルを横断して置換（`Ctrl+Shift+H`）では選択したファイルや一致箇所の変更をレビューし、未保存でUndo可能な編集として適用します。曖昧な参照や安全性を確認できない変更は拒否する場合があります。
 

@@ -19,6 +19,11 @@ const MAX_INDEXED_SOURCE: usize = 64 * 1024 * 1024;
 const MAX_INDEXED_SYMBOLS: usize = 250_000;
 const MAX_INDEXED_URI_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_URI_BYTES: usize = 16 * 1024;
+/// The manifest content proof uses verified Linux UAPI open flags.
+pub const WORKSPACE_SEMANTIC_SUPPORTED: bool = cfg!(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+));
 pub const MAX_CODE: usize = 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_ROOTS: usize = 16;
@@ -127,13 +132,17 @@ impl Lines {
 pub struct Source {
     pub key: String,
     pub uri: String,
-    pub text: String,
+    pub text: Arc<String>,
     pub lines: Lines,
     pub file: File,
 }
 
 impl Source {
     pub fn new(uri: String, lang: Lang, text: String) -> Option<Self> {
+        Self::from_shared(uri, lang, Arc::new(text))
+    }
+
+    pub fn from_shared(uri: String, lang: Lang, text: Arc<String>) -> Option<Self> {
         if text.len() > MAX_CODE || uri.len() > MAX_URI_BYTES {
             return None;
         }
@@ -181,6 +190,87 @@ pub fn read_text(path: &Path) -> Option<String> {
         return None;
     }
     String::from_utf8(bytes).ok()
+}
+
+// Semantics-only path evidence. Walk top-down: an ancestor is verified as
+// an ordinary directory before even querying its child. The cache is local
+// to one bounded proof and never used for rename or across requests.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum SemanticPath {
+    Directory,
+    File,
+    Absent,
+}
+
+#[cfg(target_os = "linux")]
+fn semantic_key_path(k: &str) -> Option<PathBuf> {
+    // Keys are decoded; never accidentally decode another percent escape.
+    if !k.is_ascii()
+        || !k.starts_with("file:///")
+        || k.contains(['%', '\\'])
+        || k.chars().any(char::is_control)
+        || k.strip_prefix("file:///")?.split('/').any(str::is_empty)
+    {
+        return None;
+    }
+    let path = uri_to_path(k)?;
+    (key(&path_to_uri(&path)?) == k).then_some(path)
+}
+
+#[cfg(target_os = "linux")]
+fn semantic_path_metadata(
+    path: &Path,
+    expectation: SemanticPath,
+    verified_dirs: &mut HashSet<PathBuf>,
+    identities: &mut HashSet<(u64, u64)>,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return false;
+    }
+    let parts: Vec<_> = path
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    if parts.is_empty() || parts.len() > 64 {
+        return false;
+    }
+    for (i, part) in parts.iter().enumerate().rev() {
+        let final_component = i == 0;
+        if (!final_component || matches!(expectation, SemanticPath::Directory))
+            && verified_dirs.contains(*part)
+        {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(part) {
+            Ok(m) => m,
+            Err(e) => {
+                return matches!(expectation, SemanticPath::Absent)
+                    && e.kind() == ErrorKind::NotFound
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if final_component {
+            match expectation {
+                SemanticPath::Absent => return false,
+                SemanticPath::File => {
+                    return meta.is_file()
+                        && meta.nlink() == 1
+                        && meta.len() <= MAX_CODE as u64
+                        && identities.insert((meta.dev(), meta.ino()))
+                }
+                SemanticPath::Directory => {}
+            }
+        }
+        if !meta.is_dir() {
+            return false;
+        }
+        verified_dirs.insert((*part).to_path_buf());
+    }
+    matches!(expectation, SemanticPath::Directory)
 }
 
 pub fn text_stamp(text: &str) -> u64 {
@@ -415,6 +505,45 @@ fn walk_sources(
     complete
 }
 
+/// One bounded ephemeral source-snapshot budget per document pull. All
+/// closed-source attempts (including failures) share this counter.
+pub(crate) struct SemanticReadBudget {
+    attempts_left: usize,
+    bytes_left: usize,
+}
+
+impl Default for SemanticReadBudget {
+    fn default() -> Self {
+        Self {
+            attempts_left: 8,
+            bytes_left: 256 * 1024,
+        }
+    }
+}
+
+/// Sealed exact one-directory Go membership evidence. Only the inventory
+/// builder can construct it; a closed source read consumes its one attempt.
+pub(crate) struct SemanticGoInventory {
+    root: String,
+    caller: String,
+    keys: Vec<String>,
+    closed: Option<String>,
+    attempted: bool,
+    directory_stamp: (u64, u64, i64, i64, i64, i64),
+    // Bounded exact directory names and identities, including non-Go
+    // entries. Ordinary filesystem clocks can have coarse granularity.
+    directory_entries: Vec<(String, u64, u64, bool)>,
+}
+
+impl SemanticGoInventory {
+    pub(crate) fn keys(&self) -> &[String] {
+        &self.keys
+    }
+    pub(crate) fn closed_key(&self) -> Option<&str> {
+        self.closed.as_deref()
+    }
+}
+
 #[derive(Default)]
 pub struct Index {
     pub entries: BTreeMap<String, Entry>,
@@ -440,6 +569,11 @@ pub struct Shared(Arc<(Mutex<Index>, Condvar)>);
 impl Shared {
     pub fn lock(&self) -> MutexGuard<'_, Index> {
         self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Opportunistic read-only access for additive semantic diagnostics.
+    /// Busy or poisoned index state is not evidence of a completed snapshot.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, Index>> {
+        self.0 .0.try_lock().ok()
     }
     /// The index once the initial scan is over, or whatever there is by then.
     pub fn wait(&self, limit: Duration) -> MutexGuard<'_, Index> {
@@ -679,6 +813,816 @@ impl Index {
     pub fn ready(&self) -> bool {
         self.scanning == 0
     }
+    /// Only a fully completed, registered, untruncated index snapshot
+    /// may participate in cross-file semantic diagnostics. Existing
+    /// indexing, rename and path-safety decisions remain unchanged.
+    pub fn complete_for_semantic(&self) -> bool {
+        self.ready()
+            && self.pending.is_empty()
+            && !self.truncated
+            && !self.roots.is_empty()
+            && !self.has_unanalyzed_open()
+    }
+
+    /// Unique registered lexical root whose existing walk coverage includes
+    /// the key. Used only as a read-only input to module proof, not as
+    /// filesystem identity or a new authorization decision.
+    pub fn semantic_root_of(&self, key: &str) -> Option<&str> {
+        let mut roots = self.roots.keys().filter(|root| {
+            let Some(rest) = key
+                .strip_prefix(root.trim_end_matches('/'))
+                .and_then(|s| s.strip_prefix('/'))
+            else {
+                return false;
+            };
+            let dirs = rest.rsplit_once('/').map_or("", |(dirs, _)| dirs);
+            dirs.split('/').filter(|d| !d.is_empty()).count() <= MAX_DEPTH
+                && !dirs
+                    .split('/')
+                    .any(|d| d.starts_with('.') || SKIP.contains(&d))
+        });
+        let root = roots.next()?;
+        roots.next().is_none().then_some(root.as_str())
+    }
+    #[cfg(target_os = "linux")]
+    fn semantic_root_path(&self, root: &str) -> Option<&Path> {
+        self.roots.get(root).map(|r| r.path.as_path())
+    }
+    /// Verify only the exact paths in a lexical module proof. No contents,
+    /// canonicalization, scan, workspace mutation or authorization changes.
+    /// This is a Linux-only prototype; portable physical identity proof
+    /// is not yet available for Windows or macOS.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn semantic_module_paths(&self, present: &[String], absent: &[String]) -> bool {
+        if !self.complete_for_semantic()
+            || present.is_empty()
+            || present.len() > 12
+            || absent.len() > 24
+        {
+            return false;
+        }
+        let Some(root) = self.semantic_root_of(&present[0]) else {
+            return false;
+        };
+        if !root.is_ascii() {
+            return false;
+        }
+        let Some(root_path) = self.semantic_root_path(root) else {
+            return false;
+        };
+        let mut dirs = HashSet::new();
+        let mut identities = HashSet::new();
+        if !semantic_path_metadata(
+            root_path,
+            SemanticPath::Directory,
+            &mut dirs,
+            &mut identities,
+        ) {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        for (paths, expectation) in [
+            (present, SemanticPath::File),
+            (absent, SemanticPath::Absent),
+        ] {
+            for k in paths {
+                let lower = k.to_ascii_lowercase();
+                let ambiguous_root = self.roots.keys().filter(|r| r.as_str() != root).any(|r| {
+                    let base = r.to_ascii_lowercase();
+                    lower
+                        .strip_prefix(base.trim_end_matches('/'))
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+                });
+                let open_alias = self
+                    .open
+                    .iter()
+                    .any(|other| other != k && possible_windows_key_alias(other, k));
+                if self.semantic_root_of(k) != Some(root)
+                    || !seen.insert(k.as_str())
+                    || ambiguous_root
+                    || open_alias
+                {
+                    return false;
+                }
+                let Some(path) = semantic_key_path(k) else {
+                    return false;
+                };
+                if !path.starts_with(root_path)
+                    || !semantic_path_metadata(&path, expectation, &mut dirs, &mut identities)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn semantic_module_paths(&self, _present: &[String], _absent: &[String]) -> bool {
+        false
+    }
+
+    /// Read only the selected registered root's conventional Cargo.toml.
+    /// Some(None) means the exact manifest was absent; None is uncertain.
+    /// No alternate path, process, source inventory or workspace mutation.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn semantic_manifest(&self, root: &str) -> Option<Option<String>> {
+        if !self.complete_for_semantic() || !root.is_ascii() {
+            return None;
+        }
+        let root_path = self.semantic_root_path(root)?;
+        if semantic_key_path(root)? != root_path {
+            return None;
+        }
+        Self::read_semantic_manifest_dir(root_path)
+    }
+
+    /// Only a member directory derived from the strict explicit workspace
+    /// member list is eligible. The caller must prove membership; this
+    /// method enforces the registered-root boundary and exact path shape.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn semantic_member_path(&self, root: &str, member_dir: &str) -> Option<PathBuf> {
+        use std::path::Component;
+        if !self.complete_for_semantic()
+            || !root.is_ascii()
+            || member_dir.len() > 1024
+            || !member_dir.is_ascii()
+        {
+            return None;
+        }
+        let root_path = self.semantic_root_path(root)?;
+        if semantic_key_path(root)? != root_path
+            || self.semantic_root_of(&format!("{member_dir}/Cargo.toml")) != Some(root)
+        {
+            return None;
+        }
+        let member = semantic_key_path(member_dir)?;
+        let relative = member.strip_prefix(root_path).ok()?;
+        let count = relative.components().count();
+        if !(1..=4).contains(&count) {
+            return None;
+        }
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            let name = name.to_str()?;
+            if name.is_empty()
+                || name.len() > 128
+                || !name.is_ascii()
+                || name.starts_with('.')
+                || name.ends_with('.')
+                || SKIP.contains(&name)
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return None;
+            }
+        }
+        Some(member)
+    }
+    /// Metadata only on one exact intermediate directory derived from a
+    /// parsed member path. Never read either possible configuration file.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn semantic_intermediate_config_absent(path: &Path) -> bool {
+        use std::{
+            os::{
+                fd::AsRawFd,
+                unix::fs::{MetadataExt, OpenOptionsExt},
+            },
+            path::Component,
+        };
+        const O_NOFOLLOW: i32 = 0o400000;
+        const O_NONBLOCK: i32 = 0o4000;
+        const O_DIRECTORY: i32 = 0o200000;
+        fn same_dir(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+            a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()
+        }
+        fn stable(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+            same_dir(a, b)
+                && a.mtime() == b.mtime()
+                && a.mtime_nsec() == b.mtime_nsec()
+                && a.ctime() == b.ctime()
+                && a.ctime_nsec() == b.ctime_nsec()
+        }
+        fn anchor(dir: &fs::File) -> Option<PathBuf> {
+            let p = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            same_dir(&dir.metadata().ok()?, &fs::metadata(&p).ok()?).then_some(p)
+        }
+        fn open_dir(path: &Path) -> Option<fs::File> {
+            if !path.is_absolute() || path.components().count() > 64 {
+                return None;
+            }
+            let open = |p: &Path| {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+                    .open(p)
+                    .ok()
+            };
+            let mut dir = open(Path::new("/"))?;
+            for component in path.components() {
+                match component {
+                    Component::RootDir => {}
+                    Component::Normal(name) => {
+                        dir = open(&anchor(&dir)?.join(name))?;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(dir)
+        }
+        let check = || -> Option<()> {
+            let dir = open_dir(path)?;
+            let before = dir.metadata().ok()?;
+            let p = anchor(&dir)?;
+            for leaf in ["Cargo.toml", ".cargo"] {
+                match fs::symlink_metadata(p.join(leaf)) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    _ => return None,
+                }
+            }
+            (stable(&before, &dir.metadata().ok()?)
+                && stable(&before, &open_dir(path)?.metadata().ok()?))
+            .then_some(())
+        };
+        check().is_some()
+    }
+
+    /// Read only the explicit canonical member-directory allowlist obtained
+    /// from the verified root manifest parser. Bound the full set, reject
+    /// missing members or aliases, and never enumerate directories.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn semantic_member_manifests(
+        &self,
+        root: &str,
+        members: &[String],
+    ) -> Option<Vec<(String, String)>> {
+        const MAX_MEMBERS: usize = 8;
+        const MAX_MEMBER_BYTES: usize = 512 * 1024;
+        if !self.complete_for_semantic() || members.is_empty() || members.len() > MAX_MEMBERS {
+            return None;
+        }
+        let root_path = self.semantic_root_path(root)?;
+        let mut seen = HashSet::new();
+        let mut prefixes: HashMap<String, PathBuf> = HashMap::new();
+        let mut members_paths = Vec::with_capacity(members.len());
+        for member in members {
+            if !member.is_ascii() || !seen.insert(member.to_ascii_lowercase()) {
+                return None;
+            }
+            let path = self.semantic_member_path(root, member)?;
+            let mut p = root_path.to_owned();
+            let relative = path.strip_prefix(root_path).ok()?;
+            let depth = relative.components().count();
+            for (i, component) in relative.components().enumerate() {
+                p.push(component.as_os_str());
+                if i + 1 == depth {
+                    break;
+                }
+                let folded = p.to_str()?.to_ascii_lowercase();
+                if let Some(old) = prefixes.get(&folded) {
+                    if old != &p {
+                        return None;
+                    }
+                } else {
+                    if prefixes.len() >= 24 {
+                        return None;
+                    }
+                    prefixes.insert(folded, p.clone());
+                }
+            }
+            members_paths.push((member, path));
+        }
+        // Nested declarations cannot overlap another member. Exact shared
+        // intermediate directories are allowed, casefold collisions are not.
+        if members_paths.iter().any(|(_, p)| {
+            p.to_str()
+                .is_none_or(|path| prefixes.contains_key(&path.to_ascii_lowercase()))
+        }) {
+            return None;
+        }
+        if prefixes
+            .values()
+            .any(|p| !Self::semantic_intermediate_config_absent(p))
+        {
+            return None;
+        }
+        let mut bytes = 0usize;
+        let mut manifests = Vec::with_capacity(members.len());
+        for (member, path) in members_paths {
+            let text = Self::read_semantic_manifest_dir(&path)??;
+            bytes = bytes.checked_add(text.len())?;
+            if bytes > MAX_MEMBER_BYTES {
+                return None;
+            }
+            manifests.push((member.clone(), text));
+        }
+        Some(manifests)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    pub(crate) fn semantic_member_manifests(
+        &self,
+        _root: &str,
+        _members: &[String],
+    ) -> Option<Vec<(String, String)>> {
+        None
+    }
+
+    /// Inventory one exact selected Go package directory, names/metadata
+    /// only. No source contents, recursion, or workspace mutation.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn semantic_go_package_inventory(
+        &self,
+        caller_key: &str,
+    ) -> Option<SemanticGoInventory> {
+        use std::{
+            os::{
+                fd::AsRawFd,
+                unix::fs::{MetadataExt, OpenOptionsExt},
+            },
+            path::Component,
+        };
+        const O_NOFOLLOW: i32 = 0o400000;
+        const O_NONBLOCK: i32 = 0o4000;
+        const O_DIRECTORY: i32 = 0o200000;
+        const MAX_DIRECTORY_ENTRIES: usize = 128;
+        const MAX_PACKAGE_FILES: usize = 32;
+        const FOREIGN: &[&str] = &[
+            "c", "h", "s", "cc", "cpp", "cxx", "m", "mm", "f", "f90", "for", "swig", "swigcxx",
+            "syso", "hh", "hpp", "hxx", "f95", "f03", "f08",
+        ];
+        fn same_dir(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+            a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()
+        }
+        fn unchanged_dir(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+            same_dir(a, b)
+                && a.mtime() == b.mtime()
+                && a.mtime_nsec() == b.mtime_nsec()
+                && a.ctime() == b.ctime()
+                && a.ctime_nsec() == b.ctime_nsec()
+        }
+        fn anchor(dir: &fs::File) -> Option<PathBuf> {
+            let p = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            same_dir(&dir.metadata().ok()?, &fs::metadata(&p).ok()?).then_some(p)
+        }
+        fn open_dir(path: &Path) -> Option<fs::File> {
+            if !path.is_absolute() || path.components().count() > 64 {
+                return None;
+            }
+            let open = |p: &Path| {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+                    .open(p)
+                    .ok()
+            };
+            let mut dir = open(Path::new("/"))?;
+            for component in path.components() {
+                match component {
+                    Component::RootDir => {}
+                    Component::Normal(name) => {
+                        dir = open(&anchor(&dir)?.join(name))?;
+                        if !dir.metadata().ok()?.is_dir() {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(dir)
+        }
+        if !self.complete_for_semantic()
+            || !self.open.contains(caller_key)
+            || self.entries.get(caller_key)?.lang != Lang::Go
+        {
+            return None;
+        }
+        let root = self.semantic_root_of(caller_key)?;
+        let lower = caller_key.to_ascii_lowercase();
+        if self.roots.keys().filter(|r| r.as_str() != root).any(|r| {
+            let base = r.to_ascii_lowercase();
+            lower
+                .strip_prefix(base.trim_end_matches('/'))
+                .is_some_and(|suffix| suffix.starts_with('/'))
+        }) {
+            return None;
+        }
+        let root_path = self.semantic_root_path(root)?;
+        let caller = semantic_key_path(caller_key)?;
+        let dir_path = caller.parent()?;
+        if semantic_key_path(root)? != root_path || !dir_path.starts_with(root_path) {
+            return None;
+        }
+        let dir = open_dir(dir_path)?;
+        let before = dir.metadata().ok()?;
+        let dir_anchor = anchor(&dir)?;
+        let mut names = HashSet::new();
+        let mut identities = HashSet::new();
+        let mut directory_entries = Vec::new();
+        let mut files = Vec::new();
+        let mut closed = None;
+        for (i, entry) in fs::read_dir(&dir_anchor).ok()?.enumerate() {
+            if i >= MAX_DIRECTORY_ENTRIES {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if name.is_empty()
+                || name.len() > 255
+                || !name.is_ascii()
+                || name.contains(['%', '\\'])
+                || name.chars().any(char::is_control)
+                || !names.insert(name.to_ascii_lowercase())
+            {
+                return None;
+            }
+            let info = fs::symlink_metadata(dir_anchor.join(name)).ok()?;
+            if info.file_type().is_symlink() || !(info.is_file() || info.is_dir()) {
+                return None;
+            }
+            directory_entries.push((name.to_owned(), info.dev(), info.ino(), info.is_dir()));
+            let lower = name.to_ascii_lowercase();
+            let extension = lower.rsplit_once('.').map(|(_, ext)| ext);
+            if extension.is_some_and(|ext| FOREIGN.contains(&ext)) {
+                return None;
+            }
+            if extension != Some("go") {
+                continue;
+            }
+            let stem = name.strip_suffix(".go")?;
+            // Decline platform/test/ignored filename forms (and unusual
+            // punctuation) rather than guessing the Go build selection.
+            if stem.is_empty()
+                || !stem.as_bytes()[0].is_ascii_alphabetic()
+                || !stem.bytes().all(|b| b.is_ascii_alphanumeric())
+                || files.len() >= MAX_PACKAGE_FILES
+                || !info.is_file()
+                || info.nlink() != 1
+                || !identities.insert((info.dev(), info.ino()))
+            {
+                return None;
+            }
+            let file_key = key(&path_to_uri(&dir_path.join(name))?);
+            if self.semantic_root_of(&file_key) != Some(root)
+                || self
+                    .open
+                    .iter()
+                    .any(|o| o != &file_key && possible_windows_key_alias(o, &file_key))
+                || self.entries.get(&file_key)?.lang != Lang::Go
+            {
+                return None;
+            }
+            if !self.open.contains(&file_key) {
+                if closed.is_some()
+                    || !self.semantic_closed_candidate_for_lang(root, &file_key, Lang::Go)
+                {
+                    return None;
+                }
+                closed = Some(file_key.clone());
+            }
+            files.push(file_key);
+        }
+        if !unchanged_dir(&before, &dir.metadata().ok()?)
+            || !unchanged_dir(&before, &open_dir(dir_path)?.metadata().ok()?)
+        {
+            return None;
+        }
+        files.sort();
+        directory_entries.sort_unstable();
+        files
+            .iter()
+            .any(|k| k == caller_key)
+            .then_some(SemanticGoInventory {
+                root: root.to_owned(),
+                caller: caller_key.to_owned(),
+                keys: files,
+                closed,
+                attempted: false,
+                directory_stamp: (
+                    before.dev(),
+                    before.ino(),
+                    before.mtime(),
+                    before.mtime_nsec(),
+                    before.ctime(),
+                    before.ctime_nsec(),
+                ),
+                directory_entries,
+            })
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    pub(crate) fn semantic_go_package_inventory(
+        &self,
+        _caller_key: &str,
+    ) -> Option<SemanticGoInventory> {
+        None
+    }
+
+    /// Revalidate the bounded directory inventory rather than relying on
+    /// directory timestamps alone. Reuses the same anchored directory
+    /// proof, limits, and index eligibility; no extra file contents.
+    fn semantic_go_inventory_current(&self, inventory: &SemanticGoInventory) -> bool {
+        self.semantic_go_package_inventory(&inventory.caller)
+            .is_some_and(|now| {
+                now.root == inventory.root
+                    && now.keys == inventory.keys
+                    && now.closed == inventory.closed
+                    && now.directory_stamp == inventory.directory_stamp
+                    && now.directory_entries == inventory.directory_entries
+            })
+    }
+
+    /// One fresh exact ordinary indexed Go file from the private inventory
+    /// seal. No caller-provided key, no broad scanning, no open fallback.
+    pub(crate) fn semantic_closed_go_source(
+        &self,
+        inventory: &mut SemanticGoInventory,
+    ) -> Option<Source> {
+        if inventory.attempted {
+            return None;
+        }
+        inventory.attempted = true;
+        let k = inventory.closed.as_deref()?;
+        if !inventory.keys.iter().any(|key| key == k) {
+            return None;
+        }
+        if !self.semantic_go_inventory_current(inventory) {
+            return None;
+        }
+        let mut remaining = 256 * 1024;
+        let source =
+            self.read_semantic_indexed_source(&inventory.root, k, Lang::Go, &mut remaining)?;
+        self.semantic_go_inventory_current(inventory)
+            .then_some(source)
+    }
+
+    /// Eligibility only; the lexical module graph must independently prove
+    /// this exact indexed path and relevant alternate paths before reading.
+    pub(crate) fn semantic_closed_candidate(&self, root: &str, k: &str) -> bool {
+        self.semantic_closed_candidate_for_lang(root, k, Lang::Rust)
+    }
+
+    fn semantic_closed_candidate_for_lang(&self, root: &str, k: &str, lang: Lang) -> bool {
+        self.complete_for_semantic()
+            && WORKSPACE_SEMANTIC_SUPPORTED
+            && k.is_ascii()
+            && match lang {
+                Lang::Rust => k.ends_with(".rs"),
+                Lang::Go => k.ends_with(".go"),
+                _ => false,
+            }
+            && self.semantic_root_of(k) == Some(root)
+            && !self
+                .open
+                .iter()
+                .any(|o| o == k || possible_windows_key_alias(o, k))
+            && self
+                .entries
+                .get(k)
+                .is_some_and(|e| e.lang == lang && key(&e.uri) == k && e.source_bytes <= 256 * 1024)
+    }
+
+    /// Only an exact current-path graph proof can authorize a snapshot.
+    /// The proof type has no public constructor. A single per-pull budget
+    /// accounts for all attempts, including failed reads and parser checks.
+    pub(crate) fn semantic_proven_rust_source(
+        &self,
+        proof: &super::semantic::project::ProvenSourcePath,
+        budget: &mut SemanticReadBudget,
+    ) -> Option<Source> {
+        if budget.attempts_left == 0 || budget.bytes_left == 0 {
+            return None;
+        }
+        budget.attempts_left -= 1;
+        self.read_semantic_indexed_rust(proof.root(), proof.key(), &mut budget.bytes_left)
+    }
+
+    fn read_semantic_indexed_rust(
+        &self,
+        root: &str,
+        k: &str,
+        remaining: &mut usize,
+    ) -> Option<Source> {
+        self.read_semantic_indexed_source(root, k, Lang::Rust, remaining)
+    }
+
+    /// Fresh, ephemeral evidence only; never mutates the index.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn read_semantic_indexed_source(
+        &self,
+        root: &str,
+        k: &str,
+        lang: Lang,
+        remaining: &mut usize,
+    ) -> Option<Source> {
+        if !self.semantic_closed_candidate_for_lang(root, k, lang) || *remaining > 256 * 1024 {
+            return None;
+        }
+        let entry = self.entries.get(k)?;
+        if entry.source_bytes > *remaining {
+            return None;
+        }
+        let root_path = self.semantic_root_path(root)?;
+        let path = semantic_key_path(k)?;
+        if semantic_key_path(root)? != root_path || !path.starts_with(root_path) {
+            return None;
+        }
+        let leaf = path.file_name()?.to_str()?;
+        let text = Self::read_semantic_regular_dir(path.parent()?, leaf, remaining)??;
+        if text.len() != entry.source_bytes || text_stamp(&text) != entry.stamp {
+            return None;
+        }
+        Source::new(entry.uri.clone(), lang, text)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    fn read_semantic_indexed_source(
+        &self,
+        _root: &str,
+        _k: &str,
+        _lang: Lang,
+        _remaining: &mut usize,
+    ) -> Option<Source> {
+        None
+    }
+
+    // Shared exact Cargo.toml reader. Only the registered-root and explicit
+    // member APIs above can supply a verified ordinary directory path.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn read_semantic_manifest_dir(root_path: &Path) -> Option<Option<String>> {
+        let mut remaining = 64 * 1024;
+        Self::read_semantic_regular_dir(root_path, "Cargo.toml", &mut remaining)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn read_semantic_regular_dir(
+        root_path: &Path,
+        leaf: &str,
+        remaining: &mut usize,
+    ) -> Option<Option<String>> {
+        use std::{
+            os::{
+                fd::AsRawFd,
+                unix::fs::{MetadataExt, OpenOptionsExt},
+            },
+            path::Component,
+        };
+        // Known Linux x86_64/aarch64 UAPI flags; deliberately unavailable on
+        // other targets rather than guessing their native open flags.
+        const O_NOFOLLOW: i32 = 0o400000;
+        const O_NONBLOCK: i32 = 0o4000;
+        const O_DIRECTORY: i32 = 0o200000;
+        fn same_dir(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+            a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()
+        }
+        // The only descriptor-link traversed is our own already verified
+        // directory handle. Without a functioning proc-fd view, decline.
+        fn descriptor_path(dir: &fs::File) -> Option<PathBuf> {
+            let anchor = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            same_dir(&dir.metadata().ok()?, &fs::metadata(&anchor).ok()?).then_some(anchor)
+        }
+        fn open_verified_dir(path: &Path) -> Option<fs::File> {
+            if !path.is_absolute() || path.components().count() > 64 {
+                return None;
+            }
+            let open_dir = |p: &Path| {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+                    .open(p)
+                    .ok()
+            };
+            let mut dir = open_dir(Path::new("/"))?;
+            for component in path.components() {
+                match component {
+                    Component::RootDir => {}
+                    Component::Normal(name) => {
+                        let next = descriptor_path(&dir)?.join(name);
+                        // O_NOFOLLOW applies to this one component; ancestors
+                        // are the actual held parent, not a re-followed path.
+                        dir = open_dir(&next)?;
+                        if !dir.metadata().ok()?.is_dir() {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(dir)
+        }
+        fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+            a.is_file()
+                && b.is_file()
+                && a.nlink() == 1
+                && b.nlink() == 1
+                && a.dev() == b.dev()
+                && a.ino() == b.ino()
+                && a.len() == b.len()
+                && a.mtime() == b.mtime()
+                && a.mtime_nsec() == b.mtime_nsec()
+                && a.ctime() == b.ctime()
+                && a.ctime_nsec() == b.ctime_nsec()
+        }
+        let directory = open_verified_dir(root_path)?;
+        let observed_root = directory.metadata().ok()?;
+        if Path::new(leaf).components().count() != 1
+            || !matches!(
+                Path::new(leaf).components().next(),
+                Some(Component::Normal(_))
+            )
+        {
+            return None;
+        }
+        let path = descriptor_path(&directory)?.join(leaf);
+        let root_still_current = || {
+            open_verified_dir(root_path)
+                .and_then(|d| d.metadata().ok())
+                .is_some_and(|m| same_dir(&observed_root, &m))
+        };
+        let before = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return root_still_current().then_some(None)
+            }
+            Err(_) => return None,
+        };
+        if before.file_type().is_symlink()
+            || !before.is_file()
+            || before.nlink() != 1
+            || before.len() > *remaining as u64
+        {
+            return None;
+        }
+        // Refuse a symlink or a special-file swap before reading any bytes;
+        // check the opened descriptor against the observed regular inode.
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        if !same_file(&before, &file.metadata().ok()?) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let result = (&mut file).take(*remaining as u64).read_to_end(&mut bytes);
+        *remaining -= bytes.len();
+        result.ok()?;
+        if bytes.len() as u64 != before.len() || !same_file(&before, &file.metadata().ok()?) {
+            return None;
+        }
+        // Re-open the ordinary registered root using the same descriptor
+        // walk, and check its identity before accepting the observation.
+        if !root_still_current() {
+            return None;
+        }
+        let after = fs::symlink_metadata(&path).ok()?;
+        if after.file_type().is_symlink() || !same_file(&before, &after) {
+            return None;
+        }
+        Some(Some(String::from_utf8(bytes).ok()?))
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    pub(crate) fn semantic_manifest(&self, _root: &str) -> Option<Option<String>> {
+        None
+    }
+
     /// An open buffer that cannot currently be analyzed must never expose
     /// declarations from an earlier version or from disk.
     fn has_possible_open_alias(&self, k: &str) -> bool {
@@ -1021,6 +1965,422 @@ mod tests {
         fs::write(dir.join("big.go"), vec![b'x'; MAX_CODE + 1]).unwrap();
         assert!(read_text(&dir.join("big.go")).is_none());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn semantic_snapshot_lock_is_opportunistic() {
+        let shared = Shared::default();
+        let guard = shared.lock();
+        assert!(shared.try_lock().is_none());
+        assert!(!guard.complete_for_semantic());
+        drop(guard);
+        assert!(shared.try_lock().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn semantic_module_path_proofs_decline_links_alternates_and_ambiguous_roots() {
+        use std::os::unix::fs::symlink;
+        let dir =
+            std::env::temp_dir().join(format!("rx-lsp-semantic-paths-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        // Fixture-only normalization, never performed by the production proof.
+        let dir = fs::canonicalize(&dir).unwrap();
+        let src = dir.join("src");
+        fs::create_dir(&src).unwrap();
+        let main = src.join("main.rs");
+        let math = src.join("math.rs");
+        fs::write(&main, "mod math;").unwrap();
+        fs::write(&math, "pub fn take() {}").unwrap();
+        let root = key(&path_to_uri(&dir).unwrap());
+        let mut index = Index::default();
+        index.roots.insert(
+            root.clone(),
+            Root {
+                path: dir.clone(),
+                generation: 1,
+            },
+        );
+        let present = [
+            key(&path_to_uri(&main).unwrap()),
+            key(&path_to_uri(&math).unwrap()),
+        ];
+        let alternate = src.join("math/mod.rs");
+        let alternate_root = src.join("lib.rs");
+        let absent = [
+            key(&path_to_uri(&alternate).unwrap()),
+            key(&path_to_uri(&alternate_root).unwrap()),
+        ];
+        assert!(index.semantic_module_paths(&present, &absent));
+        let alias = Source::new(
+            path_to_uri(&src.join("MATH.rs")).unwrap(),
+            Lang::Rust,
+            "pub fn take() {}".into(),
+        )
+        .unwrap();
+        index.put(&alias);
+        assert!(index.complete_for_semantic());
+        assert!(!index.semantic_module_paths(&present, &absent));
+        index.open.remove(&alias.key);
+        index.remove(&alias.key);
+        assert!(index.semantic_module_paths(&present, &absent));
+        symlink(src.join("missing.rs"), &alternate_root).unwrap();
+        assert!(!index.semantic_module_paths(&present, &absent));
+        fs::remove_file(&alternate_root).unwrap();
+        fs::hard_link(&math, src.join("alias.rs")).unwrap();
+        assert!(!index.semantic_module_paths(&present, &absent));
+        fs::remove_file(src.join("alias.rs")).unwrap();
+        // Absence below a symlink ancestor isn't a proved ordinary path.
+        symlink(src.join("missing-dir"), src.join("math")).unwrap();
+        assert!(!index.semantic_module_paths(&present, &absent));
+        fs::remove_file(src.join("math")).unwrap();
+        assert!(index.semantic_module_paths(&present, &absent));
+        index.roots.insert(
+            key(&path_to_uri(&src).unwrap()),
+            Root {
+                path: src.clone(),
+                generation: 2,
+            },
+        );
+        assert!(!index.semantic_module_paths(&present, &absent));
+        index.roots.remove(&key(&path_to_uri(&src).unwrap()));
+        index.truncated = true;
+        assert!(!index.semantic_module_paths(&present, &absent));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn go_package_inventory_accepts_only_one_fresh_exact_closed_member() {
+        let dir = std::env::temp_dir().join(format!(
+            "rx-lsp-go-package-inventory-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let root = key(&path_to_uri(&dir).unwrap());
+        let mut index = Index::default();
+        index.roots.insert(
+            root.clone(),
+            Root {
+                path: dir.clone(),
+                generation: 1,
+            },
+        );
+        let caller_path = dir.join("caller.go");
+        let target_path = dir.join("target.go");
+        fs::write(&caller_path, "package p\nfunc main(){take(1)}").unwrap();
+        fs::write(&target_path, "package p\nfunc take(a,b int){}").unwrap();
+        let caller = Source::read(&caller_path).unwrap();
+        let target = Source::read(&target_path).unwrap();
+        index.put(&caller);
+        index.insert(target.key.clone(), Entry::new(&target));
+        let mut inventory = index.semantic_go_package_inventory(&caller.key).unwrap();
+        assert_eq!(inventory.closed_key(), Some(target.key.as_str()));
+        assert_eq!(
+            index
+                .semantic_closed_go_source(&mut inventory)
+                .unwrap()
+                .text,
+            target.text
+        );
+        assert!(index.semantic_closed_go_source(&mut inventory).is_none());
+        // Same-length content changes invalidate the indexed stamp until
+        // the ordinary watcher/refresh updates it.
+        fs::write(&target_path, "package p\nfunc take(a,b any){}").unwrap();
+        let mut stale = index.semantic_go_package_inventory(&caller.key).unwrap();
+        assert!(index.semantic_closed_go_source(&mut stale).is_none());
+        assert!(index.semantic_closed_go_source(&mut stale).is_none());
+        index.refresh(&target.uri, false);
+        let mut fresh = index.semantic_go_package_inventory(&caller.key).unwrap();
+        assert!(index.semantic_closed_go_source(&mut fresh).is_some());
+        let extra_path = dir.join("extra.go");
+        fs::write(&extra_path, "package p\nfunc extra(){}").unwrap();
+        let extra = Source::read(&extra_path).unwrap();
+        index.insert(extra.key.clone(), Entry::new(&extra));
+        assert!(index.semantic_go_package_inventory(&caller.key).is_none());
+        fs::remove_file(extra_path).unwrap();
+        index.refresh(&extra.uri, false);
+        let mut seal = index.semantic_go_package_inventory(&caller.key).unwrap();
+        let mut same_stamp_fixture = index.semantic_go_package_inventory(&caller.key).unwrap();
+        fs::write(dir.join("note.md"), "ordinary fixture").unwrap();
+        assert!(index.semantic_closed_go_source(&mut seal).is_none());
+        // Model a coarse filesystem timestamp independently of the
+        // granularity of the real test machine: the directory membership
+        // still differs, so equal timestamps alone cannot establish it.
+        same_stamp_fixture.directory_stamp = index
+            .semantic_go_package_inventory(&caller.key)
+            .unwrap()
+            .directory_stamp;
+        assert!(index
+            .semantic_closed_go_source(&mut same_stamp_fixture)
+            .is_none());
+        // Rebuilding after the ordinary directory update yields usable
+        // evidence again; a subsequent removal needs another fresh proof.
+        let mut current = index.semantic_go_package_inventory(&caller.key).unwrap();
+        assert!(index.semantic_closed_go_source(&mut current).is_some());
+        let mut removed = index.semantic_go_package_inventory(&caller.key).unwrap();
+        fs::remove_file(dir.join("note.md")).unwrap();
+        assert!(index.semantic_closed_go_source(&mut removed).is_none());
+        let mut renewed = index.semantic_go_package_inventory(&caller.key).unwrap();
+        assert!(index.semantic_closed_go_source(&mut renewed).is_some());
+        index.put(&target);
+        let live = index.semantic_go_package_inventory(&caller.key).unwrap();
+        assert_eq!(live.keys(), &[caller.key.clone(), target.key.clone()]);
+        assert_eq!(live.closed_key(), None);
+        fs::create_dir(dir.join("subdir")).unwrap();
+        fs::write(dir.join("README.md"), "fixture").unwrap();
+        assert!(index.semantic_go_package_inventory(&caller.key).is_some());
+        let test = dir.join("helper_test.go");
+        fs::write(&test, "package p").unwrap();
+        assert!(index.semantic_go_package_inventory(&caller.key).is_none());
+        fs::remove_file(test).unwrap();
+        let foreign = dir.join("native.c");
+        fs::write(&foreign, "/* fixture */").unwrap();
+        assert!(index.semantic_go_package_inventory(&caller.key).is_none());
+        fs::remove_file(foreign).unwrap();
+        fs::write(dir.join("unknown.go"), "package p").unwrap();
+        assert!(index.semantic_go_package_inventory(&caller.key).is_none());
+        fs::remove_file(dir.join("unknown.go")).unwrap();
+        assert!(index.semantic_go_package_inventory(&caller.key).is_some());
+        for i in 0..128 {
+            fs::write(dir.join(format!("note{i}.txt")), "").unwrap();
+        }
+        assert!(index.semantic_go_package_inventory(&caller.key).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn semantic_manifest_reads_only_fresh_bounded_ordinary_registered_root_file() {
+        use std::os::unix::fs::symlink;
+        let dir =
+            std::env::temp_dir().join(format!("rx-lsp-semantic-manifest-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let root = key(&path_to_uri(&dir).unwrap());
+        let mut index = Index::default();
+        index.roots.insert(
+            root.clone(),
+            Root {
+                path: dir.clone(),
+                generation: 1,
+            },
+        );
+        let manifest = dir.join("Cargo.toml");
+        assert_eq!(index.semantic_manifest(&root), Some(None));
+        let valid = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        fs::write(&manifest, valid).unwrap();
+        assert_eq!(index.semantic_manifest(&root), Some(Some(valid.into())));
+        fs::write(&manifest, "[workspace]\n").unwrap();
+        assert_eq!(
+            index.semantic_manifest(&root),
+            Some(Some("[workspace]\n".into()))
+        );
+        fs::write(&manifest, vec![b'x'; 64 * 1024 + 1]).unwrap();
+        assert_eq!(index.semantic_manifest(&root), None);
+        fs::write(&manifest, [0xff]).unwrap();
+        assert_eq!(index.semantic_manifest(&root), None);
+        fs::write(&manifest, valid).unwrap();
+        fs::hard_link(&manifest, dir.join("alias.toml")).unwrap();
+        assert_eq!(index.semantic_manifest(&root), None);
+        fs::remove_file(dir.join("alias.toml")).unwrap();
+        fs::remove_file(&manifest).unwrap();
+        fs::write(dir.join("decoy.toml"), valid).unwrap();
+        symlink(dir.join("decoy.toml"), &manifest).unwrap();
+        assert_eq!(index.semantic_manifest(&root), None);
+        fs::remove_file(&manifest).unwrap();
+        assert_eq!(index.semantic_manifest(&root), Some(None));
+        assert_eq!(index.semantic_manifest("file:///not-registered"), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn closed_semantic_source_requires_current_index_and_byte_budget() {
+        let dir =
+            std::env::temp_dir().join(format!("rx-lsp-semantic-closed-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let root = key(&path_to_uri(&dir).unwrap());
+        let src = dir.join("src");
+        fs::create_dir(&src).unwrap();
+        let leaf = src.join("math.rs");
+        let initial = "pub fn take(n:bool){}";
+        fs::write(&leaf, initial).unwrap();
+        let source = Source::read(&leaf).unwrap();
+        let mut index = Index::default();
+        index.roots.insert(
+            root.clone(),
+            Root {
+                path: dir.clone(),
+                generation: 1,
+            },
+        );
+        let k = source.key.clone();
+        index.insert(k.clone(), Entry::new(&source));
+        let mut bytes = 256 * 1024;
+        assert!(index.semantic_closed_candidate(&root, &k));
+        let fresh = index
+            .read_semantic_indexed_rust(&root, &k, &mut bytes)
+            .unwrap();
+        assert_eq!(fresh.text.as_str(), initial);
+        assert_eq!(bytes, 256 * 1024 - initial.len());
+        let mut small = initial.len() - 1;
+        assert!(index
+            .read_semantic_indexed_rust(&root, &k, &mut small)
+            .is_none());
+        assert_eq!(small, initial.len() - 1);
+        // A same-length ordinary edit also invalidates the current stamp.
+        let changed = "pub fn take(n:char){}";
+        assert_eq!(initial.len(), changed.len());
+        fs::write(&leaf, changed).unwrap();
+        let before = bytes;
+        assert!(index
+            .read_semantic_indexed_rust(&root, &k, &mut bytes)
+            .is_none());
+        assert_eq!(bytes, before - changed.len());
+        index.refresh(&source.uri, false);
+        assert_eq!(
+            index
+                .read_semantic_indexed_rust(&root, &k, &mut bytes)
+                .unwrap()
+                .text
+                .as_str(),
+            changed
+        );
+        index.put(&source);
+        assert!(!index.semantic_closed_candidate(&root, &k));
+        assert!(index
+            .read_semantic_indexed_rust(&root, &k, &mut bytes)
+            .is_none());
+        index.refresh(&source.uri, true);
+        assert!(index.semantic_closed_candidate(&root, &k));
+        let main = src.join("main.rs");
+        fs::write(&main, "fn main() {}").unwrap();
+        let main_source = Source::read(&main).unwrap();
+        index.insert(main_source.key.clone(), Entry::new(&main_source));
+        assert_eq!(
+            index
+                .read_semantic_indexed_rust(&root, &main_source.key, &mut bytes)
+                .unwrap()
+                .text,
+            main_source.text
+        );
+        assert!(index
+            .read_semantic_indexed_rust("file:///not-registered", &k, &mut bytes)
+            .is_none());
+        fs::remove_file(&leaf).unwrap();
+        assert!(index
+            .read_semantic_indexed_rust(&root, &k, &mut bytes)
+            .is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn explicit_member_manifest_allowlist_is_bounded_and_root_contained() {
+        let dir =
+            std::env::temp_dir().join(format!("rx-lsp-semantic-members-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let root = key(&path_to_uri(&dir).unwrap());
+        let mut index = Index::default();
+        index.roots.insert(
+            root.clone(),
+            Root {
+                path: dir.clone(),
+                generation: 1,
+            },
+        );
+        let app = dir.join("app");
+        let math = dir.join("math");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&math).unwrap();
+        let app_text = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n";
+        let math_text = "[package]\nname=\"math\"\nversion=\"0.1.0\"\nedition=\"2021\"\n";
+        fs::write(app.join("Cargo.toml"), app_text).unwrap();
+        fs::write(math.join("Cargo.toml"), math_text).unwrap();
+        let app_key = key(&path_to_uri(&app).unwrap());
+        let math_key = key(&path_to_uri(&math).unwrap());
+        assert_eq!(
+            index.semantic_member_manifests(&root, &[app_key.clone(), math_key.clone()]),
+            Some(vec![
+                (app_key.clone(), app_text.into()),
+                (math_key.clone(), math_text.into())
+            ])
+        );
+        assert!(index
+            .semantic_member_manifests(&root, &[app_key.clone(), app_key.clone()])
+            .is_none());
+        assert!(index
+            .semantic_member_manifests(&root, &[app_key.clone(), format!("{root}/APP")])
+            .is_none());
+        assert!(index
+            .semantic_member_manifests(&root, std::slice::from_ref(&root))
+            .is_none());
+        assert!(index
+            .semantic_member_manifests(&root, &["file:///not-registered/member".into()])
+            .is_none());
+        assert!(index
+            .semantic_member_manifests(&root, &[format!("{root}/missing")])
+            .is_none());
+        assert!(index
+            .semantic_member_manifests(&root, &[format!("{root}/a/b/c/d/e")])
+            .is_none());
+        let nested = dir.join("crates/nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("Cargo.toml"), math_text).unwrap();
+        let nested_key = key(&path_to_uri(&nested).unwrap());
+        assert_eq!(
+            index.semantic_member_manifests(&root, std::slice::from_ref(&nested_key)),
+            Some(vec![(nested_key.clone(), math_text.into())])
+        );
+        // Intermediate configuration is metadata-only and must be absent.
+        let middle = dir.join("crates");
+        fs::write(middle.join("Cargo.toml"), "[package]\nname=\"fixture\"\n").unwrap();
+        assert!(index
+            .semantic_member_manifests(&root, std::slice::from_ref(&nested_key))
+            .is_none());
+        fs::remove_file(middle.join("Cargo.toml")).unwrap();
+        fs::create_dir(middle.join(".cargo")).unwrap();
+        assert!(index
+            .semantic_member_manifests(&root, std::slice::from_ref(&nested_key))
+            .is_none());
+        fs::remove_dir(middle.join(".cargo")).unwrap();
+        assert!(index
+            .semantic_member_manifests(&root, std::slice::from_ref(&nested_key))
+            .is_some());
+        // Even if an existing path has no manifest, overlapping ancestor
+        // member declarations cannot establish disjoint member identities.
+        assert!(index
+            .semantic_member_manifests(&root, &[key(&path_to_uri(&middle).unwrap()), nested_key])
+            .is_none());
+        assert!(index
+            .semantic_member_manifests(
+                &root,
+                &(0..9)
+                    .map(|i| format!("{root}/member{i}"))
+                    .collect::<Vec<_>>()
+            )
+            .is_none());
+        fs::write(math.join("Cargo.toml"), vec![b'x'; 64 * 1024 + 1]).unwrap();
+        assert!(index
+            .semantic_member_manifests(&root, &[app_key, math_key])
+            .is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

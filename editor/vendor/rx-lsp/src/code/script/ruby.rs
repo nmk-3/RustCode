@@ -337,6 +337,55 @@ impl Lex<'_> {
         }
     }
 
+    /// Complete the bounded ASCII control/meta character escape after
+    /// a ? followed by backslash. These prefixes can consume a literal
+    /// structural bracket, so it must not be emitted as a Ruby code token.
+    fn character_escape(&mut self) {
+        let rest = self.l.rest();
+        let prefix = ["C-", "M-", "c"].iter().find(|p| rest.starts_with(**p));
+        if let Some(prefix) = prefix {
+            let tail = &rest[prefix.len()..];
+            if tail
+                .as_bytes()
+                .first()
+                .is_some_and(|b| (b'!'..=b'~').contains(b) && *b != b'\\')
+            {
+                self.l.pos += prefix.len() + 1;
+                return;
+            }
+            // Nested/unfinished escape: we cannot prove the character's
+            // extent, and should not trust subsequent bracket/rename analysis.
+            self.certain = false;
+        } else {
+            let first = rest.as_bytes().first();
+            let (base, limit, radix) = match first {
+                Some(b'x') => (1, 2, 16),
+                Some(b'u') => (1, 4, 16),
+                Some(b'0'..=b'7') => (0, 3, 8),
+                _ => {
+                    self.l.bump();
+                    return;
+                }
+            };
+            let digits = rest.as_bytes()[base..]
+                .iter()
+                .take(limit)
+                .take_while(|b| {
+                    if radix == 16 {
+                        b.is_ascii_hexdigit()
+                    } else {
+                        matches!(b, b'0'..=b'7')
+                    }
+                })
+                .count();
+            if digits > 0 && (first != Some(&b'u') || digits == 4) {
+                self.l.pos += base + digits;
+                return;
+            }
+        }
+        self.l.bump();
+    }
+
     fn code(&mut self, interpolation: bool, depth: usize) {
         let mut braces = 0usize;
         while let Some(c) = self.l.peek() {
@@ -488,7 +537,7 @@ impl Lex<'_> {
                             self.l.bump();
                         }
                     } else {
-                        self.l.bump();
+                        self.character_escape();
                     }
                 } else {
                     self.l.bump();
@@ -1655,6 +1704,37 @@ pub fn parse(src: &str) -> File {
 mod tests {
     use super::*;
     use crate::code::testing::{goto, no_errors, outline, refs, robust, Project};
+    #[test]
+    fn simple_character_escapes_are_opaque() {
+        for raw in [
+            r"?\C-[",
+            r"?\C-]",
+            r"?\M-(",
+            r"?\c[",
+            r"?\c]",
+            r"?\x5b",
+            r"?\133",
+            r"?\u005B",
+            r"?\u{005B}",
+        ] {
+            let src = format!("value = {raw}\nvalue");
+            let f = parse(&src);
+            assert!(f.errors.is_empty(), "{src}: {:?}", f.errors);
+            assert!(
+                f.tokens
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| t.kind == Tk::Str && f.text(&src, i) == raw),
+                "{src}"
+            );
+        }
+        goto(&[(
+            "a.rb",
+            r"¤value = ?\C-[
+§value",
+        )]);
+    }
+
     const SAMPLE: &str = r##"#!/usr/bin/env ruby
 require_relative 'helpers'
 module Geometry

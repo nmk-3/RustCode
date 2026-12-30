@@ -98,6 +98,155 @@ fn name_part(c: char) -> bool {
     c == '_' || c.is_ascii_alphanumeric()
 }
 
+/// A narrow complete conditional: an ordinary command's [[ opener, only
+/// grouping parentheses, optional separated negation, and one literal or
+/// simple variable left operand, =~ with separators, a
+/// bounded literal regex, and all expected ) followed by standalone ]].
+/// Return the byte offset of the first conditional close in the RHS.
+fn grouped_regex_close(prefix: &str, rhs: &str, groups: usize) -> Option<usize> {
+    if groups == 0 || groups > MAX_DEPTH || prefix.len() > LOOKAHEAD {
+        return None;
+    }
+    let after = prefix.strip_prefix("[[")?;
+    let mut left = after.trim_start_matches([' ', '\t']);
+    if left.len() == after.len() {
+        return None;
+    }
+    // A separated ! is a conditional negation, not an extglob opener
+    // or a suffix of the operand. Bound the number of operators as well.
+    let mut negations = 0;
+    for group in 0..=groups {
+        while let Some(rest) = left.strip_prefix('!') {
+            left = rest.trim_start_matches([' ', '\t']);
+            negations += 1;
+            if negations > MAX_DEPTH || left.len() == rest.len() {
+                return None;
+            }
+        }
+        if group < groups {
+            left = left.strip_prefix('(')?.trim_start_matches([' ', '\t']);
+        }
+    }
+    let operand = left.trim_end_matches([' ', '\t']);
+    let simple_variable = |word: &str| {
+        word.strip_prefix('$').is_some_and(|raw| {
+            let name = raw
+                .strip_prefix('{')
+                .and_then(|n| n.strip_suffix('}'))
+                .unwrap_or(raw);
+            name.chars().next().is_some_and(name_start) && name.chars().all(name_part)
+        })
+    };
+    let plain = if operand.starts_with('$') {
+        simple_variable(operand)
+    } else if let Some(quote) = operand
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|b| matches!(b, b'\'' | b'"'))
+    {
+        // Exact one quoted shell word: either a static printable literal
+        // or a double-quoted simple variable (bare or braced). A single
+        // quote protects expansion characters; double quotes protect only
+        // static text with no escapes/expansion. Leave RHS rules unchanged.
+        operand.len() >= 2 && operand.as_bytes().last() == Some(&quote) && {
+            let interior = &operand[1..operand.len() - 1];
+            (quote == b'"' && simple_variable(interior))
+                || interior.chars().all(|c| {
+                    !c.is_control()
+                        && c != char::from(quote)
+                        && (quote == b'\'' || !matches!(c, '\\' | '$' | '`'))
+                })
+        }
+    } else {
+        operand
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            && operand
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+    };
+    if left.len() == operand.len() || !plain {
+        return None;
+    }
+    let bytes = rhs.as_bytes();
+    let limit = bytes.len().min(LOOKAHEAD);
+    let mut i = bytes[..limit]
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t'))
+        .count();
+    if i == 0 {
+        return None;
+    }
+    let start = i;
+    let mut depth = 0;
+    while i < limit {
+        let c = bytes[i];
+        match c {
+            b'\\' => {
+                // Skip an exact escaped punctuation byte; escaped whitespaces,
+                // line continuations and non-ASCII spellings are not inferred.
+                if i + 1 >= limit || !bytes[i + 1].is_ascii_punctuation() {
+                    return None;
+                }
+                i += 2;
+                continue;
+            }
+            b'(' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return None;
+                }
+            }
+            b')' if depth == 0 => {
+                if i == start {
+                    return None;
+                }
+                let mut end = i;
+                for _ in 0..groups {
+                    if end >= limit || bytes[end] != b')' {
+                        return None;
+                    }
+                    end += 1;
+                    while end < limit && matches!(bytes[end], b' ' | b'\t') {
+                        end += 1;
+                    }
+                }
+                // A complete ordinary test closer, not a suffix of a word.
+                if end + 2 > limit
+                    || &bytes[end..end + 2] != b"]]"
+                    || !bytes
+                        .get(end + 2)
+                        .is_none_or(|b| b.is_ascii_whitespace() || b";&|()<>".contains(b))
+                {
+                    return None;
+                }
+                // The existing ERE validator supplies the additional whole
+                // regex proof (e.g. no unfinished bracket class at the first
+                // unmatched parenthesis). Called at most once per test, on
+                // bounded static bytes, never on a dynamic/quoted operand.
+                crate::syntax::validate(
+                    Lang::Bash,
+                    &rhs[start..i],
+                    "",
+                    false,
+                    crate::scan::Flavor::PosixEre,
+                )
+                .ok()?;
+                return Some(i);
+            }
+            b')' => depth -= 1,
+            b'$' if bytes.get(i + 1) == Some(&b')') => {} // ERE anchor
+            b'|' if bytes.get(i + 1) == Some(&b'|') => return None,
+            b if b.is_ascii_alphanumeric() || b"_./-^+*?{}|[],:=%".contains(&b) => {}
+            _ => return None,
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Where an arithmetic expression ends.
 #[derive(Clone, Copy, PartialEq)]
 enum Stop {
@@ -967,11 +1116,23 @@ impl Shell<'_> {
 
     // The regex scanner owns regex diagnostics. Its metacharacters are not
     // Bash source-code brackets. Still tokenize interpolated shell variables.
-    fn regex(&mut self, depth: usize) {
+    fn regex(&mut self, depth: usize, proved_close: Option<usize>) {
         self.l.space_except_newline();
+        let start = self.l.pos;
+        let test = self.mode.test;
         let mut part = self.l.pos;
         while let Some(c) = self.l.peek() {
-            if c.is_whitespace() || self.l.at("]]") {
+            // A test's closing ]] is a separate shell token, not the last
+            // two bytes of a regex word (notably a POSIX bracket class).
+            // Preserve handling of a missing operand before a standalone
+            // closer, and the previous behavior outside [[ ... ]].
+            if proved_close == Some(self.l.pos)
+                || c.is_whitespace()
+                || self.l.at("]]")
+                    && (!test
+                        || self.l.pos == start
+                            && self.l.rest()[2..].chars().next().is_none_or(Self::boundary))
+            {
                 break;
             }
             match c {
@@ -997,6 +1158,9 @@ impl Shell<'_> {
 
     fn code(&mut self, close: Option<char>, depth: usize) {
         let mut parens = 0usize;
+        // Local to this shell-code invocation: a nested command substitution
+        // does not inherit the test's grouping depth.
+        let mut ordinary_test: Option<(usize, usize)> = None;
         // Open `case` statements, and whether each has reached its patterns.
         let mut cases: Vec<bool> = Vec::new();
         // Within a pattern, the number of its open brackets.
@@ -1035,9 +1199,20 @@ impl Shell<'_> {
                 c if c.is_whitespace() || c == '\u{feff}' => self.l.bump(),
                 '#' => self.l.line_comment(),
                 '=' if self.l.at("=~") => {
+                    let proved_close = ordinary_test.take().and_then(|(open, base)| {
+                        if !self.mode.test || a - open > LOOKAHEAD {
+                            return None;
+                        }
+                        grouped_regex_close(
+                            &self.l.src[open..a],
+                            &self.l.src[a + 2..],
+                            parens.checked_sub(base)?,
+                        )
+                        .map(|relative| a + 2 + relative)
+                    });
                     self.l.pos += 2;
                     self.push(Tk::Op, a);
-                    self.regex(depth);
+                    self.regex(depth, proved_close);
                 }
                 '<' if self.l.at("<<") && !self.l.at("<<<") => {
                     let indent = self.l.at("<<-");
@@ -1067,6 +1242,10 @@ impl Shell<'_> {
                     self.l.op(OPS);
                 }
                 '[' if self.l.at("[[") => {
+                    ordinary_test = (!self.mode.test
+                        && self.command_start(a)
+                        && matches!(self.l.byte(2), b' ' | b'\t'))
+                    .then_some((a, parens));
                     self.l.op(OPS);
                     self.mode.test = true;
                     self.previous = None;
@@ -1074,6 +1253,7 @@ impl Shell<'_> {
                 ']' if self.l.at("]]") => {
                     self.l.op(OPS);
                     self.mode.test = false;
+                    ordinary_test = None;
                 }
                 ';' | '|' | '&' | '<' | '>' => {
                     self.l.op(OPS);
@@ -1375,7 +1555,7 @@ fn word_end(b: &Builder, ticks: &HashMap<u32, bool>, mut i: usize) -> usize {
             return b.len();
         }
         i = next + 1;
-        if open == 0 && b.end(i - 1) != b.start(i) || open == 0 && b.any(i, &[";", "&", "|", ")"]) {
+        if open == 0 && (b.end(i - 1) != b.start(i) || b.any(i, &[";", "&", "|", ")"])) {
             return i;
         }
     }
@@ -2079,6 +2259,180 @@ prepare
             assert!(out.iter().any(|s| s == expected), "{expected}: {out:?}");
         }
     }
+    #[test]
+    fn regex_word_double_bracket_is_not_test_closer() {
+        // Native Bash syntax-only checks accept these shell constructs.
+        // This is a code-lexer check only: the independent ERE scanner owns
+        // regex validation and deliberately remains unchanged.
+        for src in [
+            "[[ $x =~ [[:alpha:]]+ ]]",
+            "[[ x =~ [[:alpha:]] ]]",
+            "[[ x =~ ^[[:digit:]]+$ ]]",
+            "[[ x =~ [a] ]]",
+            "[[ x =~ [a ]]",
+            "[[ x =~ [[:digit:]] && y =~ [[:alpha:]] ]]",
+            "[[ x =~ foo]] ]]",
+            "[[ x =~ ]]foo ]]",
+            "[[ x =~ ]]+ ]]",
+            "[[ x =~ [a]]] ]]",
+            "[[ x =~ ^[]]$ ]]",
+            "[[ x =~ [^]] ]]",
+            "[[ x =~ [[:punct:][:alpha:]] ]]",
+            "[[ x =~ [[:digit:]a] ]]",
+            "[[ x =~ [a[:digit:]] ]]",
+            "[[ x =~ [=a=] ]]",
+            "[[ x =~ [[=a=]] ]]",
+            "[[ x =~ [[.a.]] ]]",
+            "[[ x =~ [[:bogus:]] ]]",
+            "[[ x =~ \"[[:alpha:]]\" ]]",
+            "[[ x =~ $re ]]",
+            "[[ x =~ \\]\\] ]]",
+            "[[ ( x =~ [[:alpha:]] ) ]]",
+            "[[ x =~ [[:alpha:]] && y == z ]]",
+            "[[ x =~ [[:alpha:]] || y == z ]]",
+            "[[ x =~ [[:digit:]] ]] && echo ok",
+        ] {
+            no_errors(Lang::Bash, src);
+            let f = parse(src);
+            let opens = f
+                .tokens
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| t.kind == Tk::Op && f.text(src, *i) == "[[")
+                .count();
+            let closes = f
+                .tokens
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| t.kind == Tk::Op && f.text(src, *i) == "]]")
+                .count();
+            assert_eq!((opens, closes), (1, 1), "{src}");
+        }
+        // The final standalone close is still necessary. Embedded ]] must
+        // not substitute for it and make invalid shell syntax appear closed.
+        for src in [
+            "[[ x =~ foo]]",
+            "[[ x =~ [a]]]",
+            "[[ x =~ [[:alpha:]]]]",
+            "[[ x =~ [a]]]]",
+        ] {
+            let f = parse(src);
+            assert_eq!(f.errors.len(), 1, "{src}: {:?}", f.errors);
+            assert_eq!(f.errors[0].0, (0, 2));
+            assert!(f.errors[0].1.contains("閉じられていません"));
+        }
+        // A real variable expansion within the word is still navigable.
+        goto(&[("a.sh", "¤suffix=a\n[[ x =~ [[:alpha:]]$§suffix ]]")]);
+    }
+
+    #[test]
+    fn grouped_plain_regex_proves_only_exact_conditional_closers() {
+        // Positive native shell-syntax controls; the actual regex word bytes
+        // (including literal and escaped parentheses) remain opaque tokens.
+        for src in [
+            "[[ ( x =~ a) ]]",
+            "[[ ! ( x =~ a) ]]",
+            "[[ ( ! x =~ a) ]]",
+            "[[ ! ( ! ( ! x =~ a)) ]]",
+            r#"[[ ( "$x" =~ a) ]]"#,
+            r#"[[ ( "${x}" =~ a) ]]"#,
+            "[[ ( ${x} =~ a) ]]",
+            r#"[[ ( "${_abc09}" =~ (a|b)) ]]"#,
+            r#"[[ ( "日本語🌱" =~ a) ]]"#,
+            "[[ ( '日本語 + 💡' =~ a) ]]",
+            r"[[ ( 'a$b`\x' =~ a) ]]",
+            r#"[[ ( "x y" =~ a) ]]"#,
+            "[[ ( 'x y' =~ a) ]]",
+            r#"[[ ( "$x" =~ (a|b)) ]]"#,
+            r#"[[ ( "$x" =~ a)]]"#,
+            "[[ ( ! ! x =~ a) ]]",
+            "[[ ! (! x =~ a) ]]",
+            r#"[[ ( "$x" =~ [[:alpha:]]+) ]]"#,
+            r#"[[ ( "" =~ a) ]]"#,
+            "[[ ($x =~ [[:alpha:]]+) ]]",
+            "[[ ( x =~ [[:alpha:]]) ]]",
+            "[[ (( x =~ a)) ]]",
+            "[[ ( ( x =~ a)) ]]",
+            "[[ ( x =~ (a)) ]]",
+            "[[ ( x =~ (a|b)) ]]",
+            "[[ ( x =~ (a|b)+) ]]",
+            "[[ ( x =~ (a(b)c)) ]]",
+            r"[[ ( x =~ \)) ]]",
+            r"[[ ( x =~ a\)) ]]",
+            r"[[ ( x =~ a\)b) ]]",
+            r"[[ ( x =~ (\))) ]]",
+            "[[ ( x =~ []]) ]]",
+            "[[ ( x =~ [^]]) ]]",
+            r"[[ ( x =~ [[:alpha:]]+\)) ]]",
+            "[[ ( x =~ [a]b) ]]",
+            "[[ ( x =~ a[[:alpha:]]+) ]]",
+            "[[ ( x =~ ^[[:digit:]]+$) ]]",
+            "[[ ( x =~ a|b) ]]",
+            "[[ ( x =~ a)]]",
+            "[[ ( x =~ (a))]]",
+            "[[ ( x =~ a) ]] && echo ok",
+            "( [[ ( x =~ a) ]] )",
+            "f() { [[ ( x =~ a) ]] ; }",
+        ] {
+            no_errors(Lang::Bash, src);
+            let f = parse(src);
+            assert!(
+                f.tokens.iter().enumerate().any(|(i, t)| {
+                    t.kind == Tk::Op
+                        && f.text(src, i) == ")"
+                        && f.mate[i] != crate::code::model::NONE
+                }),
+                "{src}"
+            );
+        }
+        assert_eq!(
+            grouped_regex_close("[[ ( $x ", " [[:alpha:]]+) ]]", 1),
+            Some(" [[:alpha:]]+".len())
+        );
+        assert_eq!(
+            grouped_regex_close("[[ (( x ", r" a\))) ]]", 2),
+            Some(r" a\)".len())
+        );
+        for (prefix, rhs, groups) in [
+            ("[[ x ", " a) ]]", 0),
+            ("[[ ( x ", " a) ]]", 2),
+            ("[[ (( x ", " a) ]]", 2),
+            ("[[ ( x ", " a)) ]]", 1),
+            ("[[ ( x ", " a) && y == z ]]", 1),
+            ("[[ ( x ", " a) || y == z ]]", 1),
+            ("[[ ( x ", " a) ]]extra", 1),
+            ("[[ ( x ", " a)", 1),
+            ("[[ ( x ", " (a) ]]", 1),
+            ("[[ ( x ", " [a) ]]", 1),
+            ("[[ ( x ", " (a b)) ]]", 1),
+            ("[[ ( x ", " a;b) ]]", 1),
+            ("[[ ( x ", " a<foo) ]]", 1),
+            ("[[ ( x ", " a||b) ]]", 1),
+            ("[[ ( x ", " $r) ]]", 1),
+            ("[[ ( x ", " ${r}) ]]", 1),
+            ("[[ ( x ", " $(echo a)) ]]", 1),
+            ("[[ ( x ", " \"a)\") ]]", 1),
+            ("[[ ( \"${x:-a}\" ", " a) ]]", 1),
+            ("[[ ( \"$(echo x)\" ", " a) ]]", 1),
+            ("[[ ( \"x\"y ", " a) ]]", 1),
+            ("[[ (!x ", " a) ]]", 1),
+            ("[[ ( -n ", " a) ]]", 1),
+            ("[[ ( x&&y ", " a) ]]", 1),
+            ("[[ x == y && ( z ", " a) ]]", 1),
+            ("[[ ( x ", "a) ]]", 1),
+            ("[[ ( x ", " 🌱) ]]", 1),
+        ] {
+            assert_eq!(
+                grouped_regex_close(prefix, rhs, groups),
+                None,
+                "{prefix}=~{rhs}"
+            );
+        }
+        let long = format!(" {}) ]]", "a".repeat(LOOKAHEAD));
+        assert_eq!(grouped_regex_close("[[ ( x ", &long, 1), None);
+        goto(&[("a.sh", "¤value=a\n[[ ($§value =~ [[:alpha:]]+) ]]")]);
+    }
+
     #[test]
     fn scopes_and_commands() {
         goto(&[("a.sh", "¤value=3\necho \"$§value\"")]);

@@ -330,6 +330,36 @@ fn variable_at(l: &Lexer, n: usize) -> bool {
     l.byte(n) == b'$' && l.src[l.pos + n + 1..].starts_with(ident_start)
 }
 
+/// A bounded complete double-quoted string with no possible interpolation.
+/// Skip only exact escaped quote, backslash or dollar bytes. Other escapes
+/// stay on the existing conservative interpolated-string path.
+fn static_double_quote(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return false;
+    }
+    // Preserve the original unbounded plain-string fast path: the
+    // bounded probe is needed only when an escape is present.
+    let Some(first) = rest[1..].find(['"', '$', '\\']).map(|n| n + 1) else {
+        return false;
+    };
+    if bytes[first] != b'\\' {
+        return bytes[first] == b'"';
+    }
+    let end = bytes.len().min(128 * 1024);
+    let mut i = first;
+    while i < end {
+        match bytes[i] {
+            b'"' => return true,
+            b'$' => return false,
+            b'\\' if i + 1 < end && matches!(bytes[i + 1], b'"' | b'\\' | b'$') => i += 2,
+            b'\\' => return false,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// One token of ordinary code.
 fn code<'a>(l: &mut Lexer<'a>, modes: &mut Vec<Mode<'a>>) {
     let Some(c) = l.peek() else { return };
@@ -339,12 +369,7 @@ fn code<'a>(l: &mut Lexer<'a>, modes: &mut Vec<Mode<'a>>) {
         '/' if l.byte(1) == b'/' => comment(l),
         '/' if l.byte(1) == b'*' => l.block_comment("/*", "*/", false),
         '\'' => l.quoted("'", "'", true, true),
-        '"' if l.rest()[1..]
-            .find(['"', '$', '\\'])
-            .is_some_and(|n| l.byte(n + 1) == b'"') =>
-        {
-            l.quoted("\"", "\"", false, true)
-        }
+        '"' if static_double_quote(l.rest()) => l.quoted("\"", "\"", true, true),
         '"' | '`' => {
             let start = l.pos;
             l.pos += 1;
@@ -1588,6 +1613,42 @@ impl<'a> Php<'a> {
 mod tests {
     use super::*;
     use crate::code::testing::{goto, no_errors, outline, refs, robust, Project};
+    #[test]
+    fn static_double_strings_keep_escapes_and_interpolation_distinct() {
+        for raw in [
+            r#""abc""#,
+            r#""with \" quote""#,
+            r#""with \$value""#,
+            r#""with \\ slash""#,
+            r#""{\$name}""#,
+        ] {
+            assert!(static_double_quote(raw), "{raw}");
+            let src = format!("<?php $v = {raw};");
+            let f = parse(&src);
+            let literals: Vec<_> = f
+                .tokens
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.kind == Tk::Str)
+                .map(|(i, _)| f.text(&src, i))
+                .collect();
+            assert_eq!(literals, [raw], "{src}");
+            assert!(f.errors.is_empty(), "{src}: {:?}", f.errors);
+        }
+        for raw in [
+            r#""$value""#,
+            r#""${value}""#,
+            r#""{$value}""#,
+            r#""\\$name""#,
+            r#""\n""#,
+            r#""unterminated"#,
+        ] {
+            assert!(!static_double_quote(raw), "{raw}");
+        }
+        let large = format!("\"{}\"", "x".repeat(128 * 1024 + 1));
+        assert!(static_double_quote(&large));
+        goto(&[("a.php", "<?php $¤value = 1; echo \"$§value\";")]);
+    }
 
     const SAMPLE: &str = r##"<?php
 

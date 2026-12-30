@@ -1,12 +1,15 @@
 //! Understanding of ordinary code: declarations, scopes and names across the
-//! workspace. There is no type checker; see `resolve` for what is inferred.
+//! workspace. This is not a complete type checker; see `resolve` for what is inferred.
 mod clike;
 pub mod features;
 pub mod index;
+pub mod inlay_hints;
 mod lex;
 pub mod model;
 mod resolve;
 mod script;
+mod semantic;
+pub mod semantic_tokens;
 mod systems;
 #[cfg(test)]
 pub mod testing;

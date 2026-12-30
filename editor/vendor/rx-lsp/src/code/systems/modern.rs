@@ -247,6 +247,35 @@ pub(super) fn parse(src: &str, lang: Lang, keywords: &'static [&'static str]) ->
 }
 struct Modern<'a>(Builder<'a>);
 
+/// The shared type helper looks through Rust and C++ pointer-style wrappers.
+/// In Kotlin and Swift an ordinary nominal generic, including a user-defined
+/// Box<T> or Cell<T>, remains that nominal type. Do not guess that the first
+/// type parameter's members belong directly to the wrapper itself.
+fn nominal_type(b: &Builder<'_>, lo: usize, hi: usize) -> Box<str> {
+    let lo = if b.lang == Lang::Swift && b.is(lo, "inout") {
+        lo + 1
+    } else {
+        lo
+    };
+    let mut open = lo.saturating_add(1);
+    while open + 1 < hi && b.is(open, ".") && b.kind(open + 1) == Some(Tk::Ident) {
+        open += 2;
+    }
+    if lo < hi && b.kind(lo) == Some(Tk::Ident) && open < hi && b.is(open, "<") {
+        let Some(close) = angles(b, open, hi) else {
+            return "".into();
+        };
+        // A qualified nested type following a generic owner needs a more
+        // complete proof. Don't misidentify the outer owner as its type.
+        if close + 1 < hi && b.is(close + 1, ".") {
+            return "".into();
+        }
+        b.type_name(lo, open)
+    } else {
+        b.type_name(lo, hi)
+    }
+}
+
 impl Modern<'_> {
     /// Names coupled to implicit/unsupported bindings must not be edited as
     /// independent spellings. Retain readable outline/hover information.
@@ -587,8 +616,22 @@ impl Modern<'_> {
         } else {
             None
         };
-        let constructor = if !self.swift() && b.is(next, "(") {
-            let o = next;
+        // Kotlin's primary constructor may spell out the keyword, normally
+        // with a visibility modifier. Recognize only that exact prefix;
+        // arbitrary annotations or malformed constructor headers decline.
+        let mut ctor_open = next;
+        if !self.swift() {
+            if b.any(ctor_open, &["private", "protected", "public", "internal"])
+                && b.is(ctor_open + 1, "constructor")
+            {
+                ctor_open += 1;
+            }
+            if b.is(ctor_open, "constructor") && b.is(ctor_open + 1, "(") {
+                ctor_open += 1;
+            }
+        }
+        let constructor = if !self.swift() && b.is(ctor_open, "(") {
+            let o = ctor_open;
             let e = b.close(o).min(hi);
             next = e.saturating_add(1).min(hi);
             Some((o, e))
@@ -604,7 +647,7 @@ impl Modern<'_> {
         let mut bases = Vec::new();
         if let Some(colon) = (next..h).find(|&k| b.is(k, ":")) {
             for (a, z) in parts(b, colon + 1, h) {
-                let name = b.type_name(a, z);
+                let name = nominal_type(b, a, z);
                 if !name.is_empty() {
                     bases.push(name)
                 }
@@ -658,7 +701,7 @@ impl Modern<'_> {
                 .find(|&n| self.ident(n) && !matches!(self.0.text(n), "in" | "out" | "reified"))
             {
                 let ty = if self.0.is(n + 1, ":") {
-                    self.0.type_name(n + 2, hi)
+                    nominal_type(&self.0, n + 2, hi)
                 } else {
                     "".into()
                 };
@@ -682,7 +725,7 @@ impl Modern<'_> {
             let Some(n) = (lo..c).rev().find(|&i| self.ident(i)) else {
                 continue;
             };
-            let ty = self.0.type_name(c + 1, hi);
+            let ty = nominal_type(&self.0, c + 1, hi);
             let id = self.0.declare(local, Kind::Parameter, n);
             self.0.sym(id).ty = ty;
         }
@@ -700,7 +743,7 @@ impl Modern<'_> {
             if primary && !property {
                 continue;
             } // plain primary params are not type members
-            let ty = b.type_name(c + 1, hi);
+            let ty = nominal_type(b, c + 1, hi);
             let full = (b.start(lo), b.end(hi.saturating_sub(1)));
             let id = self.0.declare(
                 scope,
@@ -734,6 +777,12 @@ impl Modern<'_> {
         }
         let mut name = if ctor || sub { i } else { i + 1 };
         let mut next = if ctor || sub { i + 1 } else { name };
+        // The optionality marker belongs to a Swift failable initializer,
+        // not its parameter list. Keep the original signature span and
+        // ordinary constructor identity exactly as for nonfailable init.
+        if self.swift() && word == "init" && b.any(next, &["?", "!"]) && b.is(next + 1, "(") {
+            next += 1;
+        }
         let generic_before = if b.is(next, "<") {
             angles(b, next, hi).map(|e| {
                 let a = next + 1;
@@ -797,7 +846,7 @@ impl Modern<'_> {
         } else {
             (close.saturating_add(1)..h)
                 .find(|&k| b.is(k, if self.swift() { "->" } else { ":" }))
-                .map_or("".into(), |k| b.type_name(k + 1, h))
+                .map_or("".into(), |k| nominal_type(b, k + 1, h))
         };
         let args = (b.end(next), b.start(close).max(b.end(next)));
         let type_member = b.file.scopes[parent as usize].kind == ScopeKind::Type;
@@ -862,7 +911,7 @@ impl Modern<'_> {
         };
         let eq = (a..end).find(|&k| b.is(k, "="));
         let ty = if b.is(a, ":") {
-            b.type_name(a + 1, eq.unwrap_or(end))
+            nominal_type(b, a + 1, eq.unwrap_or(end))
         } else if names.len() == 1 {
             eq.filter(|&k| self.ident(k + 1) && b.is(k + 2, "("))
                 .map_or("".into(), |k| format!("{}()", b.text(k + 1)).into())
@@ -904,7 +953,7 @@ impl Modern<'_> {
         }
         let end = self.line_end(n + 1, hi).max(n + 1);
         let eq = (n + 1..end).find(|&k| b.is(k, "="));
-        let ty = eq.map_or("".into(), |k| b.type_name(k + 1, end));
+        let ty = eq.map_or("".into(), |k| nominal_type(b, k + 1, end));
         let full = (b.start(self.head_start(i)), b.end(end - 1));
         let kind = if b.is(i, "associatedtype") {
             Kind::TypeParam
@@ -962,7 +1011,7 @@ impl Modern<'_> {
             }
         }
         if kind == "catch" && self.ident(a) && b.is(a + 1, ":") {
-            binds.push((a, b.type_name(a + 2, stop)));
+            binds.push((a, nominal_type(b, a + 2, stop)));
         }
         if self.swift() && matches!(kind, "if" | "while" | "catch") {
             let mut k = a;
@@ -1020,6 +1069,13 @@ impl Modern<'_> {
             parent,
         );
         if let Some(e) = arrow {
+            // Swift closure capture lists can precede either a simple or
+            // a parenthesized parameter list. The list itself is not a
+            // parameter; aliased captures remain protected by the
+            // conservative rename guard above.
+            if self.swift() && self.0.is(a, "[") && self.0.close(a) < e {
+                a = self.0.close(a) + 1;
+            }
             let mut end = e;
             if self.0.is(a, "(") && self.0.close(a) < e {
                 end = self.0.close(a);
@@ -1028,7 +1084,7 @@ impl Modern<'_> {
             for (lo, hi) in parts(&self.0, a, end) {
                 if self.ident(lo) && (lo + 1 == hi || self.0.is(lo + 1, ":")) {
                     let ty = if self.0.is(lo + 1, ":") {
-                        self.0.type_name(lo + 2, hi)
+                        nominal_type(&self.0, lo + 2, hi)
                     } else {
                         "".into()
                     };

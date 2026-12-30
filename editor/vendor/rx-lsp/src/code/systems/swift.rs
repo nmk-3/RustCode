@@ -196,6 +196,53 @@ func main() {
             eprintln!("Swift {a}: {:?}", now.elapsed());
         }
     }
+
+    #[test]
+    fn failable_initializers_and_captured_closure_parameters() {
+        let decl = outline(
+            Lang::Swift,
+            "struct Box { let value: Int\n init?(value: Int) { self.value = value }\n init!(_ value: Int) { self.value = value } }",
+        );
+        assert_eq!(
+            decl.iter()
+                .filter(|d| *d == "Constructor Box.init: Box")
+                .count(),
+            2
+        );
+        goto(&[(
+            "A.swift",
+            "struct Box { let value: Int\n init?(¤value: Int) { self.value = §value } }",
+        )]);
+        goto(&[(
+            "A.swift",
+            "func f() { let captured = 1; let fnc = { [captured] ¤item in §item + captured } }",
+        )]);
+        goto(&[("A.swift", "func f() { let captured = 1; let fnc = { [captured] (¤item: Int) in §item + captured } }")]);
+        let p = Project::new(&[(
+            "A.swift",
+            "func f() { let captured = 1; let fnc = { [captured] §item in item + captured } }",
+        )]);
+        assert_eq!(
+            p.rename("num").unwrap(),
+            ["func f() { let captured = 1; let fnc = { [captured] num in num + captured } }"]
+        );
+    }
+
+    #[test]
+    fn nominal_generics_keep_their_own_members() {
+        goto(&[(
+            "A.swift",
+            "struct Box<T> { let ¤value: T }\nfunc f(_ b: Box<Int>) { print(b.§value) }",
+        )]);
+        goto(&[(
+            "A.swift",
+            "struct Cell<T> { let ¤value: T }\nfunc f(_ b: inout Cell<Int>) { print(b.§value) }",
+        )]);
+        goto(&[(
+            "A.swift",
+            "struct Box<T> { let ¤value: T }\nfunc f(_ b: Box<Int>?) { print(b?.§value) }",
+        )]);
+    }
 }
 
 #[cfg(test)]

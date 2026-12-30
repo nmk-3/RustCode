@@ -403,15 +403,6 @@ pub fn parse(lang: Lang, src: &str) -> File {
     let words = if cpp { KEYWORDS } else { C_KEYWORDS };
     let mut b = Builder::new(src, lang, std::mem::take(&mut lexed.live), words);
     if lexed.conditions.shaky {
-        if !b.file.errors.is_empty() && std::env::var("RX_DBG").is_ok() {
-            let at = b.file.errors[0].0 .0 as usize;
-            println!(
-                "SHAKY {} {:?} {}",
-                src[..at].matches('\n').count() + 1,
-                b.file.errors[0].1,
-                src.len()
-            );
-        }
         b.file.errors.clear();
     }
     b.file.links = std::mem::take(&mut lexed.links);

@@ -25,7 +25,18 @@ fn literal(start: usize, body: &str, escaped: bool) -> Pattern<'_> {
 }
 
 impl Extractor {
-    pub fn line<'a>(&mut self, lang: Lang, s: &'a str, mut emit: impl FnMut(Lang, Pattern<'a>)) {
+    #[cfg(test)]
+    pub fn line<'a>(&mut self, lang: Lang, s: &'a str, emit: impl FnMut(Lang, Pattern<'a>)) {
+        self.line_with_following(lang, s, "", emit);
+    }
+
+    pub fn line_with_following<'a>(
+        &mut self,
+        lang: Lang,
+        s: &'a str,
+        following: &str,
+        mut emit: impl FnMut(Lang, Pattern<'a>),
+    ) {
         match lang {
             Lang::Jsx => self.code.line(lang, s, |p| emit(JS, p)),
             Html => self.html.line(&mut self.code, s, emit),
@@ -100,7 +111,9 @@ impl Extractor {
                     i += token.len() + if quoted { 2 } else { 0 };
                 }
             }
-            _ => self.code.line(lang, s, |p| emit(lang, p)),
+            _ => self
+                .code
+                .line_with_following(lang, s, following, |p| emit(lang, p)),
         }
     }
 }

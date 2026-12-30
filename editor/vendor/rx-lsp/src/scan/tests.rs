@@ -3,13 +3,16 @@ use super::*;
 fn patterns(lang: Lang, src: &str) -> Vec<(&str, bool, &str)> {
     let mut scanner = Scanner::default();
     let mut found = Vec::new();
-    for line in src.lines() {
-        scanner.line(lang, line, |p| {
+    let mut offset = 0;
+    for chunk in src.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        scanner.line_with_following(lang, line, &src[offset + line.len()..], |p| {
             assert_eq!(&line[p.start..p.start + p.body.len()], p.body);
             assert_eq!(&line[p.flags_start..p.flags_start + p.flags.len()], p.flags);
             assert_eq!(p.flags_start == 0, p.flags.is_empty());
             found.push((p.body, p.escaped, p.flags))
         });
+        offset += chunk.len();
     }
     found
 }
@@ -205,6 +208,68 @@ fn ruby_literals_and_constructor() {
             ("(", false, ""),
             ("x", true, "")
         ]
+    );
+}
+
+#[test]
+fn ruby_slash_char_and_plain_percent_literals_are_not_regexes() {
+    // These spellings are valid Ruby (including the first two real
+    // standard-library shapes). Neither slash characters nor path arrays
+    // should produce regex diagnostics or regex hover candidates.
+    let src = r#"url.start_with?(?/.freeze) ? url : ?/ + url
+ENV_PATHS = %w[/usr/bin/env /bin/env].freeze
+letters = %i[/usr/bin /bin/env]
+raw = %q{/[ prose}
+symbol = %s[/usr/bin /bin/env]
+words = %W[/usr/bin /bin/env]
+text = %Q[/usr/bin /bin/env]
+nested = %w[a [b /foo/bar] /baz]
+escaped = %w[a \] /foo/bar]
+one = %w|/foo /bar|
+x = ?/; real = /[/
+y = %w[/foo /bar]; real = /(/m"#;
+    assert_eq!(patterns(Ruby, src), [("[", false, ""), ("(", false, "m")]);
+}
+
+#[test]
+fn ruby_ambiguous_operators_do_not_hide_actual_slash_regex() {
+    // Native Ruby parses both of the following as ordinary operator
+    // expressions with a genuine invalid regex. They are not char or
+    // percent literals at these positions.
+    for (src, body) in [
+        ("x = true ?/[/ : nil", "["),
+        ("x = true ? /[/ : nil", "["),
+        ("x = a%w[(/(/)]", "("),
+        ("x = a % w[(/(/)]", "("),
+    ] {
+        assert_eq!(patterns(Ruby, src), [(body, false, "")], "{src}");
+    }
+}
+
+#[test]
+fn ruby_percent_probe_budget_and_unicode_boundaries() {
+    let mut budget = 5;
+    // The probe stops before the closing delimiter, including when its
+    // cutoff would bisect a UTF-8 scalar. No suffix is hidden as a result.
+    assert_eq!(
+        literal::ruby_nonregex_literal("x = ", "%w[界語 /path]", &mut budget),
+        None
+    );
+    assert!(budget < 4);
+    let mut budget = 24;
+    let src = "%w[/a /b]";
+    assert_eq!(
+        literal::ruby_nonregex_literal("x = ", src, &mut budget),
+        Some(src.len())
+    );
+    assert_eq!(budget, 24 - (src.len() - 2));
+    assert_eq!(
+        literal::ruby_nonregex_literal("x = a", "%w[(/[/)]", &mut budget),
+        None
+    );
+    assert_eq!(
+        literal::ruby_nonregex_literal("x = ", "%Q[#{call()} /a]", &mut budget),
+        None
     );
 }
 
@@ -540,4 +605,123 @@ fn tsx_generic_component_does_not_swallow_following_code() {
         patterns(Jsx, src),
         [("ok", false, ""), ("later", false, ""), ("test", false, "")]
     );
+}
+
+#[test]
+fn ruby_heredoc_bodies_are_not_regex_literals() {
+    let src = r#"
+text = <<~EOS
+  /[bundler.io/
+  Regexp.new('[')
+  EOS_suffix
+  /[still prose/
+  EOS
+actual = /[/
+text = <<'TAG'
+  TAG
+  /[still prose/
+TAG
+another = /ok/
+text = <<- "spaced shift"
+real = /outside/
+text = <<-"WITH SPACE"
+  /[not a regex/
+  WITH SPACE
+next_value = Regexp.new("[")
+"#;
+    assert_eq!(
+        patterns(Ruby, src),
+        [
+            ("[", false, ""),
+            ("ok", false, ""),
+            ("outside", false, ""),
+            ("[", true, ""),
+        ]
+    );
+}
+
+#[test]
+fn ruby_heredocs_queue_multiple_headers_and_keep_header_regex() {
+    let src = r#"
+items = [<<~FIRST, <<-'SECOND', /header/, <<`THIRD`]
+  /[prose one/
+  FIRST
+  /[prose two/
+  SECOND
+/[prose three/
+THIRD
+tail = %r{real}
+emit <<END
+/[prose/
+END
+Regexp.compile('ok')
+"#;
+    assert_eq!(
+        patterns(Ruby, src),
+        [
+            ("header", false, ""),
+            ("real", false, ""),
+            ("ok", false, ""),
+        ]
+    );
+}
+
+#[test]
+fn ruby_heredoc_does_not_hide_normal_shifts_or_append() {
+    let src = r#"
+a = n << 2
+b = n<<name
+list << "text"
+# <<~END
+text = "<<~END"
+real = /real/
+"#;
+    assert_eq!(patterns(Ruby, src), [("real", false, "")]);
+}
+
+#[test]
+fn ruby_heredoc_state_is_bounded_and_keeps_unclosed_prose_opaque() {
+    let long = "X".repeat(65);
+    let src = format!("text = <<~{long}\n/[prose/\n");
+    assert!(patterns(Ruby, &src).is_empty());
+    assert!(patterns(Ruby, "text = <<~NO_END\n/[prose/\n").is_empty());
+}
+
+#[test]
+fn ruby_heredoc_evidence_preserves_ambiguous_append_regex() {
+    for source in [
+        "CONST=1\nlist=[]\nlist <<CONST\nreal = /[/\n",
+        "list=[]\nlist <<\"text\"\nreal = /[/\n",
+        "list=[]\nvalue=1\nlist <<-value\nreal = /[/\n",
+    ] {
+        assert_eq!(patterns(Ruby, source), [("[", false, "")], "{source}");
+    }
+    assert_eq!(
+        patterns(Ruby, "emit <<label\n/[prose/\nlabel\nreal = /[/\n"),
+        [("[", false, "")]
+    );
+}
+
+#[test]
+fn ruby_heredoc_evidence_handles_long_and_many_markers() {
+    let long = "X".repeat(65);
+    let source = format!("text = <<~{long}\n/[prose/\n{long}\nreal = /[/\n");
+    assert_eq!(patterns(Ruby, &source), [("[", false, "")]);
+    let src = concat!(
+        "items = [<<A, <<B, <<C, <<D, <<E]\n",
+        "/[prose/\nA\n/[prose/\nB\n/[prose/\nC\n",
+        "/[prose/\nD\n/[prose/\nE\nactual = /[/\n",
+    );
+    assert_eq!(patterns(Ruby, src), [("[", false, "")]);
+}
+
+#[test]
+fn ruby_heredoc_unsupported_evidence_never_masks_remainder() {
+    let text = format!("emit <<END\n{}\nEND\nreal = /[/\n", "x".repeat(4096));
+    assert_eq!(patterns(Ruby, &text), [("[", false, "")]);
+    let text = format!(
+        "text = <<~END\n{}END\nreal = /[/\n",
+        "blank\n".repeat(RUBY_HEREDOC_LOOKAHEAD_LINES + 1),
+    );
+    assert_eq!(patterns(Ruby, &text), [("[", false, "")]);
 }

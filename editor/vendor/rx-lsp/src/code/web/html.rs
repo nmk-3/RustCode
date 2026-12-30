@@ -434,6 +434,63 @@ impl Html<'_> {
         if !inert {
             for a in &attributes {
                 let value = &self.src[a.value.0 as usize..a.value.1 as usize];
+                // Ordinary IDREF / IDREFS attributes name elements in this
+                // same document, not URLs. Keep each whitespace-delimited
+                // literal target's source span; entity-encoded or dynamic
+                // values cannot be resolved safely by this lexical parser.
+                let idrefs = match (name.as_str(), a.name.as_str()) {
+                    ("label", "for")
+                    | ("input", "list")
+                    | (
+                        "button" | "fieldset" | "input" | "object" | "output" | "select"
+                        | "textarea",
+                        "form",
+                    )
+                    | ("button", "popovertarget")
+                    | (_, "aria-activedescendant" | "aria-errormessage" | "aria-details") => {
+                        Some(false)
+                    }
+                    ("input", "popovertarget")
+                        if get("type")
+                            .is_some_and(|value| value.eq_ignore_ascii_case("button")) =>
+                    {
+                        Some(false)
+                    }
+                    ("output", "for")
+                    | ("th" | "td", "headers")
+                    | (
+                        _,
+                        "aria-labelledby" | "aria-describedby" | "aria-controls" | "aria-owns"
+                        | "aria-flowto",
+                    ) => Some(true),
+                    _ => None,
+                };
+                if let Some(multiple) = idrefs {
+                    if !value.contains(['&', '{', '<'])
+                        && !value.chars().any(|c| c.is_control() && !html_space(c))
+                    {
+                        let pieces = value.split(html_space).filter(|p| !p.is_empty());
+                        let mut offset = 0;
+                        for piece in pieces.take(128) {
+                            if self.fragments.len() >= 20_000 {
+                                break;
+                            }
+                            if !multiple && value != piece {
+                                break;
+                            }
+                            let Some(start) = value[offset..].find(piece) else {
+                                break;
+                            };
+                            let start = offset + start;
+                            offset = start + piece.len();
+                            self.fragments.push(HtmlFragment {
+                                at: (a.value.0 + start as u32, a.value.0 + offset as u32),
+                                module: "".into(),
+                                name: piece.into(),
+                            });
+                        }
+                    }
+                }
                 if !matches!(&*a.name, "src" | "href") || name == "link" && !sheet {
                     continue;
                 }

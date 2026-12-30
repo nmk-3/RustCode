@@ -1,9 +1,12 @@
 //! LSP requests about ordinary code.
 use super::{
     builtins,
-    index::{go_package, key, read_text, text_stamp, uri_to_path, Index, Lines, Shared, Source},
+    index::{
+        go_package, key, read_text, text_stamp, uri_to_path, Index, Lines, Shared, Source,
+        WORKSPACE_SEMANTIC_SUPPORTED,
+    },
     keywords, lex,
-    model::{bare, Kind, Role, ScopeKind, Symbol, Tk, NONE},
+    model::{bare, Kind, Role, ScopeKind, Span, Symbol, Tk, NONE},
     resolve::{
         exports, html_path_key, member_op, segments, shares_globals, Def, Receiver, Resolver,
     },
@@ -11,7 +14,10 @@ use super::{
 use crate::scan::Lang;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    mem::size_of,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -31,7 +37,54 @@ const FAILED: i32 = -32803;
 pub struct Code {
     pub shared: Shared,
     open: HashMap<String, Source>,
+    // Small local-only pull LRU. Exact immutable snapshot identity is
+    // checked again at lookup; edits/close evict only the affected key.
+    local_pull: RefCell<VecDeque<LocalPull>>,
     pub flat_symbols: bool,
+    // Cargo manifests may be opened with an unsupported language ID. Keep
+    // URI-only lifecycle evidence separate from the source/index model.
+    open_manifests: HashSet<String>,
+    manifest_markers_overflow: bool,
+}
+
+struct LocalPull {
+    uri: Box<str>,
+    key: Box<str>,
+    lang: Lang,
+    text: Weak<String>,
+    items: Box<[(Span, String)]>,
+}
+
+const LOCAL_PULL_ENTRIES: usize = 8;
+const LOCAL_PULL_BYTES: usize = 16 * 1024;
+
+impl LocalPull {
+    fn matches(&self, source: &Source) -> bool {
+        self.uri.as_ref() == source.uri
+            && self.key.as_ref() == source.key
+            && self.lang == source.file.lang
+            && self
+                .text
+                .upgrade()
+                .is_some_and(|text| Arc::ptr_eq(&text, &source.text))
+    }
+
+    // Retained payload capacities, vector slots and the weak allocation
+    // shell are counted separately. Allocator bookkeeping is not an exact
+    // process-wide memory cap. The Weak cannot retain the source string heap.
+    fn payload_bytes(&self) -> usize {
+        self.uri
+            .len()
+            .saturating_add(self.key.len())
+            .saturating_add(size_of::<String>() + 2 * size_of::<usize>())
+            .saturating_add(self.items.len().saturating_mul(size_of::<(Span, String)>()))
+            .saturating_add(
+                self.items
+                    .iter()
+                    .map(|(_, message)| message.capacity())
+                    .fold(0usize, usize::saturating_add),
+            )
+    }
 }
 
 pub fn capabilities() -> Value {
@@ -51,6 +104,10 @@ pub fn capabilities() -> Value {
         "renameProvider":{"prepareProvider":true},
         "foldingRangeProvider":true,
         "selectionRangeProvider":true,
+        "documentFormattingProvider":true,
+        "documentRangeFormattingProvider":true,
+        "inlayHintProvider":true,
+        "semanticTokensProvider":{"legend":{"tokenTypes":super::semantic_tokens::TYPES,"tokenModifiers":super::semantic_tokens::MODIFIERS},"full":true,"range":true},
         "workspace":{"workspaceFolders":{"supported":true,"changeNotifications":true}}
     })
 }
@@ -243,8 +300,58 @@ struct Hit {
 }
 
 impl Code {
+    /// We do not analyze or retain TOML editor buffers. If one is open,
+    /// its on-disk manifest is not evidence of the live configuration.
+    /// This only gates optional cross-file diagnostics, not other features.
+    pub fn manifest_lifecycle(&mut self, uri: &str, opening: bool) {
+        const MAX_MARKERS: usize = 64;
+        const MAX_MARKER_BYTES: usize = 64 * 1024;
+        if !WORKSPACE_SEMANTIC_SUPPORTED
+            || !uri_to_path(uri)
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("Cargo.toml"))
+        {
+            return;
+        }
+        if !opening {
+            self.open_manifests.remove(uri);
+            return;
+        }
+        if self.open_manifests.contains(uri) {
+            return;
+        }
+        let retained: usize = self.open_manifests.iter().map(String::len).sum();
+        if self.open_manifests.len() >= MAX_MARKERS
+            || retained.saturating_add(uri.len()) > MAX_MARKER_BYTES
+        {
+            // A dropped marker cannot later be recovered reliably; fail
+            // closed for this optional feature until a server restart.
+            self.manifest_markers_overflow = true;
+            return;
+        }
+        self.open_manifests.insert(uri.to_owned());
+    }
+    #[cfg(test)]
     pub fn update(&mut self, uri: &str, lang: Lang, text: String) {
-        match Source::new(uri.to_owned(), lang, text) {
+        self.update_shared(uri, lang, Arc::new(text));
+    }
+    pub fn update_shared(&mut self, uri: &str, lang: Lang, text: Arc<String>) {
+        let canonical = key(uri);
+        if let Some(source) = self
+            .open
+            .get(&canonical)
+            .filter(|old| old.uri == uri && old.file.lang == lang && Arc::ptr_eq(&old.text, &text))
+        {
+            // A valid identical incremental edit can preserve the immutable
+            // Document snapshot. Re-note/rebuild the index entry exactly as
+            // before; avoid reparsing the same text and rebuilding Lines.
+            self.shared.lock().put(source);
+            return;
+        }
+        self.forget_local_pull(&canonical);
+        match Source::from_shared(uri.to_owned(), lang, text) {
             Some(source) => {
                 self.shared.lock().put(&source);
                 self.open.insert(source.key.clone(), source);
@@ -259,27 +366,103 @@ impl Code {
         }
     }
     pub fn invalidate(&mut self, uri: &str) {
-        self.open.remove(&key(uri));
+        let canonical = key(uri);
+        self.forget_local_pull(&canonical);
+        self.open.remove(&canonical);
         self.shared.lock().invalidate(uri);
     }
     pub fn close(&mut self, uri: &str) {
-        self.open.remove(&key(uri));
+        let canonical = key(uri);
+        self.forget_local_pull(&canonical);
+        self.open.remove(&canonical);
         self.shared.lock().refresh(uri, true);
+    }
+    fn forget_local_pull(&mut self, canonical: &str) {
+        self.local_pull
+            .get_mut()
+            .retain(|entry| entry.key.as_ref() != canonical && entry.text.strong_count() != 0);
     }
     pub fn source(&self, uri: &str) -> Option<&Source> {
         // Canonical keys index a physical document, but LSP requests belong
         // to a specific opened URI and cannot silently borrow another buffer.
         self.open.get(&key(uri)).filter(|s| s.uri == uri)
     }
-    /// Bracket errors, in the form of LSP diagnostics.
-    pub fn diagnostics(&self, uri: &str) -> Vec<Value> {
+    // Do not cache parser or workspace findings: the latter depend on current
+    // files, index state and project configuration. A bounded pure local
+    // semantic result can be reused only for the exact immutable open source.
+    fn local_semantic(&self, s: &Source, pull: bool) -> Vec<(Span, String)> {
+        if !pull {
+            return super::semantic::diagnostics(&s.file, &s.text);
+        }
+        {
+            let mut cached = self.local_pull.borrow_mut();
+            cached.retain(|entry| entry.text.strong_count() != 0);
+            if let Some(index) = cached.iter().position(|entry| entry.matches(s)) {
+                let entry = cached.remove(index).expect("cache entry exists");
+                let items = entry.items.to_vec();
+                cached.push_back(entry);
+                return items;
+            }
+        }
+        let items = super::semantic::diagnostics(&s.file, &s.text);
+        let entry = LocalPull {
+            uri: s.uri.as_str().into(),
+            key: s.key.as_str().into(),
+            lang: s.file.lang,
+            text: Arc::downgrade(&s.text),
+            items: items.clone().into_boxed_slice(),
+        };
+        let mut cached = self.local_pull.borrow_mut();
+        if cached.capacity() == 0 {
+            cached.reserve_exact(LOCAL_PULL_ENTRIES);
+        }
+        let fixed = cached.capacity().saturating_mul(size_of::<LocalPull>());
+        let bytes = entry.payload_bytes();
+        if fixed.saturating_add(bytes) > LOCAL_PULL_BYTES {
+            return items;
+        }
+        // Only one result can belong to the canonical open key. Do not
+        // flush unrelated results when an oversized entry cannot be cached.
+        cached.retain(|old| old.key != entry.key);
+        let mut retained = cached
+            .iter()
+            .map(LocalPull::payload_bytes)
+            .fold(fixed, usize::saturating_add);
+        while cached.len() >= LOCAL_PULL_ENTRIES
+            || retained.saturating_add(bytes) > LOCAL_PULL_BYTES
+        {
+            let Some(old) = cached.pop_front() else {
+                break;
+            };
+            retained = retained.saturating_sub(old.payload_bytes());
+        }
+        cached.push_back(entry);
+        items
+    }
+    /// Parser errors and conservative semantic findings for the live buffer.
+    pub fn diagnostics(&self, uri: &str, workspace_allowed: bool) -> Vec<Value> {
         let Some(s) = self.source(uri) else {
             return Vec::new();
         };
+        let mut semantic = self.local_semantic(s, workspace_allowed);
+        // Only negotiated pull requests include cross-file diagnostics.
+        // A busy scan or uncertain index must never delay or guess a finding.
+        if workspace_allowed
+            && WORKSPACE_SEMANTIC_SUPPORTED
+            && self.open_manifests.is_empty()
+            && !self.manifest_markers_overflow
+            && s.file.errors.is_empty()
+            && semantic.len() < super::semantic::MAX_DIAGNOSTICS
+        {
+            if let Some(index) = self.shared.try_lock() {
+                super::semantic::add_workspace_diagnostics(&index, s, &self.open, &mut semantic);
+            }
+        }
         s.file
             .errors
             .iter()
-            .take(20)
+            .chain(semantic.iter())
+            .take(super::semantic::MAX_DIAGNOSTICS)
             .map(|(at, message)| {
                 json!({
                     "range":span(range_of(s, *at)),
@@ -1291,7 +1474,10 @@ impl Code {
             return fail("ワークスペースを読み込み中です。少し待ってからやり直してください".into());
         }
         if global && (index.truncated || index.has_unanalyzed_open()) {
-            return fail("ファイルが多すぎて全体を確認できないため、名前を変更できません".into());
+            return fail(
+                "ワークスペースの索引が不完全なため、名前を変更できません。ファイルサイズや索引の上限、読み取れないファイル、リンクされたフォルダーなどを確認し、原因を解消してから言語サーバーを再起動してください"
+                    .into(),
+            );
         }
         if global
             && lang == Lang::Go
@@ -2543,5 +2729,187 @@ mod common_safety {
             FAILED
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod semantic_manifest_marker_tests {
+    use super::*;
+    #[test]
+    fn unsupported_manifest_markers_are_bounded_and_fail_closed() {
+        if !WORKSPACE_SEMANTIC_SUPPORTED {
+            return;
+        }
+        let mut c = Code::default();
+        c.manifest_lifecycle("file:///manifest/Cargo.toml", true);
+        c.manifest_lifecycle("file:///manifest/Cargo.toml", true);
+        c.manifest_lifecycle("file:///manifest/%43argo.toml", true);
+        c.manifest_lifecycle("file:///manifest/main.rs", true);
+        assert_eq!(c.open_manifests.len(), 2);
+        c.manifest_lifecycle("file:///manifest/Cargo.toml", false);
+        assert_eq!(c.open_manifests.len(), 1);
+        c.manifest_lifecycle("file:///manifest/%43argo.toml", false);
+        assert!(c.open_manifests.is_empty());
+        for i in 0..65 {
+            c.manifest_lifecycle(&format!("file:///fixture/{i}/Cargo.toml"), true);
+        }
+        assert_eq!(c.open_manifests.len(), 64);
+        assert!(c.manifest_markers_overflow);
+        for i in 0..65 {
+            c.manifest_lifecycle(&format!("file:///fixture/{i}/Cargo.toml"), false);
+        }
+        assert!(c.open_manifests.is_empty());
+        assert!(c.manifest_markers_overflow);
+    }
+}
+
+#[cfg(test)]
+mod local_pull_cache_tests {
+    use super::*;
+
+    #[test]
+    fn local_pull_cache_is_snapshot_exact_and_only_mutated_key_is_evicted() {
+        let a = "file:///rx-lsp-cache-unit/a.rs";
+        let alias = "file:///rx-lsp-cache-unit/./a.rs";
+        let b = "file:///rx-lsp-cache-unit/b.rs";
+        let bad = "fn f(){ let value: bool = 1; }";
+        let good = "fn f(){ let value: bool = true; }";
+        let mut c = Code::default();
+        c.update(a, Lang::Rust, bad.into());
+        let expected = c.diagnostics(a, false);
+        assert_eq!(expected.len(), 1);
+        assert!(c.local_pull.borrow().is_empty()); // push does not retain
+        assert_eq!(c.diagnostics(a, true), expected);
+        assert_eq!(c.diagnostics(a, true), expected);
+        assert_eq!(c.local_pull.borrow().back().unwrap().uri.as_ref(), a);
+        assert!(c.diagnostics(alias, true).is_empty()); // exact open URI only
+
+        c.update(b, Lang::Rust, good.into());
+        assert_eq!(c.local_pull.borrow().len(), 1);
+        assert_eq!(c.diagnostics(a, true), expected);
+        assert!(c.diagnostics(b, true).is_empty());
+        assert_eq!(c.local_pull.borrow().back().unwrap().uri.as_ref(), b);
+        c.update(a, Lang::Rust, good.into());
+        assert_eq!(c.local_pull.borrow().len(), 1);
+        assert_eq!(c.local_pull.borrow().back().unwrap().uri.as_ref(), b);
+        assert!(c.diagnostics(a, true).is_empty());
+        c.invalidate(a);
+        assert_eq!(c.local_pull.borrow().len(), 1);
+        assert!(c.diagnostics(a, true).is_empty());
+
+        c.update(a, Lang::Rust, bad.into());
+        assert_eq!(c.diagnostics(a, true), expected);
+        c.close(a);
+        assert_eq!(c.local_pull.borrow().len(), 1);
+        assert!(c.diagnostics(a, true).is_empty());
+        c.update(a, Lang::Rust, good.into());
+        assert!(c.diagnostics(a, true).is_empty());
+    }
+
+    #[test]
+    fn local_pull_cache_retained_payload_is_bounded() {
+        let uri = format!("file:///{}.rs", "x".repeat(16 * 1024 - 24));
+        let s = Source::new(uri, Lang::Rust, "fn f(){ let value: bool = 1; }".into())
+            .expect("URI below source cap");
+        let c = Code::default();
+        let result = c.local_semantic(&s, true);
+        assert_eq!(result.len(), 1);
+        assert!(s.uri.len() + result[0].1.len() > 16 * 1024);
+        assert!(c.local_pull.borrow().is_empty());
+    }
+
+    #[test]
+    fn local_pull_lru_is_bounded_and_push_does_not_touch_recency() {
+        let mut c = Code::default();
+        let bad = "fn f(){let x:bool=1;}";
+        let uris: Vec<_> = (0..9)
+            .map(|i| format!("untitled:local-cache-{i}"))
+            .collect();
+        for u in &uris[..8] {
+            c.update(u, Lang::Rust, bad.into());
+            assert_eq!(c.diagnostics(u, true).len(), 1);
+        }
+        assert_eq!(c.local_pull.borrow().len(), 8);
+        assert_eq!(c.diagnostics(&uris[0], true).len(), 1);
+        assert_eq!(c.diagnostics(&uris[1], false).len(), 1);
+        c.update(&uris[8], Lang::Rust, bad.into());
+        assert_eq!(c.diagnostics(&uris[8], true).len(), 1);
+        let cache = c.local_pull.borrow();
+        assert_eq!(cache.len(), 8);
+        assert!(!cache.iter().any(|e| e.uri.as_ref() == uris[1]));
+        assert!(cache.iter().any(|e| e.uri.as_ref() == uris[0]));
+        let retained = cache.capacity() * size_of::<LocalPull>()
+            + cache.iter().map(LocalPull::payload_bytes).sum::<usize>();
+        assert!(retained <= LOCAL_PULL_BYTES);
+    }
+
+    #[test]
+    fn local_pull_alias_language_and_same_bytes_new_snapshot_are_not_hits() {
+        let mut c = Code::default();
+        let a = "file:///rx-lsp-cache-unit/a.rs";
+        let encoded = "file:///rx-lsp-cache-unit/%61.rs";
+        let bad = "fn f(){let x:bool=1;}";
+        let shared = Arc::new(bad.to_owned());
+        c.update_shared(a, Lang::Rust, shared.clone());
+        assert_eq!(c.diagnostics(a, true).len(), 1);
+        let tokens = c.source(a).unwrap().file.tokens.as_ptr();
+        c.update_shared(a, Lang::Rust, shared.clone());
+        assert_eq!(c.source(a).unwrap().file.tokens.as_ptr(), tokens);
+        assert_eq!(c.local_pull.borrow().len(), 1);
+        assert_eq!(c.diagnostics(a, true).len(), 1);
+        // Equal bytes but a distinct Arc must not reuse the old analysis.
+        c.update_shared(a, Lang::Rust, Arc::new(bad.to_owned()));
+        assert!(c.local_pull.borrow().is_empty());
+        assert_eq!(c.diagnostics(a, true).len(), 1);
+        c.update_shared(encoded, Lang::Rust, shared.clone());
+        assert!(c.local_pull.borrow().is_empty());
+        assert!(c.source(a).is_none());
+        assert_eq!(c.diagnostics(encoded, true).len(), 1);
+        let former = c.local_pull.borrow().back().unwrap().text.clone();
+        c.update_shared(encoded, Lang::Go, shared);
+        assert!(c.local_pull.borrow().is_empty());
+        assert_eq!(c.source(encoded).map(|s| s.file.lang), Some(Lang::Go));
+        assert_eq!(former.strong_count(), 1);
+    }
+
+    #[test]
+    fn local_pull_combined_capacity_evicts_and_large_rejected_entry_keeps_others() {
+        let c = Code::default();
+        let bad = "fn f(){let x:bool=1;}";
+        let sources: Vec<_> = (0..8)
+            .map(|i| {
+                Source::new(
+                    format!("untitled:{i}{}", "q".repeat(1900)),
+                    Lang::Rust,
+                    bad.into(),
+                )
+                .unwrap()
+            })
+            .collect();
+        for s in &sources {
+            assert_eq!(c.local_semantic(s, true).len(), 1);
+        }
+        let retained = {
+            let cache = c.local_pull.borrow();
+            assert!(!cache.is_empty() && cache.len() < 8);
+            assert!(
+                cache.capacity() * size_of::<LocalPull>()
+                    + cache.iter().map(LocalPull::payload_bytes).sum::<usize>()
+                    <= LOCAL_PULL_BYTES
+            );
+            cache.len()
+        };
+        let huge = Source::new(
+            format!("untitled:{}", "q".repeat(9000)),
+            Lang::Rust,
+            bad.into(),
+        )
+        .unwrap();
+        assert_eq!(c.local_semantic(&huge, true).len(), 1);
+        assert_eq!(c.local_pull.borrow().len(), retained);
+        drop(sources);
+        let fresh = Source::new("untitled:fresh".into(), Lang::Rust, bad.into()).unwrap();
+        assert_eq!(c.local_semantic(&fresh, true).len(), 1);
+        assert_eq!(c.local_pull.borrow().len(), 1);
     }
 }

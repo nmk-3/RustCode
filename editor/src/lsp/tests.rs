@@ -785,7 +785,7 @@ fn bundled_rx_answers_mixed_language_requests_when_executable_supplied() {
     let Some(binary)=std::env::var_os("RUSTCODE_RX_SMOKE_EXE") else { return };
     let temp=TempDir::new("real-rx");
     let samples = [
-        ("main.go", "go", "package main\nfunc value() int { return 42 }\nfunc main() { _ = value() }\n"),
+        ("main.go", "go", "package main\nfunc value() int {\nreturn 42\n}\nfunc main() { _ = value() }\n"),
         ("example.py", "python", "answer = 42\nprint(answer)\n"),
         ("main.rs", "rust", "fn value() -> i32 { 1 }\nfn main() { value(); }\n"),
         ("app.js", "javascript", "const value = 1;\n"),
@@ -828,11 +828,22 @@ fn bundled_rx_answers_mixed_language_requests_when_executable_supplied() {
     }
     let go=&files[0].0;
     let python=&files[1].0;
-    assert!(service.format(go,4,true).is_none());
+    let id=service.format(go,4,true).expect("Go formatting capability");
+    let expected="package main\nfunc value() int {\n    return 42\n}\nfunc main() { _ = value() }\n";
+    assert!(poll_until(&mut service,10,|_,events| events.iter().any(|event| matches!(event,
+        LspEvent::Formatting{id:seen,success:true,edits} if *seen==id && edits.len()==1
+        && edits[0].span.start==(Pos{line:1,col:1})
+        && edits[0].span.end==(Pos{line:6,col:1})
+        && edits[0].new_text==expected))));
+    for file in [&files[13].0,&files[19].0] {
+        let id=service.format(file,4,true).expect("shared formatting capability");
+        assert!(poll_until(&mut service,10,|_,events| events.iter().any(|event| matches!(event,
+            LspEvent::Formatting{id:seen,success:true,edits} if *seen==id && edits.is_empty()))));
+    }
     assert!(service.feature(python,FeatureKind::Actions,Pos{line:2,col:8},"").is_none());
     assert!(!service.servers[&ServerKind::Rx].capabilities.kotlin_apply);
     assert!(service.servers[&ServerKind::Rx].capabilities.pull.is_none());
-    for (file,pos) in [(go,Pos{line:3,col:20}),(python,Pos{line:2,col:8})] {
+    for (file,pos) in [(go,Pos{line:5,col:20}),(python,Pos{line:2,col:8})] {
         let id=service.definition(file,pos).expect("definition capability");
         assert!(poll_until(&mut service,10,|_,events| {
             events.iter().any(|e|matches!(e,LspEvent::Definition{id:seen,locations} if *seen==id && locations.iter().any(|loc|loc.path==*file)))

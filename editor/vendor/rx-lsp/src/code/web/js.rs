@@ -1167,6 +1167,34 @@ impl<'a> Js<'a> {
         if self.is(k, "{") && k < hi {
             let end = self.close(k, hi);
             if at.depth <= DEPTH {
+                // An ordinary named function's first direct statement is
+                // unambiguous. Unlike return, throw requires an expression
+                // on the same logical line (including JS line separators
+                // and terminators in comments). Do not diagnose recovered
+                // or unknown later statements, methods or embedded code.
+                if matches!(self.b.file.lang, Lang::JS | Lang::Jsx)
+                    && i >= 2
+                    && self.is(i - 2, "function")
+                    && self.b.ident(i - 1)
+                    && self.is(end, "}")
+                    && k + 1 < end
+                    && self.is(k + 1, "throw")
+                    && self.b.file.errors.len() < 20
+                {
+                    let throw_at = k + 1;
+                    let next = throw_at + 1;
+                    let gap =
+                        &self.b.src[self.b.end(throw_at) as usize..self.b.start(next) as usize];
+                    if next == end
+                        || self.is(next, ";")
+                        || gap.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+                    {
+                        self.b.file.errors.push((
+                            (self.b.start(throw_at), self.b.end(throw_at)),
+                            "A throw statement requires an expression on the same line.".into(),
+                        ));
+                    }
+                }
                 self.body(k + 1, end, at);
             }
             k = end + 1;

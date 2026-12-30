@@ -54,7 +54,7 @@ fn main() {
             _ => None,
         };
         if name == "rx-lsp" && package["source"].is_null() {
-            writeln!(listing, "{name} {version} (bundled; stdio library adapter) | {license} | https://github.com/nmk-3/rx-lsp/tree/4fc2debed1f78ba1e602c6dfdf7896c0cfc1dde2 | source in editor/vendor/rx-lsp").unwrap();
+            writeln!(listing, "{name} {version} (bundled; stdio library adapter) | {license} | https://github.com/nmk-3/rx-lsp/ | exact vendored source: https://github.com/nmk-3/RustCode/tree/main/editor/vendor/rx-lsp (reviewed Stage31; source pins in SOURCE-SHA256SUMS)").unwrap();
         } else if let Some(dir) = vendor_dir.filter(|_| package["source"].is_null()) {
             writeln!(listing, "{name} {version} (locally modified) | {license} | https://github.com/nmk-3/RustCode/tree/main/editor/vendor/{dir} | upstream https://crates.io/crates/{name}/{version}").unwrap();
         } else {

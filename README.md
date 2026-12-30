@@ -86,7 +86,7 @@ RustCode includes **rx-lsp 1.0.0**, a Rust language server using its own lexer a
 | Bash / Lua | `.sh`, `.bash`, `.lua` |
 | HTML / CSS / JSON | `.html`, `.htm`, `.css`, `.scss`, `.json`, `.jsonc`, `.json5` |
 
-Completion, hover, definition, references, signature help, outline, rename and diagnostics vary by language and construct. rx-lsp is not a compiler or full type checker. It provides structural and regular-expression diagnostics, not compiler-grade analysis or general formatting. It avoids guessing a rename when references are uncertain; review proposed edits before applying them. Workspace indexing is bounded and skips symbolic links and generated/dependency directories. The built-in language server does not execute source, build scripts, macros, or regular expressions, and does not use the network.
+Completion, hover, definition, references, signature help, outline, rename and diagnostics vary by language and construct. rx-lsp is not a compiler or full type checker. It provides structural, regular-expression and bounded semantic diagnostics, and full-document formatting for supported syntax subsets. Compiler-grade analysis, arbitrary formatting and general code actions are not available. It avoids guessing a rename when references are uncertain; review proposed edits before applying them. Workspace indexing is bounded and skips symbolic links and generated/dependency directories. The built-in language server does not execute source, build scripts, macros, or regular expressions, and does not use the network.
 
 Enable or disable language support with **Run → Use Language Server**, or restart it with **Run → Restart Language Server**. The existing workspace trust requirement remains: Git hooks and filters may run in trusted projects.
 

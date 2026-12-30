@@ -339,6 +339,36 @@ impl Css<'_, '_> {
             return;
         }
         self.values(i + 2, end);
+        // A terminated ordinary CSS property with no component value is
+        // necessarily dropped by CSS parsing. Custom properties may legally
+        // be empty; SCSS/interpolated properties and open-ended statements
+        // are also excluded from this deliberately small proof.
+        if end == i + 2
+            && self.b.any(end, &[";", "}"])
+            && self.b.kind(i) == Some(Tk::Ident)
+            && [
+                "color",
+                "background",
+                "background-color",
+                "display",
+                "width",
+                "height",
+                "margin",
+                "padding",
+                "opacity",
+                "font-size",
+                "border",
+                "position",
+            ]
+            .iter()
+            .any(|property| property.eq_ignore_ascii_case(word))
+            && self.b.file.errors.len() < 20
+        {
+            self.b.file.errors.push((
+                (self.b.start(i + 1), self.b.end(i + 1)),
+                "Expected a CSS property value.".into(),
+            ));
+        }
         if word.starts_with("--") {
             self.declare(i, full, full, Kind::Style);
         } else if word.starts_with('$') {

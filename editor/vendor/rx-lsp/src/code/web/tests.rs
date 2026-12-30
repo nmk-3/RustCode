@@ -978,6 +978,26 @@ fn css() {
 }
 
 #[test]
+fn css_empty_ordinary_properties() {
+    let src = ".a { color:; WIDTH:/**/; opacity: }";
+    let file = crate::code::analyze(Lang::Css, src).unwrap();
+    assert_eq!(file.errors.len(), 3);
+    for (span, message) in file.errors {
+        assert_eq!(&src[span.0 as usize..span.1 as usize], ":");
+        assert_eq!(message, "Expected a CSS property value.");
+    }
+    for src in [
+        ".a { --empty: ; color:red; }",
+        ".a { font-size: var(--x); width:calc(0px + 1px) }",
+        ".a { content: ''; color:#{red} }",
+        ".a { margin: { top:1px; } }",
+        ".a { unknown:; }",
+    ] {
+        no_errors(Lang::Css, src);
+    }
+}
+
+#[test]
 fn scss() {
     let src = "// it's }\n$gap: 4px;\n@mixin box($a, $b: $gap) { width: $a; &__x { height: $b } }\n\
                .c { @include box(1px); #{$gap}-x: 1; .d & { margin: { top: 1px; } } &.e { @extend .c; } }\n\
@@ -1091,6 +1111,74 @@ fn html() {
     assert!(f.unwrap().errors.is_empty());
     let f = crate::code::analyze(Lang::Html, "<script>f(</script><p>)</p>").unwrap();
     assert_eq!(f.errors.len(), 1);
+}
+
+#[test]
+fn ordinary_js_first_throw_requires_an_expression_without_line_terminator() {
+    for src in [
+        "function f(){throw;}",
+        "function f(){throw}",
+        "function f(){throw\n1;}",
+        "function f(){throw\r\nnew Error();}",
+        "function f(){throw\u{2028}1;}",
+        "function f(){throw/*\n*/ 1;}",
+    ] {
+        let f = crate::code::analyze(Lang::JS, src).unwrap();
+        assert_eq!(f.errors.len(), 1, "{src:?}: {:?}", f.errors);
+        let ((a, b), msg) = &f.errors[0];
+        assert_eq!(&src[*a as usize..*b as usize], "throw");
+        assert_eq!(
+            msg,
+            "A throw statement requires an expression on the same line."
+        );
+    }
+    for src in [
+        "function f(){throw 1;}",
+        "function f(){throw /*comment*/ new Error();}",
+        "function f(){throw (\nnew Error());}",
+        "function f(){return\n1;}",
+        "function f(){const obj={throw: 1};}",
+        "const obj={throw(){return 1;}};",
+        "class C{throw(){return 1;}}",
+    ] {
+        no_errors(Lang::JS, src);
+    }
+}
+
+#[test]
+fn html_literal_idref_navigation() {
+    for src in [
+        "<label for='§email'>Mail</label><input id='¤email'>",
+        "<input id=email><p id='¤help'></p><input aria-describedby='email  §help'>",
+        "<h1 id='¤heading'></h1><div aria-labelledby='§heading  other'></div>",
+        "<output for='other §total'></output><input id='¤total'>",
+        "<table><tr><th id='¤h'>Header</th><td headers='§h'>Data</td></tr></table>",
+        "<div aria-controls='§panel'></div><div id='¤panel'></div>",
+        "<div aria-activedescendant='§項目'></div><div id='¤項目'></div>",
+        "<form id='¤signup'></form><button form='§signup'>Register</button>",
+        "<input list='§fruit'><datalist id='¤fruit'></datalist>",
+        "<button popovertarget='§menu'>Open</button><div popover id='¤menu'></div>",
+        "<input type=button popovertarget='§menu'><div popover id='¤menu'></div>",
+        "<input aria-errormessage='§err'><p id='¤err'>Invalid</p>",
+        "<div aria-details='§information'></div><p id='¤information'></p>",
+        "<div form='§a'></div><form id=a></form>",
+        "<div list='§a'></div><datalist id=a></datalist>",
+        "<input type=text popovertarget='§a'><div popover id=a></div>",
+        "<input list='§a b'><datalist id=a></datalist>",
+        "<input form=' §a '><form id=a></form>",
+        "<button popovertarget='§a'><div id=a></div><div id=a></div>",
+        "<div aria-describedby='§left'></div><div id='left'></div><p id='left'></p>",
+        "<label for='§a b'></label><input id=a><input id=b>",
+        "<label for=' §a '></label><input id=a>",
+        "<div aria-describedby='§a&amp;b'></div><p id=a></p>",
+        "<template><div aria-labelledby='§a'></div></template><h1 id=a></h1>",
+        "<div aria-describedby='§a'></div><p id='&#x61;'></p><p id=a></p>",
+        "<div aria-describedby='§a'></div><template><p id=a></p></template>",
+        "<div aria-describedby='§a'></div><p id=a></p>{{unknown}}",
+        "<div for='§a'></div><input id=a>",
+    ] {
+        goto(&[("a.html", src)]);
+    }
 }
 
 #[test]

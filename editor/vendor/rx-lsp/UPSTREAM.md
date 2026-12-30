@@ -1,17 +1,16 @@
-# Bundled rx-lsp 1.0.0
+# Bundled rx-lsp 1.0.0 (Stage31)
 
-Upstream: https://github.com/nmk-3/rx-lsp
-Published commit: 4fc2debed1f78ba1e602c6dfdf7896c0cfc1dde2 (tree 991a99d20aa98d2540a8444c4da14d98496e0423)
+Upstream project: https://github.com/nmk-3/rx-lsp
+Previous published-source base: 4fc2debed1f78ba1e602c6dfdf7896c0cfc1dde2
 Version: 1.0.0
-Upstream source ZIP SHA-256: 5ab3f6f33bebc6c972bd98093d5d94b8a021336993ae823e27ed602db1cc76ea
+Reviewed local Stage31 source ZIP SHA-256: 796f22705045fc65fc9bc8848e7e3fc54a3df6c185af79963acd8a551fd0ccb2
 License: MIT (see LICENSE).
 
-The tracked source files were copied from the verified release source tree.
-Only Cargo.toml (private library target, no separate binary/profile) and
-src/main.rs (replace standalone argument handling with run_stdio()) were
-adapted. Parser, resolver, protocol, diagnostics and workspace behavior remain
-the upstream implementation. RustCode builds this crate from its existing
-locked dependency graph and runs the endpoint in a child of its own executable.
-The build and application do not download or install an external language server.
-The source hashes describe the exact adapted build inputs and retained test
-fixtures. Review an upstream update and regenerate these pins intentionally.
+This vendor update uses the verified, unpublished Stage31 candidate, not a
+claim that the candidate is the previous upstream published commit. All
+selected Rust source files, README, license, and language samples are copied
+exactly; Cargo.toml retains the existing private library adapter and main.rs
+replaces the standalone CLI with the existing run_stdio() entry point.
+RustCode builds the server from its locked dependency graph and starts one
+child of its own executable, without downloading or installing an external
+language server. SOURCE-SHA256SUMS pins the exact adapted build inputs.

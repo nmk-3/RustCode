@@ -1,7 +1,7 @@
 //! Open documents, UTF-16 positions and incremental diagnostic updates.
 use crate::{check, hover, markup::Extractor as Scanner, scan::Lang};
 use serde_json::{json, Value};
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 const BLOCK: usize = 64;
 const MAX_ERRORS: usize = 100;
@@ -26,7 +26,9 @@ struct Checkpoint {
 #[derive(Clone)]
 pub struct Document {
     pub lang: Lang,
-    text: String,
+    // Immutable snapshots are shared with the live code analyzer. An edit
+    // detaches only when that snapshot is still in use.
+    text: Arc<String>,
     index: Vec<Checkpoint>,
     errors: Vec<Diagnostic>,
 }
@@ -82,7 +84,7 @@ fn inspect(
     errors: &mut Vec<Diagnostic>,
 ) {
     let (mut prev, mut col) = (0, 0);
-    scanner.line(lang, source, |lang, mut p| {
+    scanner.line_with_following(lang, source, following, |lang, mut p| {
         if errors.len() >= MAX_ERRORS || !p.confirmed(lang, source, following) {
             return;
         }
@@ -105,7 +107,7 @@ impl Document {
     pub fn new(lang: Lang, text: String) -> Self {
         let mut doc = Self {
             lang,
-            text,
+            text: Arc::new(text),
             index: Vec::new(),
             errors: Vec::new(),
         };
@@ -114,7 +116,15 @@ impl Document {
     }
 
     pub fn text(&self) -> &str {
-        &self.text
+        self.text.as_str()
+    }
+
+    pub fn shared_text(&self) -> Arc<String> {
+        Arc::clone(&self.text)
+    }
+
+    pub fn matches_text(&self, snapshot: &Arc<String>) -> bool {
+        Arc::ptr_eq(&self.text, snapshot) || self.text.as_str() == snapshot.as_str()
     }
 
     fn rebuild(&mut self) {
@@ -168,8 +178,12 @@ impl Document {
         }
         let span = &edit["range"];
         if span.is_null() {
-            self.text.clear();
-            self.text.push_str(insert);
+            if let Some(text) = Arc::get_mut(&mut self.text) {
+                text.clear();
+                text.push_str(insert);
+            } else {
+                self.text = Arc::new(insert.to_owned());
+            }
             self.rebuild();
             return Some(());
         }
@@ -188,8 +202,15 @@ impl Document {
             return Some(());
         }
         // Include the preceding line: a CR may merge with the next LF.
-        let first = self.block(line.saturating_sub(1));
-        self.text.replace_range(start..end, insert);
+        // Ruby heredoc recognition uses bounded lookahead: changing a
+        // terminator can change the meaning of an earlier header line.
+        let rewind = if self.lang == Lang::Ruby {
+            crate::scan::RUBY_HEREDOC_LOOKAHEAD_LINES + 1
+        } else {
+            1
+        };
+        let first = self.block(line.saturating_sub(rewind));
+        Arc::make_mut(&mut self.text).replace_range(start..end, insert);
         self.rescan(first, end, removed, insert.len());
         Some(())
     }
@@ -286,7 +307,7 @@ impl Document {
             // document allocation or its line checkpoints. Avoid churning
             // capacities on ordinary keystrokes; this is not a total heap cap.
             if self.text.capacity() > self.text.len().saturating_mul(2).saturating_add(64 * 1024) {
-                self.text.shrink_to_fit();
+                Arc::make_mut(&mut self.text).shrink_to_fit();
             }
             if self.index.capacity() > self.index.len().saturating_mul(2).saturating_add(64) {
                 self.index.shrink_to_fit();
@@ -320,18 +341,28 @@ impl Document {
             .enumerate()
         {
             if n < line - cp.line {
-                scanner.line(self.lang, s, |_, _| {});
+                scanner.line_with_following(
+                    self.lang,
+                    s,
+                    &self.text[cp.offset + at + s.len()..],
+                    |_, _| {},
+                );
                 continue;
             }
             let byte = byte_at(s, col)?;
-            scanner.line(self.lang, s, |lang, mut p| {
-                if !p.confirmed(lang, s, &self.text[cp.offset + at + s.len()..]) {
-                    return;
-                }
-                if let Some(info) = hover::describe(lang, &p, s, line, byte) {
-                    result = Some(info)
-                }
-            });
+            scanner.line_with_following(
+                self.lang,
+                s,
+                &self.text[cp.offset + at + s.len()..],
+                |lang, mut p| {
+                    if !p.confirmed(lang, s, &self.text[cp.offset + at + s.len()..]) {
+                        return;
+                    }
+                    if let Some(info) = hover::describe(lang, &p, s, line, byte) {
+                        result = Some(info)
+                    }
+                },
+            );
         }
         result
     }
@@ -340,6 +371,27 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ruby_heredoc_lookahead_rewinds_incremental_checkpoint() {
+        let content = format!(
+            "emit <<label\n{}label\nreal = /[/\n",
+            "/[prose/\n".repeat(130)
+        );
+        let mut d = Document::new(Lang::Ruby, content);
+        assert_eq!(d.diagnostics().len(), 1);
+        assert_eq!(d.diagnostics()[0]["range"]["start"]["line"], 132);
+        assert!(d.hover(&json!({"line":65,"character":1})).is_none());
+        matches_fresh(&d);
+        assert!(d.change(&[edit(131, 0, 5, "other")]));
+        matches_fresh(&d);
+        assert!(d.diagnostics().len() > 1);
+        assert!(d.change(&[edit(131, 0, 5, "label")]));
+        matches_fresh(&d);
+        assert_eq!(d.diagnostics().len(), 1);
+        assert_eq!(d.diagnostics()[0]["range"]["start"]["line"], 132);
+        assert!(d.hover(&json!({"line":65,"character":1})).is_none());
+    }
 
     #[test]
     fn major_shrink_releases_text_and_checkpoint_reserve() {
@@ -367,7 +419,7 @@ mod tests {
         json!({"range":range(line,a..b),"text":text})
     }
     fn matches_fresh(doc: &Document) {
-        let expected = Document::new(doc.lang, doc.text.clone());
+        let expected = Document::new(doc.lang, doc.text().to_owned());
         assert_eq!(doc.diagnostics(), expected.diagnostics());
         let mut scanner = Scanner::default();
         let mut checkpoints = doc.index.iter().peekable();
@@ -376,7 +428,7 @@ mod tests {
                 assert_eq!(cp.offset, offset);
                 assert_eq!(cp.scanner, scanner);
             }
-            scanner.line(doc.lang, s, |_, _| {});
+            scanner.line_with_following(doc.lang, s, &doc.text[offset + s.len()..], |_, _| {});
         }
         assert!(checkpoints.next().is_none());
         assert!(doc
@@ -390,11 +442,11 @@ mod tests {
         let mut doc = Document::new(Lang::Regex, "abc\r🍏(\r\nx\n".into());
         assert_eq!(doc.diagnostics()[0]["range"], range(1, 2..3));
         assert!(doc.change(&[edit(1, 2, 3, ""), edit(3, 0, 0, "[")]));
-        assert_eq!(doc.text, "abc\r🍏\r\nx\n[");
+        assert_eq!(doc.text(), "abc\r🍏\r\nx\n[");
         assert_eq!(doc.diagnostics()[0]["range"], range(3, 0..1));
         assert!(!doc.change(&[edit(1, 1, 1, "x")]));
         assert!(!doc.change(&[edit(1, 0, 0, "a"), edit(1, 2, 2, "b")]));
-        assert_eq!(doc.text, "abc\r🍏\r\nx\n[");
+        assert_eq!(doc.text(), "abc\r🍏\r\nx\n[");
         assert!(doc.change(&[edit(1, 0, 2, "")]));
         assert_eq!(doc.diagnostics()[0]["range"], range(3, 0..1));
         matches_fresh(&doc);
@@ -406,7 +458,7 @@ mod tests {
         // Replace a final line that has no terminator.
         let mut doc = Document::new(Lang::JS, "let a;\nconst r=/a/;".into());
         assert!(doc.change(&[span(1, 2, "const r=/(/;")]));
-        assert_eq!(doc.text, "let a;\nconst r=/(/;");
+        assert_eq!(doc.text(), "let a;\nconst r=/(/;");
         assert_eq!(doc.diagnostics()[0]["range"], range(1, 9..10));
         matches_fresh(&doc);
         // Both ends may lie far outside, including around a checkpoint and
@@ -420,7 +472,7 @@ mod tests {
                 let text = "/(/\r".repeat(rows);
                 let mut doc = Document::new(Lang::JS, text.clone());
                 assert!(doc.change(&[span(a, b, "\n/[/")]));
-                assert_eq!(doc.text, format!("{text}\n/[/"));
+                assert_eq!(doc.text(), format!("{text}\n/[/"));
                 matches_fresh(&doc);
             }
         }
@@ -537,5 +589,46 @@ mod tests {
             let doc = Document::new(lang, example.into());
             assert!(doc.errors.is_empty(), "{example}");
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_text_tests {
+    use super::*;
+
+    #[test]
+    fn shared_snapshot_is_immutable_after_edit_and_invalid_batch() {
+        let mut d = Document::new(
+            Lang::Rust,
+            "fn f() { let a = true; }
+"
+            .into(),
+        );
+        let old = d.shared_text();
+        assert!(Arc::ptr_eq(&old, &d.shared_text()));
+        let e = json!({"range":{"start":{"line":0,"character":17},"end":{"line":0,"character":21}},"text":"false"});
+        assert!(d.change_limited(&[e], MAX_BYTES));
+        assert_eq!(
+            old.as_str(),
+            "fn f() { let a = true; }
+"
+        );
+        assert!(!Arc::ptr_eq(&old, &d.shared_text()));
+        let current = d.shared_text();
+        let invalid = json!({"range":{"start":{"line":1,"character":0},"end":{"line":0,"character":0}},"text":"bad"});
+        assert!(!d.change_limited(&[json!({"text":"new"}), invalid], MAX_BYTES));
+        assert!(Arc::ptr_eq(&current, &d.shared_text()));
+        assert!(d.matches_text(&current));
+        assert!(!d.matches_text(&old));
+    }
+
+    #[test]
+    fn full_replacement_does_not_mutate_shared_text() {
+        let mut d = Document::new(Lang::Rust, "old".into());
+        let old = d.shared_text();
+        assert!(d.change_limited(&[json!({"text":"new"})], MAX_BYTES));
+        assert_eq!(old.as_str(), "old");
+        assert_eq!(d.text(), "new");
+        assert!(d.matches_text(&Arc::new("new".to_owned())));
     }
 }

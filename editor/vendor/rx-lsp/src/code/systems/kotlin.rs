@@ -185,6 +185,38 @@ fun main() {
             eprintln!("Kotlin {a}: {:?}", now.elapsed());
         }
     }
+
+    #[test]
+    fn explicit_primary_constructor_members_are_indexed() {
+        for visibility in ["", "private ", "protected ", "public ", "internal "] {
+            let source = format!("class Box<T> {visibility}constructor(val item: T, plain: Int) {{ fun get(): T = item }}");
+            let decl = outline(Lang::Kotlin, &source);
+            assert!(decl.iter().any(|s| s == "Field Box.item: T"), "{decl:?}");
+            assert!(decl.iter().any(|s| s == "Parameter plain: Int"), "{decl:?}");
+            assert!(
+                !decl.iter().any(|s| s == "Field Box.plain: Int"),
+                "{decl:?}"
+            );
+        }
+        goto(&[("A.kt", "class Box private constructor(val ¤item: Int) { fun get(): Int = item }\nfun f(b: Box){ println(b.§item) }")]);
+        goto(&[(
+            "A.kt",
+            "class Box internal constructor(val ¤item: Int)\nfun f(b: Box){ println(b.§item) }",
+        )]);
+        goto(&[(
+            "A.kt",
+            "class Box<T> public constructor(val ¤item: T)\nfun f(b: Box<Int>){ println(b.§item) }",
+        )]);
+        goto(&[(
+            "A.kt",
+            "class Cell<T>(val ¤item: T)\nfun f(b: Cell<String>){ println(b.§item) }",
+        )]);
+        let p = Project::new(&[(
+            "A.kt",
+            "class Box private constructor(val item: Int)\nfun f(b: Box){b.§}",
+        )]);
+        assert!(p.labels().contains(&"item".into()));
+    }
 }
 
 #[cfg(test)]

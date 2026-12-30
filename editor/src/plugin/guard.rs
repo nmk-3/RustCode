@@ -535,6 +535,16 @@ impl PrivateWriteLock {
     }
 }
 
+#[cfg(unix)]
+impl Drop for PrivateWriteLock {
+    fn drop(&mut self) {
+        // A simultaneous fork may briefly retain this file description even
+        // with CLOEXEC. Release the lock when the logical write ends, just
+        // like OwnerScan, rather than waiting for the last descriptor to close.
+        let _ = self._file.unlock();
+    }
+}
+
 #[cfg(windows)]
 impl Drop for PrivateWriteLock {
     fn drop(&mut self) {
@@ -1009,6 +1019,23 @@ mod state_lock_tests {
         assert!(std::thread::spawn(move || private_write_lock(&other).is_err()).join().unwrap());
         lock.verify(&path).unwrap();
         drop(lock);
+        assert!(private_write_lock(&path).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_lock_releases_at_end_of_scope_even_with_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json.write-lock");
+        let first = private_write_lock(&path).unwrap();
+        let inherited = first._file.try_clone().unwrap();
+        assert!(private_write_lock(&path).is_err());
+        drop(first);
+        let second = private_write_lock(&path).expect("completed write retained its lock");
+        assert!(private_write_lock(&path).is_err());
+        drop(inherited);
+        assert!(private_write_lock(&path).is_err());
+        drop(second);
         assert!(private_write_lock(&path).is_ok());
     }
 

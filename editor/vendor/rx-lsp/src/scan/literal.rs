@@ -100,6 +100,174 @@ impl Block {
     }
 }
 
+/// Ruby heredoc recognition needs evidence from following lines to avoid
+/// mistaking ordinary append/shift expressions for an unterminated heredoc.
+/// Keep the work bounded per header line. The document rewinds this many
+/// lines after Ruby edits so cached checkpoints never hide changed evidence.
+pub(crate) const RUBY_HEREDOC_LOOKAHEAD_LINES: usize = 512;
+const RUBY_HEREDOC_LOOKAHEAD_BYTES: usize = 128 * 1024;
+
+pub(super) struct RubyHeredocs<'a> {
+    tail: &'a str,
+    bytes: usize,
+    lines: usize,
+    pub(super) skipped: usize,
+}
+
+impl<'a> RubyHeredocs<'a> {
+    pub(super) fn new(following: &'a str) -> Self {
+        let tail = following
+            .strip_prefix("\r\n")
+            .or_else(|| following.strip_prefix(['\r', '\n']))
+            .unwrap_or("");
+        Self {
+            tail,
+            bytes: RUBY_HEREDOC_LOOKAHEAD_BYTES,
+            lines: RUBY_HEREDOC_LOOKAHEAD_LINES,
+            skipped: 0,
+        }
+    }
+
+    /// Find an exact terminator, allowing leading spaces/tabs only in
+    /// indented forms. Each header consumes a shared bounded search budget;
+    /// subsequent headers on the same line start after the previous body.
+    fn seek(&mut self, name: &str, indent: bool, definite: bool) -> bool {
+        // Most ambiguous <<word spellings are shifts/appends. First use
+        // the standard library's fast substring search for a possible
+        // whole-line marker, rather than walking hundreds of lines for
+        // every such token. Bound the ambiguous search more tightly than
+        // definite expression-start heredocs.
+        let mut ambiguous_bytes = self.bytes.min(2 * 1024);
+        if !definite {
+            let mut limit = self.tail.len().min(ambiguous_bytes);
+            while !self.tail.is_char_boundary(limit) {
+                limit -= 1;
+            }
+            let window = &self.tail[..limit];
+            // No allocation proportional to a long delimiter: it cannot
+            // fit in the bounded evidence window in that case.
+            if name.len() > limit {
+                return false;
+            }
+            let mut needle = format!("\n{name}");
+            let mut possible = window.starts_with(name) || window.contains(&needle);
+            if !possible {
+                needle.replace_range(..1, "\r");
+                possible = window.contains(&needle);
+            }
+            if indent && !possible {
+                needle.replace_range(..1, " ");
+                possible = window.contains(&needle);
+                if !possible {
+                    needle.replace_range(..1, "\t");
+                    possible = window.contains(&needle);
+                }
+            }
+            if !possible {
+                // Account for the probe when a header line has several
+                // ambiguous tokens; do not rescan unlimited suffix bytes.
+                self.bytes -= limit;
+                return false;
+            }
+        }
+        let mut tail = self.tail;
+        let mut count = 0;
+        while !tail.is_empty() && self.lines > 0 && self.bytes > 0 {
+            let limit = tail.len().min(self.bytes).min(if definite {
+                usize::MAX
+            } else {
+                ambiguous_bytes
+            });
+            let n = tail.as_bytes()[..limit]
+                .iter()
+                .position(|&c| matches!(c, b'\r' | b'\n'));
+            let Some(n) = n.or_else(|| (limit == tail.len()).then_some(limit)) else {
+                self.bytes -= limit;
+                return false;
+            };
+            let line = &tail[..n];
+            let next = if tail[n..].starts_with("\r\n") {
+                n + 2
+            } else if n < tail.len() {
+                n + 1
+            } else {
+                n
+            };
+            if next > self.bytes || !definite && next > ambiguous_bytes {
+                self.bytes -= limit;
+                return false;
+            }
+            self.bytes -= next;
+            if !definite {
+                ambiguous_bytes -= next;
+            }
+            self.lines -= 1;
+            count += 1;
+            tail = &tail[next..];
+            let line = if indent {
+                line.trim_start_matches([' ', '\t'])
+            } else {
+                line
+            };
+            if line == name {
+                self.tail = tail;
+                self.skipped += count;
+                return true;
+            }
+        }
+        // An unambiguous incomplete heredoc is data through actual EOF. An
+        // ambiguous append or an exhausted lookahead is not evidence of a
+        // heredoc; never mask an arbitrary later regex for those cases.
+        if definite && tail.is_empty() {
+            self.tail = tail;
+            self.skipped += count;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn header(&mut self, prefix: &str, rest: &str) -> Option<usize> {
+        let tail = rest.strip_prefix("<<")?;
+        let indent = tail.starts_with(['-', '~']);
+        let tail = &tail[usize::from(indent)..];
+        let quote = tail
+            .chars()
+            .next()
+            .filter(|&c| matches!(c, '\'' | '"' | '`'));
+        let (name, width) = if let Some(q) = quote {
+            let n = tail[1..].find(q)? + 1;
+            (&tail[1..n], n + 1)
+        } else {
+            let c = tail.chars().next()?;
+            if !(c == '_' || c.is_alphabetic()) {
+                return None;
+            }
+            let n = tail
+                .find(|c: char| !(c == '_' || c.is_alphanumeric()))
+                .unwrap_or(tail.len());
+            (&tail[..n], n)
+        };
+        if name.is_empty() {
+            return None;
+        }
+        let definite = extra::slash_allowed(prefix);
+        if !definite {
+            let prev = prefix.trim_end();
+            let command = prev
+                .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            // A bare command argument (including a lowercase delimiter) has
+            // whitespace before <<; a compact shift/append does not.
+            if prefix.len() == prev.len() || command.is_empty() {
+                return None;
+            }
+        }
+        self.seek(name, indent, definite)
+            .then_some(2 + usize::from(indent) + width)
+    }
+}
+
 impl Scanner {
     pub(super) fn literal(
         &mut self,
@@ -213,4 +381,59 @@ impl Scanner {
             quote,
         })
     }
+}
+
+/// Recognize only a definite plain value position. In Ruby, compact
+/// `receiver? /...` or `value %w[...]` may instead denote an operator;
+/// punctuation or keywords on their own are not sufficient evidence for
+/// the wider set of slash-literal positions.
+fn ruby_plain_value_start(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    trimmed.is_empty() || trimmed.ends_with(['=', '(', '{', '[', ',', ';', ':'])
+}
+
+/// Ruby's slash character literal and ordinary percent literal bodies are
+/// not regular expressions. Only skip complete, same-line percent forms at
+/// a proven value position. Interpolated forms may contain real expressions
+/// (including regexes); leave them to the existing conservative scanner when
+/// a hash appears in their body. No multiline state or unbounded lookahead.
+pub(super) const RUBY_PERCENT_BYTES_PER_LINE: usize = 128 * 1024;
+
+pub(super) fn ruby_nonregex_literal(prefix: &str, rest: &str, budget: &mut usize) -> Option<usize> {
+    if !(rest.starts_with("?/") || rest.starts_with('%')) || !ruby_plain_value_start(prefix) {
+        return None;
+    }
+    if rest.starts_with("?/") {
+        return Some(2);
+    }
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'%') {
+        return None;
+    }
+    let kind = *bytes.get(1)?;
+    if !matches!(kind, b'w' | b'i' | b'q' | b's' | b'W' | b'I' | b'Q' | b'x') {
+        return None;
+    }
+    // The existing delimiter walk understands paired or single ASCII
+    // punctuation delimiters, escapes and nested pairs. Bound all probes
+    // on this physical line together, including failed delimiter searches.
+    let body = rest.get(2..)?;
+    if !body
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_punctuation)
+    {
+        return None;
+    }
+    let mut limit = body.len().min(*budget);
+    while !body.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let parsed = extra::delimiter_end(&body[..limit], false);
+    *budget -= parsed.map_or(limit, |end| end + 1);
+    let end = parsed? + 3;
+    if matches!(kind, b'W' | b'I' | b'Q' | b'x') && rest.get(3..end - 1)?.contains('#') {
+        return None;
+    }
+    Some(end)
 }
