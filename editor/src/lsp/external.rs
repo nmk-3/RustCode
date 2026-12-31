@@ -175,15 +175,17 @@ mod tests {
     fn approval_binds_image_path_and_exact_arguments() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("workspace");
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("workspace");
         std::fs::create_dir(&root).unwrap();
-        let path = temp.path().join("server");
+        let path = base.join("server");
         std::fs::write(&path, b"ordinary fixture image").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let approved = ExternalServer::review(path.to_str().unwrap(), vec!["--stdio".into()]).unwrap();
         let mut program = crate::lsp::process::Program { program:path.clone(), args:approved.args.clone(), env:Vec::new() };
+        assert!(program.program.starts_with(&base));
         assert!(approved.validate(&root,&program).is_ok());
-        assert!(approved.validate(temp.path(),&program).is_err());
+        assert!(approved.validate(&base,&program).is_err());
         program.args.push("extra".into());
         assert!(approved.validate(&root,&program).is_err());
         program.args.pop();
