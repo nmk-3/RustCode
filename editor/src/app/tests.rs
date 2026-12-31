@@ -1628,3 +1628,37 @@ fn workspace_replace_one_hit_applies_only_the_reviewed_occurrence() {
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "foo bar\nfoo");
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "foo");
 }
+
+#[test]
+fn raster_open_is_read_only_and_tab_can_split_close_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("fixture.png");
+    image::RgbaImage::from_pixel(24, 12, image::Rgba([20, 80, 120, 100])).save(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mut h = Harness::new();
+    let docs = h.app.docs.len();
+    assert!(h.app.open_file(&path));
+    assert_eq!(h.app.active_path(), Some(path.as_path()));
+    assert!(h.app.active_file_doc().is_none());
+    assert_eq!(h.app.docs.len(), docs);
+    let (group, tab) = (h.app.focused, h.app.group().active);
+    let key = h.app.group().active_tab().unwrap().key;
+    assert!(h.app.open_file(&path));
+    assert_eq!(h.app.group().active_tab().unwrap().key, key);
+    h.app.run_command("file.save", Some(&h.ctx));
+    h.app.run_command("file.saveAs", Some(&h.ctx));
+    h.text("must not edit image");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(h.app.dialog.is_none());
+    h.app.split_editor();
+    assert_eq!(h.app.active_path(), Some(path.as_path()));
+    assert_eq!(h.app.groups.len(), 2);
+    h.app.request_close_tab(h.app.focused, h.app.group().active);
+    assert_eq!(h.app.groups.len(), 1);
+    h.app.request_close_tab(group, tab);
+    assert!(h.app.active_path().is_none());
+    h.app.reopen_closed();
+    assert_eq!(h.app.active_path(), Some(path.as_path()));
+    assert!(matches!(&h.app.group().active_tab().unwrap().content, TabContent::Image(p) if p == &path));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}

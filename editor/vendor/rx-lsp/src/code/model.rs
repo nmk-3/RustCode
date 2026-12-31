@@ -655,7 +655,12 @@ impl File {
                 s.from <= offset
                     || s.at.0 <= offset && offset <= s.at.1
                     || hoists(self.lang_at(offset))
-                    || !s.kind.is_value()
+                    // Lua's parser can promote a local to a callable, class
+                    // or import after inspecting its initializer. Its
+                    // lexical visibility still starts at the recorded
+                    // from offset. A local function declaration sets from
+                    // at its name, so ordinary recursion is unaffected.
+                    || self.lang != Lang::Lua && !s.kind.is_value()
             }
         }
     }

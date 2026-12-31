@@ -150,7 +150,8 @@ fn signature(file: &File, src: &str, name: usize) -> Option<Signature> {
         return None;
     }
     let mut body = close + 1;
-    let returns = if op(file, src, body, ":") {
+    let annotated_return = op(file, src, body, ":");
+    let returns = if annotated_return {
         let kind = annotation(file, src, body + 1);
         if kind.is_none() && !is(file, src, body + 1, "void") {
             return None;
@@ -162,8 +163,9 @@ fn signature(file: &File, src: &str, name: usize) -> Option<Signature> {
     };
     // At least one explicit primitive annotation positively distinguishes
     // a TypeScript function from ordinary JavaScript. A zero-argument
-    // function now qualifies only with a proven primitive result.
-    if params.is_empty() && returns.is_none() {
+    // function qualifies with a proven primitive or void result. Void is
+    // sufficient for arity but deliberately yields no type inference.
+    if params.is_empty() && !annotated_return {
         return None;
     }
     let body_end = closing(file, src, body, "{", "}")?;
@@ -690,6 +692,14 @@ mod tests {
             "expects 2 arguments",
         );
         bad("function f(a:number){} f(1,2);", "f", "expects 1 argument");
+        bad(
+            "function refresh():void{} refresh(1);",
+            "refresh",
+            "expects 0 arguments",
+        );
+        assert!(checks("function refresh():void{} refresh();").is_empty());
+        assert!(checks("function refresh(){} refresh(1);").is_empty());
+        assert!(checks("function refresh():any{} refresh(1);").is_empty());
         bad("function f(a:number){} f();", "f", "received 0");
         bad("function f(a:bigint){} f(1);", "1", "expects `bigint`");
         bad("function f(a:number){} f(1,true);", "f", "received 2");

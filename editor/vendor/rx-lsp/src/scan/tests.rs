@@ -316,6 +316,167 @@ fn bash_static_expressions() {
 }
 
 #[test]
+fn bash_exact_heredoc_prose_preserves_following_real_conditions() {
+    for header in ["cat <<'EOF'", "cat <<\"EOF\"", "cat <<EOF", "cat << EOF"] {
+        let src = format!("prefix=ok\n{header}\n[[ x =~ [prose ]]\nEOF\n[[ x =~ [actual ]]\n");
+        assert_eq!(patterns(Bash, &src), [("[actual", false, "")], "{src}");
+    }
+    let src = "cat <<-'ONE' <<\"TWO\"\n\t[[ x =~ [prose ]]\n\tONE\n[[ y =~ [more ]]\nTWO\n[[ x =~ [actual ]]\n";
+    assert_eq!(patterns(Bash, src), [("[actual", false, "")]);
+    assert!(patterns(Bash, "cat <<'EOF'\n[[ x =~ [prose ]]\nEOF").is_empty());
+    assert!(patterns(Bash, "cat <<'EOF' # data\n[[ x =~ [prose ]]\nEOF\n").is_empty());
+}
+
+#[test]
+fn bash_heredoc_refuses_unproven_headers_bodies_and_bounds() {
+    for src in [
+        "cat <<'EOF'\n[[ x =~ [prose ]]\n",
+        "cat <<-EOF\n[[ x =~ [prose ]]\n  EOF\n",
+        "cat <<EOF\n$variable\n[[ x =~ [prose ]]\nEOF\n",
+        "cat <<EOF\nexample \\\n[[ x =~ [prose ]]\nEOF\n",
+        "cat <<EOF\n`example`\n[[ x =~ [prose ]]\nEOF\n",
+        "cat <<'EOF' <<'TWO'\n[[ x =~ [prose ]]\nEOF\n",
+        "cat arg <<'EOF'\n[[ x =~ [prose ]]\nEOF\n",
+        "cat <<'EO'F\n[[ x =~ [prose ]]\nEOF\n",
+        "cat <<'EOF'\r\n[[ x =~ [prose ]]\r\nEOF\r\n",
+        "printf '%s' '\ncat <<EOF\n'\n[[ x =~ [prose ]]\nEOF\n",
+    ] {
+        assert_eq!(patterns(Bash, src), [("[prose", false, "")], "{src}");
+    }
+    let near = format!(
+        "cat <<'EOF'\n[[ x =~ [prose ]]\n{}EOF\n",
+        "\n".repeat(BASH_HEREDOC_LOOKAHEAD_LINES - 2)
+    );
+    assert!(patterns(Bash, &near).is_empty());
+    let over = format!(
+        "cat <<'EOF'\n[[ x =~ [prose ]]\n{}EOF\n",
+        "\n".repeat(BASH_HEREDOC_LOOKAHEAD_LINES - 1)
+    );
+    assert_eq!(patterns(Bash, &over), [("[prose", false, "")]);
+    let long = format!(
+        "cat <<'EOF'\n[[ x =~ [prose ]]\n{}\nEOF\n",
+        "a".repeat(128 * 1024)
+    );
+    assert_eq!(patterns(Bash, &long), [("[prose", false, "")]);
+    let many = format!(
+        "cat {}\n[[ x =~ [prose ]]\n{}",
+        "<<'EOF' ".repeat(9),
+        "EOF\n".repeat(9)
+    );
+    assert_eq!(patterns(Bash, &many), [("[prose", false, "")]);
+}
+
+#[test]
+fn bash_plain_command_arguments_are_not_regex_conditions() {
+    for src in [
+        "echo [[ x =~ [prose ]]",
+        "  echo then [[ x =~ [prose ]]",
+        "printf '%s\\n' [[ x =~ [prose ]]",
+        "name=ok\nprintf '%s' 'ordinary;literal' [[ x =~ [prose ]]",
+    ] {
+        assert!(patterns(Bash, src).is_empty(), "{src}");
+    }
+    for delimiter in [";", "&&", "||", "|"] {
+        let src = format!("echo [[ x =~ [prose ]] {delimiter} [[ x =~ [actual ]]");
+        assert_eq!(patterns(Bash, &src), [("[actual", false, "")], "{src}");
+    }
+    let near = format!("echo {} [[ x =~ [prose ]]", "a".repeat(250));
+    let over = format!("echo {} [[ x =~ [prose ]]", "a".repeat(251));
+    assert!(patterns(Bash, &near).is_empty());
+    assert_eq!(patterns(Bash, &over), [("[prose", false, "")]);
+}
+
+#[test]
+fn bash_argument_proof_does_not_hide_real_conditions_or_guess_context() {
+    for src in [
+        "if [[ x =~ [actual ]]; then :; fi",
+        "while [[ x =~ [actual ]]; do :; done",
+        "if true; then :; elif [[ x =~ [actual ]]; then :; fi",
+        "echo foo; [[ x =~ [actual ]]",
+        "echo foo && [[ x =~ [actual ]]",
+        "echo foo || [[ x =~ [actual ]]",
+        "echo foo | [[ x =~ [actual ]]",
+        "(:; [[ x =~ [actual ]])",
+        "f() { [[ x =~ [actual ]]; }; f",
+        "value=$([[ x =~ [actual ]]; printf x)",
+    ] {
+        assert_eq!(patterns(Bash, src), [("[actual", false, "")], "{src}");
+    }
+    for src in [
+        "echo $value [[ x =~ [prose ]]",
+        "printf \"$fmt\" [[ x =~ [prose ]]",
+        "other [[ x =~ [prose ]]",
+        "echo [word] [[ x =~ [prose ]]",
+        "name=$value\necho [[ x =~ [prose ]]",
+        "echo [[ x =~ [ignored ]]\necho [[ x =~ [prose ]]",
+    ] {
+        assert_eq!(patterns(Bash, src), [("[prose", false, "")], "{src}");
+    }
+}
+
+#[test]
+fn bash_proven_multiline_quoted_prose_and_exact_condition_resume() {
+    for src in [
+        "printf '%s' 'example\necho [[ x =~ [prose ]]\n'",
+        "printf '%s' 'example\n[[ x =~ [prose ]]\n'\n",
+        "printf '%s' \"example\n[[ x =~ [prose ]]\n\"\n",
+        "echo 'example\n$literal `literal` \\\n[[ x =~ [prose ]]\n'",
+        "echo 'example\n[[ x =~ [prose ]]\n' # comment\n",
+        "cat <<'EOF'\n[[ x =~ [heredoc ]]\nEOF\nprint=ok\necho 'example\n[[ x =~ [prose ]]\n'\n",
+    ] {
+        assert!(patterns(Bash, src).is_empty(), "{src}");
+    }
+    for (quote, delimiter) in [("'", ";"), ("'", "&&"), ("\"", ";"), ("\"", "&&")] {
+        let src = format!("printf '%s' {quote}example\n[[ x =~ [prose ]]\n🌱終わり{quote}{delimiter} [[ x =~ [actual ]]\n");
+        assert_eq!(patterns(Bash, &src), [("[actual", false, "")], "{src}");
+    }
+    let src = "echo 'prose\n[[ x =~ [ignored ]]\n' ; [[ $name =~ ^x+$ ]] # comment\n";
+    assert_eq!(patterns(Bash, src), [("^x+$", false, "")]);
+    let src = "echo 'prose\n[[ x =~ [ignored ]]\n'\n[[ x =~ [actual ]]\n";
+    assert_eq!(patterns(Bash, src), [("[actual", false, "")]);
+}
+
+#[test]
+fn bash_multiline_prose_refuses_unproven_closers_contexts_and_suffixes() {
+    for src in [
+        "echo 'prose\n[[ x =~ [prose ]]\n",
+        "echo 'prose\n[[ x =~ [prose ]]\n' ; echo other\n",
+        "echo 'prose\n[[ x =~ [prose ]]\n' ; [[ x =~ [actual ]] ; echo other\n",
+        "echo 'prose\n[[ x =~ [prose ]]\n' || [[ x =~ [actual ]]\n",
+        "echo 'prose\n[[ x =~ [prose ]]\n' ; [[ x =~ $pattern ]]\n",
+        "echo 'prose\n[[ x =~ [prose ]]\n' ; [[ \"$x\" =~ [actual ]]\n",
+        "echo \"$value\n[[ x =~ [prose ]]\n\"\n",
+        "echo \"prose\n$value\n[[ x =~ [prose ]]\n\"\n",
+        "echo \"prose\n`literal`\n[[ x =~ [prose ]]\n\"\n",
+        "echo \"prose\nline \\\n[[ x =~ [prose ]]\n\"\n",
+        "other 'prose\n[[ x =~ [prose ]]\n'\n",
+        "echo $value 'prose\n[[ x =~ [prose ]]\n'\n",
+        "name=$value\necho 'prose\n[[ x =~ [prose ]]\n'\n",
+        "echo 'prose\r\n[[ x =~ [prose ]]\r\n'\r\n",
+        "echo # 'fake\n[[ x =~ [prose ]]\n'\n",
+    ] {
+        assert_eq!(patterns(Bash, src), [("[prose", false, "")], "{src}");
+    }
+    let near = format!(
+        "echo 'prose\n[[ x =~ [prose ]]\n{}'\n",
+        "\n".repeat(BASH_HEREDOC_LOOKAHEAD_LINES - 2)
+    );
+    assert!(patterns(Bash, &near).is_empty());
+    let over = format!(
+        "echo 'prose\n[[ x =~ [prose ]]\n{}'\n",
+        "\n".repeat(BASH_HEREDOC_LOOKAHEAD_LINES - 1)
+    );
+    assert_eq!(patterns(Bash, &over), [("[prose", false, "")]);
+    let long = format!(
+        "echo 'prose\n[[ x =~ [prose ]]\n{}\n'\n",
+        "a".repeat(128 * 1024)
+    );
+    assert_eq!(patterns(Bash, &long), [("[prose", false, "")]);
+    let prefix_over = format!("echo {} 'prose\n[[ x =~ [prose ]]\n'\n", "a".repeat(251));
+    assert_eq!(patterns(Bash, &prefix_over), [("[prose", false, "")]);
+}
+
+#[test]
 fn bash_groups_may_contain_blanks() {
     let src = r#"[[ x =~ ^(a b|(c d))+$ && y =~ (\) e) ]]
     [[ x =~ ( ]] || [[ y =~ ok ]]

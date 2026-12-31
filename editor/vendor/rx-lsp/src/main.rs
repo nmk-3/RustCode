@@ -388,6 +388,42 @@ fn inlay_hint_request(
     Ok(json!(code::inlay_hints::encode(source, a..b)))
 }
 
+fn code_action_request(
+    docs: &Documents,
+    code: &Code,
+    params: &Value,
+    quickfix: bool,
+    extract: bool,
+) -> Result<Value, (i32, &'static str)> {
+    let uri = params["textDocument"]["uri"]
+        .as_str()
+        .filter(|uri| !uri.is_empty() && uri.len() <= MAX_URI_BYTES)
+        .ok_or((-32602, "Expected textDocument.uri"))?;
+    let Some(open) = docs.get(uri) else {
+        return Ok(json!([]));
+    };
+    let Some(document) = &open.document else {
+        return Ok(json!([]));
+    };
+    // Exactly the synchronized, immutable open buffer. No index refresh,
+    // closed-file access or edit proposal for an unavailable snapshot.
+    if open.stale
+        || !(quickfix && open.lang == Lang::Json || extract && open.lang == Lang::Python)
+        || open.bytes() > code::quickfix::MAX_BYTES
+        || !document.diagnostics().is_empty()
+    {
+        return Ok(json!([]));
+    }
+    let Some(source) = code.source(uri).filter(|s| document.matches_text(&s.text)) else {
+        return Ok(json!([]));
+    };
+    match open.lang {
+        Lang::Json if quickfix => code::quickfix::actions(source, open.version, params),
+        Lang::Python if extract => code::refactor::actions(source, open.version, params),
+        _ => Ok(json!([])),
+    }
+}
+
 /// `code` is None if only regular expressions are wanted.
 fn notify(
     docs: &mut Documents,
@@ -655,6 +691,8 @@ fn serve(regex_only: bool) -> io::Result<ExitCode> {
     let mut code = (!regex_only).then(Code::default);
     let mut watch = false;
     let mut pull_diagnostics = false;
+    let mut quickfix = false;
+    let mut extract = false;
     let mut semantic_delta: Option<code::semantic_tokens::DeltaCache> = None;
     while let Some(body) = read_frame(&mut input)? {
         let Ok(mut m) = serde_json::from_slice::<Value>(&body) else {
@@ -736,6 +774,12 @@ fn serve(regex_only: bool) -> io::Result<ExitCode> {
                         code.flat_symbols = client["textDocument"]["documentSymbol"]
                             ["hierarchicalDocumentSymbolSupport"]
                             != true;
+                        code.completion_insert_replace = client["textDocument"]["completion"]
+                            ["completionItem"]["insertReplaceSupport"]
+                            == true;
+                        code.signature_label_offsets = client["textDocument"]["signatureHelp"]
+                            ["signatureInformation"]["parameterInformation"]["labelOffsetSupport"]
+                            == true;
                         watch = client["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"]
                             == true;
                         if params["workspaceFolders"]
@@ -763,6 +807,19 @@ fn serve(regex_only: bool) -> io::Result<ExitCode> {
                 {
                     semantic_delta = Some(code::semantic_tokens::DeltaCache::new());
                     capabilities["semanticTokensProvider"]["full"] = json!({"delta":true});
+                }
+                quickfix = code.is_some() && code::quickfix::supported(&params["capabilities"]);
+                extract = code.is_some() && code::refactor::supported(&params["capabilities"]);
+                let mut action_kinds = Vec::new();
+                if quickfix {
+                    action_kinds.push("quickfix");
+                }
+                if extract {
+                    action_kinds.push("refactor.extract");
+                }
+                if !action_kinds.is_empty() {
+                    capabilities["codeActionProvider"] =
+                        json!({"codeActionKinds":action_kinds,"resolveProvider":false});
                 }
                 if pull_diagnostics {
                     capabilities["diagnosticProvider"] = json!({"identifier":"rx-lsp","interFileDependencies":!regex_only && WORKSPACE_SEMANTIC_SUPPORTED,"workspaceDiagnostics":false});
@@ -887,6 +944,25 @@ fn serve(regex_only: bool) -> io::Result<ExitCode> {
                     Err((number, message)) => {
                         error(id, number, message)?;
                         continue;
+                    }
+                }
+            }
+            "textDocument/codeAction" if code.is_some() => {
+                if !quickfix && !extract {
+                    json!([])
+                } else {
+                    match code_action_request(
+                        &docs,
+                        code.as_ref().unwrap(),
+                        &params,
+                        quickfix,
+                        extract,
+                    ) {
+                        Ok(result) => result,
+                        Err((number, message)) => {
+                            error(id, number, message)?;
+                            continue;
+                        }
                     }
                 }
             }

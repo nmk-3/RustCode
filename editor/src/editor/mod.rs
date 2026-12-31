@@ -235,7 +235,7 @@ struct DocView {
 }
 
 /// (ハイライトの版, 色を付ける先頭行, フォントサイズ, タブの追加幅, 文字色)。
-type JobKey = (u64, usize, u32, u32, Color32);
+type JobKey = (u64, usize, u32, Option<[u32; 2]>, Color32);
 
 #[derive(Default)]
 struct LayoutCache {
@@ -253,8 +253,8 @@ struct Style<'a> {
     color: Color32,
     font: FontId,
     line_height: f32,
-    /// タブの幅を 4 桁から変えるための追加の幅。
-    tab_spacing: f32,
+    /// Half-width space cell and tab-stop interval in points.
+    whitespace: Option<[f32; 2]>,
 }
 
 impl Style<'_> {
@@ -263,6 +263,7 @@ impl Style<'_> {
             font_id: self.font.clone(),
             color,
             line_height: Some(self.line_height),
+            editor_whitespace: self.whitespace,
             ..Default::default()
         }
     }
@@ -306,7 +307,7 @@ impl LayoutCache {
             }
             None => 0,
         };
-        let key = (generation, self.window_start, style.font.size.to_bits(), style.tab_spacing.to_bits(), style.color);
+        let key = (generation, self.window_start, style.font.size.to_bits(), style.whitespace.map(|w| w.map(f32::to_bits)), style.color);
         if let Some((cached_key, job)) = &self.job
             && *cached_key == key
             && job.text == text
@@ -335,61 +336,11 @@ impl LayoutCache {
             }
             None => job.append(fallback, 0.0, style.format(style.color)),
         }
-        job.sections = expand_tabs(&job.text, job.sections, style.tab_spacing);
         job
     }
 }
 
-/// タブの幅を変える。文字間隔は区間の 2 文字目以降の前にだけ入るので、
-/// タブの並びと次の 1 文字を 1 つの区間にまとめる(行末のタブの幅は変わらない)。
-fn expand_tabs(text: &str, sections: Vec<LayoutSection>, spacing: f32) -> Vec<LayoutSection> {
-    if spacing == 0.0 || !text.contains('\t') {
-        return sections;
-    }
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    for (start, _) in text.match_indices('\t') {
-        if groups.last().is_some_and(|g| start < g.1) {
-            continue;
-        }
-        let mut end = start + text[start..].len() - text[start..].trim_start_matches('\t').len();
-        if let Some(next) = text[end..].chars().next().filter(|&c| c != '\n') {
-            end += next.len_utf8();
-        }
-        groups.push((start, end));
-    }
-    let mut out = Vec::with_capacity(sections.len() + groups.len() * 2);
-    let mut groups = groups.into_iter().peekable();
-    let piece = |range: std::ops::Range<usize>, format: &TextFormat| {
-        LayoutSection::new(ByteIndex(range.start)..ByteIndex(range.end), format.clone())
-    };
-    for section in sections {
-        let (mut at, end) = (section.byte_range.start.0, section.byte_range.end.0);
-        while at < end {
-            match groups.peek() {
-                Some(&(start, stop)) if start <= at => {
-                    // まとまりが次の区間まで続くなら、終わる区間の色で出す。
-                    if stop <= end {
-                        let mut format = section.format.clone();
-                        format.extra_letter_spacing = spacing;
-                        out.push(piece(start..stop, &format));
-                        groups.next();
-                    }
-                    at = stop.min(end);
-                }
-                Some(&(start, _)) if start < end => {
-                    out.push(piece(at..start, &section.format));
-                    at = start;
-                }
-                _ => {
-                    out.push(piece(at..end, &section.format));
-                    at = end;
-                }
-            }
-        }
-    }
-    out
-}
-
+/// Construct syntax sections without changing the source whitespace.
 fn build_job(
     text: &str,
     highlight: Option<&HighlightCache>,
@@ -423,7 +374,7 @@ fn build_job(
     }
     LayoutJob {
         text: text.to_owned(),
-        sections: expand_tabs(text, sections, style.tab_spacing),
+        sections,
         keep_trailing_whitespace: true,
         ..Default::default()
     }
@@ -1658,7 +1609,7 @@ impl EditorView {
             let how = KeyContext { language: &syntax.name, indent, wrap: opts.word_wrap,
                 full, minimap: opts.minimap, style: Style {
                     syntax, theme_name: opts.theme.syntax_key(), color: opts.theme.text,
-                    font, line_height, tab_spacing: (indent.size as f32 - 4.0) * space_width,
+                    font, line_height, whitespace: Some([space_width, indent.size as f32 * space_width]),
                 },
             };
             handle_keys(ui, view, id, doc, &how);
@@ -1764,7 +1715,7 @@ impl EditorView {
             color: theme.text,
             font: font.clone(),
             line_height,
-            tab_spacing: (indent.size as f32 - 4.0) * space_width,
+            whitespace: Some([space_width, indent.size as f32 * space_width]),
         };
         let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { .. } | Event::Text(_) | Event::Ime(_))));
         let deadline = Instant::now() + if typing { TYPING_BUDGET } else { HIGHLIGHT_BUDGET };

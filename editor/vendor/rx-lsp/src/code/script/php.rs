@@ -1523,7 +1523,19 @@ impl<'a> Php<'a> {
             let scope = if class { self.scope() } else { 0 };
             let mut ty: Box<str> = "".into();
             if self.b.is(after, ":") {
-                ty = self.type_name(after + 1, body);
+                // PHP's relative static return type refers to the called
+                // class, unlike self. Keep its origin rather than storing
+                // the declaring class. Composite forms are marked too,
+                // but only the exact simple type can prove navigation.
+                ty = if class
+                    && (after + 1..body).any(|i| {
+                        self.b.text(i).eq_ignore_ascii_case("static")
+                            && !(self.b.is(i.saturating_sub(1), "\\") || self.b.is(i + 1, "\\"))
+                    }) {
+                    "static".into()
+                } else {
+                    self.type_name(after + 1, body)
+                };
             }
             if ty.is_empty() {
                 ty = self.documented(self.b.start(start), "@return");
@@ -1870,7 +1882,7 @@ echo $user?->$prop, $user->{$prop . 'x'}, User::{$prop}, $user::ROLE_ADMIN, (new
                 "Parameter address: Address",
                 "Parameter created: DateTimeImmutable",
                 "Parameter flags: array",
-                "Method User.instance: User",
+                "Method User.instance: static",
                 "Method User.create: User",
                 "Parameter data: array",
                 "Variable first",

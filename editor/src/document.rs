@@ -43,7 +43,7 @@ pub(crate) const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Open without waiting on a Linux FIFO, then validate the actual file descriptor.
 /// Following links to ordinary documents is intentional.
-fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<std::fs::File> {
     if !path.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }

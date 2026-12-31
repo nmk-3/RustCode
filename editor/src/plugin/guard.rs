@@ -11,31 +11,64 @@ use std::path::Prefix;
 
 const MAX_PATH_CHARS: usize = 4_096;
 
-/// WindowsApps の Python 起動用アプリを通すと、実行中の Python がジョブの外に残ることがある。
-/// 同じ PATH に Python 管理ツールの通常の起動ファイルがある場合に限り、そちらを使う。
-/// 明示したパスや先に見つかった仮想環境は変えない。
+/// Windows application aliases and Python Install Manager shortcuts may not
+/// represent the interpreter process that a Windows Job can reliably stop.
+/// Do not guess another Python version or interpret private manager metadata.
 #[cfg(windows)]
-pub(super) fn python_launcher(program: PathBuf, search: &std::ffi::OsStr, plugin: &Path) -> PathBuf {
-    if !program.file_name().is_some_and(|f| f.eq_ignore_ascii_case("python.exe")) {
-        return program;
+pub(super) fn known_python_launcher(program: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+
+    let Some(name) = program.file_name().and_then(|n| n.to_str()) else { return false };
+    let name = name.to_ascii_lowercase();
+    let Some(stem) = name.strip_suffix(".exe") else { return false };
+    let python = matches!(stem, "python" | "python3")
+        || stem.strip_prefix("python3.").is_some_and(|version| {
+            let version = version.strip_suffix('t').unwrap_or(version);
+            !version.is_empty() && version.bytes().all(|c| c.is_ascii_digit())
+        });
+    if !python || !program.is_absolute() || !probe_is_safe(program, None) {
+        return false;
     }
-    let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return program };
-    let alias = local.join("Microsoft/WindowsApps/python.exe");
-    if folded(&program) != folded(&alias) {
-        return program;
+    let Some(parent) = program.parent() else { return false };
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let at_location = |components: &[&str]| {
+        let relative: PathBuf = components.iter().collect();
+        let suffix: Vec<_> = ["AppData", "Local"].into_iter().chain(components.iter().copied())
+            .map(str::to_lowercase).collect();
+        let matches_location = |path: &Path| {
+            local.as_ref().is_some_and(|base| same(path, &base.join(&relative)))
+                || folded(path).ends_with(&suffix)
+        };
+        matches_location(parent) || parent.canonicalize().is_ok_and(|real| matches_location(&real))
+    };
+    let Ok(meta) = program.symlink_metadata() else { return false };
+    if !meta.is_file() || meta.is_symlink() {
+        return false;
     }
-    let bin = local.join("Python/bin");
-    let launcher = bin.join("python.exe");
-    if bin.is_absolute()
-        && !inside(&bin, plugin)
-        && std::env::split_paths(search).any(|entry| folded(&entry) == folded(&bin))
-        && probe_is_safe(&bin, None)
-        && bin.join("python.exe.__target__").is_file()
-        && launcher.is_file()
-    {
-        return launcher;
+    if at_location(&["Microsoft", "WindowsApps"]) {
+        return meta.len() == 0 && meta.file_attributes() & REPARSE_POINT != 0;
     }
-    program
+    if at_location(&["Python", "bin"]) && meta.file_attributes() & REPARSE_POINT == 0 {
+        let mut marker = program.as_os_str().to_owned();
+        marker.push(".__target__");
+        return PathBuf::from(marker).symlink_metadata().is_ok_and(|m| {
+            m.is_file() && !m.is_symlink() && m.file_attributes() & REPARSE_POINT == 0
+        });
+    }
+    false
+}
+
+#[cfg(windows)]
+pub(super) fn reject_python_launcher(program: &Path) -> Result<(), String> {
+    if known_python_launcher(program) {
+        return Err(crate::tr!(
+            "Cannot start {program}: {error}",
+            program = program.display(),
+            error = "Python launcher cannot be safely managed. Use the absolute path to an actual Python interpreter."
+        ));
+    }
+    Ok(())
 }
 
 /// UNC の場所では、この名前のファイルがあるフォルダーの中は変更しない。

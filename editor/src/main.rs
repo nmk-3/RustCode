@@ -24,6 +24,7 @@ mod paths;
 mod platform;
 mod plugin;
 mod preview;
+mod image_preview;
 mod search;
 mod settings;
 mod shortcuts;

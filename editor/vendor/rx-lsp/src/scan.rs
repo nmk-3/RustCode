@@ -3,6 +3,7 @@ mod extra;
 mod jsx;
 #[path = "scan/literal.rs"]
 mod literal;
+pub(crate) use extra::BASH_HEREDOC_LOOKAHEAD_LINES;
 pub(crate) use literal::RUBY_HEREDOC_LOOKAHEAD_LINES;
 use literal::{Block, Token};
 use Lang::*;
@@ -527,7 +528,11 @@ fn constructor_flags(tail: &str, end: usize) -> Option<(&str, usize)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Scanner {
     block: Option<Block>,
-    ruby_skip_lines: usize,
+    heredoc_skip_lines: usize,
+    // Nonzero only on the proven closing line of simple Bash quoted
+    // prose when an exact ordinary condition follows that quote.
+    bash_quote_resume: usize,
+    bash_heredoc_uncertain: bool,
     comments: usize,
     argument: Option<&'static str>,
     // Two pending calls cover nested pattern APIs without a heap stack.
@@ -577,7 +582,45 @@ impl Scanner {
         mut emit: impl FnMut(Pattern<'a>),
     ) {
         if lang == Bash {
-            return extra::bash(s, emit);
+            if self.heredoc_skip_lines > 0 {
+                self.heredoc_skip_lines -= 1;
+                return;
+            }
+            let resume = std::mem::take(&mut self.bash_quote_resume);
+            if resume != 0 {
+                self.bash_heredoc_uncertain = true;
+                // Checkpoint rewind normally guarantees this exact span.
+                // Never trust an invalid/stale offset or unknown suffix.
+                if let Some(tail) = s
+                    .get(resume..)
+                    .filter(|tail| extra::bash_direct_condition(tail))
+                {
+                    return extra::bash(tail, false, |mut p| {
+                        p.start += resume;
+                        emit(p);
+                    });
+                }
+                return extra::bash(s, false, emit);
+            }
+            // The incoming state, not the state after this line, is the
+            // evidence that a leading simple command is top-level.
+            let plain_context = !self.bash_heredoc_uncertain;
+            if plain_context {
+                if let Some(lines) = extra::bash_heredoc_lines(s, following) {
+                    self.heredoc_skip_lines = lines;
+                    return;
+                }
+                if let Some((lines, resume)) = extra::bash_quoted_prose(s, following) {
+                    self.heredoc_skip_lines = lines;
+                    self.bash_quote_resume = resume;
+                    return;
+                }
+                // Do not infer later simple contexts inside unsupported
+                // multiline shell syntax. Unproven contexts keep the
+                // existing regex scan.
+                self.bash_heredoc_uncertain = !extra::bash_plain_line(s);
+            }
+            return extra::bash(s, plain_context, emit);
         }
         if lang == Regex {
             emit(Pattern {
@@ -592,8 +635,8 @@ impl Scanner {
             return;
         }
         // Ruby heredoc prose is data, not slash/constructor regex syntax.
-        if lang == Ruby && self.ruby_skip_lines > 0 {
-            self.ruby_skip_lines -= 1;
+        if lang == Ruby && self.heredoc_skip_lines > 0 {
+            self.heredoc_skip_lines -= 1;
             return;
         }
         let mut ruby_heredocs = literal::RubyHeredocs::new(following);
@@ -710,7 +753,7 @@ impl Scanner {
             }
             if lang == Ruby && rest.starts_with("<<") {
                 if let Some(n) = ruby_heredocs.header(&s[..i], rest) {
-                    self.ruby_skip_lines = ruby_heredocs.skipped;
+                    self.heredoc_skip_lines = ruby_heredocs.skipped;
                     // The body starts only after this header line. Continue
                     // scanning the remaining expression for more headers.
                     self.argument = None;

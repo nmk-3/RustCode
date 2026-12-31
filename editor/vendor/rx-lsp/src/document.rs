@@ -202,12 +202,12 @@ impl Document {
             return Some(());
         }
         // Include the preceding line: a CR may merge with the next LF.
-        // Ruby heredoc recognition uses bounded lookahead: changing a
-        // terminator can change the meaning of an earlier header line.
-        let rewind = if self.lang == Lang::Ruby {
-            crate::scan::RUBY_HEREDOC_LOOKAHEAD_LINES + 1
-        } else {
-            1
+        // Heredoc and simple Bash quoted prose recognition use bounded
+        // lookahead: editing a closer can change an earlier header line.
+        let rewind = match self.lang {
+            Lang::Ruby => crate::scan::RUBY_HEREDOC_LOOKAHEAD_LINES + 1,
+            Lang::Bash => crate::scan::BASH_HEREDOC_LOOKAHEAD_LINES + 1,
+            _ => 1,
         };
         let first = self.block(line.saturating_sub(rewind));
         Arc::make_mut(&mut self.text).replace_range(start..end, insert);
@@ -391,6 +391,101 @@ mod tests {
         assert_eq!(d.diagnostics().len(), 1);
         assert_eq!(d.diagnostics()[0]["range"]["start"]["line"], 132);
         assert!(d.hover(&json!({"line":65,"character":1})).is_none());
+    }
+
+    #[test]
+    fn bash_heredoc_lookahead_rewinds_incremental_checkpoint() {
+        let content = format!(
+            "cat <<'EOF'\n{}EOF\n[[ x =~ [actual ]]\n",
+            "[[ x =~ [prose ]]\n".repeat(130)
+        );
+        let mut d = Document::new(Lang::Bash, content);
+        assert_eq!(d.diagnostics().len(), 1);
+        assert_eq!(d.diagnostics()[0]["range"]["start"]["line"], 132);
+        matches_fresh(&d);
+        assert!(d.change(&[edit(131, 0, 3, "other")]));
+        matches_fresh(&d);
+        assert!(d.diagnostics().len() > 1);
+        assert!(d.change(&[edit(131, 0, 5, "EOF")]));
+        matches_fresh(&d);
+        assert_eq!(d.diagnostics().len(), 1);
+        assert_eq!(d.diagnostics()[0]["range"]["start"]["line"], 132);
+    }
+
+    #[test]
+    fn bash_unquoted_heredoc_body_edits_revalidate_lookahead() {
+        let content = format!(
+            "cat <<EOF\n{}plain\nEOF\n[[ x =~ [actual ]]\n",
+            "[[ x =~ [prose ]]\n".repeat(70)
+        );
+        let mut d = Document::new(Lang::Bash, content);
+        assert_eq!(d.diagnostics().len(), 1);
+        assert!(d.change(&[edit(71, 0, 5, "$value")]));
+        matches_fresh(&d);
+        assert!(d.diagnostics().len() > 1);
+        assert!(d.change(&[edit(71, 0, 6, "plain")]));
+        matches_fresh(&d);
+        assert_eq!(d.diagnostics().len(), 1);
+    }
+
+    #[test]
+    fn bash_argument_proof_revalidates_incoming_checkpoint_state() {
+        let text = format!(
+            "name=ok\n{}echo [[ x =~ [prose ]]\n[[ x =~ [actual ]]\n",
+            "name=ok\n".repeat(70)
+        );
+        let mut d = Document::new(Lang::Bash, text);
+        assert_eq!(d.diagnostics().len(), 1);
+        assert_eq!(d.diagnostics()[0]["range"]["start"]["line"], 72);
+        matches_fresh(&d);
+        assert!(d.change(&[edit(0, 5, 7, "$value")]));
+        matches_fresh(&d);
+        assert_eq!(d.diagnostics().len(), 2);
+        assert!(d.change(&[edit(0, 5, 11, "ok")]));
+        matches_fresh(&d);
+        assert_eq!(d.diagnostics().len(), 1);
+        assert_eq!(d.diagnostics()[0]["range"]["start"]["line"], 72);
+    }
+
+    #[test]
+    fn bash_multiline_quote_resumes_utf16_and_rewinds_closing_edit() {
+        let text = format!(
+            "printf '%s' 'example\n{}🌱終わり'; [[ x =~ [actual ]]\n",
+            "[[ x =~ [prose ]]\n".repeat(130)
+        );
+        let mut d = Document::new(Lang::Bash, text);
+        let col = "🌱終わり'; [[ x =~ ".encode_utf16().count();
+        let expected = range(131, col..col + 1);
+        assert_eq!(d.diagnostics().len(), 1);
+        assert_eq!(d.diagnostics()[0]["range"], expected);
+        matches_fresh(&d);
+        let closer = "🌱終わり".encode_utf16().count();
+        assert!(d.change(&[edit(131, closer, closer + 1, "")]));
+        matches_fresh(&d);
+        assert!(d.diagnostics().len() > 1);
+        assert!(d.change(&[edit(131, closer, closer, "'")]));
+        matches_fresh(&d);
+        assert_eq!(d.diagnostics().len(), 1);
+        assert_eq!(d.diagnostics()[0]["range"], expected);
+    }
+
+    #[test]
+    fn bash_double_quote_proof_rechecks_body_expansion_and_hover() {
+        let text = format!(
+            "printf '%s' \"example\n{}plain\n\" && [[ x =~ ^x+$ ]]\n",
+            "[[ x =~ [prose ]]\n".repeat(70)
+        );
+        let mut d = Document::new(Lang::Bash, text);
+        assert!(d.diagnostics().is_empty());
+        assert!(d.hover(&json!({"line":65,"character":8})).is_none());
+        matches_fresh(&d);
+        assert!(d.change(&[edit(71, 0, 5, "$value")]));
+        matches_fresh(&d);
+        assert!(d.diagnostics().len() > 1);
+        assert!(d.change(&[edit(71, 0, 6, "plain")]));
+        matches_fresh(&d);
+        assert!(d.diagnostics().is_empty());
+        assert!(d.hover(&json!({"line":65,"character":8})).is_none());
     }
 
     #[test]

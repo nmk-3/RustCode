@@ -810,6 +810,7 @@ impl<'a> Resolver<'a> {
             return Found {
                 defs: found,
                 certain,
+                call_derived: false,
             };
         }
         Found::default()

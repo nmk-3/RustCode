@@ -8,6 +8,9 @@ use crate::scan::Lang;
 use serde_json::{json, Value};
 use std::{collections::HashMap, ops::Range};
 
+#[path = "parameter_hints.rs"]
+mod parameter_hints;
+
 const MAX_TEXT: usize = 256 * 1024;
 const MAX_TOKENS: usize = 32 * 1024;
 const MAX_HINTS: usize = 128;
@@ -186,13 +189,8 @@ fn function_context(source: &Source, start: u32) -> bool {
     false
 }
 
-fn binding<'a>(
-    source: &'a Source,
-    i: usize,
-    rust_calls: bool,
-    ts_returns: &HashMap<usize, &'static str>,
-    nominal_hints: &HashMap<usize, &'a str>,
-) -> Option<(usize, &'a str)> {
+/// Shared declaration provenance for existing and exact generic hints.
+fn binding_initializer(source: &Source, i: usize) -> Option<(usize, usize)> {
     let file = &source.file;
     let text = &source.text;
     // A complete direct ordinary statement, not a pattern, annotation,
@@ -236,6 +234,19 @@ fn binding<'a>(
     {
         return None;
     }
+    Some((at, init))
+}
+
+fn binding<'a>(
+    source: &'a Source,
+    i: usize,
+    rust_calls: bool,
+    ts_returns: &HashMap<usize, &'static str>,
+    nominal_hints: &HashMap<usize, &'a str>,
+) -> Option<(usize, &'a str)> {
+    let file = &source.file;
+    let text = &source.text;
+    let (at, init) = binding_initializer(source, i)?;
     let (ty, nominal) = if file.lang == Lang::Rust {
         if file.text(text, init + 1) == ";" {
             (rust_literal_type(source, init)?, false)
@@ -270,6 +281,35 @@ fn binding<'a>(
         return None;
     }
     Some((at, ty))
+}
+
+/// A direct generic local call with an exact literal type in each bound
+/// slot. Its return shape is determined by the same signature proof as the
+/// diagnostics, but only explicit literal widths justify a type label.
+fn rust_generic_binding(
+    source: &Source,
+    i: usize,
+    requested: &Range<usize>,
+) -> Option<(usize, String)> {
+    let file = &source.file;
+    let text = &source.text;
+    let (at, init) = binding_initializer(source, i)?;
+    if !requested.contains(&at)
+        || file.text(text, init + 1) != "("
+        || file.text(text, init + 2) == ")"
+        || !file.globs.is_empty()
+    {
+        return None;
+    }
+    let (label, next) = super::semantic::rust_exact_generic_result(file, text, init, |arg| {
+        let token = file.tokens.get(arg)?;
+        if token.end.checked_sub(token.start)? > 128 {
+            return None;
+        }
+        let exact = rust_literal_type(source, arg)?;
+        (file.named(exact).next().is_none()).then_some(exact)
+    })?;
+    (file.text(text, next) == ";").then_some((at, label))
 }
 
 // Untyped Go number/string literals have intrinsic default types, even
@@ -524,7 +564,7 @@ fn kotlin_literal_type(source: &Source, i: usize) -> Option<&'static str> {
     }
 }
 
-fn kotlin_binding(source: &Source, i: usize) -> Option<(usize, &'static str)> {
+pub(super) fn kotlin_binding(source: &Source, i: usize) -> Option<(usize, &'static str)> {
     let file = &source.file;
     let text = &source.text;
     let prior = i.checked_sub(1)?;
@@ -660,6 +700,9 @@ pub fn encode(source: &Source, requested: Range<usize>) -> Vec<Value> {
             HashMap::new()
         };
     let mut hints = Vec::new();
+    // Collect new exact generic hints separately so existing type and
+    // parameter hints retain their prior priority under the aggregate cap.
+    let mut generic = Vec::new();
     for (i, token) in file.tokens.iter().enumerate() {
         if hints.len() >= MAX_HINTS || token.start as usize >= requested.end {
             break;
@@ -682,7 +725,43 @@ pub fn encode(source: &Source, requested: Range<usize>) -> Vec<Value> {
                     "kind":1
                 }));
             }
+        } else if rust_calls && generic.len() < MAX_HINTS {
+            if let Some(hint) = rust_generic_binding(source, i, &requested) {
+                generic.push(hint);
+            }
         }
+    }
+    // Existing type hints retain priority under the shared cap. Parameter
+    // hints are informational only and share the deterministic UTF-16 order.
+    if hints.len() < MAX_HINTS {
+        let remaining = MAX_HINTS - hints.len();
+        let parameters = parameter_hints::encode(source, requested, remaining);
+        if !parameters.is_empty() {
+            hints.extend(parameters);
+            hints.sort_by_key(|hint| {
+                (
+                    hint["position"]["line"].as_u64().unwrap_or(0),
+                    hint["position"]["character"].as_u64().unwrap_or(0),
+                )
+            });
+        }
+    }
+    if hints.len() < MAX_HINTS && !generic.is_empty() {
+        let remaining = MAX_HINTS - hints.len();
+        for (at, ty) in generic.into_iter().take(remaining) {
+            let (line, character) = source.lines.position(text, at as u32);
+            hints.push(json!({
+                "position":{"line":line,"character":character},
+                "label":format!(": {ty}"),
+                "kind":1
+            }));
+        }
+        hints.sort_by_key(|hint| {
+            (
+                hint["position"]["line"].as_u64().unwrap_or(0),
+                hint["position"]["character"].as_u64().unwrap_or(0),
+            )
+        });
     }
     hints
 }
@@ -991,8 +1070,15 @@ func f(){
             [": bool", ": u64", ": bool"],
             "{hints:?}"
         );
+        // The new exact positional parameter hint is independent of the
+        // intentionally zero-argument-only return-type hint proof.
+        let with_argument = "fn get(n:bool)->bool{n} fn f(){let a=get(true);}";
+        let argument_hints = encode(&source(with_argument), 0..with_argument.len());
+        assert_eq!(argument_hints.len(), 1, "{argument_hints:?}");
+        assert_eq!(argument_hints[0]["kind"], 2);
+        assert_eq!(argument_hints[0]["label"], "n:");
         for uncertain in [
-            "fn get(n:bool)->bool{n} fn f(){let a=get(true);}",
+            "fn get(n:bool)->bool{n} fn f(){let a=get(true||false);}",
             r#"fn get()->&'static str{"x"} fn f(){let a=get();}"#,
             "fn get()->bool{true} fn f(){let a=crate::get();}",
             "use std::mem; fn get()->bool{true} fn f(){let a=get();}",

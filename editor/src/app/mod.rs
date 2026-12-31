@@ -192,6 +192,7 @@ pub struct App {
     change_expected: Option<(u64, u64, usize, usize)>,
     pub(crate) change_sent: Instant,
     pub(crate) files: FileState,
+    pub(crate) image_previews: crate::image_preview::ImagePreviews,
     pub(crate) git_glue: GitGlue,
     pub(crate) lsp_glue: LspGlue,
     /// テーマの一覧で試している間は true。
@@ -432,6 +433,7 @@ impl App {
             change_expected: None,
             change_sent: Instant::now(),
             files: FileState::default(),
+            image_previews: Default::default(),
             git_glue: GitGlue::default(),
             lsp_glue: LspGlue::default(),
             previewing_theme: false,

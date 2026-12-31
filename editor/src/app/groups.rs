@@ -10,6 +10,8 @@ use crate::ui::SettingsPage;
 pub(crate) enum TabContent {
     /// テキストのドキュメント(`Document::id`)。
     Text(u64),
+    /// Read-only raster file; never a text document.
+    Image(std::path::PathBuf),
     Welcome,
     Settings(SettingsPage),
     Diff(DiffView),
@@ -22,7 +24,7 @@ impl TabContent {
     pub(crate) fn doc_id(&self) -> Option<u64> {
         match self {
             Self::Text(id) | Self::Preview { doc: id, .. } => Some(*id),
-            Self::Welcome | Self::Settings(_) | Self::Diff(_) => None,
+            Self::Image(_) | Self::Welcome | Self::Settings(_) | Self::Diff(_) => None,
         }
     }
 
@@ -30,6 +32,7 @@ impl TabContent {
     fn duplicate(&self) -> Self {
         match self {
             Self::Text(id) => Self::Text(*id),
+            Self::Image(path) => Self::Image(path.clone()),
             Self::Welcome => Self::Welcome,
             Self::Settings(page) => Self::Settings(page.clone()),
             Self::Diff(view) => Self::Diff(view.clone()),
@@ -41,6 +44,7 @@ impl TabContent {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Image(a), Self::Image(b)) => a == b,
             (Self::Preview { doc: a, .. }, Self::Preview { doc: b, .. }) => a == b,
             (Self::Welcome, Self::Welcome) | (Self::Settings(_), Self::Settings(_)) => true,
             (Self::Diff(a), Self::Diff(b)) => a.path() == b.path() && a.source() == b.source(),
@@ -129,6 +133,7 @@ impl App {
     pub(crate) fn active_path(&self) -> Option<&Path> {
         match &self.group().active_tab()?.content {
             TabContent::Diff(view) => Some(view.path()),
+            TabContent::Image(path) => Some(path),
             content => self.docs[self.index_of(content.doc_id()?)?].path.as_deref(),
         }
     }
@@ -217,6 +222,7 @@ impl App {
         let Some(target) = self.groups.get_mut(group) else { return };
         let Some(tab) = target.tabs.get(index) else { return };
         let key = tab.key;
+        let image = match &tab.content { TabContent::Image(path) => Some(path.clone()), _ => None };
         let text_doc = match tab.content {
             TabContent::Text(id) => Some(id),
             _ => None,
@@ -232,6 +238,11 @@ impl App {
             }
         }
         self.collapse_groups();
+        if let Some(path) = image
+            && !self.groups.iter().flat_map(|g| &g.tabs).any(|tab| matches!(&tab.content, TabContent::Image(p) if p == &path)) {
+            self.remember_closed(path);
+        }
+        self.retain_visible_images();
     }
 
     /// ドキュメントを、表示しているタブごと閉じる。

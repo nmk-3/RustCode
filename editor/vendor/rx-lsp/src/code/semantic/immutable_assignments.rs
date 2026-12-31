@@ -318,31 +318,74 @@ fn missing_js_const_initializer(file: &File, src: &str, i: usize) -> Option<usiz
     Some(i + 1)
 }
 
-/// Exact ordinary Swift function parameter list with plain internal names
-/// and single-token type annotations. External labels may repeat; only
-/// internal names share the lexical scope. Underscores and escaped names
-/// are deliberately omitted rather than guessing their binding semantics.
+/// Exact ordinary Swift function/initializer parameter list with plain
+/// internal names and single-token type annotations. External labels may
+/// repeat; only internal names share the lexical scope. Underscores and
+/// escaped names are deliberately omitted rather than guessing bindings.
+/// The ordinary return annotation (if present) is syntax only; its type
+/// meaning cannot affect duplicate local parameter names.
 fn duplicate_swift_formals(file: &File, src: &str, i: usize) -> Option<Vec<usize>> {
-    if file.lang != Lang::Swift
-        || file.text(src, i) != "func"
-        || !plain_name(file, src, i + 1)
-        || file.text(src, i + 2) != "("
+    if file.lang != Lang::Swift {
+        return None;
+    }
+    let ctor = file.text(src, i) == "init";
+    let (name, open) = if ctor {
+        // Only the exact ordinary initializer and failable initializer.
+        let open = i + 1 + usize::from(file.text(src, i + 1) == "?");
+        (i, open)
+    } else {
+        if file.text(src, i) != "func" || !plain_name(file, src, i + 1) {
+            return None;
+        }
+        (i + 1, i + 2)
+    };
+    if file.text(src, open) != "(" {
+        return None;
+    }
+    let symbol = &file.symbols[file.declaration(name)?];
+    let token = file.tokens.get(name)?;
+    if symbol.at != (token.start, token.end) {
+        return None;
+    }
+    if ctor {
+        let owner = file.scopes.get(symbol.scope as usize)?;
+        if symbol.kind != Kind::Constructor
+            || owner.kind != ScopeKind::Type
+            || owner.owner.is_empty()
+            || symbol.container != owner.owner
+        {
+            return None;
+        }
+    } else if !matches!(symbol.kind, Kind::Function | Kind::Method) {
+        return None;
+    }
+    let close = *file.mate.get(open)? as usize;
+    if close <= open
+        || close - open > 90
+        || file.text(src, close) != ")"
+        || file.mate.get(close) != Some(&(open as u32))
+        || symbol.args != Some((file.tokens[open].end, file.tokens[close].start))
     {
         return None;
     }
-    let symbol = &file.symbols[file.declaration(i + 1)?];
-    if !matches!(symbol.kind, Kind::Function | Kind::Method) {
+    // Actual complete body, not a protocol/overload-like signature.
+    let body = if !ctor && file.text(src, close + 1) == "->" && plain_name(file, src, close + 2) {
+        close + 3
+    } else {
+        close + 1
+    };
+    if file.text(src, body) != "{" || symbol.head.1 != file.tokens[body].start {
         return None;
     }
-    let close = *file.mate.get(i + 2)? as usize;
-    if close <= i + 2 || close - (i + 2) > 90 || file.text(src, close) != ")" {
+    let end = *file.mate.get(body)? as usize;
+    if end <= body
+        || file.text(src, end) != "}"
+        || file.mate.get(end) != Some(&(body as u32))
+        || symbol.full.1 != file.tokens[end].end
+    {
         return None;
     }
-    // Actual body, not a protocol/overload-like signature.
-    if file.text(src, close + 1) != "{" {
-        return None;
-    }
-    let mut k = i + 3;
+    let mut k = open + 1;
     let mut names = Vec::new();
     let mut duplicates = Vec::new();
     let mut scope = None;
@@ -366,8 +409,11 @@ fn duplicate_swift_formals(file: &File, src: &str, i: usize) -> Option<Vec<usize
             return None;
         }
         let p = &file.symbols[file.declaration(name)?];
+        let local = file.scopes.get(p.scope as usize)?;
         if p.kind != Kind::Parameter
-            || file.scopes.get(p.scope as usize)?.kind != ScopeKind::Function
+            || local.kind != ScopeKind::Function
+            || local.parent != symbol.scope
+            || local.span != symbol.full
             || scope.is_some_and(|s| p.scope != s)
         {
             return None;
@@ -514,6 +560,12 @@ mod tests {
             "func f(x:Int, x:Int) {}",
             "func f(_ x:Int, _ x:Int) {}",
             "func f(first x:Int, second x:String) {}",
+            "func f(_ x:Int, _ x:Int) -> Int {0}",
+            "func f(first x:Int, second x:String) -> String { \"x\" }",
+            "func f(x:Int, x:Int) -> Int {0}",
+            "struct A { func f(label x:Int, label x:Int) -> Int {0} }",
+            "struct A { init(_ x:Int, _ x:Int) {} }",
+            "struct A { init?(first x:Int, second x:Int) {} }",
         ] {
             let found = diagnostics(Lang::Swift, src);
             assert_eq!(found.len(), 1, "{src:?}: {found:?}");
@@ -529,6 +581,28 @@ mod tests {
             "func f(_ _:Int, _ _:Int) {}",
             "func f(x:Int, y:[Int]) {}",
             "protocol P {func f(x:Int, y:Int)}",
+            "func f(label a:Int, label b:Int) -> Int { a+b }",
+            "func g(_ _:Int, _ _:Int) -> Int {0}",
+            "func f(_ x:Int) -> Int {x}; func f(_ x:String) -> String {x}",
+            "func f(_ x:Int) -> Int {x}; func g(_ x:Int) -> Int {x}",
+            "struct A { init(_ x:Int, _ y:Int) {} }",
+            "struct A { init?(first x:Int, second y:Int) {} }",
+            "struct A { init(label a:Int, label b:Int) {} }",
+            "struct A { init(_ _:Int, _ _:Int) {} }",
+            "struct A { func f(_ x:Int) -> Int {x}; func g(_ x:Int) -> Int {x} }",
+            // Do not broaden to async/throws, complex/generic return or
+            // parameter types, default bodies, or escaped/conditional names.
+            "func f(_ x:Int, _ x:Int) async throws -> Int {0}",
+            "func f(_ x:Int, _ x:Int) -> [Int] {[]}",
+            "func f(_ x:Int, _ x:Int) -> Int? {nil}",
+            "func f<T>(_ x:T, _ x:T) -> T {x}",
+            "func f(_ x:Int, _ x:[Int]) -> Int {0}",
+            "func f(_ x:Int=1, _ x:Int) -> Int {0}",
+            "func f(_ `x`:Int, _ x:Int) -> Int {0}",
+            "protocol P {func f(_ x:Int, _ x:Int) -> Int}",
+            "struct A { init!(_ x:Int, _ x:Int) {} }",
+            "struct A { init?(_ x:Int, _ x:[Int]) {} }",
+            "#if DEBUG\nfunc f(_ x:Int, _ x:Int) -> Int {0}\n#endif",
         ] {
             assert!(diagnostics(Lang::Swift, src).is_empty(), "{src:?}");
         }

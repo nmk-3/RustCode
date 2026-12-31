@@ -453,6 +453,9 @@ pub const BUILTINS: &[&str] = &[
     "animation-fill-mode",
     "animation-iteration-count",
     "animation-name",
+    "animation-play-state",
+    "animation-range",
+    "animation-timeline",
     "animation-timing-function",
     "appearance",
     "aspect-ratio",
@@ -463,6 +466,8 @@ pub const BUILTINS: &[&str] = &[
     "background-image",
     "background-position",
     "background-repeat",
+    "background-origin",
+    "background-attachment",
     "background-size",
     "block-size",
     "border",
@@ -475,6 +480,16 @@ pub const BUILTINS: &[&str] = &[
     "border-style",
     "border-top",
     "border-width",
+    "border-block",
+    "border-inline",
+    "border-block-start",
+    "border-block-end",
+    "border-inline-start",
+    "border-inline-end",
+    "border-start-start-radius",
+    "border-start-end-radius",
+    "border-end-start-radius",
+    "border-end-end-radius",
     "bottom",
     "box-shadow",
     "box-sizing",
@@ -484,6 +499,10 @@ pub const BUILTINS: &[&str] = &[
     "column-gap",
     "container",
     "container-type",
+    "container-name",
+    "contain",
+    "content-visibility",
+    "contain-intrinsic-size",
     "content",
     "cursor",
     "direction",
@@ -507,6 +526,8 @@ pub const BUILTINS: &[&str] = &[
     "grid",
     "grid-area",
     "grid-auto-flow",
+    "grid-auto-columns",
+    "grid-auto-rows",
     "grid-column",
     "grid-gap",
     "grid-row",
@@ -517,6 +538,12 @@ pub const BUILTINS: &[&str] = &[
     "height",
     "inline-size",
     "inset",
+    "inset-block",
+    "inset-inline",
+    "inset-block-start",
+    "inset-block-end",
+    "inset-inline-start",
+    "inset-inline-end",
     "justify-content",
     "justify-items",
     "justify-self",
@@ -528,13 +555,21 @@ pub const BUILTINS: &[&str] = &[
     "margin-block",
     "margin-bottom",
     "margin-inline",
+    "margin-block-start",
+    "margin-block-end",
+    "margin-inline-start",
+    "margin-inline-end",
     "margin-left",
     "margin-right",
     "margin-top",
     "max-height",
     "max-width",
+    "max-block-size",
+    "max-inline-size",
     "min-height",
     "min-width",
+    "min-block-size",
+    "min-inline-size",
     "mix-blend-mode",
     "object-fit",
     "object-position",
@@ -550,6 +585,10 @@ pub const BUILTINS: &[&str] = &[
     "padding-block",
     "padding-bottom",
     "padding-inline",
+    "padding-block-start",
+    "padding-block-end",
+    "padding-inline-start",
+    "padding-inline-end",
     "padding-left",
     "padding-right",
     "padding-top",
@@ -563,11 +602,21 @@ pub const BUILTINS: &[&str] = &[
     "scale",
     "scroll-behavior",
     "scroll-snap-type",
+    "scroll-snap-align",
+    "scroll-snap-stop",
+    "scroll-margin",
+    "scroll-padding",
+    "overscroll-behavior",
     "stroke",
     "stroke-width",
     "table-layout",
     "text-align",
     "text-decoration",
+    "text-decoration-color",
+    "text-decoration-line",
+    "text-decoration-style",
+    "text-decoration-thickness",
+    "text-underline-offset",
     "text-overflow",
     "text-shadow",
     "text-transform",
@@ -576,6 +625,11 @@ pub const BUILTINS: &[&str] = &[
     "transform",
     "transform-origin",
     "transition",
+    "transition-property",
+    "transition-delay",
+    "transition-duration",
+    "transition-timing-function",
+    "transition-behavior",
     "translate",
     "user-select",
     "vertical-align",
@@ -584,6 +638,7 @@ pub const BUILTINS: &[&str] = &[
     "width",
     "will-change",
     "word-break",
+    "writing-mode",
     "z-index",
     "absolute",
     "auto",
@@ -614,3 +669,570 @@ pub const BUILTINS: &[&str] = &[
     "unset",
     "var",
 ];
+
+/// Practical, non-exhaustive single-keyword CSS values. Do not infer the
+/// type of a variable, a custom property, a computed value or a function.
+fn property_values(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "display" => &[
+            "none",
+            "contents",
+            "block",
+            "inline",
+            "inline-block",
+            "flex",
+            "inline-flex",
+            "grid",
+            "inline-grid",
+            "flow-root",
+            "list-item",
+            "table",
+            "inline-table",
+            "table-row",
+            "table-cell",
+            "table-row-group",
+            "table-header-group",
+            "table-footer-group",
+            "table-column",
+            "table-column-group",
+            "table-caption",
+            "ruby",
+            "ruby-base",
+            "ruby-text",
+        ],
+        "position" => &["static", "relative", "absolute", "fixed", "sticky"],
+        "text-align" => &[
+            "start",
+            "end",
+            "left",
+            "right",
+            "center",
+            "justify",
+            "match-parent",
+        ],
+        "visibility" => &["visible", "hidden", "collapse"],
+        "overflow" | "overflow-x" | "overflow-y" => {
+            &["visible", "hidden", "clip", "scroll", "auto"]
+        }
+        "box-sizing" => &["content-box", "border-box"],
+        "white-space" => &[
+            "normal",
+            "nowrap",
+            "pre",
+            "pre-wrap",
+            "pre-line",
+            "break-spaces",
+        ],
+        // CSS Text Level 3 and CSS UI Level 3 single-keyword values.
+        "overflow-wrap" | "word-wrap" => &["normal", "break-word", "anywhere"],
+        "word-break" => &["normal", "break-all", "keep-all"],
+        "line-break" => &["auto", "loose", "normal", "strict", "anywhere"],
+        "hyphens" => &["none", "manual", "auto"],
+        "text-overflow" => &["clip", "ellipsis"],
+        "text-align-last" => &["auto", "start", "end", "left", "right", "center", "justify"],
+        "flex-direction" => &["row", "row-reverse", "column", "column-reverse"],
+        "flex-wrap" => &["nowrap", "wrap", "wrap-reverse"],
+        "object-fit" => &["fill", "contain", "cover", "none", "scale-down"],
+        "text-transform" => &[
+            "none",
+            "capitalize",
+            "uppercase",
+            "lowercase",
+            "full-width",
+            "full-size-kana",
+        ],
+        "font-style" => &["normal", "italic", "oblique"],
+        "resize" => &["none", "both", "horizontal", "vertical", "block", "inline"],
+        "pointer-events" => &["auto", "none"],
+        "align-items" => &[
+            "normal",
+            "stretch",
+            "center",
+            "start",
+            "end",
+            "self-start",
+            "self-end",
+            "flex-start",
+            "flex-end",
+            "baseline",
+        ],
+        "justify-content" => &[
+            "normal",
+            "stretch",
+            "center",
+            "start",
+            "end",
+            "left",
+            "right",
+            "flex-start",
+            "flex-end",
+            "space-between",
+            "space-around",
+            "space-evenly",
+        ],
+        _ => return None,
+    })
+}
+
+/// Only ordinary ASCII CSS identifiers, not escapes, interpolation,
+/// variables, or custom property names. Group support is deliberately
+/// narrower than the existing flat-rule completion.
+fn group_word(s: &str) -> bool {
+    !s.starts_with("--")
+        && s.as_bytes()
+            .first()
+            .is_some_and(|&b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-'))
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && s != "-"
+}
+
+/// A bounded plain positive CSS number with an optional alphabetic unit.
+/// Exponential notation and more complex measurements are left unsupported.
+fn group_number(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let decimal = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == decimal {
+            return false;
+        }
+    }
+    bytes[i..].iter().all(u8::is_ascii_alphabetic)
+}
+
+/// Proven literal conditional group headers. No selector(), function
+/// conditions, escaped words, templates, or unknown at-rules are inferred.
+/// The condition need not be evaluated: only the rule-list context matters.
+fn literal_group(file: &File, src: &str, start: usize, end: usize) -> bool {
+    if end <= start + 1 || end - start > 64 {
+        return false;
+    }
+    let t = |i| file.text(src, i);
+    let is = |i, word: &str| i < end && t(i).eq_ignore_ascii_case(word);
+    let media = is(start, "@media");
+    if !media && !is(start, "@supports") {
+        return false;
+    }
+    let Some(raw) = src.get(file.tokens[start].start as usize..file.tokens[end].start as usize)
+    else {
+        return false;
+    };
+    if !raw.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'@' | b'(' | b')' | b':' | b'-' | b'_' | b'.')
+    }) {
+        return false;
+    }
+    let condition = |i: usize| -> Option<usize> {
+        if i + 2 >= end || t(i) != "(" {
+            return None;
+        }
+        let close = file.mate[i] as usize;
+        if close <= i || close >= end || t(close) != ")" || file.mate[close] as usize != i {
+            return None;
+        }
+        if file.tokens[i + 1].kind != Tk::Ident || !group_word(t(i + 1)) {
+            return None;
+        }
+        if media && close == i + 2 {
+            return Some(close + 1);
+        }
+        if close != i + 4 || t(i + 2) != ":" {
+            return None;
+        }
+        let value = t(i + 3);
+        let literal = file.tokens[i + 3].kind == Tk::Ident && group_word(value)
+            || file.tokens[i + 3].kind == Tk::Number && group_number(value);
+        literal.then_some(close + 1)
+    };
+    let mut i = start + 1;
+    let negated = is(i, "not");
+    let only = media && is(i, "only");
+    if negated || only {
+        i += 1;
+    }
+    let media_type = media && ["all", "screen", "print"].iter().any(|w| is(i, w));
+    if media_type {
+        i += 1;
+        if i == end {
+            return true;
+        }
+        if !is(i, "and") {
+            return false;
+        }
+        i += 1;
+    } else if only {
+        return false;
+    }
+    let Some(next) = condition(i) else {
+        return false;
+    };
+    i = next;
+    // A lone `not (feature)` is supported, not a mixed logical expression.
+    if i == end {
+        return true;
+    }
+    if negated && !media_type {
+        return false;
+    }
+    let and = is(i, "and");
+    if !and && (media_type || !is(i, "or")) {
+        return false;
+    }
+    while i < end {
+        if !is(i, if and { "and" } else { "or" }) {
+            return false;
+        }
+        let Some(next) = condition(i + 1) else {
+            return false;
+        };
+        i = next;
+    }
+    true
+}
+
+/// Simple qualified selectors in a literal group. Pseudo-classes, attribute
+/// selectors, escapes and nesting are intentionally not guessed here.
+fn literal_group_selector(file: &File, src: &str, start: usize, end: usize) -> bool {
+    if start >= end || end - start > 64 {
+        return false;
+    }
+    let Some(raw) = src.get(file.tokens[start].start as usize..file.tokens[end].start as usize)
+    else {
+        return false;
+    };
+    if !raw.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'.' | b'#' | b'-' | b'_' | b'>' | b'+' | b'~' | b',' | b'*'
+            )
+    }) {
+        return false;
+    }
+    let mut needs_name = true;
+    for i in start..end {
+        let word = file.text(src, i);
+        let sigil = word.starts_with(['.', '#']);
+        if file.tokens[i].kind == Tk::Ident
+            && group_word(word.strip_prefix(['.', '#']).unwrap_or(word))
+            || word == "*"
+        {
+            if !needs_name && !sigil && i > start && file.tokens[i - 1].end == file.tokens[i].start
+            {
+                // Two type selectors cannot form the same compound.
+                return false;
+            }
+            needs_name = false;
+        } else if !needs_name && matches!(word, ">" | "+" | "~" | ",") {
+            needs_name = true;
+        } else {
+            return false;
+        }
+    }
+    !needs_name
+}
+
+/// The active ancestry must be one or more literal conditional groups
+/// followed by a single ordinary qualified rule. Skip only paired earlier
+/// complete blocks. Do not enter a nested style/declaration/custom value.
+fn grouped_declaration(
+    file: &File,
+    src: &str,
+    lo: usize,
+    hi: usize,
+    boundary: usize,
+    region: (u32, u32),
+) -> bool {
+    let text = |i| file.text(src, i);
+    // CSS lexing accepts SCSS // comments for recovery. That is not proof
+    // of an ordinary CSS grouped rule. Region bounds keep HTML/JS comments
+    // outside an embedded stylesheet from vetoing the local group.
+    if file.comments.iter().any(|&(a, b)| {
+        region.0 <= a
+            && b <= region.1
+            && src
+                .get(a as usize..b as usize)
+                .is_some_and(|s| s.starts_with("//"))
+    }) {
+        return false;
+    }
+    // The lexer also tolerates SCSS. Do not extend grouped completion
+    // to an explicitly non-CSS region, including skipped blocks or strings
+    // containing interpolated expressions outside literal tokens.
+    if (lo..hi).any(|i| {
+        let t = file.tokens[i];
+        let word = text(i);
+        t.kind == Tk::Str && word.contains("#{")
+            || t.kind != Tk::Str
+                && (word.starts_with('$')
+                    || word.contains('\\')
+                    || matches!(
+                        word,
+                        "#{" | "@mixin"
+                            | "@include"
+                            | "@function"
+                            | "@extend"
+                            | "@return"
+                            | "@each"
+                            | "@for"
+                            | "@while"
+                            | "@if"
+                            | "@else"
+                            | "@use"
+                            | "@forward"
+                    ))
+    }) {
+        return false;
+    }
+    let mut i = lo;
+    let mut head = lo;
+    let mut groups = 0usize;
+    let mut rule = false;
+    while i <= boundary {
+        let t = file.tokens[i];
+        let word = text(i);
+        if t.kind == Tk::Op {
+            match word {
+                "(" | "[" => {
+                    let close = file.mate[i] as usize;
+                    if close <= i || close >= boundary || file.mate[close] as usize != i {
+                        return false;
+                    }
+                    i = close + 1;
+                    continue;
+                }
+                "{" => {
+                    if rule {
+                        return false;
+                    }
+                    let close = file.mate[i];
+                    if close != crate::code::model::NONE {
+                        let close = close as usize;
+                        if close <= i
+                            || close >= hi
+                            || text(close) != "}"
+                            || file.mate[close] as usize != i
+                        {
+                            return false;
+                        }
+                        if close < boundary {
+                            i = close + 1;
+                            head = i;
+                            continue;
+                        }
+                    }
+                    if literal_group(file, src, head, i) {
+                        groups += 1;
+                        if groups > 16 {
+                            return false;
+                        }
+                    } else if groups > 0 && literal_group_selector(file, src, head, i) {
+                        rule = true;
+                    } else {
+                        return false;
+                    }
+                    head = i + 1;
+                }
+                ";" => {
+                    if !rule && groups > 0 && i != head {
+                        return false;
+                    }
+                    head = i + 1;
+                }
+                ")" | "]" | "}" | "#{" => return false,
+                _ => {}
+            }
+        } else if rule && t.kind != Tk::Str && (word.starts_with(['$', '@']) || word.contains('\\'))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    groups > 0 && rule
+}
+
+/// A local, bounded declaration context. None means normal CSS name
+/// completion can continue. Some(empty) means a declaration value was
+/// recognized but specific hints would be unsupported or ambiguous.
+pub(super) fn value_completion(
+    file: &File,
+    src: &str,
+    offset: u32,
+) -> Option<super::ContextCompletion<'static>> {
+    let region = if file.lang == Lang::Css {
+        (0, src.len() as u32)
+    } else {
+        file.regions
+            .iter()
+            .find(|(span, lang)| *lang == Lang::Css && span.0 <= offset && offset <= span.1)?
+            .0
+    };
+    if !src.is_char_boundary(offset as usize) {
+        return None;
+    }
+    let lo = file.tokens.partition_point(|t| t.start < region.0);
+    let hi = file.tokens.partition_point(|t| t.start < region.1);
+    let n = file.tokens.partition_point(|t| t.start < offset);
+    let text = |i| file.text(src, i);
+    let boundary = (lo.max(n.saturating_sub(256))..n)
+        .rev()
+        .find(|&i| file.tokens[i].kind == Tk::Op && matches!(text(i), "{" | ";" | "}"))?;
+    if text(boundary) == "}" {
+        return None;
+    }
+    let property = boundary + 1;
+    let colon = property + 1;
+    let value = colon + 1;
+    if colon >= hi
+        || file.tokens[property].kind != Tk::Ident
+        || text(colon) != ":"
+        || file.tokens[colon].end > offset
+    {
+        return None;
+    }
+    let empty = || super::ContextCompletion {
+        start: offset,
+        end: offset,
+        candidates: Vec::new(),
+        kind: 12,
+        detail: Some("CSS property value candidate"),
+    };
+    // Preserve the existing lexical/resolver completion for an explicit
+    // custom-property name (notably var(--prefix)). Its sigil filter is
+    // independent of this static enum catalog, and it may resolve a real
+    // declared symbol. Unknown properties likewise keep existing name
+    // completion, but never produce a new property-specific enum hint.
+    if n.checked_sub(1)
+        .and_then(|i| file.tokens.get(i))
+        .is_some_and(|t| {
+            t.kind == Tk::Ident
+                && t.start < offset
+                && offset <= t.end
+                && src
+                    .get(t.start as usize..offset as usize)
+                    .is_some_and(|name| name.starts_with("--"))
+        })
+    {
+        return None;
+    }
+    let values = property_values(&text(property).to_ascii_lowercase())?;
+    if region.1 - region.0 > 256 * 1024
+        || hi.saturating_sub(lo) > 32_768
+        || file
+            .comments
+            .iter()
+            .any(|&(a, b)| a <= offset && b >= file.tokens[property].start)
+    {
+        return Some(empty());
+    }
+
+    // Only a flat qualified-rule declaration block (not an at-rule,
+    // SCSS interpolation, nested rule or a custom-property brace value).
+    // Prior complete blocks may be skipped only when their pairing is exact.
+    let mut i = lo;
+    let mut selector = false;
+    let mut at_rule = false;
+    let mut flat = false;
+    let mut depth = 0u32;
+    while i <= boundary {
+        let s = text(i);
+        if file.tokens[i].kind == Tk::Op {
+            match s {
+                "(" | "[" => {
+                    let mate = file.mate[i];
+                    if mate == crate::code::model::NONE
+                        || mate as usize <= i
+                        || mate as usize >= boundary
+                    {
+                        return Some(empty());
+                    }
+                    i = mate as usize + 1;
+                    continue;
+                }
+                ")" | "]" | "#{" => return Some(empty()),
+                "{" if depth == 0 => {
+                    flat = selector && !at_rule;
+                    depth = 1;
+                }
+                "{" => depth += 1,
+                "}" if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        selector = false;
+                        at_rule = false;
+                        flat = false;
+                    }
+                }
+                "}" => return Some(empty()),
+                ";" if depth == 0 => {
+                    selector = false;
+                    at_rule = false;
+                }
+                _ if depth == 0 => selector = true,
+                _ => {}
+            }
+        } else if depth == 0 {
+            if s.starts_with('@') || s.starts_with('$') || s.contains('\\') {
+                at_rule = true;
+            }
+            selector = true;
+        }
+        i += 1;
+    }
+    if (depth != 1 || !flat) && !grouped_declaration(file, src, lo, hi, boundary, region) {
+        return Some(empty());
+    }
+
+    let (start, end, next) =
+        if let Some(tok) = file.tokens.get(value).filter(|t| t.start < region.1) {
+            if tok.start <= offset
+                && offset <= tok.end
+                && tok.kind == Tk::Ident
+                && text(value)
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'-')
+            {
+                (tok.start, tok.end, value + 1)
+            } else if offset <= tok.start && matches!(text(value), ";" | "}") {
+                (offset, offset, value)
+            } else {
+                return Some(empty());
+            }
+        } else {
+            (offset, offset, value)
+        };
+    if next < hi && !matches!(text(next), ";" | "}") {
+        return Some(empty());
+    }
+    let prefix = src.get(start as usize..offset as usize)?;
+    let candidates = values
+        .iter()
+        .chain(["initial", "inherit", "unset", "revert", "revert-layer"].iter())
+        .copied()
+        .filter(|s| {
+            s.get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        })
+        .collect();
+    Some(super::ContextCompletion {
+        start,
+        end,
+        candidates,
+        kind: 12,
+        detail: Some("CSS property value candidate"),
+    })
+}

@@ -840,7 +840,12 @@ fn bundled_rx_answers_mixed_language_requests_when_executable_supplied() {
         assert!(poll_until(&mut service,10,|_,events| events.iter().any(|event| matches!(event,
             LspEvent::Formatting{id:seen,success:true,edits} if *seen==id && edits.is_empty()))));
     }
-    assert!(service.feature(python,FeatureKind::Actions,Pos{line:2,col:8},"").is_none());
+    // Stage20 advertises Quick Fix once for the shared server. Python's
+    // extract action is not negotiated by this client, so the actual request
+    // must return an empty array rather than be rejected at dispatch.
+    let id=service.feature(python,FeatureKind::Actions,Pos{line:2,col:8},"").expect("shared code action capability");
+    assert!(poll_until(&mut service,10,|_,events|events.iter().any(|e|matches!(e,
+        LspEvent::Feature{id:seen,result:Some(value),..} if *seen==id && *value==json!([])))));
     assert!(!service.servers[&ServerKind::Rx].capabilities.kotlin_apply);
     assert!(service.servers[&ServerKind::Rx].capabilities.pull.is_none());
     for (file,pos) in [(go,Pos{line:5,col:20}),(python,Pos{line:2,col:8})] {
@@ -853,6 +858,42 @@ fn bundled_rx_answers_mixed_language_requests_when_executable_supplied() {
     let id=service.feature(json_file,FeatureKind::DocumentSymbols,Pos{line:1,col:1},"").expect("outline capability");
     assert!(poll_until(&mut service,10,|_,events|events.iter().any(|e|matches!(e,
         LspEvent::Feature{id:seen, result:Some(value), ..} if *seen==id && value.as_array().is_some_and(|items|!items.is_empty())))));
+    // Prove the new capability on a synchronized ordinary JSON object:
+    // one diagnostic, one version-bound comma insertion, no command or
+    // server-side mutation. The client does not apply the proposed edit.
+    let broken = r#"{"a":1 "b":2}"#;
+    assert!(service.did_change(json_file,2,broken));
+    service.flush(&key(json_file));
+    let version=service.docs[&key(json_file)].version;
+    assert!(poll_until(&mut service,10,|s,_| {
+        let diagnostics=s.diagnostics(json_file);
+        diagnostics.len()==1 && diagnostics[0].code=="rx-lsp.json.objectMissingComma"
+    }));
+    let diagnostic=&service.diagnostics(json_file)[0];
+    assert_eq!(diagnostic.span.start, Pos{line:1,col:8});
+    let position=diagnostic.span.start;
+    let id=service.feature(json_file,FeatureKind::Actions,position,"").expect("JSON quickfix capability");
+    let uri=path_to_uri(json_file);
+    let edit=json!([{"textDocument":{"uri":uri,"version":version},"edits":[{
+        "range":{"start":{"line":0,"character":6},"end":{"line":0,"character":6}},"newText":","
+    }]}]);
+    assert!(poll_until(&mut service,10,|_,events|events.iter().any(|e| {
+        let LspEvent::Feature{id:seen,result:Some(value),..}=e else {return false};
+        *seen==id && value.as_array().is_some_and(|a|a.len()==1)
+            && value[0]["title"]=="Insert missing comma"
+            && value[0]["kind"]=="quickfix"
+            && value[0].get("command").is_none()
+            && value[0]["edit"]==json!({"documentChanges":edit})
+            && parse_actions(value).is_some_and(|actions|actions.len()==1
+                && actions[0].1.len()==1 && actions[0].1[0].version==Some(version)
+                && actions[0].1[0].uri==uri && actions[0].1[0].edits.len()==1)
+    })));
+    assert_eq!(service.docs[&key(json_file)].text.as_str(),broken);
+    assert_eq!(std::fs::read_to_string(json_file).unwrap(),files[17].2);
+    // Restore the previous ordinary fixture; diagnostic must clear.
+    assert!(service.did_change(json_file,3,files[17].2));
+    service.flush(&key(json_file));
+    assert!(poll_until(&mut service,10,|s,_|s.diagnostics(json_file).is_empty()));
     for (file,_,_) in &files[..10] { service.did_close(file); }
     service.poll(None);
     assert_eq!(service.servers.len(),1);
@@ -1022,7 +1063,7 @@ fn a_server_killed_while_it_is_starting_still_reports_its_exit() {
     let temp = TempDir::new("cancel-start");
     let (events, inbox) = channel();
     let request = LaunchRequest {
-        managed: false,
+        managed: false, external_approval: None,
         kind: ServerKind::Rx, program: silent_server(ServerKind::Rx).program,
         cwd: temp.0.clone(), canonical_root: temp.0.canonicalize().unwrap(),
         trust: Trust::default(), initialize: Value::Null, settings: Value::Null,
@@ -1042,7 +1083,7 @@ fn a_queued_launch_rechecks_the_reviewed_workspace() {
     let other = TempDir::new("launch-other");
     let (events, inbox) = channel();
     let request = LaunchRequest {
-        managed: false,
+        managed: false, external_approval: None,
         kind: ServerKind::Rx, program: silent_server(ServerKind::Rx).program,
         cwd: other.0.clone(), canonical_root: root.0.canonicalize().unwrap(),
         trust: Trust::default(), initialize: Value::Null, settings: Value::Null,
@@ -1596,4 +1637,130 @@ fn evening_review_case_only_rename_closes_the_exact_old_document() {
     assert!(service.docs.is_empty());
     service.poll(None);
     assert!(!service.servers.contains_key(&kind),"server must retire after last document closes");
+}
+
+#[test]
+fn manual_external_routes_are_lazy_and_leave_other_bundled_languages() {
+    let temp = TempDir::new("external-route");
+    let rust = temp.0.join("main.rs");
+    let python = temp.0.join("main.py");
+    let ctx = egui::Context::default();
+    let mut service = LanguageService::default();
+    service.specs.found.insert(ServerKind::Rx, fake("unused", &[]));
+    service.configure(true, Some(&temp.0), &ctx);
+    let mut choices = external::ExternalServers::new();
+    // An unverified configured choice remains selected (unavailable), never
+    // silently falls back to the bundled worker.
+    choices.insert("rust".into(), external::ExternalServer::default());
+    assert!(service.configure_external(&choices));
+    assert!(service.servers.is_empty());
+    assert_eq!(service.route(&rust), Some((ServerKind::Rust,"rust")));
+    assert_eq!(service.route(&python), Some((ServerKind::Rx,"python")));
+    assert!(service.did_open(&rust, 1, "fn main(){}"));
+    assert!(service.did_open(&python, 1, "answer = 1"));
+    assert_eq!(service.docs[&key(&rust)].kind, ServerKind::Rust);
+    assert_eq!(service.docs[&key(&python)].kind, ServerKind::Rx);
+    assert_eq!(service.route(&temp.0.join("view.tsx")), Some((ServerKind::Rx,"typescriptreact")));
+    assert!(!service.configure_external(&choices));
+    choices.clear();
+    assert!(service.configure_external(&choices));
+    assert!(!service.docs.contains_key(&key(&rust)));
+    assert_eq!(service.docs[&key(&python)].kind, ServerKind::Rx);
+    assert!(service.did_open(&rust, 2, "fn main(){}"));
+    assert_eq!(service.docs[&key(&rust)].kind, ServerKind::Rx);
+}
+
+/// Actual stdio through the core LanguageService. The external executable is
+/// a separately supplied, known harmless local LSP for the isolated test.
+#[test]
+fn approved_external_and_bundled_worker_can_switch_without_restarting_other_documents() {
+    let (Some(bundled),Some(external)) = (std::env::var_os("RUSTCODE_RX_SMOKE_EXE"),std::env::var_os("RUSTCODE_EXTERNAL_SMOKE_EXE")) else { return };
+    let temp = TempDir::new("external-real");
+    let rust = temp.0.join("main.rs");
+    let python = temp.0.join("main.py");
+    let rust_text = "fn value() -> i32 { 1 }\nfn main() { value(); }\n";
+    let python_text = "answer = 42\nprint(answer)\n";
+    std::fs::write(&rust,rust_text).unwrap();
+    std::fs::write(&python,python_text).unwrap();
+    let mut service = LanguageService::default();
+    service.use_test_rx_executable(Path::new(&bundled));
+    service.configure(true,Some(&temp.0),&egui::Context::default());
+    assert!(service.did_open(&rust,1,rust_text));
+    assert!(service.did_open(&python,1,python_text));
+    assert!(poll_until(&mut service,20,|s,_|s.is_ready(&rust)&&s.is_ready(&python)));
+    let shared = service.servers[&ServerKind::Rx].generation;
+    let approved = external::ExternalServer::review(external.to_str().unwrap(),Vec::new()).unwrap();
+    let mut choices = external::ExternalServers::new();
+    choices.insert("rust".into(), approved);
+    assert!(service.configure_external(&choices));
+    assert!(service.did_open(&rust,1,rust_text));
+    assert!(poll_until(&mut service,20,|s,_|s.is_ready(&rust)&&s.is_ready(&python)));
+    assert_eq!(service.servers.len(),2);
+    assert_eq!(service.servers[&ServerKind::Rx].generation,shared);
+    assert_eq!(service.docs[&key(&rust)].kind,ServerKind::Rust);
+    let id=service.definition(&rust,Pos{line:2,col:13}).expect("external definition");
+    assert!(poll_until(&mut service,10,|_,events|events.iter().any(|e| matches!(e,
+        LspEvent::Definition{id:seen,locations} if *seen==id && locations.iter().any(|loc|loc.path==rust)))));
+    // A distinct explicitly approved argv is used literally. The known
+    // RustCode test image supports --rx-lsp, a harmless stdio-only entry.
+    let old_external = service.servers[&ServerKind::Rust].generation;
+    let argv_server = external::ExternalServer::review(bundled.to_str().unwrap(),vec!["--rx-lsp".into()]).unwrap();
+    choices.insert("rust".into(),argv_server);
+    assert!(service.configure_external(&choices));
+    assert!(service.did_open(&rust,1,rust_text));
+    assert!(poll_until(&mut service,20,|s,_|s.is_ready(&rust)&&s.is_ready(&python)&&s.retiring.is_empty()));
+    assert_ne!(service.servers[&ServerKind::Rust].generation,old_external);
+    assert_eq!(service.servers[&ServerKind::Rx].generation,shared);
+    // Restore bundled mode without changing the other document's worker.
+    choices.clear();
+    assert!(service.configure_external(&choices));
+    assert!(service.did_open(&rust,1,rust_text));
+    assert!(poll_until(&mut service,20,|s,_|s.is_ready(&rust)&&s.is_ready(&python)&&s.retiring.is_empty()));
+    assert_eq!(service.servers.len(),1);
+    assert_eq!(service.servers[&ServerKind::Rx].generation,shared);
+    service.did_close(&rust);
+    service.did_close(&python);
+    assert!(poll_until(&mut service,10,|s,_|s.servers.is_empty()&&s.retiring.is_empty()));
+}
+
+
+#[cfg(unix)]
+#[test]
+fn untrusted_and_changed_external_programs_do_not_launch_or_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new("external-denied");
+    let root = temp.0.join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("main.rs");
+    std::fs::write(&file,"fn main() {}").unwrap();
+    let executable = temp.0.join("server");
+    std::fs::write(&executable,b"ordinary test fixture").unwrap();
+    std::fs::set_permissions(&executable,std::fs::Permissions::from_mode(0o700)).unwrap();
+    let approved = external::ExternalServer::review(executable.to_str().unwrap(),Vec::new()).unwrap();
+    let mut choices = external::ExternalServers::new();
+    choices.insert("rust".into(),approved);
+    let mut service = LanguageService::default();
+    service.require_trust();
+    service.configure(true,Some(&root),&egui::Context::default());
+    assert!(service.configure_external(&choices));
+    assert!(!service.handles(&file));
+    service.did_open(&file,1,"fn main() {}");
+    service.poll(None);
+    assert!(service.servers.is_empty());
+    std::fs::write(&executable,b"changed ordinary fixture").unwrap();
+    service.trust.grant(&root).unwrap();
+    assert!(service.handles(&file));
+    let error = poll_until(&mut service,10,|s,events| {
+        s.slots.get(&ServerKind::Rust).is_some_and(|slot|slot.failed)
+        && events.iter().any(|e|matches!(e,LspEvent::Message(m) if m.contains("External language server could not be verified")))
+    });
+    assert!(error);
+    assert!(service.status().is_some_and(|s|s.contains("Stopped")));
+    assert!(service.servers.is_empty());
+    assert_eq!(service.docs[&key(&file)].kind,ServerKind::Rust);
+    std::fs::remove_file(&executable).unwrap();
+    service.restart();
+    assert!(poll_until(&mut service,10,|s,events|s.slots.get(&ServerKind::Rust).is_some_and(|slot|slot.failed)
+        && events.iter().any(|e|matches!(e,LspEvent::Message(m) if m.contains("External language server could not be verified")))));
+    assert!(service.servers.is_empty());
 }

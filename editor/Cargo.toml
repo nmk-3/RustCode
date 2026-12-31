@@ -15,6 +15,8 @@ winit = { version = "0.30", default-features = false }
 encoding_rs = "0.8"
 flate2 = "1"
 ignore = "0.4"
+# Reuse the locked raster decoder; no remote or active-content rendering.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "bmp"] }
 notify = "8"
 portable-pty = "0.9"
 pulldown-cmark = "0.13"

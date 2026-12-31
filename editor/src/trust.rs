@@ -354,10 +354,13 @@ pub fn prompt(ctx: &egui::Context, server: &str, root: &Path, theme: &crate::the
                             .on_hover_text(&path);
                     });
                 ui.add_space(6.0);
-                ui.add(egui::Label::new(RichText::new(crate::i18n::tf(
+                ui.add(egui::Label::new(RichText::new(if server == "rx-lsp" { crate::i18n::tf(
                     "The built-in language server ({server}) reads source files for code intelligence. Trusting this folder also lets Git run its hooks and filters without asking. Continue only if you trust its authors.",
                     &[("server", &server)],
-                )).color(theme.text)).wrap());
+                ) } else { crate::i18n::tf(
+                    "The selected external language server ({server}) may execute project code and access the network with your OS permissions. Trusting this folder also lets Git run its hooks and filters. Continue only if you trust the server and folder authors.",
+                    &[("server", &server)],
+                ) }).color(theme.text)).wrap());
             });
             ui.add_space(10.0);
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {

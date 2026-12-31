@@ -993,3 +993,45 @@ time.sleep(120)
     host.emit(PluginEvent::Save, &context);
     assert!(after.elapsed() < Duration::from_secs(5));
 }
+
+#[cfg(windows)]
+#[test]
+fn python_manager_shortcut_is_not_a_process_runtime_executable() {
+    let temp = tempfile::tempdir().unwrap();
+    let plugin = temp.path().join("plugin");
+    let manager = temp.path().join("AppData/Local/Python/bin");
+    let direct = temp.path().join("runtime");
+    for dir in [&plugin, &manager, &direct] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for dir in [&manager, &direct] {
+        std::fs::write(dir.join("python.exe"), b"ordinary fixture, not executed").unwrap();
+    }
+    std::fs::write(manager.join("python.exe.__target__"), b"metadata not read").unwrap();
+    let search = std::env::join_paths([&manager, &direct]).unwrap();
+    let err = resolve::program("python", &plugin, Some(&search)).unwrap_err();
+    assert!(err.contains("Python launcher cannot be safely managed"), "{err}");
+    let err = resolve::program(manager.join("python.exe").to_str().unwrap(), &plugin, Some(&search)).unwrap_err();
+    assert!(err.contains("Python launcher cannot be safely managed"), "{err}");
+    let search = std::env::join_paths([&direct, &manager]).unwrap();
+    assert_eq!(resolve::program("python", &plugin, Some(&search)).unwrap(), direct.join("python.exe"));
+    assert_eq!(resolve::program(direct.join("python.exe").to_str().unwrap(), &plugin, None).unwrap(), direct.join("python.exe"));
+    let venv = temp.path().join("venv/Scripts");
+    std::fs::create_dir_all(&venv).unwrap();
+    std::fs::write(venv.join("python.exe"), b"ordinary fixture, not executed").unwrap();
+    let search = std::env::join_paths([&venv, &manager]).unwrap();
+    assert_eq!(resolve::program("python", &plugin, Some(&search)).unwrap(), venv.join("python.exe"));
+}
+
+#[cfg(windows)]
+#[test]
+fn actual_python_app_alias_is_refused_when_supplied() {
+    // The native gate supplies a known existing OS alias; CI may have none.
+    let Some(alias) = std::env::var_os("RUSTCODE_TEST_WINDOWS_PYTHON_ALIAS").map(PathBuf::from) else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let search = std::env::join_paths([alias.parent().unwrap()]).unwrap();
+    for name in ["python", alias.to_str().unwrap()] {
+        let err = resolve::program(name, temp.path(), Some(&search)).unwrap_err();
+        assert!(err.contains("Python launcher cannot be safely managed"), "{err}");
+    }
+}

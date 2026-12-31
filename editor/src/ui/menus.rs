@@ -41,9 +41,6 @@ pub(crate) const MENUS: &[(&str, &[Entry])] = &[
             Item("file.saveAll", mark("Save All")),
             Item("preferences.toggleAutoSave", mark("Auto Save")),
             Separator,
-            Item("view.settings", mark("Settings")),
-            Item("preferences.theme", mark("Color Theme…")),
-            Separator,
             Item("file.close", mark("Close Editor")),
             Item("file.closeAll", mark("Close All Editors")),
             Item("file.closeFolder", mark("Close Folder")),
@@ -422,6 +419,28 @@ mod tests {
         assert_eq!(found, Some(false));
         set_language("en");
         set_packs(vec![]);
+    }
+
+    #[test]
+    fn file_menu_keeps_file_actions_and_preferences_remain_in_manage() {
+        let (_, file) = MENUS.iter().find(|(title, _)| *title == "File").unwrap();
+        let ids: Vec<_> = file.iter().map(|entry| match entry {
+            Item(id, _) => Some(*id),
+            Separator => None,
+        }).collect();
+        assert_eq!(ids, [
+            Some("file.new"), Some("file.open"), Some("file.openFolder"),
+            Some("file.openRecent"), None,
+            Some("file.save"), Some("file.saveAs"), Some("file.saveAll"),
+            Some("preferences.toggleAutoSave"), None,
+            Some("file.close"), Some("file.closeAll"), Some("file.closeFolder"),
+            Some("workspace.manageTrust"), Some("workbench.quit"),
+        ]);
+        for id in ["view.settings", "preferences.theme"] {
+            assert!(MANAGE.iter().any(|entry| matches!(entry, Item(found, _) if *found == id)));
+            assert!(BUILTIN_COMMANDS.iter().any(|command| command.0 == id));
+        }
+        assert_eq!(BUILTIN_COMMANDS.iter().find(|command| command.0 == "view.settings").unwrap().2, "Ctrl+,");
     }
 
     #[test]

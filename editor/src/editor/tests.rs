@@ -1,7 +1,7 @@
 //! 画面を出さずに egui を回して、エディター全体の挙動を確かめる。
 use eframe::egui::{Context, Event, ImeEvent, Key, Modifiers, Pos2, RawInput, Rect, vec2};
 
-use eframe::egui::epaint::text::{ByteIndex, LayoutSection, TextFormat};
+use eframe::egui::epaint::text::{LayoutSection, TextFormat};
 
 use super::*;
 
@@ -668,25 +668,88 @@ fn enclosing_headers_stick_to_the_top() {
 }
 
 #[test]
-fn tabs_are_widened_without_breaking_sections() {
-    let format = TextFormat::default();
-    let section = |a: usize, b: usize| LayoutSection::new(ByteIndex(a)..ByteIndex(b), format.clone());
-    let text = "\t\tあ x\t\n\ty";
-    let sections = vec![section(0, 1), section(1, 2), section(2, text.len())];
-    let out = expand_tabs(text, sections, 7.0);
-    let mut at = 0;
-    for s in &out {
-        assert_eq!(s.byte_range.start.0, at);
-        at = s.byte_range.end.0;
-        assert!(text.get(s.byte_range.start.0..at).is_some());
-    }
-    assert_eq!(at, text.len());
-    let widened: Vec<&str> = out
-        .iter()
-        .filter(|s| s.format.extra_letter_spacing != 0.0)
-        .map(|s| &text[s.byte_range.start.0..s.byte_range.end.0])
-        .collect();
-    assert_eq!(widened, ["\t\tあ", "\t", "\ty"]);
+fn editor_whitespace_cells_have_stable_cursor_geometry() {
+    use eframe::egui::epaint::text::CharIndex;
+    let ctx = Context::default();
+    crate::theme::install_fonts(&ctx);
+    ctx.run_ui(Default::default(), |ui| {
+        let font = FontId::monospace(20.0);
+        let cell = ui.fonts_mut(|f| f.glyph_width(&font, ' '));
+        assert!(cell > 1.0);
+        let close = |a: f32,b: f32| assert!((a-b).abs() <= 1.1, "geometry {a} != {b}");
+        for size in [2, 4, 8] {
+            let style = Style {
+                syntax: builtin_syntax_set().find_syntax_plain_text(),
+                theme_name: "test",
+                color: Color32::WHITE,
+                font: font.clone(),
+                line_height: 28.0,
+                whitespace: Some([cell, cell*size as f32]),
+            };
+            let cases = [
+                ("  ", 2usize), ("\u{3000}", 2), ("    ", 4),
+                ("\u{3000}\u{3000}", 4), ("  \u{3000}", 4), ("\u{3000}  ", 4),
+                ("\t", size), (" \t", size), ("  \t", if size == 2 { 4 } else { size }),
+                ("\t\t", 2*size), ("\t ", size+1),
+            ];
+            for (prefix, columns) in cases {
+                for suffix in ["a", "あ", "Ａ", ""] {
+                    let text = format!("{prefix}{suffix}");
+                    let job = build_job(&text, None, &style, 0..0);
+                    assert_eq!(job.text,text);
+                    assert_eq!(job.sections.len(),1);
+                    assert_eq!(job.sections[0].format.editor_whitespace,style.whitespace);
+                    let a = ui.fonts_mut(|f|f.layout_job(job.clone()));
+                    let b = ui.fonts_mut(|f|f.layout_editor_metrics(job));
+                    assert_eq!(a.rows.len(),1);
+                    let row = &a.rows[0];
+                    assert_eq!(row.cell_metrics().map(|g|g.0).collect::<String>(),text);
+                    let offset = row.x_offset(CharIndex(prefix.chars().count()));
+                    close(offset,columns as f32*cell);
+                    assert_eq!(row.x_offset(CharIndex(prefix.chars().count())),b.rows[0].x_offset(CharIndex(prefix.chars().count())));
+                    let mut previous = 0.0;
+                    for i in 0..=text.chars().count() {
+                        let x = row.x_offset(CharIndex(i));
+                        assert!(x >= previous,"nonmonotone {text:?} {i} {x} {previous}");
+                        previous=x;
+                        let cursor=CCursor::new(i);
+                        assert_eq!(a.pos_from_cursor(cursor),b.pos_from_cursor(cursor));
+                    }
+                }
+            }
+            // Ordinary mid-line tab after a Latin glyph reaches the next
+            // stop, and section colors cannot move the tab or preceding text.
+            let mut job=LayoutJob { keep_trailing_whitespace: true, ..Default::default() };
+            job.append("a",0.0,style.format(Color32::RED));
+            job.append("\tあ",0.0,style.format(Color32::GREEN));
+            let eager=ui.fonts_mut(|f|f.layout_job(job.clone()));
+            close(eager.rows[0].x_offset(CharIndex(2)),size as f32*cell);
+            let rich=ui.fonts_mut(|f|f.layout_rich_editor_metrics(job.clone()));
+            assert_eq!(eager.rows[0].cell_metrics().map(|g|(g.0,g.1,g.2)).collect::<Vec<_>>(),
+                rich.rows[0].cell_metrics().map(|g|(g.0,g.1,g.2)).collect::<Vec<_>>());
+            // Wrapping retains the same scalar positions/selection in both
+            // canonical and deferred layout paths.
+            let text="  \tあa => \u{3000}🚀 next \tend";
+            let mut wrapped=build_job(text,None,&style,0..0);
+            wrapped.wrap.max_width=cell*4.5;
+            let a=ui.fonts_mut(|f|f.layout_job(wrapped.clone()));
+            let b=ui.fonts_mut(|f|f.layout_editor_metrics(wrapped));
+            assert!(a.rows.len()>1);
+            assert_eq!(a.rows.len(),b.rows.len());
+            for i in 0..=text.chars().count(){
+                let c=CCursor::new(i);
+                assert_eq!(a.pos_from_cursor(c),b.pos_from_cursor(c));
+            }
+            // Non-whitespace glyphs and ligatures keep the ordinary layout.
+            let text="abc => 日本語 🚀 e\u{0301}";
+            let plain=LayoutJob::simple_format(text.into(),TextFormat::simple(font.clone(),Color32::WHITE));
+            let a=ui.fonts_mut(|f|f.layout_job(plain.clone()));
+            let mut opt=plain;
+            opt.sections[0].format.editor_whitespace=style.whitespace;
+            let b=ui.fonts_mut(|f|f.layout_job(opt));
+            assert_eq!(a.rows[0].cell_metrics().collect::<Vec<_>>(),b.rows[0].cell_metrics().collect::<Vec<_>>());
+        }
+    }).textures_delta.clear();
 }
 
 /// `bash scripts/check.sh test --release typing_speed -- --ignored --nocapture` で入力 1 回の時間を確認する。

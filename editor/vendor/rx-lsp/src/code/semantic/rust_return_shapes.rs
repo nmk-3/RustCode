@@ -199,6 +199,69 @@ fn prefix(file: &File, src: &str, i: usize, body: usize) -> Option<usize> {
     Some(name + 4)
 }
 
+/// Ordinary, exact primitive-annotated parameter names. Restrict this pass
+/// to the existing guarded free function subset, never patterns or aliases.
+fn parameters(file: &File, src: &str, open: usize, close: usize) -> bool {
+    if close - open > MAX_ITEMS * 4 + 1 {
+        return false;
+    }
+    let mut i = open + 1;
+    let mut names = Vec::new();
+    while i < close {
+        let Some(id) = file.declaration(i) else {
+            return false;
+        };
+        let s = &file.symbols[id];
+        let t = &file.tokens[i];
+        let name = file.text(src, i);
+        if names.len() >= MAX_ITEMS
+            || t.kind != Tk::Ident
+            || name == "_"
+            || s.kind != Kind::Parameter
+            || s.name.as_ref() != name
+            || s.at != (t.start, t.end)
+            || s.rename_unsafe
+            || s.import.is_some()
+            || names.contains(&name)
+            || !is(file, src, i + 1, ":")
+            || !primitive_type(file, src, i + 2)
+        {
+            return false;
+        }
+        names.push(name);
+        i += 3;
+        if i == close {
+            break;
+        }
+        if !is(file, src, i, ",") {
+            return false;
+        }
+        i += 1;
+    }
+    i == close
+}
+
+/// A whole expression consisting solely of a unique, explicitly typed
+/// parameter name has the already-proved non-unit primitive type.
+fn parameter_value(file: &File, src: &str, open: usize, close: usize, at: usize) -> Option<usize> {
+    if file.tokens.get(at)?.kind != Tk::Ident {
+        return None;
+    }
+    let name = file.text(src, at);
+    let mut names = file.named(name);
+    let id = names.next()?;
+    if names.next().is_some() {
+        return None;
+    }
+    let sym = &file.symbols[id];
+    if sym.kind != Kind::Parameter || sym.rename_unsafe || sym.import.is_some() {
+        return None;
+    }
+    (open + 1..close)
+        .any(|i| file.declaration(i) == Some(id))
+        .then_some(at + 1)
+}
+
 fn function(file: &File, src: &str, name: usize) -> Option<(Span, String)> {
     let id = file.declaration(name)?;
     let s = &file.symbols[id];
@@ -210,11 +273,15 @@ fn function(file: &File, src: &str, name: usize) -> Option<(Span, String)> {
         || file.named(&s.name).any(|other| other != id)
         || !is(file, src, f, "fn")
         || (f > 0 && !matches!(file.text(src, f - 1), ";" | "}"))
-        || pair(file, src, name + 1, "(", ")") != Some(name + 2)
     {
         return None;
     }
-    let (expected, body) = annotation(file, src, name + 3)?;
+    let params = name + 1;
+    let params_end = pair(file, src, params, "(", ")")?;
+    if !parameters(file, src, params, params_end) {
+        return None;
+    }
+    let (expected, body) = annotation(file, src, params_end + 1)?;
     let close = pair(file, src, body, "{", "}")?;
     let mut start = body + 1;
     let mut prefixes = 0;
@@ -227,9 +294,6 @@ fn function(file: &File, src: &str, name: usize) -> Option<(Span, String)> {
     }
     // The previous structural checker already handles a single explicit
     // unit-return expression or sole return of a literal with no prefix.
-    if matches!(expected, Return::Unit { explicit: true }) && prefixes == 0 {
-        return None;
-    }
     let direct_return = is(file, src, start, "return");
     let value = start + usize::from(direct_return);
     match expected {
@@ -244,7 +308,14 @@ fn function(file: &File, src: &str, name: usize) -> Option<(Span, String)> {
             ))
         }
         Return::Unit { .. } => {
-            let end = nonunit_value(file, src, value)?;
+            let parameter = parameter_value(file, src, params, params_end, value);
+            if parameter.is_none()
+                && matches!(expected, Return::Unit { explicit: true })
+                && prefixes == 0
+            {
+                return None;
+            }
+            let end = parameter.or_else(|| nonunit_value(file, src, value))?;
             if end != close && !(direct_return && is(file, src, end, ";") && end + 1 == close) {
                 return None;
             }
@@ -336,6 +407,33 @@ mod tests {
                 assert_eq!(&src[a as usize..b as usize], "return");
                 assert!(d[0].1.contains("returns no value"));
             }
+        }
+    }
+
+    #[test]
+    fn ordinary_parameters_and_exact_parameter_values() {
+        for (src, span) in [
+            ("fn f(x:i32,y:bool,){return 1;}", "1"),
+            ("fn f(x:i32)->bool{return;}", "return"),
+            ("fn f(x:i32)->(){return x;}", "x"),
+            ("fn f(x:bool){x}", "x"),
+            ("fn f(x:i32)->(){let z=0; x}", "x"),
+        ] {
+            let ds = checks(src);
+            assert_eq!(ds.len(), 1, "{src}: {ds:?}");
+            let (a, b) = ds[0].0;
+            assert_eq!(&src[a as usize..b as usize], span);
+        }
+        for src in [
+            "fn f(x:i32)->i32{x}",
+            "fn f(x:i32){x;}",
+            "fn f(x:i32)->(){let x=0; x}",
+            "fn f(x:i32)->(){x+1}",
+            "fn f(x:&i32)->(){x}",
+            "fn f((x,y):(i32,i32))->(){x}",
+            "fn f(x:Custom)->(){x}",
+        ] {
+            assert!(checks(src).is_empty(), "{src}: {:?}", checks(src));
         }
     }
 

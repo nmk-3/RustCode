@@ -101,6 +101,24 @@ fn literal(file: &File, src: &str, i: usize) -> Option<Category> {
     }
 }
 
+/// The existing constructor literal recognizer proves ordinary decimal
+/// nonnegative Int32, finite nonnegative unsuffixed fraction (double),
+/// and one unescaped BMP character. Restrict the new numeric check to
+/// short spellings and reuse the typed primitive widening table. Java
+/// invocation conversion does not include assignment constant narrowing.
+/// C# constant-expression conversions differ and are left unchanged.
+fn java_numeric_source(file: &File, src: &str, i: usize, actual: Category) -> Option<&'static str> {
+    if file.lang != Lang::Java || file.text(src, i).len() > 16 {
+        return None;
+    }
+    Some(match actual {
+        Category::Integer => "int",
+        Category::Float => "double",
+        Category::Character => "char",
+        _ => return None,
+    })
+}
+
 fn identifier(file: &File, src: &str, i: usize) -> bool {
     let name = file.text(src, i);
     let mut bytes = name.bytes();
@@ -453,6 +471,14 @@ fn check_inner(file: &File, src: &str, errors: &mut Vec<(Span, String)>) -> Opti
             if expected.incompatible(actual) {
                 let t = file.tokens[at];
                 errors.push(((t.start,t.end),format!("Constructor '{class_name}' argument {} expects '{spelling}', but has an incompatible {} literal.",index+1,actual.description())));
+            } else if let Some(source) =
+                java_numeric_source(file, src, at, actual).filter(|source| {
+                    super::managed_calls::numeric_widening(file.lang, source, spelling)
+                        == Some(false)
+                })
+            {
+                let t = file.tokens[at];
+                errors.push(((t.start,t.end),format!("Constructor '{class_name}' argument {} expects '{spelling}', but the '{source}' literal has no implicit numeric conversion to it.",index+1)));
             }
         }
     }
@@ -502,6 +528,74 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].1.contains("expects 'string'"));
     }
+    #[test]
+    fn exact_java_constructor_numeric_invocation_conversions() {
+        for (ty, value, source) in [
+            ("byte", "1", "int"),
+            ("short", "1", "int"),
+            ("char", "65", "int"),
+            ("float", "1.0", "double"),
+            ("long", "1.0", "double"),
+            ("int", "1.0", "double"),
+            ("short", "'A'", "char"),
+            ("byte", "'é'", "char"),
+        ] {
+            let src =
+                format!("class C{{C({ty} x){{}} static void run(){{C value=new C({value});}}}}");
+            let found = diagnostics(Lang::Java, &src);
+            assert_eq!(found.len(), 1, "{src}: {found:?}");
+            let ((a, b), message) = &found[0];
+            assert_eq!(&src[*a as usize..*b as usize], value);
+            assert!(
+                message.contains(&format!(
+                    "expects '{ty}', but the '{source}' literal has no implicit numeric conversion"
+                )),
+                "{message}"
+            );
+        }
+        for (ty, value) in [
+            ("int", "1"),
+            ("long", "1"),
+            ("float", "1"),
+            ("double", "1"),
+            ("double", "1.0"),
+            ("char", "'A'"),
+            ("int", "'A'"),
+            ("long", "'A'"),
+            ("float", "'A'"),
+            ("double", "'é'"),
+            ("byte", "(byte)1"),
+            ("float", "1.0f"),
+            ("byte", "-1"),
+            ("byte", "01"),
+            ("byte", "2147483648"),
+            ("float", "0.1234567890123456"),
+        ] {
+            let src =
+                format!("class C{{C({ty} x){{}} static void run(){{C value=new C({value});}}}}");
+            assert!(diagnostics(Lang::Java, &src).is_empty(), "{src}");
+        }
+        // Existing C# category policy intentionally remains unchanged.
+        for (ty, value) in [
+            ("byte", "1"),
+            ("short", "1"),
+            ("float", "1.0"),
+            ("short", "'A'"),
+        ] {
+            let src =
+                format!("class C{{C({ty} x){{}} static void run(){{C value=new C({value});}}}}");
+            assert!(diagnostics(Lang::CSharp, &src).is_empty(), "{src}");
+        }
+        // Wrong arity still emits only its original message, not a cascade.
+        let src = "class C{C(byte x){} void run(){new C(1,2);}}";
+        let found = diagnostics(Lang::Java, src);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].1.contains("expects 1 argument(s)"));
+        // An overload can accept this narrower constructor's argument.
+        let src = "class C{C(byte x){} C(int x){} void run(){new C(1);}}";
+        assert!(diagnostics(Lang::Java, src).is_empty());
+    }
+
     #[test]
     fn valid_and_uncertain_constructions_are_not_guessed() {
         for (lang,src) in [

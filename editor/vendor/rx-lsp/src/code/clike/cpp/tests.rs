@@ -614,11 +614,14 @@ fn cpp_rename() {
     // Unscoped enumerators are used both ways.
     let p = Project::new(&[
         ("a.h", "enum Color { §RED };"),
-        ("a.cpp", "Color c = RED, d = Color::RED;"),
+        ("a.cpp", "#include \"a.h\"\nColor c = RED, d = Color::RED;"),
     ]);
     assert_eq!(
         p.rename("BLUE").unwrap(),
-        ["enum Color { BLUE };", "Color c = BLUE, d = Color::BLUE;"]
+        [
+            "enum Color { BLUE };",
+            "#include \"a.h\"\nColor c = BLUE, d = Color::BLUE;"
+        ]
     );
     let p = Project::new(&[(
         "a.c",

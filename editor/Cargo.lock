@@ -1798,6 +1798,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3340,6 +3342,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "ignore",
+ "image",
  "libc",
  "log",
  "memmap2",

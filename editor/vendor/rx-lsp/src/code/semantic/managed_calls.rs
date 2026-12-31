@@ -1,6 +1,6 @@
 //! Conservative ordinary same-class static method calls in Java and C#.
 //! No overload resolution, inheritance, imports, partial types, generics,
-//! argument conversions, optional/named/variadic arguments or local
+//! general argument conversions, optional/named/variadic arguments or local
 //! receiver resolution. A method identity must be positively established.
 use crate::{
     code::{
@@ -67,7 +67,7 @@ fn primitive(lang: Lang, text: &str) -> Option<Category> {
 /// not a constant-expression literal. Both spellings must be built-in
 /// numeric keywords; no compiler-dependent native integers, dynamic
 /// values, aliases, literal narrowing, boxing or user conversions.
-fn numeric_widening(lang: Lang, source: &str, destination: &str) -> Option<bool> {
+pub(super) fn numeric_widening(lang: Lang, source: &str, destination: &str) -> Option<bool> {
     let from = primitive(lang, source)?;
     let to = primitive(lang, destination)?;
     if !from.numeric() || !to.numeric() {
@@ -182,6 +182,51 @@ fn literal(file: &File, src: &str, i: usize) -> Option<Category> {
         }
         _ => None,
     }
+}
+
+/// Exact numeric argument conversions for ordinary unsuffixed literals.
+/// Different rules apply to method invocation than to assignment: Java
+/// cannot narrow an int constant in a call; C# can do so within bounds.
+/// Decline widths, suffixes, exponent notation, escaped or supplementary
+/// characters, leading-zero and out-of-range integer forms.
+fn literal_numeric_conversion(
+    lang: Lang,
+    word: &str,
+    actual: Category,
+    destination: &str,
+) -> Option<(&'static str, bool)> {
+    let (source, constant) = match actual {
+        Category::Integer => {
+            if word.len() > 10 || word.len() > 1 && word.starts_with('0') {
+                return None;
+            }
+            let value = word.parse::<i32>().ok()?;
+            ("int", Some(value))
+        }
+        // The literal parser already establishes digit-dot-digit form.
+        // This length bound excludes overflow, underflow and exponents.
+        Category::Float if word.len() <= 16 => ("double", None),
+        Category::Character
+            if word
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .is_some_and(|s| s.encode_utf16().count() == 1) =>
+        {
+            ("char", None)
+        }
+        _ => return None,
+    };
+    let widening = numeric_widening(lang, source, destination)?;
+    let constant_conversion = lang == Lang::CSharp
+        && constant.is_some_and(|value| match destination {
+            "sbyte" => i8::try_from(value).is_ok(),
+            "byte" => u8::try_from(value).is_ok(),
+            "short" => i16::try_from(value).is_ok(),
+            "ushort" => u16::try_from(value).is_ok(),
+            "uint" | "ulong" => value >= 0,
+            _ => false,
+        });
+    Some((source, widening || constant_conversion))
 }
 
 /// Class inherits java.lang.Object/System.Object implicitly. Even when
@@ -421,6 +466,38 @@ struct Argument {
     binding_id: Option<usize>,
 }
 
+/// Peel at most eight reciprocal grouping pairs around exactly one atom.
+/// This is call-argument syntax only: casts, operators, comma expressions,
+/// and nested calls still fail before the existing argument proof.
+fn argument_atom(file: &File, src: &str, start: usize, limit: usize) -> Option<(usize, usize)> {
+    if start >= limit {
+        return None;
+    }
+    if file.text(src, start) != "(" {
+        return Some((start, start + 1));
+    }
+    let close = pair(file, src, start, "(", ")")?;
+    if close >= limit {
+        return None;
+    }
+    let mut atom = start;
+    let mut right = close;
+    for _ in 0..8 {
+        if pair(file, src, atom, "(", ")") != Some(right) {
+            return None;
+        }
+        atom += 1;
+        if atom + 1 == right {
+            return Some((atom, close + 1));
+        }
+        right = right.checked_sub(1)?;
+        if atom >= right {
+            return None;
+        }
+    }
+    None
+}
+
 fn argument(
     file: &File,
     src: &str,
@@ -500,7 +577,19 @@ fn calls(
             let init = i + 3;
             if init + 1 < body.close
                 && file.text(src, init + 1) == ";"
-                && safe_literal_initializer(file, src, file.text(src, i), category, init)
+                && (safe_literal_initializer(file, src, file.text(src, i), category, init)
+                    || argument(file, src, init, &bindings).is_some_and(|source| {
+                        let Some(source_type) = source
+                            .binding_id
+                            .and_then(|id| file.symbols.get(id))
+                            .map(|symbol| symbol.ty.as_ref())
+                        else {
+                            return false;
+                        };
+                        let spelling = file.text(src, i);
+                        numeric_widening(file.lang, source_type, spelling) == Some(true)
+                            || source.category == category && source_type == spelling
+                    }))
             {
                 let binding = exact_binding(
                     file,
@@ -542,13 +631,47 @@ fn calls(
             if args.len() >= MAX_ITEMS {
                 return None;
             }
-            args.push(argument(file, src, a, &bindings)?);
-            a += 1;
+            let (atom, next) = argument_atom(file, src, a, close)?;
+            args.push(argument(file, src, atom, &bindings)?);
+            a = next;
             if a < close {
                 if file.text(src, a) != "," || a + 1 == close {
                     return None;
                 }
                 a += 1;
+            }
+        }
+        // Carry an explicitly typed local initialized by one known
+        // zero-argument method result. Its declared type, rather than
+        // the callee's result type, is the type of every subsequent use.
+        // Prove a legal identity/widening conversion before treating the
+        // initializer as established; no constant narrowing or overload.
+        if let Some((want, expected)) = expected_result.filter(|_| !explicit_return) {
+            let target = &methods[file.text(src, name)];
+            if let Some((actual_at, actual)) = target
+                .result
+                .filter(|_| args.is_empty() && target.params.is_empty())
+            {
+                let spelling = file.text(src, want);
+                let source = file.text(src, actual_at);
+                let compatible = numeric_widening(file.lang, source, spelling) == Some(true)
+                    || expected == actual && source == spelling;
+                if compatible {
+                    let binding = exact_binding(
+                        file,
+                        src,
+                        want + 1,
+                        spelling,
+                        expected,
+                        Kind::Variable,
+                        file.tokens[close + 1].end,
+                    )?;
+                    if bindings.len() >= MAX_ITEMS
+                        || bindings.insert(file.text(src, want + 1), binding).is_some()
+                    {
+                        return None;
+                    }
+                }
             }
         }
         calls.push(Call {
@@ -690,20 +813,40 @@ fn check_inner(file: &File, src: &str, errors: &mut Vec<(Span, String)>) -> Opti
                 .binding_id
                 .and_then(|id| file.symbols.get(id))
                 .map(|symbol| symbol.ty.as_ref());
-            let numeric =
-                source_type.and_then(|source| numeric_widening(file.lang, source, spelling));
-            exact_args &= *expected == argument.category && numeric != Some(false);
+            let literal_numeric = if argument.binding_id.is_none() {
+                literal_numeric_conversion(
+                    file.lang,
+                    file.text(src, argument.at),
+                    argument.category,
+                    spelling,
+                )
+            } else {
+                None
+            };
+            let numeric = source_type
+                .and_then(|source| numeric_widening(file.lang, source, spelling))
+                .or(literal_numeric.map(|(_, conversion)| conversion));
+            // Do not infer a result from an unproved numeric argument.
+            // Exact primitive widening or literal conversion establishes
+            // compatibility even when the numeric categories differ.
+            exact_args &= if expected.numeric() && argument.category.numeric() {
+                numeric == Some(true)
+            } else {
+                *expected == argument.category
+            };
             if expected.incompatible(argument.category) {
                 let t = file.tokens[argument.at];
                 errors.push(((t.start,t.end),format!("Method '{name}' argument {} expects '{spelling}', but has an incompatible {} {}.",index+1,argument.category.description(),argument.form)));
             } else if let Some(source) = source_type.filter(|_| numeric == Some(false)) {
                 let t = file.tokens[argument.at];
                 errors.push(((t.start,t.end),format!("Method '{name}' argument {} expects '{spelling}', but '{source}' has no implicit numeric conversion to it.",index+1)));
+            } else if let Some((source, false)) = literal_numeric {
+                let t = file.tokens[argument.at];
+                errors.push(((t.start,t.end),format!("Method '{name}' argument {} expects '{spelling}', but the '{source}' literal has no implicit numeric conversion to it.",index+1)));
             }
         }
-        // A static result category is considered only once every argument
-        // category matched. No result guesses after arity/type uncertainty,
-        // and no constant-literal width or narrowing diagnostics.
+        // Consider a static result only after every argument is proven
+        // compatible; avoid cascading from arity/type uncertainty.
         if !exact_args || errors.len() >= super::MAX_DIAGNOSTICS {
             continue;
         }
@@ -736,6 +879,67 @@ mod tests {
         let mut errors = Vec::new();
         check(&file, src, &mut errors);
         errors
+    }
+
+    #[test]
+    fn exact_grouped_primitive_call_arguments_retain_conversion_proof() {
+        for (lang, src, atom, message) in [
+            (
+                Lang::Java,
+                "class C{static void take(boolean x){} static void run(){take((1));}}",
+                "1",
+                "incompatible integer literal",
+            ),
+            (
+                Lang::Java,
+                "class C{static void take(int x){} static void run(double d){take(((d)));}}",
+                "d",
+                "has no implicit numeric conversion",
+            ),
+            (
+                Lang::CSharp,
+                "class C{static void Take(bool x){} static void Run(){Take((1));}}",
+                "1",
+                "incompatible integer literal",
+            ),
+            (
+                Lang::CSharp,
+                "class C{static void Take(int x){} static void Run(double d){Take(((d)));}}",
+                "d",
+                "has no implicit numeric conversion",
+            ),
+            (
+                Lang::Java,
+                "class C{static void take(byte x){} static void run(){take((1));}}",
+                "1",
+                "'int' literal has no implicit numeric conversion",
+            ),
+            (
+                Lang::CSharp,
+                "class C{static void Take(byte x){} static void Run(){Take((256));}}",
+                "256",
+                "'int' literal has no implicit numeric conversion",
+            ),
+        ] {
+            let errors = diagnostics(lang, src);
+            assert_eq!(errors.len(), 1, "{lang:?} {src}: {errors:?}");
+            let ((a, b), got) = &errors[0];
+            assert_eq!(&src[*a as usize..*b as usize], atom);
+            assert!(got.contains(message), "{got}");
+        }
+        for (lang, src) in [
+            (Lang::Java, "class C{static void take(long x){} static void run(int d){take(((d)));}}"),
+            (Lang::CSharp, "class C{static void Take(byte x){} static void Run(){Take((255));}}"),
+            (Lang::Java, "class C{static void take(int x){} static void run(double d){take((int)d);}}"),
+            (Lang::CSharp, "class C{static void Take(int x){} static void Run(double d){Take((int)d);}}"),
+            (Lang::Java, "class C{static void take(int x){} static int get(){return 1;} static void run(){take((get()));}}"),
+            (Lang::CSharp, "class C{static void Take(int x){} static void Run(){Take((1+2));}}"),
+            (Lang::Java, "class C{static void take(int x){} static void take(double x){} static void run(){take((1));}}"),
+            (Lang::CSharp, "class C{static void Take(int x){} static void Take(double x){} static void Run(){Take((1));}}"),
+            (Lang::Java, "class C{static void take(boolean x){} static void run(){take((((((((((1))))))))));}}"),
+        ] {
+            assert!(diagnostics(lang, src).is_empty(), "{lang:?} {src}");
+        }
     }
 
     #[test]
@@ -831,7 +1035,7 @@ mod tests {
             (Lang::Java,"class C{static void take(boolean x){} static void take(int x){} static void run(){int n=1;take(n);}}"),
             (Lang::Java,"class C{static void take(boolean x){} static void run(){var n=true;take(n);}}"),
             (Lang::Java,"class C{static void take(boolean x){} static void run(){int n=1;n=2;take(n);}}"),
-            (Lang::Java,"class C{static void take(boolean x){} static int get(){return 1;} static void run(){int n=get();take(n);}}"),
+            (Lang::Java,"class C{static void take(boolean x){} static int get(int x){return x;} static void run(){int n=get(1);take(n);}}"),
             (Lang::Java,"class C{static void take(boolean x){} static void run(){int n=1;{take(n);}}}"),
             (Lang::Java,"class C{static void take(boolean x){} static void run(int n){take(n);} static void other(int n){}}"),
             (Lang::Java,"class C{static void take(String x){} static void run(){String n=\"ok\";take(n);}}"),
@@ -865,7 +1069,7 @@ mod tests {
             (Lang::Java,"class C { static int get(){return 1;} static long run(){return (long)get();} }"),
             (Lang::Java,"class C { static int get(){return 1;} static void run(){Object value=get();} }"),
             (Lang::Java,"class C { static int get(){return 1;} static void run(){var value=get();} }"),
-            (Lang::Java,"class C { static boolean get(long x){return true;} static void run(){int value=get('a');} }"),
+            (Lang::Java,"class C { static boolean get(long x){return true;} static void run(){int value=get(1L);} }"),
             (Lang::CSharp,"class C { static int get(){return 1;} static long run(){return get();} }"),
             (Lang::CSharp,"class C { static string get(){return \"a\";} static string run(){return get();} }"),
             (Lang::CSharp,"class C { static int get(){return 1;} static void run(){var value=get();} }"),
@@ -972,6 +1176,207 @@ mod tests {
             ),
         ] {
             assert!(diagnostics(lang, source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn proven_numeric_literal_invocation_conversions() {
+        for (lang, expected, value, valid) in [
+            (Lang::Java, "byte", "1", false),
+            (Lang::Java, "short", "32767", false),
+            (Lang::Java, "char", "65", false),
+            (Lang::Java, "long", "0", true),
+            (Lang::Java, "long", "2147483647", true),
+            (Lang::Java, "float", "1.5", false),
+            (Lang::Java, "double", "1.5", true),
+            (Lang::Java, "int", "'a'", true),
+            (Lang::Java, "short", "'a'", false),
+            (Lang::CSharp, "sbyte", "127", true),
+            (Lang::CSharp, "sbyte", "128", false),
+            (Lang::CSharp, "byte", "255", true),
+            (Lang::CSharp, "byte", "256", false),
+            (Lang::CSharp, "short", "32767", true),
+            (Lang::CSharp, "short", "32768", false),
+            (Lang::CSharp, "ushort", "65535", true),
+            (Lang::CSharp, "ushort", "65536", false),
+            (Lang::CSharp, "uint", "2147483647", true),
+            (Lang::CSharp, "ulong", "0", true),
+            (Lang::CSharp, "char", "65", false),
+            (Lang::CSharp, "float", "1.5", false),
+            (Lang::CSharp, "double", "1.5", true),
+            (Lang::CSharp, "decimal", "1.5", false),
+            (Lang::CSharp, "decimal", "1", true),
+            (Lang::CSharp, "ushort", "'a'", true),
+            (Lang::CSharp, "short", "'a'", false),
+        ] {
+            let src = format!(
+                "class C{{static void take({expected} x){{}} static void run(){{take({value});}}}}"
+            );
+            let found = diagnostics(lang, &src);
+            assert_eq!(
+                found.len(),
+                usize::from(!valid),
+                "{lang:?} {src}: {found:?}"
+            );
+            if !valid {
+                let ((a, b), message) = &found[0];
+                assert_eq!(&src[*a as usize..*b as usize], value);
+                assert!(
+                    message.contains("literal has no implicit numeric conversion"),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_literals_prove_results_without_cascading_or_guessing() {
+        for lang in [Lang::Java, Lang::CSharp] {
+            for (expected, value, argument_error) in [
+                ("long", "'a'", false),
+                ("double", "1", false),
+                ("float", "1.5", true),
+                ("char", "65", true),
+            ] {
+                let src = format!("class C{{static int get({expected} x){{return 1;}} static byte run(){{return get({value});}}}}");
+                let found = diagnostics(lang, &src);
+                assert_eq!(found.len(), 1, "{lang:?} {src}: {found:?}");
+                let ((a, b), message) = &found[0];
+                assert_eq!(
+                    &src[*a as usize..*b as usize],
+                    if argument_error { value } else { "get" }
+                );
+                assert!(
+                    if argument_error {
+                        message.contains("argument 1")
+                    } else {
+                        message.contains("returns 'int'")
+                    },
+                    "{message}"
+                );
+            }
+            for value in [
+                "2147483648",
+                "01",
+                "1L",
+                "1.0000000000000000000",
+                "-1",
+                "1+2",
+            ] {
+                let src = format!("class C{{static int get(long x){{return 1;}} static byte run(){{return get({value});}}}}");
+                assert!(diagnostics(lang, &src).is_empty(), "{lang:?} {src}");
+            }
+            let src="class C{static void take(byte x){} static void take(int x){} static void run(){take(256);}}";
+            assert!(diagnostics(lang, src).is_empty(), "{lang:?} {src}");
+        }
+    }
+
+    #[test]
+    fn returned_call_with_proven_widening_arguments() {
+        for lang in [Lang::Java, Lang::CSharp] {
+            for (from, to) in [("char", "int"), ("int", "double"), ("byte", "float")] {
+                let src = format!("class C{{static int get({to} n){{return 1;}} static byte run({from} x){{return get(x);}}}}");
+                let found = diagnostics(lang, &src);
+                assert_eq!(found.len(), 1, "{lang:?} {src}: {found:?}");
+                assert!(found[0]
+                    .1
+                    .contains("returns 'int', but this expression expects 'byte'"));
+                let valid = src.replace("static byte run", "static int run");
+                assert!(diagnostics(lang, &valid).is_empty(), "{valid}");
+            }
+        }
+    }
+
+    #[test]
+    fn known_zero_argument_result_initializes_exact_primitive_local() {
+        for lang in [Lang::Java, Lang::CSharp] {
+            let boolean = if lang == Lang::Java {
+                "boolean"
+            } else {
+                "bool"
+            };
+            let bad = format!("class C{{static void take({boolean} x){{}} static int get(){{return 1;}} static void run(){{int n=get();take(n);}}}}");
+            let found = diagnostics(lang, &bad);
+            assert_eq!(found.len(), 1, "{lang:?} {bad}: {found:?}");
+            let ((a, b), message) = &found[0];
+            assert_eq!(&bad[*a as usize..*b as usize], "n");
+            assert!(message.contains("incompatible integer value"), "{message}");
+            let good = bad.replace(&format!("take({boolean} x)"), "take(int x)");
+            assert!(diagnostics(lang, &good).is_empty(), "{lang:?} {good}");
+            for (ret, local, want) in [
+                ("int", "int", "byte"),
+                ("byte", "int", "short"),
+                ("int", "double", "float"),
+            ] {
+                let bad = format!("class C{{static {ret} get(){{return 1;}} static void take({want} n){{}} static void run(){{{local} value=get();take(value);}}}}");
+                let found = diagnostics(lang, &bad);
+                assert_eq!(found.len(), 1, "{lang:?} {bad}: {found:?}");
+                assert!(
+                    found[0].1.contains("no implicit numeric conversion"),
+                    "{found:?}"
+                );
+                let ((a, b), _) = &found[0];
+                assert_eq!(&bad[*a as usize..*b as usize], "value");
+                let good = bad.replace(&format!("take({want} n)"), &format!("take({local} n)"));
+                assert!(diagnostics(lang, &good).is_empty(), "{lang:?} {good}");
+            }
+            for src in [
+                "class C{static int get(int x){return x;} static void take(byte n){} static void run(){int value=get(1);take(value);}}",
+                "class C{static int get(){return 1;} static int get(int v){return v;} static void take(byte n){} static void run(){int value=get();take(value);}}",
+                "class C{static int get(){return 1;} static void take(byte n){} static void run(){var value=get();take(value);}}",
+                "class C{static int get(){return 1;} static void take(byte n){} static void run(){int value=unknown();take(value);}}",
+                "class C{static int get(){return 1;} static void take(byte n){} static void run(){int value=get();{int other=1;take(other);}}}",
+            ] {
+                assert!(diagnostics(lang,src).is_empty(), "{lang:?} {src}");
+            }
+        }
+    }
+
+    #[test]
+    fn proven_primitive_local_copy_and_widening_preserve_declared_type() {
+        for lang in [Lang::Java, Lang::CSharp] {
+            for (from, local, want) in [
+                ("byte", "int", "byte"),
+                ("int", "int", "byte"),
+                ("char", "int", "short"),
+                ("int", "double", "float"),
+            ] {
+                let bad = format!("class C{{static void take({want} n){{}} static void run({from} p){{{local} copy=p;take(copy);}}}}");
+                let got = diagnostics(lang, &bad);
+                assert_eq!(got.len(), 1, "{lang:?} {bad}: {got:?}");
+                let ((a, b), message) = &got[0];
+                assert_eq!(&bad[*a as usize..*b as usize], "copy");
+                assert!(
+                    message.contains("no implicit numeric conversion"),
+                    "{message}"
+                );
+                let good = bad.replace(&format!("take({want} n)"), &format!("take({local} n)"));
+                assert!(diagnostics(lang, &good).is_empty(), "{lang:?} {good}");
+            }
+            let src="class C{static void take(byte n){} static void run(byte p){int copy=p;long next=copy;take(next);}}";
+            let got = diagnostics(lang, src);
+            assert_eq!(got.len(), 1, "{lang:?} {got:?}");
+            let ((a, b), msg) = &got[0];
+            assert_eq!(&src[*a as usize..*b as usize], "next");
+            assert!(msg.contains("no implicit numeric conversion"));
+            for src in [
+                "class C{static void take(byte n){} static void run(int p){byte copy=p;take(copy);}}",
+                "class C{static void take(byte n){} static void run(int p){var copy=p;take(copy);}}",
+                "class C{static void take(byte n){} static void run(int p){int copy=(int)p;take(copy);}}",
+                "class C{static void take(byte n){} static void run(int p){int copy=p;copy=1;take(copy);}}",
+                "class C{static void take(byte n){} static void take(int n){} static void run(int p){int copy=p;take(copy);}}",
+                "class C{static void take(byte n){} static void run(int p){int copy=p;{take(copy);}}}",
+            ] {
+                assert!(diagnostics(lang,src).is_empty(),"{lang:?} {src}");
+            }
+        }
+        for (lang,src) in [
+            (Lang::Java,"class C{static void take(byte n){} static void run(){final int p=1;byte copy=p;take(copy);}}"),
+            (Lang::CSharp,"class C{static void take(byte n){} static void run(){const int p=1;byte copy=p;take(copy);}}"),
+            (Lang::CSharp,"class C{static void take(byte n){} static void run(dynamic p){int copy=p;take(copy);}}"),
+            (Lang::CSharp,"class C{static void take(byte n){} static void run(ref int p){int copy=p;take(copy);}}"),
+        ] {
+            assert!(diagnostics(lang,src).is_empty(),"{lang:?} {src}");
         }
     }
 

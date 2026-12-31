@@ -106,6 +106,15 @@ impl App {
                 view.title = Cow::Owned(tf("Preview: {name}", &[("name", &name)]));
                 view.icon = TabIcon::Symbol(Icon::Preview);
             }
+            TabContent::Image(path) => {
+                view.title = path.file_name().unwrap_or_default().to_string_lossy();
+                view.path = Some(path);
+                view.icon = TabIcon::FileTitle;
+                if let Some(git) = status(path) {
+                    view.color = Some(git.color(&self.theme));
+                    view.mark = Some(git);
+                }
+            }
             TabContent::Welcome => {
                 view.title = t("Welcome");
                 view.icon = TabIcon::Logo;

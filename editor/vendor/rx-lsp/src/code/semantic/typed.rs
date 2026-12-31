@@ -461,6 +461,17 @@ pub(super) fn rust_generic_shape(
     rust_generics::inferred_shape(file, src, start)
 }
 
+/// Read-only exact generic result label. The caller applies the existing
+/// whole-file Rust guard once and provides the strict literal-width proof.
+pub(super) fn rust_exact_generic_result(
+    file: &File,
+    src: &str,
+    start: usize,
+    exact_literal: impl FnMut(usize) -> Option<&'static str>,
+) -> Option<(String, usize)> {
+    rust_generics::exact_result_label(file, src, start, exact_literal)
+}
+
 /// Share the bounded proof with Rust call-argument diagnostics. Callers
 /// still enforce whole-file guards (including raw/non-ASCII identifier
 /// conservatism) once, not recursively for each argument, and the exact
@@ -475,6 +486,25 @@ pub(super) fn rust_argument_expression(
     }
     let found = expression(file, src, start)?;
     Some((found.kind.description(), found.next, found.compound))
+}
+
+/// Same whole-file guard as the existing structural diagnostic caller.
+/// Only a direct, proven scalar binding. Do not admit references or
+/// compound expressions, nor infer a numeric width from a category.
+pub(super) fn rust_scalar_binding(file: &File, src: &str, at: usize) -> Option<&'static str> {
+    if file.lang != Lang::Rust {
+        return None;
+    }
+    let value = binding_reference(file, src, at)?;
+    if value.next != at + 1 || value.at != (file.tokens[at].start, file.tokens[at].end) {
+        return None;
+    }
+    match value.kind {
+        Literal::Boolean | Literal::Character | Literal::Integer | Literal::Float => {
+            Some(value.kind.description())
+        }
+        _ => None,
+    }
 }
 
 /// Only report conversions that are categorically invalid. Numeric narrowing,
@@ -514,7 +544,131 @@ fn incompatible(lang: Lang, expected: Expected, actual: Literal) -> bool {
     }
 }
 
-fn report(file: &File, a: &Annotation<'_>, found: Expression, errors: &mut Vec<(Span, String)>) {
+/// A single directly named ordinary nonconstant numeric primitive. Reuse
+/// the existing parsed binding/scope proof, then recover its exact spelling.
+/// Literal constants (including Java final and C# const) may narrow through
+/// assignment conversions; never classify them as ordinary typed values.
+fn ordinary_numeric_binding<'a>(file: &File, src: &'a str, value: Expression) -> Option<&'a str> {
+    if !matches!(file.lang, Lang::Java | Lang::CSharp) || !value.kind.numeric() || !value.compound {
+        return None;
+    }
+    let use_token = file
+        .tokens
+        .binary_search_by_key(&value.at.0, |t| t.start)
+        .ok()?;
+    if value.next != use_token + 1 || file.tokens.get(use_token)?.end != value.at.1 {
+        return None;
+    }
+    let checked = binding_reference(file, src, use_token)?;
+    if checked.at != value.at || checked.next != value.next {
+        return None;
+    }
+    let mut ids = file.named(file.text(src, use_token));
+    let id = ids.next()?;
+    if ids.next().is_some() {
+        return None;
+    }
+    let symbol = file.symbols.get(id)?;
+    let declaration = file
+        .tokens
+        .binary_search_by_key(&symbol.at.0, |t| t.start)
+        .ok()?;
+    let a = prefix_annotation(file, src, declaration)?;
+    let preceding = declaration.checked_sub(2)?;
+    match symbol.kind {
+        Kind::Parameter if one_of(file, src, preceding, &["(", ","]) => (),
+        Kind::Variable
+            if one_of(file, src, preceding, &["{", ";"])
+                && op(file, src, declaration + 1, "=")
+                && declaration_end(file, src, declaration + 1)
+                    .is_some_and(|end| end < use_token) => {}
+        _ => return None,
+    }
+    // A true built-in numeric keyword, not a merely comparable category.
+    // The shared widening table refuses aliases/native integers.
+    super::managed_calls::numeric_widening(file.lang, a.spelling, a.spelling)?;
+    Some(a.spelling)
+}
+
+const RUST_NUMERIC_TYPES: &[&str] = &[
+    "i128", "u128", "isize", "usize", "i16", "u16", "i32", "u32", "i64", "u64", "i8", "u8", "f32",
+    "f64",
+];
+
+/// Exact explicitly suffixed numeric literal or explicitly typed ordinary
+/// local/parameter. Never assign a width to an unsuffixed literal, an
+/// inferred binding, a cast, arbitrary operation or coercion-sensitive
+/// reference. The caller has already checked Rust's whole-file guard.
+fn rust_exact_numeric<'a>(file: &File, src: &'a str, value: Expression) -> Option<&'a str> {
+    if file.lang != Lang::Rust || !value.kind.numeric() {
+        return None;
+    }
+    let token = file
+        .tokens
+        .binary_search_by_key(&value.at.0, |t| t.start)
+        .ok()?;
+    if value.next != token + 1 || file.tokens.get(token)?.end != value.at.1 {
+        return None;
+    }
+    let t = &file.tokens[token];
+    if t.kind == Tk::Number && !value.compound {
+        let text = file.text(src, token);
+        // A bare hexadecimal integer like 0xf32 has no type suffix.
+        if numeric_core(text, true).is_some() {
+            return None;
+        }
+        return RUST_NUMERIC_TYPES.iter().copied().find(|&suffix| {
+            let Some(body) = text.strip_suffix(suffix) else {
+                return false;
+            };
+            let Some(core) = numeric_core(body, true) else {
+                return false;
+            };
+            file.named(suffix).next().is_none()
+                && number(Lang::Rust, text) == Some(value.kind)
+                && if suffix.starts_with('f') {
+                    base_prefix(body).is_none() && value.kind == Literal::Float
+                } else {
+                    core == Literal::Integer && value.kind == Literal::Integer
+                }
+        });
+    }
+    if t.kind != Tk::Ident || !value.compound {
+        return None;
+    }
+    let checked = binding_reference(file, src, token)?;
+    if checked.at != value.at || checked.next != value.next {
+        return None;
+    }
+    let mut named = file.named(file.text(src, token));
+    let id = named.next()?;
+    if named.next().is_some() {
+        return None;
+    }
+    let sym = file.symbols.get(id)?;
+    let name = file
+        .tokens
+        .binary_search_by_key(&sym.at.0, |t| t.start)
+        .ok()?;
+    // Re-read an explicit source annotation; inferred locals have no ':'.
+    let a = match sym.kind {
+        Kind::Variable => variable_annotation(file, src, name)?,
+        Kind::Parameter if is(file, src, name + 1, ":") => annotation(file, src, name + 2)?,
+        _ => return None,
+    };
+    RUST_NUMERIC_TYPES
+        .contains(&a.spelling)
+        .then_some(a.spelling)
+}
+
+fn report(
+    file: &File,
+    src: &str,
+    a: &Annotation<'_>,
+    found: Expression,
+    errors: &mut Vec<(Span, String)>,
+    managed_numeric: bool,
+) {
     if incompatible(file.lang, a.kind, found.kind) && a.spelling.len() <= 128 {
         let expected = a.spelling.split_whitespace().collect::<String>();
         let form = if found.compound {
@@ -527,6 +681,30 @@ fn report(file: &File, a: &Annotation<'_>, found: Expression, errors: &mut Vec<(
             format!(
                 "Expected `{expected}`, found an incompatible {} {form}.",
                 found.kind.description()
+            ),
+        ));
+    } else if let Some(source) = rust_exact_numeric(file, src, found)
+        .filter(|source| RUST_NUMERIC_TYPES.contains(&a.spelling) && *source != a.spelling)
+    {
+        errors.push((
+            found.at,
+            format!(
+                "Expected `{}`, but `{source}` is a different numeric primitive type.",
+                a.spelling
+            ),
+        ));
+    } else if let Some(source) = managed_numeric
+        .then(|| ordinary_numeric_binding(file, src, found))
+        .flatten()
+        .filter(|source| {
+            super::managed_calls::numeric_widening(file.lang, source, a.spelling) == Some(false)
+        })
+    {
+        errors.push((
+            found.at,
+            format!(
+                "Expected `{}`, but `{source}` has no implicit numeric conversion to it.",
+                a.spelling
             ),
         ));
     }
@@ -1091,6 +1269,7 @@ fn check_adjacent_assignments(
     id: usize,
     a: &Annotation<'_>,
     errors: &mut Vec<(Span, String)>,
+    managed_numeric: bool,
 ) {
     let s = &file.symbols[id];
     let Some(scope) = file.scopes.get(s.scope as usize) else {
@@ -1140,7 +1319,7 @@ fn check_adjacent_assignments(
         if !variable_end(file, src, next) {
             break;
         }
-        report(file, a, found, errors);
+        report(file, src, a, found, errors, managed_numeric);
         if !op(file, src, next, ";") {
             break;
         }
@@ -1172,7 +1351,13 @@ fn function_annotation<'a>(
 /// Check direct returns in the function's own statement list plus simple
 /// expression bodies. Nested delimiter groups are intentionally skipped,
 /// including lambdas, closures, nested functions, and conditional bodies.
-fn check_function(file: &File, src: &str, name: usize, errors: &mut Vec<(Span, String)>) {
+fn check_function(
+    file: &File,
+    src: &str,
+    name: usize,
+    errors: &mut Vec<(Span, String)>,
+    managed_numeric: bool,
+) {
     let Some(params_end) = closing(file, src, name + 1, "(", ")") else {
         return;
     };
@@ -1185,7 +1370,7 @@ fn check_function(file: &File, src: &str, name: usize, errors: &mut Vec<(Span, S
     {
         if let Some(found) = expression(file, src, body + 1) {
             if variable_end(file, src, found.next) {
-                report(file, &a, found, errors);
+                report(file, src, &a, found, errors, managed_numeric);
             }
         }
         return;
@@ -1196,7 +1381,7 @@ fn check_function(file: &File, src: &str, name: usize, errors: &mut Vec<(Span, S
     if file.lang == Lang::Rust {
         if let Some(found) = expression(file, src, body + 1) {
             if found.next == end {
-                report(file, &a, found, errors);
+                report(file, src, &a, found, errors, managed_numeric);
                 return;
             }
         }
@@ -1244,7 +1429,7 @@ fn check_function(file: &File, src: &str, name: usize, errors: &mut Vec<(Span, S
                         .get(lo..hi)
                         .is_some_and(|s| !s.contains(['\r', '\n', '\u{2028}', '\u{2029}']));
                 if valid_end && same_line {
-                    report(file, &a, found, errors);
+                    report(file, src, &a, found, errors, managed_numeric);
                     i = next;
                     continue;
                 }
@@ -1323,6 +1508,9 @@ pub(super) fn check_with_rust_guard(
     if lang == Lang::Rust && !rust_guard {
         return;
     }
+    // Compute the managed escape guard once, not at every numeric value.
+    let managed_numeric =
+        matches!(lang, Lang::Java | Lang::CSharp) && !src.contains("\\u") && !src.contains("\\U");
     for (i, t) in file.tokens.iter().enumerate() {
         if errors.len() >= MAX_DIAGNOSTICS {
             break;
@@ -1350,13 +1538,13 @@ pub(super) fn check_with_rust_guard(
                 if op(file, src, a.next, "=") {
                     if let Some(found) = expression(file, src, a.next + 1) {
                         if variable_end(file, src, found.next) {
-                            report(file, &a, found, errors);
+                            report(file, src, &a, found, errors, managed_numeric);
                         }
                     }
                 }
-                check_adjacent_assignments(file, src, i, id, &a, errors);
+                check_adjacent_assignments(file, src, i, id, &a, errors, managed_numeric);
             }
-            Kind::Function | Kind::Method => check_function(file, src, i, errors),
+            Kind::Function | Kind::Method => check_function(file, src, i, errors, managed_numeric),
             _ => {}
         }
     }
@@ -1919,6 +2107,52 @@ mod tests {
             "!x",
             "boolean",
         );
+    }
+
+    #[test]
+    fn exact_nonconstant_managed_numeric_binding_conversion() {
+        for lang in [Lang::Java, Lang::CSharp] {
+            for (from, to) in [
+                ("int", "byte"),
+                ("long", "int"),
+                ("double", "float"),
+                ("short", "char"),
+            ] {
+                for src in [
+                    format!("class C{{{to} f({from} n){{return n;}}}}"),
+                    format!("class C{{void f({from} n){{{to} value=n;}}}}"),
+                    format!("class C{{void f(){{{from} n=1;{to} value=n;}}}}"),
+                    format!(
+                        "class C{{void f({from} n){{{to} value={};value=n;}}}}",
+                        if to == "char" { "'a'" } else { "1" }
+                    ),
+                ] {
+                    let got = diagnostics(lang, &src);
+                    assert_eq!(got.len(), 1, "{lang:?} {src}: {got:?}");
+                    let ((a, b), message) = &got[0];
+                    assert_eq!(&src[*a as usize..*b as usize], "n");
+                    assert!(
+                        message.contains("no implicit numeric conversion"),
+                        "{message}"
+                    );
+                }
+            }
+            for src in [
+                "class C{long f(int n){return n;}}",
+                "class C{void f(byte n){short value=n;}}",
+                "class C{void f(){char n='x';int value=n;}}",
+                "class C{void f(int n){byte value=(byte)n;}}",
+                "class C{void f(int n){byte value=unknown(n);}}",
+                "class C{void f(){int n=1;{byte n=1; byte value=n;}}}",
+            ] {
+                good(lang, src);
+            }
+        }
+        good(Lang::Java, "class C{byte f(){final int n=1;return n;}}");
+        good(Lang::CSharp, "class C{byte f(){const int n=1;return n;}}");
+        good(Lang::CSharp, "class C{void f(dynamic n){byte b=n;}}");
+        good(Lang::CSharp, "class C{void f(ref int n){byte b=(byte)n;}}");
+        good(Lang::CSharp, "class C{void f(char c){ushort n=c;}}");
     }
 
     #[test]

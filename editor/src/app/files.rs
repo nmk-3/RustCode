@@ -167,6 +167,19 @@ impl App {
             self.activate_doc(id);
             return true;
         }
+        // Plugin open_file is a text API. A user-opened raster file must never
+        // enter the editable document, autosave, plugin or LSP pipeline.
+        if !self.plugin_opening && crate::image_preview::supported(&path) {
+            let found = self.groups.iter().enumerate().find_map(|(g, group)|
+                group.tabs.iter().position(|tab| matches!(&tab.content, TabContent::Image(p) if same_file(p, &path)))
+                    .map(|i| (g, i)));
+            if let Some((g, i)) = found {
+                self.activate_tab(g, i);
+            } else {
+                self.add_tab(TabContent::Image(path));
+            }
+            return true;
+        }
         match Document::open(self.next_id, &path) {
             Ok(mut doc) => {
                 self.next_id += 1;
@@ -420,7 +433,9 @@ impl App {
 
     /// ほかのプログラムが変えたかもしれないので、読み直す。
     pub(crate) fn reload_from_disk(&mut self, ctx: &egui::Context) {
+        self.image_previews.invalidate_all();
         self.reload_clean_docs(ctx);
+        ctx.request_repaint();
         // 大量のファイル操作では監視の通知が落ちることがあるので、読み直す。
         self.explorer.refresh(ctx);
         self.git_after_save();
@@ -431,6 +446,7 @@ impl App {
         for doc in &mut self.docs {
             reloaded |= doc.reload_if_clean();
         }
+        reloaded |= self.image_previews.invalidate_changed();
         // 版の更新と表示は次の描画になる。
         if reloaded {
             ctx.request_repaint();
@@ -463,6 +479,19 @@ impl App {
             self.files.remember_spelling(doc.id, &new);
             doc.path = Some(new);
         }
+        let mut renamed = false;
+        for tab in self.groups.iter_mut().flat_map(|g| &mut g.tabs) {
+            let TabContent::Image(path) = &mut tab.content else { continue };
+            #[cfg(target_os = "macos")]
+            let rest = crate::paths::explorer_relative(path, from);
+            #[cfg(not(target_os = "macos"))]
+            let rest = path.strip_prefix(from).ok().map(Path::to_path_buf);
+            if let Some(rest) = rest {
+                *path = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+                renamed = true;
+            }
+        }
+        if renamed { self.image_previews.invalidate_all(); }
     }
 
     pub(crate) fn file_deleted(&mut self, deleted: &Path) {
@@ -497,6 +526,7 @@ impl App {
                 doc.mark_unsaved();
             }
         }
+        self.image_previews.invalidate_changed();
     }
 
     pub(crate) fn remember_closed(&mut self, path: PathBuf) {
@@ -540,12 +570,21 @@ impl App {
     /// 毎フレームの後処理: 順番待ちのタブを閉じる、自動保存。
     pub(crate) fn files_frame(&mut self, ctx: &egui::Context) {
         // フォルダーの中で開いているファイルは、外で書き換わったらすぐ読み直す(未保存のものは残す)。
-        self.explorer.watch_files(ctx, self.docs.iter().filter_map(|d| d.path.as_deref()));
+        let image_paths = self.groups.iter().flat_map(|g| &g.tabs).filter_map(|tab|
+            match &tab.content { TabContent::Image(path) => Some(path.as_path()), _ => None });
+        self.explorer.watch_files(ctx, self.docs.iter().filter_map(|d| d.path.as_deref()).chain(image_paths));
+        self.retain_visible_images();
         if self.explorer.files_touched(ctx) {
             self.reload_clean_docs(ctx);
         }
         self.run_close_queue();
         self.auto_save(ctx);
+    }
+
+    pub(crate) fn retain_visible_images(&mut self) {
+        let groups = &self.groups;
+        self.image_previews.retain(|path| groups.iter().any(|g|
+            g.active_tab().is_some_and(|tab| matches!(&tab.content, TabContent::Image(p) if p == path))));
     }
 
     fn auto_save(&mut self, ctx: &egui::Context) {

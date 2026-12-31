@@ -498,6 +498,7 @@ impl RichText {
             TextFormat {
                 font_id,
                 extra_letter_spacing,
+                editor_whitespace: None,
                 line_height,
                 color: text_color,
                 background,

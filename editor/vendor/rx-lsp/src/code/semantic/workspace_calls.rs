@@ -19,6 +19,7 @@ const MAX_BYTES: usize = 256 * 1024;
 const MAX_TOKENS: usize = 32 * 1024;
 const MAX_CANDIDATES: usize = 24;
 const MAX_IMPORTS: usize = 24;
+const MAX_GROUP_LEAVES: usize = 8;
 const MAX_DEPENDENCY_CANDIDATES: usize = 8;
 const MAX_MODULE_COMPONENTS: usize = 8;
 const MAX_SCOPE_DEPTH: usize = 64;
@@ -202,34 +203,25 @@ struct ImportEvidence<'a> {
     export_name: &'a str,
 }
 
-fn parse_import(caller: &Source, start: usize) -> Option<ImportEvidence<'_>> {
+fn file_import_start(caller: &Source, start: usize) -> bool {
+    caller.file.scope_of.get(start).copied() == Some(0)
+        && (start == 0 || matches!(text(caller, start - 1), ";" | "}"))
+}
+
+/// Certify a leaf against the parser's actual import binding, independent
+/// of the written use-tree shape. No import identity follows from spelling
+/// alone: the exact module, exported name, alias mapping and unique binding
+/// must agree before the module/manifest proof may run.
+fn certify_import_leaf<'a>(
+    caller: &'a Source,
+    prefix: &'a str,
+    prefix_token: usize,
+    components: Vec<&'a str>,
+    original_token: usize,
+    binding_token: usize,
+) -> Option<ImportEvidence<'a>> {
     let file = &caller.file;
-    // Only an unmodified file-scope single import. An anchored crate path
-    // or one ordinary external-prelude spelling is independently proven
-    // against the actual module/manifest graph, never a path guess.
-    // No curly group, glob, re-export or local import.
-    if file.scope_of.get(start).copied() != Some(0)
-        || start > 0 && !matches!(text(caller, start - 1), ";" | "}")
-    {
-        return None;
-    }
-    let prefix_token = start + 1;
-    let (prefix, mut components, mut i) = path_components(caller, prefix_token)
-        .or_else(|| external_import_components(caller, prefix_token))?;
-    let export_name = components.pop()?;
-    let original_token = i - 1;
-    let binding_token = if text(caller, i) == "as" {
-        if !identifier(caller, i + 1) {
-            return None;
-        }
-        i += 2;
-        i - 1
-    } else {
-        original_token
-    };
-    if text(caller, i) != ";" {
-        return None;
-    }
+    let export_name = text(caller, original_token);
     let id = file.declaration(binding_token)?;
     let symbol = file.symbols.get(id)?;
     let import = symbol.import.as_ref()?;
@@ -260,6 +252,130 @@ fn parse_import(caller: &Source, start: usize) -> Option<ImportEvidence<'_>> {
         components,
         export_name,
     })
+}
+
+fn parse_import(caller: &Source, start: usize) -> Option<ImportEvidence<'_>> {
+    // Only an unmodified file-scope single import. An anchored crate path
+    // or one ordinary external-prelude spelling is independently proven
+    // against the actual module/manifest graph, never a path guess.
+    // No glob, re-export or local import.
+    if !file_import_start(caller, start) {
+        return None;
+    }
+    let prefix_token = start + 1;
+    let (prefix, mut components, mut i) = path_components(caller, prefix_token)
+        .or_else(|| external_import_components(caller, prefix_token))?;
+    components.pop()?;
+    let original_token = i - 1;
+    let binding_token = if text(caller, i) == "as" {
+        if !identifier(caller, i + 1) {
+            return None;
+        }
+        i += 2;
+        i - 1
+    } else {
+        original_token
+    };
+    if text(caller, i) != ";" {
+        return None;
+    }
+    certify_import_leaf(
+        caller,
+        prefix,
+        prefix_token,
+        components,
+        original_token,
+        binding_token,
+    )
+}
+
+/// Two or more simple sibling leaves of an explicitly anchored module.
+/// A group does not prove a new module/dependency kind: every leaf feeds
+/// the same existing independent module/manifest and current-source proof
+/// as a single import. No nested groups, globs, self leaf, external group,
+/// re-export, or duplicate/uncertain import binding.
+fn parse_group_import(caller: &Source, start: usize) -> Option<Vec<ImportEvidence<'_>>> {
+    if !file_import_start(caller, start) {
+        return None;
+    }
+    let prefix_token = start + 1;
+    let prefix = text(caller, prefix_token);
+    if !matches!(prefix, "crate" | "self" | "super") {
+        return None;
+    }
+    let mut i = prefix_token + 1;
+    let mut components = Vec::new();
+    let mut only_super = prefix == "super";
+    loop {
+        if text(caller, i) != "::" {
+            return None;
+        }
+        i += 1;
+        if text(caller, i) == "{" {
+            break;
+        }
+        if only_super && text(caller, i) == "super" {
+            components.push("super");
+        } else if identifier(caller, i) {
+            only_super = false;
+            components.push(text(caller, i));
+        } else {
+            return None;
+        }
+        if components.len() > MAX_MODULE_COMPONENTS {
+            return None;
+        }
+        i += 1;
+    }
+    let open = i;
+    let close = *caller.file.mate.get(open)? as usize;
+    if close <= open
+        || caller.file.mate.get(close) != Some(&(open as u32))
+        || text(caller, close) != "}"
+        || text(caller, close + 1) != ";"
+    {
+        return None;
+    }
+    i += 1;
+    let mut leaves = Vec::new();
+    let mut names = HashSet::new();
+    let mut bindings = HashSet::new();
+    while i < close {
+        if !identifier(caller, i) || leaves.len() >= MAX_GROUP_LEAVES {
+            return None;
+        }
+        let original = i;
+        i += 1;
+        let binding = if text(caller, i) == "as" {
+            if i + 1 >= close || !identifier(caller, i + 1) {
+                return None;
+            }
+            i += 2;
+            i - 1
+        } else {
+            original
+        };
+        let leaf = certify_import_leaf(
+            caller,
+            prefix,
+            prefix_token,
+            components.clone(),
+            original,
+            binding,
+        )?;
+        if !names.insert(leaf.export_name) || !bindings.insert(leaf.binding) {
+            return None;
+        }
+        leaves.push(leaf);
+        if i == close {
+            break;
+        }
+        if text(caller, i) != "," {
+            return None;
+        }
+        i += 1; // optional final comma immediately before reciprocal close
+    }
+    (i == close && leaves.len() >= 2).then_some(leaves)
 }
 
 fn external_import_components(source: &Source, start: usize) -> Option<(&str, Vec<&str>, usize)> {
@@ -319,7 +435,15 @@ fn parse_imports(caller: &Source) -> Option<Vec<ImportEvidence<'_>>> {
             if imports.len() >= MAX_IMPORTS {
                 return None;
             }
-            imports.push(parse_import(caller, i)?);
+            if let Some(single) = parse_import(caller, i) {
+                imports.push(single);
+            } else {
+                let group = parse_group_import(caller, i)?;
+                if imports.len() + group.len() > MAX_IMPORTS {
+                    return None;
+                }
+                imports.extend(group);
+            }
         }
     }
     // The mixed/external extension is more tightly bounded than existing
@@ -654,7 +778,12 @@ fn check_go(
     let sites = super::calls::go_workspace_sites(caller, MAX_CANDIDATES);
     let local =
         super::calls::go_local_package_sites(caller, MAX_CANDIDATES.saturating_sub(sites.len()));
-    if sites.is_empty() && local.is_empty() {
+    let returns = super::go_return_arity::literal_sites(
+        &caller.file,
+        &caller.text,
+        MAX_CANDIDATES.saturating_sub(sites.len() + local.len()),
+    );
+    if sites.is_empty() && local.is_empty() && returns.is_empty() {
         return;
     }
     // One bounded current directory membership proof per pull, reused
@@ -739,6 +868,12 @@ fn check_go(
             Some(&literal_proof),
             errors,
         );
+    }
+    for site in &returns {
+        if errors.len() >= super::MAX_DIAGNOSTICS {
+            break;
+        }
+        super::calls::go_return_literal_check(caller, site, &literal_proof, errors);
     }
 }
 
@@ -1004,6 +1139,89 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_flat_grouped_import_leaves_reuse_single_binding_proof() {
+        for (code, prefix, components, bindings) in [
+            (
+                "mod math; use crate::math::{take, count}; fn f(){take(1);count(2);}",
+                "crate",
+                vec!["math"],
+                vec!["take", "count"],
+            ),
+            (
+                "mod math; use self::math::{take as call, count,}; fn f(){call(1);count(2);}",
+                "self",
+                vec!["math"],
+                vec!["call", "count"],
+            ),
+            (
+                "use super::super::{take, count as n}; fn f(){take(1);n(2);}",
+                "super",
+                vec!["super"],
+                vec!["take", "n"],
+            ),
+            (
+                "use crate::{take, count}; fn f(){take(1);count(2);}",
+                "crate",
+                vec![],
+                vec!["take", "count"],
+            ),
+        ] {
+            let caller = src("main.rs", code);
+            let imports = parse_imports(&caller).expect(code);
+            assert_eq!(imports.len(), 2, "{code}");
+            assert_eq!(import_certainty(&caller, &imports), [true, true], "{code}");
+            for (n, leaf) in imports.iter().enumerate() {
+                assert_eq!(leaf.prefix, prefix);
+                assert_eq!(leaf.components, components);
+                assert_eq!(leaf.binding, bindings[n]);
+                assert_eq!(leaf.export_name, ["take", "count"][n]);
+                let actual = (0..caller.file.tokens.len())
+                    .find_map(|i| {
+                        (text(&caller, i) == leaf.binding)
+                            .then(|| imported_candidate(&caller, i, leaf))
+                            .flatten()
+                    })
+                    .expect(code);
+                assert_eq!(actual.components, components);
+                assert_eq!(actual.export_name, leaf.export_name);
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_import_proof_refuses_unknown_or_duplicate_leaves() {
+        for code in [
+            "use crate::math::{take}; fn f(){take(1);}",
+            "use crate::math::{take, *}; fn f(){take(1);}",
+            "use crate::math::{self, take}; fn f(){take(1);}",
+            "use crate::math::{take, nested::{other}}; fn f(){take(1);}",
+            "use crate::math::{take, count as _}; fn f(){take(1);}",
+            "use crate::math::{take, take as again}; fn f(){take(1);}",
+            "use crate::math::{take, count as take}; fn f(){take(1);}",
+            "use dep_math::ops::{take, count}; fn f(){take(1);}",
+            "pub use crate::math::{take, count}; fn f(){take(1);}",
+            "fn f(){use crate::math::{take, count};take(1);}",
+            "use crate::math::{take count}; fn f(){take(1);}",
+            "use crate::math::{take, count; fn f(){take(1);}",
+            "use crate::math::{a,b,c,d,e,f,g,h,i}; fn f(){a(1);}",
+        ] {
+            let caller = src("main.rs", code);
+            assert!(parse_imports(&caller).is_none(), "{code}");
+        }
+        let caller = src(
+            "main.rs",
+            "use crate::math::{take, count}; fn f(){let take=|n:i32|n;take(1);count(2);}",
+        );
+        assert!(parse_imports(&caller).is_none());
+        let caller = src(
+            "main.rs",
+            "use crate::math::{take, count}; fn f(){let g=take;g(1);count(2);}",
+        );
+        let imports = parse_imports(&caller).unwrap();
+        assert_eq!(import_certainty(&caller, &imports), [false, true]);
+    }
+
+    #[test]
     fn relative_import_preserves_exact_anchor_and_parent_chain() {
         for (code, prefix, parts, binding) in [
             (
@@ -1177,6 +1395,7 @@ mod tests {
         let exact = resolver.own(id);
         let found = Found {
             certain: true,
+            call_derived: false,
             defs: vec![exact.clone()],
         };
         assert!(unresolved_external_import(&found, &caller, import));
@@ -1185,6 +1404,7 @@ mod tests {
         assert!(!unresolved_external_import(
             &Found {
                 certain: true,
+                call_derived: false,
                 defs: vec![wrong]
             },
             &caller,
@@ -1193,6 +1413,7 @@ mod tests {
         assert!(!unresolved_external_import(
             &Found {
                 certain: false,
+                call_derived: false,
                 defs: vec![exact.clone()]
             },
             &caller,
@@ -1201,6 +1422,7 @@ mod tests {
         assert!(!unresolved_external_import(
             &Found {
                 certain: true,
+                call_derived: false,
                 defs: vec![exact.clone(), exact]
             },
             &caller,
@@ -1285,6 +1507,7 @@ mod tests {
         let found = Found {
             defs: vec![exact.clone()],
             certain: true,
+            call_derived: false,
         };
         assert!(consistent_resolution(
             &found,
@@ -1315,14 +1538,17 @@ mod tests {
             Found {
                 defs: vec![other],
                 certain: true,
+                call_derived: false,
             },
             Found {
                 defs: vec![exact.clone(), exact.clone()],
                 certain: true,
+                call_derived: false,
             },
             Found {
                 defs: vec![exact],
                 certain: false,
+                call_derived: false,
             },
         ] {
             assert!(!consistent_resolution(

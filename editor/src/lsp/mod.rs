@@ -10,6 +10,7 @@
 //! サーバーは、扱うファイルを最初に開いたときに起動する。フォルダーを開いていなければ起動しない。
 //! サーバーはプロジェクトのプログラムを実行するので、信頼されていないフォルダーでも起動しない(`trust`)。
 mod discover;
+pub(crate) mod external;
 mod features;
 pub(crate) use features::{FeatureKind, FeatureRow, FeatureEdit, parse_rows, parse_edit, parse_actions, checked_ranges, checked_position, strict_local_uri};
 mod kotlin;
@@ -306,6 +307,8 @@ pub struct LanguageService {
     scope: scope::DocumentScope,
     ctx: Option<egui::Context>,
     specs: Specs,
+    external: external::ExternalServers,
+    switch_retiring: BTreeSet<ServerKind>,
     servers: BTreeMap<ServerKind, Server>,
     /// 前の同種サーバーの停止が済むまでは、次を起動しない。
     retiring: BTreeMap<ServerKind, Retirement>,
@@ -345,6 +348,8 @@ impl Default for LanguageService {
             ctx: None,
             // テストでは、明示しない限りサーバーを探さない(起動もしない)。
             specs: Specs { wanted: !cfg!(test), ..Specs::default() },
+            external: Default::default(),
+            switch_retiring: BTreeSet::new(),
             servers: BTreeMap::new(),
             retiring: BTreeMap::new(),
             slots: BTreeMap::new(),
@@ -402,11 +407,86 @@ impl LanguageService {
         self.receive_specs();
     }
 
+    fn route(&self, path: &Path) -> Option<(ServerKind, &'static str)> {
+        let (family, language) = language_of(path)?;
+        let kind = if external::key(family).is_some_and(|key| self.external.contains_key(key)) {
+            family
+        } else { ServerKind::Rx };
+        Some((kind, language))
+    }
+
+    /// Apply only the global settings supplied by App, never project files.
+    /// A changed external provider is retired before replacement. The shared
+    /// rx-lsp worker remains active for other bundled documents.
+    pub(crate) fn configure_external(&mut self, choices: &external::ExternalServers) -> bool {
+        if self.external == *choices { return false; }
+        let changed: BTreeSet<_> = external::PROVIDERS.iter().filter_map(|(key, _, kind)| {
+            (self.external.get(*key) != choices.get(*key)).then_some(*kind)
+        }).collect();
+        if changed.is_empty() { return false; }
+        let moved: Vec<_> = self.docs.iter().filter_map(|(key, doc)| {
+            let (family, _) = language_of(&doc.path)?;
+            changed.contains(&family).then_some((key.clone(), doc.path.clone()))
+        }).collect();
+        // Pending bundled work can refer to a moved document even when its
+        // completion resolve has no document URI. Cancel it conservatively;
+        // no other bundled documents or worker are closed.
+        if moved.iter().any(|(key, _)| self.docs[key].kind == ServerKind::Rx)
+            && let Some(server) = self.servers.get_mut(&ServerKind::Rx) {
+            for (id, pending) in std::mem::take(&mut server.pending) {
+                server.link.notify("$/cancelRequest", json!({"id":id}));
+                self.events.push(pending.request.empty(id));
+            }
+        }
+        let moved_bundled = moved.iter().any(|(key, _)| self.docs[key].kind == ServerKind::Rx);
+        for (_, path) in &moved {
+            // App resynchronizes current buffers; didClose cancels any current pull.
+            self.did_close(path);
+        }
+        if moved_bundled && !self.docs.values().any(|doc| doc.kind == ServerKind::Rx) {
+            if let Some(server) = self.servers.remove(&ServerKind::Rx) {
+                self.retire_server(ServerKind::Rx, server);
+            }
+            if self.retiring.contains_key(&ServerKind::Rx) { self.switch_retiring.insert(ServerKind::Rx); }
+        }
+        for &kind in &changed {
+            if let Some(server) = self.servers.remove(&kind) {
+                self.retire_server(kind, server);
+            }
+            if self.retiring.contains_key(&kind) { self.switch_retiring.insert(kind); }
+            self.slots.remove(&kind);
+            self.specs.found.remove(&kind);
+        }
+        self.external = choices.iter().filter(|(key, _)| external::PROVIDERS.iter().any(|(id, _, _)| key.as_str() == *id))
+            .map(|(key, value)| (key.clone(), value.clone())).collect();
+        for &kind in &changed {
+            if let Some(choice) = external::key(kind).and_then(|key| self.external.get(key)) {
+                self.specs.found.insert(kind, ServerSpec { kind, managed:false, name:external::name(kind),
+                    program:process::Program { program:PathBuf::from(&choice.path), args:choice.args.clone(), env:Vec::new() } });
+            }
+        }
+        // Closed diagnostics must also follow the new ownership policy.
+        let external = &self.external;
+        self.diagnostics.retain(|_, file| language_of(&file.path).is_none_or(|(family, _)| {
+            !changed.contains(&family) && !changed.contains(&file.kind)
+                && (!external::key(family).is_some_and(|key| external.contains_key(key)) || file.kind == family)
+        }));
+        self.recount();
+        self.events.push(LspEvent::Diagnostics);
+        self.status = None;
+        self.asked.set(None);
+        self.blocked = None;
+        self.trust_review = None;
+        if let Some(ctx) = &self.ctx { ctx.request_repaint(); }
+        true
+    }
+
     fn receive_specs(&mut self) {
         if let Some(rx) = &self.specs.searching
             && let Ok(found) = rx.try_recv()
         {
-            self.specs.found = found.into_iter().map(|s| (s.kind, s)).collect();
+            self.specs.found.remove(&ServerKind::Rx);
+            self.specs.found.extend(found.into_iter().map(|s| (s.kind, s)));
             self.specs.searching = None;
         }
     }
@@ -421,8 +501,8 @@ impl LanguageService {
         if !self.enabled || self.root.is_none() {
             return false;
         }
-        if language_of(path).is_none() || !discover::rx_path(path) { return false; }
-        let kind = ServerKind::Rx;
+        let Some((kind, _)) = self.route(path) else { return false; };
+        if !discover::rx_path(path) { return false; }
         if !self.specs.found.contains_key(&kind) || !self.scope.contains_cached(path) {
             return false;
         }
@@ -485,9 +565,8 @@ impl LanguageService {
     }
 
     pub fn did_open(&mut self, path: &Path, version: i32, text: &str) -> bool {
-        let Some((_, language)) = language_of(path) else { return false };
+        let Some((kind, language)) = self.route(path) else { return false };
         if !discover::rx_path(path) { return false; }
-        let kind = ServerKind::Rx;
         if !self.scope.contains_now(path) { return false; }
         let key = text::key(path);
         if self.docs.contains_key(&key) {
@@ -523,7 +602,7 @@ impl LanguageService {
     }
 
     fn send_open(&mut self, key: &str) {
-        if !self.trusted() { return; }
+        if !self.trusted() || !self.switch_retiring.is_empty() { return; }
         let Some(doc) = self.docs.get_mut(key) else { return };
         let Some(server) = self.servers.get(&doc.kind).filter(|s| s.ready) else { return };
         if doc.opened == Some(server.generation) || !self.scope.contains_now(&doc.path) {
@@ -690,7 +769,7 @@ impl LanguageService {
 
     /// 開いているファイルに対応するサーバーを、まだなければ起動する。
     fn ensure_servers(&mut self) {
-        if !self.enabled || !self.trusted() {
+        if !self.enabled || !self.trusted() || !self.switch_retiring.is_empty() {
             return;
         }
         let kinds: BTreeSet<ServerKind> = self.docs.values().map(|d| d.kind).collect();
@@ -728,9 +807,13 @@ impl LanguageService {
         let options = Value::Null;
         let settings = json!({});
         self.generation += 1;
-        let initialize = protocol::initialize_params(&root, options, pull_kind(kind));
+        let mut initialize = protocol::initialize_params(&root, options, pull_kind(kind));
+        if kind != ServerKind::Rx {
+            // Only the bundled worker receives RustCode's bounded index watcher.
+            initialize["capabilities"]["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"] = false.into();
+        }
         let request = process::LaunchRequest {
-            kind, program, managed: spec.managed, cwd: root, canonical_root, trust: self.trust.clone(), initialize, settings,
+            kind, program, managed: spec.managed, external_approval: external::key(kind).and_then(|key| self.external.get(key)).cloned(), cwd: root, canonical_root, trust: self.trust.clone(), initialize, settings,
         };
         let link = process::launch(request, self.generation, self.sender.clone(), ctx);
         self.slots.entry(kind).or_default().name = name;
@@ -791,6 +874,12 @@ impl LanguageService {
                 true
             }
         });
+        let switching = !self.switch_retiring.is_empty();
+        self.switch_retiring.retain(|kind| self.retiring.contains_key(kind));
+        if switching && self.switch_retiring.is_empty() {
+            let keys: Vec<_> = self.docs.keys().cloned().collect();
+            for key in keys { self.send_open(&key); }
+        }
         for kind in disconnected {
             if let Some(spec) = self.specs.found.get(&kind) {
                 let slot = self.slots.entry(kind).or_default();
@@ -816,6 +905,7 @@ impl LanguageService {
         for (kind, server) in std::mem::take(&mut self.servers) {
             self.retire_server(kind, server);
         }
+        if !self.external.is_empty() { self.switch_retiring.extend(self.retiring.keys().copied()); }
         self.slots.clear();
         self.diagnostics.clear();
         self.counts = (0, 0);
@@ -1262,6 +1352,12 @@ impl LanguageService {
     fn publish(&mut self, kind: ServerKind, params: &Value, disk: Option<String>) {
         let Some(path) = params["uri"].as_str().and_then(text::uri_to_path) else { return };
         let key = text::key(&path);
+        // An old bundled worker may still report closed-file diagnostics after
+        // a successful provider switch. Only the current route owns those.
+        if !self.external.is_empty() && (self.route(&path).is_none_or(|(owner, _)| owner != kind)
+            || (kind != ServerKind::Rx && !self.scope.contains_now(&path))) {
+            return;
+        }
         // 別の言語サーバーが、開いている文書の版や診断を上書きしないようにする。
         if self.docs.get(&key).is_some_and(|doc| doc.kind != kind) {
             return;

@@ -130,11 +130,13 @@ fn grouped_regex_close(prefix: &str, rhs: &str, groups: usize) -> Option<usize> 
     let operand = left.trim_end_matches([' ', '\t']);
     let simple_variable = |word: &str| {
         word.strip_prefix('$').is_some_and(|raw| {
-            let name = raw
-                .strip_prefix('{')
-                .and_then(|n| n.strip_suffix('}'))
-                .unwrap_or(raw);
-            name.chars().next().is_some_and(name_start) && name.chars().all(name_part)
+            let braced = raw.strip_prefix('{').and_then(|n| n.strip_suffix('}'));
+            let name = braced.unwrap_or(raw);
+            (name.chars().next().is_some_and(name_start) && name.chars().all(name_part))
+                || (name.len() <= if braced.is_some() { 10 } else { 1 }
+                    && !name.is_empty()
+                    && name.bytes().all(|b| b.is_ascii_digit()))
+                || matches!(name, "?" | "#" | "$" | "!" | "-")
         })
     };
     let plain = if operand.starts_with('$') {
@@ -2337,6 +2339,11 @@ prepare
             r#"[[ ( "$x" =~ a) ]]"#,
             r#"[[ ( "${x}" =~ a) ]]"#,
             "[[ ( ${x} =~ a) ]]",
+            r#"[[ ( "$1" =~ a) ]]"#,
+            "[[ ( ${10} =~ a) ]]",
+            r#"[[ ( "${10}" =~ (a|b)) ]]"#,
+            r#"[[ ( "$?" =~ ^[[:digit:]]+$) ]]"#,
+            "[[ ( $# =~ [[:digit:]]+) ]]",
             r#"[[ ( "${_abc09}" =~ (a|b)) ]]"#,
             r#"[[ ( "日本語🌱" =~ a) ]]"#,
             "[[ ( '日本語 + 💡' =~ a) ]]",
@@ -2398,6 +2405,10 @@ prepare
             ("[[ ( x ", " a) ]]", 2),
             ("[[ (( x ", " a) ]]", 2),
             ("[[ ( x ", " a)) ]]", 1),
+            ("[[ ( $10 ", " a) ]]", 1),
+            ("[[ ( $@ ", " a) ]]", 1),
+            ("[[ ( $* ", " a) ]]", 1),
+            ("[[ ( ${x[1]} ", " a) ]]", 1),
             ("[[ ( x ", " a) && y == z ]]", 1),
             ("[[ ( x ", " a) || y == z ]]", 1),
             ("[[ ( x ", " a) ]]extra", 1),

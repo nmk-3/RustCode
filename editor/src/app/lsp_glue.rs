@@ -62,6 +62,12 @@ fn version(revision: u64) -> i32 {
 
 impl App {
     pub(crate) fn lsp_frame(&mut self, ctx: &egui::Context, requests: IntelRequests, ui_action: bool) {
+        if self.lsp.configure_external(&self.settings.external_lsp_servers) {
+            self.lsp_glue.synced.clear();
+            self.lsp_glue.pending.values_mut().for_each(|p| p.cancelled = true);
+            self.lsp_glue.feature = None;
+            self.lsp_glue.outline.clear();
+        }
         self.lsp.configure(self.settings.lsp_enabled, self.explorer.root(), ctx);
         if let Some(batch) = self.explorer.take_lsp_watch(ctx) {
             if batch.rescan {

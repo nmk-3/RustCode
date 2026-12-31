@@ -226,10 +226,20 @@ impl<'a> Cursor<'a> {
                 }
                 let name = &self.text[start..self.pos];
                 if element {
-                    return ["before", "after"]
-                        .iter()
-                        .any(|word| word.eq_ignore_ascii_case(name))
-                        .then_some(true);
+                    return [
+                        "before",
+                        "after",
+                        "marker",
+                        "placeholder",
+                        "selection",
+                        "first-line",
+                        "first-letter",
+                        "file-selector-button",
+                        "backdrop",
+                    ]
+                    .iter()
+                    .any(|word| word.eq_ignore_ascii_case(name))
+                    .then_some(true);
                 }
                 if allow_function && self.peek() == Some(b'(') {
                     self.pos += 1;
@@ -265,6 +275,15 @@ impl<'a> Cursor<'a> {
                     "read-write",
                     "placeholder-shown",
                     "indeterminate",
+                    "default",
+                    "defined",
+                    "fullscreen",
+                    "in-range",
+                    "out-of-range",
+                    "user-valid",
+                    "user-invalid",
+                    "modal",
+                    "popover-open",
                 ]
                 .iter()
                 .any(|word| word.eq_ignore_ascii_case(name))
@@ -281,7 +300,8 @@ impl<'a> Cursor<'a> {
 
     /// Only flat compound-selector argument lists (no nested functions,
     /// descendant/combinator grammar, pseudo-elements), and compact
-    /// ordinary nth formulas. All selector bytes remain untouched.
+    /// ordinary nth formulas (including whitespace around the offset).
+    /// All selector bytes remain untouched.
     fn pseudo_function(&mut self, name: &str) -> bool {
         self.skip_space();
         if ["is", "not", "where"]
@@ -320,8 +340,14 @@ impl<'a> Cursor<'a> {
         let digits = self.digits();
         let n = self.take(b'n') || self.take(b'N');
         if n {
-            if (self.take(b'+') || self.take(b'-')) && !self.digits() {
-                return false;
+            // CSS An+B permits whitespace around the signed B offset,
+            // but never between the coefficient and n or between digits.
+            self.skip_space();
+            if self.take(b'+') || self.take(b'-') {
+                self.skip_space();
+                if !self.digits() {
+                    return false;
+                }
             }
         } else if !digits {
             self.pos = start;
@@ -710,6 +736,13 @@ mod tests {
             ".item:hover:active",
             "::before",
             "a::after, .item:checked",
+            "li::marker",
+            "input::placeholder",
+            "::selection",
+            "input::file-selector-button",
+            "dialog:modal::backdrop",
+            ":popover-open",
+            "input:out-of-range:user-invalid",
         ] {
             let src = format!("{selector}{{color:red}}");
             let out = format!("{selector} {{\n  color: red\n}}");
@@ -735,6 +768,10 @@ mod tests {
             "li:NTH-LAST-CHILD(-n+3)",
             "span:nth-of-type(odd)",
             "a:nth-last-of-type(+2)",
+            "li:nth-child(2n + 1)",
+            "li:nth-child(2n- 1)",
+            "li:nth-child(2n +1)",
+            "li:nth-child(-n - 2)",
         ] {
             let src = format!("{selector}{{color:red}}");
             let expected = format!("{selector} {{\n  color: red\n}}");
@@ -826,6 +863,10 @@ mod tests {
             "a:is(:not(.x)){x:0}",
             "a:where(::before){x:0}",
             "a:nth-child(2n+){x:0}",
+            "a:nth-child(2 n + 1){x:0}",
+            "a:nth-child(2n + 1 2){x:0}",
+            "a:nth-child(2n 1){x:0}",
+            "a:nth-child(2n + -1){x:0}",
             "a:nth-child(2n of .x){x:0}",
             "a:has(+b){x:0}",
             "a:unknown{x:0}",

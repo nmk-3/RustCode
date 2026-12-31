@@ -1,6 +1,20 @@
 //! LSP requests about ordinary code.
+#[path = "c_rename.rs"]
+mod c_rename;
+#[path = "go_stdlib.rs"]
+mod go_stdlib;
+#[path = "java_qualified.rs"]
+mod java_qualified;
+#[path = "json_schema.rs"]
+mod json_schema;
+#[path = "rust_outline.rs"]
+mod rust_outline;
+#[path = "signature_presentation.rs"]
+mod signature_presentation;
+#[path = "signature_swift.rs"]
+mod signature_swift;
 use super::{
-    builtins,
+    builtin_members, builtins,
     index::{
         go_package, key, read_text, text_stamp, uri_to_path, Index, Lines, Shared, Source,
         WORKSPACE_SEMANTIC_SUPPORTED,
@@ -10,12 +24,14 @@ use super::{
     resolve::{
         exports, html_path_key, member_op, segments, shares_globals, Def, Receiver, Resolver,
     },
+    web,
 };
 use crate::scan::Lang;
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    cmp::Ordering,
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
     mem::size_of,
     sync::{Arc, Weak},
     time::Duration,
@@ -41,6 +57,8 @@ pub struct Code {
     // checked again at lookup; edits/close evict only the affected key.
     local_pull: RefCell<VecDeque<LocalPull>>,
     pub flat_symbols: bool,
+    pub completion_insert_replace: bool,
+    pub signature_label_offsets: bool,
     // Cargo manifests may be opened with an unsupported language ID. Keep
     // URI-only lifecycle evidence separate from the source/index model.
     open_manifests: HashSet<String>,
@@ -458,16 +476,23 @@ impl Code {
                 super::semantic::add_workspace_diagnostics(&index, s, &self.open, &mut semantic);
             }
         }
+        let comma = super::quickfix::candidate(s);
         s.file
             .errors
             .iter()
             .chain(semantic.iter())
             .take(super::semantic::MAX_DIAGNOSTICS)
             .map(|(at, message)| {
-                json!({
+                let mut item = json!({
                     "range":span(range_of(s, *at)),
                     "message":message,"severity":1,"source":"rx-lsp"
-                })
+                });
+                if comma.is_some_and(|candidate| candidate.issue == *at)
+                    && message == web::MISSING_COMMA_MESSAGE
+                {
+                    item["code"] = json!(super::quickfix::CODE);
+                }
+                item
             })
             .collect()
     }
@@ -491,8 +516,32 @@ impl Code {
             "textDocument/documentSymbol" => |c, s, _| Ok(c.document_symbols(s)),
             "textDocument/foldingRange" => |_, s, _| Ok(folding(s)),
             "textDocument/selectionRange" => |_, s, p| selection(s, p),
-            "textDocument/completion" => |c, s, p| at(p).map(|p2| c.completion(s, p2, p)),
-            "textDocument/signatureHelp" => |c, s, p| at(p).map(|p| c.signature(s, p)),
+            "textDocument/completion" => |c, s, p| {
+                let position = at(p)?;
+                let offset = s
+                    .lines
+                    .checked_offset(&s.text, position.line, position.character)
+                    .ok_or_else(|| {
+                        (
+                            INVALID,
+                            "Expected an exact UTF-16 completion position".into(),
+                        )
+                    })?;
+                Ok(c.completion(s, offset, p))
+            },
+            "textDocument/signatureHelp" => |c, s, p| {
+                let position = at(p)?;
+                let offset = s
+                    .lines
+                    .checked_offset(&s.text, position.line, position.character)
+                    .ok_or_else(|| {
+                        (
+                            INVALID,
+                            "Expected an exact UTF-16 signature position".into(),
+                        )
+                    })?;
+                Ok(c.signature(s, offset))
+            },
             "textDocument/definition" => |c, s, p| at(p).map(|p| c.definition(s, p)),
             "textDocument/typeDefinition" => |c, s, p| at(p).map(|p| c.type_definition(s, p)),
             "textDocument/implementation" => |c, s, p| at(p).map(|p| c.implementation(s, p)),
@@ -513,6 +562,13 @@ impl Code {
 
     fn definition(&self, s: &Source, at: Position) -> Value {
         let offset = at.offset(s);
+        if s.file.lang == Lang::Json
+            && s.lines.checked_offset(&s.text, at.line, at.character) == Some(offset)
+        {
+            if let Some(target) = json_schema::definition(s, offset) {
+                return json!([{"uri":s.uri,"range":span(range_of(s,target))}]);
+            }
+        }
         let index = self.shared.wait(SCAN_WAIT);
         let r = Resolver::new(&index, s);
         if let Some(fragment) = s
@@ -592,6 +648,12 @@ impl Code {
             return Value::Null;
         };
         let mut defs = r.resolve(i).defs;
+        if defs.is_empty() && s.lines.checked_offset(&s.text, at.line, at.character) == Some(offset)
+        {
+            if let Some(witness) = java_qualified::definition(&index, &self.open, s, i) {
+                defs.push(witness);
+            }
+        }
         if defs.is_empty() && s.file.roles.get(&(i as u32)) == Some(&Role::Shorthand) {
             defs = r.keyed(i, s.file.text(&s.text, i), 0).defs;
         }
@@ -607,11 +669,15 @@ impl Code {
             return Value::Null;
         };
         let mut out = Vec::new();
-        for d in r.resolve(i).defs {
+        let found = r.resolve(i);
+        if found.call_derived {
+            return json!([]);
+        }
+        for d in found.defs {
             let Some(symbol) = &d.symbol else { continue };
             if symbol.kind.is_type() {
                 out.push(location(&d));
-            } else if let Some(t) = r.value_type(symbol, 0) {
+            } else if let Some(t) = r.value_type_def(&d, 0) {
                 out.extend(r.types(&t).iter().map(location));
             }
         }
@@ -667,6 +733,101 @@ impl Code {
         out.into()
     }
 
+    /// A missing or uncertain dotted Java type reference can still be an
+    /// occurrence of the type or constructor being renamed. This is a
+    /// completeness veto, not an identity or a new navigation target.
+    /// The ordinary resolver remains authoritative for known references.
+    fn unresolved_java_qualified_type(
+        index: &Index,
+        s: &Source,
+        i: usize,
+        targets: &[Def],
+    ) -> bool {
+        let f = &s.file;
+        if f.lang != Lang::Java
+            || i < 2
+            || f.text(&s.text, i - 1) != "."
+            || f.declaration(i).is_some()
+            || f.aliased.contains_key(&(i as u32))
+        {
+            return false;
+        }
+        let typed = f.roles.get(&(i as u32)) == Some(&Role::Type);
+        let qualifier = matches!(f.text(&s.text, i + 1), "." | "::");
+        if !typed && !qualifier {
+            return false;
+        }
+        // Recover at most the parser's bounded number of plain dotted
+        // segments. A generic or unrecognizable type prefix lacks proof;
+        // an expression qualifier needs positive package spelling.
+        let mut parts = Vec::new();
+        let mut at = i;
+        let mut prefix = None;
+        while at >= 2 && f.text(&s.text, at - 1) == "." {
+            at -= 2;
+            let segment = f.text(&s.text, at);
+            if parts.len() >= 20
+                || f.tokens[at].kind != Tk::Ident
+                || segment.is_empty()
+                || segment.len() > 128
+                || !segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                || keywords(Lang::Java).contains(&segment)
+            {
+                parts.clear();
+                break;
+            }
+            parts.push(segment);
+        }
+        if !parts.is_empty() {
+            parts.reverse();
+            prefix = Some(parts.join("."));
+        }
+        targets.iter().any(|d| {
+            let Some(sym) = &d.symbol else {
+                return false;
+            };
+            if sym.name.as_ref() != f.text(&s.text, i)
+                || !(sym.kind.is_type() || sym.kind == Kind::Constructor)
+            {
+                return false;
+            }
+            if sym.repeats_type()
+                && targets.iter().any(|t| {
+                    t.key == d.key
+                        && t.symbol
+                            .as_ref()
+                            .is_some_and(|ty| ty.kind.is_type() && ty.name == sym.name)
+                })
+            {
+                // The corresponding type target handles the veto.
+                return false;
+            }
+            let entry = index.entries.get(&d.key);
+            // The enclosing-class spelling alone cannot prove a
+            // constructor's nominal scope when another nested type has
+            // that name. An actual type target supplies this evidence.
+            let top_level = sym.kind.is_type() && sym.container.is_empty();
+            if top_level {
+                if let Some((path, package)) = prefix.as_deref().zip(
+                    entry
+                        .filter(|e| e.lang == Lang::Java && !e.namespace.is_empty())
+                        .map(|e| e.namespace.as_ref()),
+                ) {
+                    // A top-level type cannot be selected under a different
+                    // package spelling. This uses existing target namespace
+                    // evidence, not a guessed identity of the other path.
+                    return path == package;
+                }
+            }
+            // No known package spelling for a top-level type, or a nested
+            // type with unresolved ownership: avoid guessing an annotation
+            // or construction target. No general receiver-field veto.
+            typed
+        })
+    }
+
     /// Occurrences of the declarations `targets` in one file.
     fn hits(&self, index: &Index, s: &Source, targets: &[Def], out: &mut Vec<Hit>) -> bool {
         let r = Resolver::new(index, s);
@@ -688,7 +849,8 @@ impl Code {
             .map(|d| &*d.name)
             .collect();
         let is_target = |d: &Def| targets.iter().any(|t| t.same(d));
-        let mut complete = true;
+        let mut complete = !c_rename::opaque_target_mention(s, targets, &names);
+        let mut c_hit_proof = None;
         // A constructor spelling belongs to the type being renamed, not
         // to a separate callable. The resolver has already linked the type
         // at this token; other unresolved candidates still block rename.
@@ -824,6 +986,22 @@ impl Code {
                 continue;
             }
             if !names.contains(bare) && !aliases.contains(bare) && !ruby_setters.contains(bare) {
+                // PHP methods are case-insensitive. Do not silently skip
+                // a differently-cased member use during a declaration-side
+                // rename, even when its receiver (including a relative
+                // static-return marker) cannot be resolved. This is a veto,
+                // not authority to edit a spelling or a dynamic target.
+                if s.file.lang == Lang::Php
+                    && (i > 0 && member_op(Lang::Php, s.file.text(&s.text, i - 1))
+                        || s.file.roles.get(&(i as u32)) == Some(&Role::Member))
+                    && targets.iter().any(|d| {
+                        d.symbol.as_ref().is_some_and(|os| {
+                            os.kind == Kind::Method && os.name.eq_ignore_ascii_case(bare)
+                        })
+                    })
+                {
+                    complete = false;
+                }
                 continue;
             }
             if s.file.roles.get(&(i as u32)) == Some(&Role::Uncertain)
@@ -836,6 +1014,25 @@ impl Code {
             }
             let short = s.file.roles.get(&(i as u32)) == Some(&Role::Shorthand);
             let mut found = r.resolve(i);
+            if (!found.certain || found.defs.is_empty())
+                && Self::unresolved_java_qualified_type(index, s, i, targets)
+            {
+                complete = false;
+            }
+            // An unresolved deferred receiver may still name one of the
+            // selected members. Do not silently omit it from a rename.
+            if found.call_derived
+                && targets.iter().any(|d| {
+                    d.symbol.as_ref().is_some_and(|sym| {
+                        (sym.kind == Kind::Parameter
+                            && s.file.roles.get(&(i as u32)) == Some(&Role::Member))
+                            || !sym.container.is_empty()
+                            || matches!(sym.kind, Kind::Field | Kind::Method | Kind::Constructor)
+                    })
+                })
+            {
+                complete = false;
+            }
             if s.file.lang == Lang::Ruby
                 && !ruby_coupled.is_empty()
                 && i > 0
@@ -872,7 +1069,10 @@ impl Code {
                     key: s.key.clone(),
                     uri: s.uri.clone(),
                     range: range_of(s, (t.end - bare.len() as u32, t.end)),
-                    certain: found.certain && found.defs.iter().all(covered),
+                    certain: found.certain
+                        && found.defs.iter().all(covered)
+                        && *c_hit_proof
+                            .get_or_insert_with(|| c_rename::hit_is_proven(index, s, targets)),
                     declares,
                     writes: declares || matches!(next, "=" | ":=" | "+=" | "-=" | "++" | "--"),
                     shorthand,
@@ -930,7 +1130,18 @@ impl Code {
                         && (t.name.starts_with('@')
                             && text.contains(t.name.trim_start_matches('@'))
                             || t.name.ends_with('=') && text.contains(t.name.trim_end_matches('=')))
-            });
+            }) || e.lang == Lang::Php
+                && targets
+                    .iter()
+                    .any(|t| t.symbol.as_ref().is_some_and(|s| s.kind == Kind::Method))
+                && {
+                    // Closed-file prefilter must also retain case variants
+                    // for the PHP member-use completeness veto above.
+                    let folded = text.to_ascii_lowercase();
+                    targets.iter().filter_map(|t| t.symbol.as_ref()).any(|t| {
+                        t.kind == Kind::Method && folded.contains(&t.name.to_ascii_lowercase())
+                    })
+                };
             if mentions {
                 if let Some(other) = Source::new(e.uri.clone(), e.lang, text) {
                     complete &= self.hits(index, &other, targets, &mut out);
@@ -1030,6 +1241,9 @@ impl Code {
                 .as_ref()
                 .is_some_and(|sym| resolver.ambiguous_clike_symbol(sym))
         }) {
+            return Vec::new();
+        }
+        if !c_rename::group_is_proven(self, index, s, &targets) {
             return Vec::new();
         }
         if s.file.lang == Lang::Go
@@ -1391,8 +1605,13 @@ impl Code {
                 "呼び出し側の引数ラベルをすべて確認できないため、名前を変更しません".into(),
             );
         }
+        let initial_targets = targets.len();
         if let Some(reason) = self.overridden(&index, s, &mut targets) {
             return fail(reason);
+        }
+        if initial_targets != targets.len() && !c_rename::group_is_proven(self, &index, s, &targets)
+        {
+            return fail("C/C++の宣言と実装の対応を確認できないため、名前を変更しません".into());
         }
         let first = targets[0].symbol.as_ref().unwrap();
         let old = &*first.name;
@@ -1951,11 +2170,73 @@ impl Code {
 
     pub fn hover(&self, params: &Value) -> Option<Value> {
         let s = self.source(params["textDocument"]["uri"].as_str()?)?;
-        let offset = at(params).ok()?.offset(s);
+        let position = at(params).ok()?;
+        let offset = position.offset(s);
+        // The Bash parser already marks literal relative source operands for
+        // read-only navigation. This is a lexical hint, not evidence that
+        // the target exists, that a command executes, or what its cwd is.
+        if s.file.lang == Lang::Bash
+            && s.lines
+                .checked_offset(&s.text, position.line, position.character)
+                == Some(offset)
+        {
+            if let Some((range, path)) = s.file.links.iter().find(|(range, path)| {
+                if !(range.0 <= offset && offset < range.1)
+                    || path.len() > 512
+                    || !path.bytes().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'/' | b'.' | b'_' | b'-')
+                    })
+                    || !(path.starts_with("./") || path.starts_with("../"))
+                {
+                    return false;
+                }
+                // A complete unquoted or simply quoted operand; no expansion,
+                // escaping, concatenated word segments or recovered text.
+                s.text
+                    .get(range.0 as usize..range.1 as usize)
+                    .is_some_and(|raw| {
+                        raw == &**path
+                            || raw.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))
+                                == Some(&**path)
+                            || raw.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+                                == Some(&**path)
+                    })
+            }) {
+                return Some(json!({
+                    "contents":{"kind":"plaintext","value":format!(
+                        "Bash source-path candidate: {path}\nRelative paths depend on the working directory at runtime. Editor navigation is a candidate only; the target and execution are not verified.")},
+                    "range":span(range_of(s, *range))
+                }));
+            }
+        }
         let i = s.file.token_at(offset)?;
         let index = self.shared.wait(Duration::from_secs(2));
         let r = Resolver::new(&index, s);
         let found = r.resolve(i);
+        // Catalogued standard package members are informational hover results,
+        // never synthetic declaration or navigation targets. Keep positively
+        // resolved workspace definitions ahead of a static suggestion.
+        if (!found.certain || found.defs.is_empty())
+            && i >= 2
+            && s.file.text(&s.text, i - 1) == "."
+            && s.lines
+                .checked_offset(&s.text, position.line, position.character)
+                .is_some()
+        {
+            if let Some((path, entries)) = go_stdlib::package(s, &r, i - 2) {
+                if let Some(api) = entries
+                    .iter()
+                    .find(|entry| entry.name == s.file.text(&s.text, i))
+                {
+                    let t = s.file.tokens[i];
+                    return Some(json!({
+                        "contents":{"kind":"plaintext","value":format!(
+                            "{}\n\nGo standard package {} (curated API). {}", api.signature, path, api.summary)},
+                        "range":span(range_of(s, (t.start, t.end)))
+                    }));
+                }
+            }
+        }
         let mut parts = Vec::new();
         for d in found.defs.iter().take(3) {
             let Some(symbol) = &d.symbol else {
@@ -1990,11 +2271,37 @@ impl Code {
             }
             parts.push(part);
         }
+        // Known local definitions stay first. For an exact literal receiver a
+        // standard hint may precede uncertain, broad name-only candidates.
+        // It is never added to the resolver or used for navigation/rename.
+        let standard = if parts.is_empty() || !found.certain {
+            at(params)
+                .ok()
+                .and_then(|p| s.lines.checked_offset(&s.text, p.line, p.character))
+                .and_then(|_| builtin_members::for_member(s, &r, i, s.file.lang_at(offset)))
+                .and_then(|table| {
+                    table
+                        .members
+                        .iter()
+                        .find(|m| m.name == s.file.text(&s.text, i))
+                        .map(|member| table.documentation(member))
+                })
+        } else {
+            None
+        };
+        if found.call_derived && !parts.is_empty() {
+            parts.insert(
+                0,
+                "明示された戻り値の型に基づく候補（名前変更には使用しません）".into(),
+            );
+        } else if !found.certain && !parts.is_empty() {
+            parts.insert(0, "候補（型は確認できていません）".into());
+        }
+        if let Some(standard) = standard {
+            parts.insert(0, standard);
+        }
         if parts.is_empty() {
             return None;
-        }
-        if !found.certain {
-            parts.insert(0, "候補（型は確認できていません）".into());
         }
         let t = s.file.tokens[i];
         Some(json!({
@@ -2003,8 +2310,7 @@ impl Code {
         }))
     }
 
-    fn signature(&self, s: &Source, at: Position) -> Value {
-        let offset = at.offset(s);
+    fn signature(&self, s: &Source, offset: u32) -> Value {
         let f = &s.file;
         let mut i = f.tokens.partition_point(|t| t.start < offset);
         let mut commas = 0;
@@ -2031,7 +2337,18 @@ impl Code {
         }
         let index = self.shared.lock();
         let r = Resolver::new(&index, s);
-        let mut defs = r.resolve(open - 1).defs;
+        let commas =
+            signature_presentation::nested_generic_argument_slots(s, &r, open, offset, commas);
+        let found = r.resolve(open - 1);
+        if (!found.certain || found.defs.is_empty()) && s.file.lang == Lang::Go {
+            if let Some(result) =
+                go_stdlib::signature(s, &r, open, offset, self.signature_label_offsets)
+            {
+                return result;
+            }
+        }
+        let exact_call = found.certain && found.defs.len() == 1;
+        let mut defs = found.defs;
         let types: Vec<Box<str>> = defs
             .iter()
             .filter_map(|d| d.symbol.as_ref())
@@ -2044,6 +2361,20 @@ impl Code {
                 }
             })
             .collect();
+        let python_call = if s.file.lang == Lang::Python && exact_call {
+            if types.len() == 1 && types[0].as_ref() == f.text(&s.text, open - 1) {
+                signature_presentation::PythonCall::Instance
+            } else {
+                signature_presentation::python_call(s, &r, open)
+            }
+        } else {
+            signature_presentation::PythonCall::Unknown
+        };
+        let named_argument = if exact_call && types.is_empty() {
+            signature_presentation::named_argument(s, open, offset)
+        } else {
+            None
+        };
         if !types.is_empty() {
             defs = r
                 .members(&types, None)
@@ -2055,30 +2386,100 @@ impl Code {
                 .collect();
         }
         let mut signatures = Vec::new();
+        let mut active_parameters = Vec::new();
         for d in defs.iter().take(10) {
             let Some(symbol) = d.symbol.as_ref() else {
                 continue;
             };
             let Some(args) = symbol.args else { continue };
-            let Some((params, doc)) = self.with(&d.key, &d.uri, |o| {
-                (split_parameters(o, args), documentation(o, symbol))
+            let Some((params, rest, python, named_active, doc)) = self.with(&d.key, &d.uri, |o| {
+                let named = named_argument.filter(|_| {
+                    d.key == s.key
+                        && symbol.name.as_ref() == f.text(&s.text, open - 1)
+                        && signature_presentation::named_callable(o, symbol, python_call)
+                });
+                let (mut params, rest, mut named_active) = split_parameters(o, args, named);
+                if params.first().is_some_and(|p| {
+                    signature_presentation::implicit_parameter(o, symbol, p, s, open, python_call)
+                }) {
+                    params.remove(0);
+                    named_active = named_active.map(|index| index.and_then(|i| i.checked_sub(1)));
+                }
+                if exact_call
+                    && types.is_empty()
+                    && d.key == s.key
+                    && Arc::ptr_eq(&o.text, &s.text)
+                    && !rest
+                    && o.file.lang == Lang::Swift
+                {
+                    if let Some(slot) =
+                        signature_swift::argument_slot(s, &r, symbol, open, offset, params.len())
+                    {
+                        named_active = Some(Some(slot));
+                    }
+                }
+                if exact_call
+                    && types.is_empty()
+                    && d.key == s.key
+                    && Arc::ptr_eq(&o.text, &s.text)
+                    && !rest
+                    && o.file.lang == Lang::CSharp
+                {
+                    if let Some(slot) = signature_presentation::csharp_named_slot(
+                        s,
+                        symbol,
+                        open,
+                        offset,
+                        params.len(),
+                    ) {
+                        named_active = Some(slot);
+                    }
+                }
+                (
+                    params,
+                    rest,
+                    o.file.lang == Lang::Python,
+                    named_active,
+                    documentation(o, symbol),
+                )
             }) else {
                 continue;
             };
-            let mut params = params;
-            // The receiver is not written between the parentheses.
-            let receiver = |p: &String| {
-                let p = p.trim_start_matches(['&', '*']).trim_start_matches("mut ");
-                p == "self" || p == "cls" || p.starts_with("self:") || p.starts_with("'")
-            };
-            if params.first().is_some_and(receiver) && !symbol.container.is_empty() {
-                params.remove(0);
-            }
             let label = format!("{}({})", symbol.name, params.join(", "));
+            let mut parameter_at = symbol.name.encode_utf16().count() + 1;
+            let parameter_labels: Vec<_> = params
+                .iter()
+                .map(|p| {
+                    let end = parameter_at + p.encode_utf16().count();
+                    let label = if self.signature_label_offsets {
+                        json!([parameter_at, end])
+                    } else {
+                        json!(p)
+                    };
+                    parameter_at = end + 2;
+                    json!({"label":label})
+                })
+                .collect();
+            let active = if let Some(named) = named_active {
+                named
+            } else if let Some(p) = params.get(commas) {
+                // A positional comma count does not prove a Python keyword
+                // argument or a separator slot; named binding is separate.
+                if python && (p.starts_with("**") || matches!(p.as_str(), "/" | "*")) {
+                    None
+                } else {
+                    Some(commas)
+                }
+            } else if rest && !params.is_empty() {
+                Some(params.len() - 1)
+            } else {
+                None
+            };
+            active_parameters.push(active);
             signatures.push(json!({
                 "label":label,
                 "documentation":{"kind":"markdown","value":doc},
-                "parameters":params.iter().map(|p| json!({"label":p})).collect::<Vec<_>>()
+                "parameters":parameter_labels
             }));
         }
         if signatures.is_empty() {
@@ -2087,39 +2488,130 @@ impl Code {
         let best = signatures
             .iter()
             .position(|s| s["parameters"].as_array().unwrap().len() > commas)
+            .or_else(|| active_parameters.iter().position(Option::is_some))
             .unwrap_or(0);
-        json!({"signatures":signatures,"activeSignature":best,"activeParameter":commas})
+        // LSP treats an absent activeParameter as zero; when no positional
+        // parameter can be proven, avoid reporting an out-of-range index.
+        // Keep the historical zero for an empty signature (LSP ignores it).
+        let empty = signatures[best]["parameters"]
+            .as_array()
+            .unwrap()
+            .is_empty();
+        let mut answer = json!({"signatures":signatures,"activeSignature":best});
+        if let Some(active) = active_parameters[best].or_else(|| empty.then_some(0)) {
+            answer["activeParameter"] = json!(active);
+        }
+        answer
     }
 
-    fn completion(&self, s: &Source, at: Position, params: &Value) -> Value {
-        let offset = at.offset(s);
+    fn completion(&self, s: &Source, offset: u32, params: &Value) -> Value {
         let f = &s.file;
         let lang = f.lang_at(offset);
         let line_comment =
             |c: &(u32, u32)| !s.text[c.0 as usize..c.1 as usize].ends_with("*/") && offset == c.1;
-        if lang == Lang::Json
-            || f.comments
-                .iter()
-                .any(|c| c.0 < offset && (offset < c.1 || line_comment(c)))
+        let context = web::contextual_completion(f, &s.text, offset, lang);
+        if context.is_some() || matches!(lang, Lang::Html | Lang::Json) {
+            // Context-specific local words: no workspace lock or guessing.
+            let Some(context) = context else {
+                return json!([]);
+            };
+            if context.end > offset && !self.completion_insert_replace {
+                return json!([]);
+            }
+            let start = s.lines.position(&s.text, context.start);
+            let cursor = s.lines.position(&s.text, offset);
+            let end = s.lines.position(&s.text, context.end);
+            let mut items = Items {
+                lang,
+                query: &s.text[context.start as usize..offset as usize],
+                seen: HashSet::new(),
+                list: Vec::new(),
+                ranked: BinaryHeap::new(),
+                more: false,
+                edit: [start, cursor],
+                replace_end: (context.end > offset && start.0 == end.0).then_some(end),
+                dollar: false,
+            };
+            for name in context.candidates {
+                let mut item = json!({"kind":context.kind});
+                if let Some(detail) = context.detail {
+                    item["detail"] = detail.into();
+                }
+                items.add(name, item, '5');
+            }
+            return items.done();
+        }
+        if f.comments
+            .iter()
+            .any(|c| c.0 < offset && (offset < c.1 || line_comment(c)))
         {
             return json!([]);
         }
         let mut n = f.tokens.partition_point(|t| t.start < offset);
         let mut start = offset;
+        let mut replace_end = None;
         if let Some(t) = n.checked_sub(1).map(|i| f.tokens[i]) {
             match t.kind {
                 Tk::Str if offset < t.end => return json!([]),
                 Tk::Number if offset <= t.end => return json!([]),
                 Tk::Ident if offset <= t.end => {
                     start = t.start;
+                    // Clients that support InsertReplaceEdit can keep a suffix
+                    // in insert mode, or replace the rest of this exact token.
+                    if self.completion_insert_replace
+                        && offset < t.end
+                        && t.end as usize <= s.text.len()
+                        && s.text.is_char_boundary(t.end as usize)
+                        && s.lines.position(&s.text, start).0 == s.lines.position(&s.text, t.end).0
+                    {
+                        replace_end = Some(s.lines.position(&s.text, t.end));
+                    }
                     n -= 1;
                 }
                 _ => {}
             }
         }
         let typed = &s.text[start as usize..offset as usize];
-        let variable =
-            lang == Lang::Php && typed.starts_with('$') || n > 0 && f.text(&s.text, n - 1) == "$";
+        // A Bash variable expansion is a name slot, not a shell command.
+        // Classify only a lexer-proven adjacent dollar opener and ordinary
+        // ASCII variable spelling. Braced expansions may be incomplete at
+        // EOF or have the immediate closer; do not assume substring, array,
+        // indirect or other expansion syntax is a simple variable.
+        let bash_variable = lang == Lang::Bash
+            && n.checked_sub(1).is_some_and(|previous| {
+                let token = &f.tokens[previous];
+                let opener = f.text(&s.text, previous);
+                let valid_name = typed
+                    .as_bytes()
+                    .first()
+                    .is_none_or(|b| b.is_ascii_alphabetic() || *b == b'_')
+                    && typed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if token.kind != Tk::Op
+                    || token.end != start
+                    || !matches!(opener, "$" | "${")
+                    || !valid_name
+                {
+                    return false;
+                }
+                let identifier = f
+                    .tokens
+                    .get(n)
+                    .filter(|t| t.kind == Tk::Ident && t.start == start && offset <= t.end);
+                // At the very start of an existing name, the current edit
+                // has no replace range. Keep the previous fallback instead.
+                if typed.is_empty() && identifier.is_some() {
+                    return false;
+                }
+                opener == "$"
+                    || s.text
+                        .get(identifier.map_or(offset, |t| t.end) as usize..)
+                        .is_some_and(|tail| tail.is_empty() || tail.starts_with('}'))
+            });
+        let variable = bash_variable
+            || lang == Lang::Php && typed.starts_with('$')
+            || n > 0 && f.text(&s.text, n - 1) == "$";
         let query = bare(lang, typed);
         let member = n > 0 && member_op(lang, f.text(&s.text, n - 1));
         let trigger = params["context"]["triggerCharacter"].as_str().unwrap_or("");
@@ -2133,27 +2625,44 @@ impl Code {
             query,
             seen: HashSet::new(),
             list: Vec::new(),
+            ranked: BinaryHeap::new(),
             more: false,
             edit: [
                 s.lines.position(&s.text, start),
                 s.lines.position(&s.text, offset),
             ],
+            replace_end,
             dollar: variable && typed.starts_with('$'),
         };
-        if lang == Lang::Html {
-            // Outside of scripts, only tags and attributes have names.
-            for name in builtins(lang).iter().filter(|_| start < offset) {
-                items.add(name, json!({"kind":10}), '5');
-            }
-            return items.done();
-        }
         if member {
+            if n >= 2 {
+                if let Some((path, entries)) = go_stdlib::package(s, &r, n - 2) {
+                    for api in entries {
+                        items.add(
+                            api.name,
+                            json!({"kind":3,"detail":api.signature,
+                            "labelDetails":{"description":format!("Go standard: {path}")},
+                            "documentation":{"kind":"plaintext","value":api.summary}}),
+                            '1',
+                        );
+                    }
+                    return items.done();
+                }
+            }
+            let catalog = builtin_members::for_member(s, &r, n, lang);
             let receiver = if n >= 2 {
                 r.receiver(n - 2, 0)
             } else {
                 Receiver::Unknown
             };
             match receiver {
+                Receiver::CallDerived(ty) => {
+                    if let Some(t) = ty {
+                        for d in r.modern_call_members(&t, None) {
+                            items.symbol(d.symbol.as_ref().unwrap(), '1', &d.key);
+                        }
+                    }
+                }
                 Receiver::Types(types) => {
                     for d in r.members(&types, None) {
                         let sym = d.symbol.as_ref().unwrap();
@@ -2182,19 +2691,30 @@ impl Code {
                         }
                     }
                 }
-                Receiver::Unknown if lang == Lang::Ruby => {}
                 Receiver::Unknown => {
-                    for (k, e) in r.related() {
-                        for d in e.symbols.iter().filter(|d| {
-                            !d.container.is_empty()
-                                && r.reaches(k, d)
-                                && !d.kind.is_type()
-                                && d.kind != Kind::Constructor
-                        }) {
-                            items.symbol(d, '2', k);
+                    // Exact literal hints outrank uncertain workspace-wide
+                    // name candidates, without removing those candidates.
+                    if let Some(table) = &catalog {
+                        items.standard_members(table, '1');
+                    }
+                    if lang != Lang::Ruby {
+                        for (k, e) in r.related() {
+                            for d in e.symbols.iter().filter(|d| {
+                                !d.container.is_empty()
+                                    && r.reaches(k, d)
+                                    && !d.kind.is_type()
+                                    && d.kind != Kind::Constructor
+                            }) {
+                                items.symbol(d, '2', k);
+                            }
                         }
                     }
                 }
+            }
+            // A resolved project receiver was processed above; deduplication
+            // preserves its existing declaration over supplemental hints.
+            if let Some(table) = &catalog {
+                items.standard_members(table, '4');
             }
             return items.done();
         }
@@ -2204,25 +2724,57 @@ impl Code {
         for (i, d) in f.symbols.iter().enumerate() {
             by_scope.entry(d.scope).or_default().push(i);
         }
+        let rank_of = |kind| match kind {
+            ScopeKind::File => '3',
+            ScopeKind::Type => '2',
+            _ => '1',
+        };
+        // Normally local rank is monotone: a dropped duplicate cannot later
+        // beat the heap threshold. A nested type in a function is the rare
+        // inversion. Only there remember matching visible names even after
+        // eviction, preserving the first lexical declaration. These borrowed
+        // names are bounded by the current source, never the workspace index.
+        let mut inverted = false;
+        if !query.is_empty() {
+            let mut cursor = scope;
+            let mut previous = '0';
+            while cursor != NONE {
+                let info = &f.scopes[cursor as usize];
+                let rank = rank_of(info.kind);
+                if rank < previous {
+                    inverted = true;
+                    break;
+                }
+                previous = rank;
+                cursor = info.parent;
+            }
+        }
+        let mut seen_local = HashSet::new();
         while scope != NONE {
             let info = &f.scopes[scope as usize];
-            let rank = match info.kind {
-                ScopeKind::File => '3',
-                ScopeKind::Type => '2',
-                _ => '1',
-            };
+            let rank = rank_of(info.kind);
             for &i in by_scope.get(&scope).into_iter().flatten() {
                 let d = &f.symbols[i];
                 let value = matches!(d.kind, Kind::Variable | Kind::Parameter);
                 if f.visible(i, offset, scope == innermost)
                     && (lang != Lang::Php || value == variable)
+                    && (!bash_variable || value || d.kind == Kind::Constant)
                     && (lang != Lang::Ruby
                         || d.container.is_empty()
                         || !(d.kind.is_callable() || d.kind == Kind::Field)
                         || f.enclosing_type(innermost)
                             .is_some_and(|owner| owner == d.container.as_ref()))
                 {
-                    items.symbol(d, rank, &s.key);
+                    if !inverted {
+                        // Monotone ranks, and the unfiltered traversal, need
+                        // only the bounded selected-name deduplication set.
+                        items.symbol(d, rank, &s.key);
+                    } else if d.kind != Kind::Key
+                        && items.eligible(&d.name)
+                        && seen_local.insert(d.name.as_ref())
+                    {
+                        items.symbol_eligible(d, rank, &s.key);
+                    }
                 }
             }
             scope = info.parent;
@@ -2293,26 +2845,56 @@ impl Code {
                 None => roots.push(node),
             }
         }
-        let mut roots = Vec::new();
-        let mut stack: Vec<((u32, u32), Value)> = Vec::new();
-        for d in list {
+        fn push_node(
+            stack: &mut Vec<(Span, Value)>,
+            roots: &mut Vec<Value>,
+            full: Span,
+            node: Value,
+        ) {
             while stack.last().is_some_and(|p| {
                 // A multi-binding declaration's symbols can have identical
                 // full ranges. Such symbols are siblings, never ancestors.
-                p.0 == d.full || p.0 .0 > d.full.0 || p.0 .1 < d.full.1
+                p.0 == full || p.0 .0 > full.0 || p.0 .1 < full.1
             }) || stack.len() >= 64
             {
-                fold(&mut stack, &mut roots);
+                fold(stack, roots);
+            }
+            stack.push((full, node));
+        }
+        let mut parents = rust_outline::parents(s, &list, 10_000 - list.len())
+            .into_iter()
+            .peekable();
+        let mut roots = Vec::new();
+        let mut stack: Vec<(Span, Value)> = Vec::new();
+        for d in list {
+            // Every synthesized parent has at least one displayed direct
+            // member. Merge it before the first child, without changing the
+            // sorted declaration list or flat SymbolInformation output.
+            while parents.peek().is_some_and(|p| p.full.0 < d.full.0) {
+                let p = parents.next().unwrap();
+                push_node(
+                    &mut stack,
+                    &mut roots,
+                    p.full,
+                    json!({
+                        "name":format!("impl {}", p.owner),"kind":3,
+                        "detail":"inherent implementation",
+                        "range":span(range_of(s, p.full)),
+                        "selectionRange":span(range_of(s, p.selection)),"children":[]
+                    }),
+                );
             }
             let head = one_line(&s.text[d.head.0 as usize..d.head.1 as usize], 80);
-            stack.push((
+            push_node(
+                &mut stack,
+                &mut roots,
                 d.full,
                 json!({
                     "name":&*d.name,"kind":symbol_kind(d.kind),"detail":head,
                     "range":span(range_of(s, d.full)),
                     "selectionRange":span(range_of(s, d.at)),"children":[]
                 }),
-            ));
+            );
         }
         while !stack.is_empty() {
             fold(&mut stack, &mut roots);
@@ -2392,31 +2974,97 @@ fn callee(s: &Source, i: usize) -> Option<&str> {
     None
 }
 
-fn split_parameters(s: &Source, args: (u32, u32)) -> Vec<String> {
+fn split_parameters(
+    s: &Source,
+    args: (u32, u32),
+    named: Option<&str>,
+) -> (Vec<String>, bool, Option<Option<usize>>) {
     let f = &s.file;
     let mut out = Vec::new();
     let mut from = args.0;
     let mut i = f.tokens.partition_point(|t| t.start < args.0);
     let mut angle = 0i32;
+    let mut rest = false;
+    let mut named_formals = named
+        .filter(|_| signature_presentation::complete_formals(s, args))
+        .map(|name| signature_presentation::NamedFormals::new(s.file.lang, name));
+    let mut named_uncertain = false;
+    let mut formal_default = false;
+    let mut push = |raw: &str, final_segment: bool| {
+        let shown = one_line(raw, 200);
+        if !shown.is_empty() {
+            if let Some(formals) = &mut named_formals {
+                formals.push(raw, out.len());
+            }
+            rest = signature_presentation::terminal_positional_rest(s, raw);
+            out.push(shown);
+        } else if !final_segment {
+            if let Some(formals) = &mut named_formals {
+                formals.decline();
+            }
+        }
+    };
     while let Some(t) = f.tokens.get(i).filter(|t| t.end <= args.1) {
         let m = f.mate[i];
-        match f.text(&s.text, i) {
+        let text = f.text(&s.text, i);
+        if named.is_some() {
+            if f.lang == Lang::Python && text == "lambda" {
+                named_uncertain = true;
+            }
+            if f.lang == Lang::Kotlin && formal_default && matches!(text, "<" | ">") {
+                named_uncertain = true;
+            }
+            if matches!(text, "(" | "[" | "{")
+                && (m == NONE
+                    || m as usize <= i
+                    || f.tokens[m as usize].end > args.1
+                    || f.mate.get(m as usize) != Some(&(i as u32)))
+            {
+                named_uncertain = true;
+            }
+            if angle == 0 && text == "=" {
+                formal_default = true;
+            }
+        }
+        match text {
+            // Python has no angle-delimited generic syntax. JS/TS retains
+            // generic type/default-call commas except an exact numeric
+            // comparison default at the outer parameter level.
+            "<" | ">"
+                if f.lang == Lang::Python
+                    || (angle == 0
+                        && signature_presentation::numeric_comparison_default(
+                            s, i, from, args.1,
+                        )) => {}
             "<" => angle += 1,
             ">" => angle -= 1,
             "," if angle <= 0 => {
-                out.push(one_line(&s.text[from as usize..t.start as usize], 200));
+                push(&s.text[from as usize..t.start as usize], false);
                 from = t.end;
+                formal_default = false;
             }
             _ if m != NONE && m as usize > i => i = m as usize,
             _ => {}
         }
+        if named.is_some() && angle < 0 {
+            named_uncertain = true;
+        }
         i += 1;
     }
     if args.1 >= from {
-        out.push(one_line(&s.text[from as usize..args.1 as usize], 200));
+        push(&s.text[from as usize..args.1 as usize], true);
     }
-    out.retain(|p| !p.is_empty());
-    out
+    // Python separators describe argument binding, not positional slots.
+    // Do not claim rest-index proof in such mixed signatures yet.
+    if f.lang == Lang::Python && out.iter().any(|p| matches!(p.as_str(), "/" | "*")) {
+        rest = false;
+    }
+    let named_active = if angle == 0 && !named_uncertain {
+        named_formals.and_then(signature_presentation::NamedFormals::finish)
+    } else {
+        None
+    };
+    (out, rest, named_active)
 }
 
 struct Items<'a> {
@@ -2424,9 +3072,43 @@ struct Items<'a> {
     query: &'a str,
     seen: HashSet<String>,
     list: Vec<Value>,
+    ranked: BinaryHeap<RankedItem>,
     more: bool,
     edit: [(u32, u32); 2],
+    replace_end: Option<(u32, u32)>,
     dollar: bool,
+}
+
+// The heap holds at most MAX_ITEMS fully constructed candidates. Its top
+// is the worst retained rank, so later exact/prefix matches can replace it.
+struct RankedItem {
+    rank: char,
+    quality: char,
+    name: String,
+    item: Value,
+}
+
+impl RankedItem {
+    fn key(&self) -> (char, char, &str) {
+        (self.rank, self.quality, &self.name)
+    }
+}
+
+impl PartialEq for RankedItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+impl Eq for RankedItem {}
+impl PartialOrd for RankedItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RankedItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key().cmp(&other.key())
+    }
 }
 
 fn css_sigil(name: &str) -> &str {
@@ -2438,42 +3120,102 @@ fn css_sigil(name: &str) -> &str {
 }
 
 impl Items<'_> {
+    fn standard_members(&mut self, table: &builtin_members::Catalog, rank: char) {
+        for member in table.members {
+            self.add(
+                member.name,
+                json!({
+                    "kind":member.kind,
+                    "detail":format!("{} · standard library candidate", table.owner),
+                    "documentation":{"kind":"markdown","value":table.documentation(member)}
+                }),
+                rank,
+            );
+        }
+    }
+
+    fn eligible(&self, name: &str) -> bool {
+        if name.is_empty() || self.seen.contains(name) || !matches(name, self.query) {
+            return false;
+        }
+        // Different CSS sigils are different kinds of names, and a quoted
+        // key cannot follow a dot.
+        !(self.lang == Lang::Css && css_sigil(name) != css_sigil(self.query)
+            || name.starts_with(['"', '\'']))
+    }
+
     fn symbol(&mut self, d: &Symbol, rank: char, key: &str) {
-        if d.kind == Kind::Key {
-            return;
+        if d.kind != Kind::Key && self.eligible(&d.name) {
+            self.symbol_eligible(d, rank, key);
         }
-        let mut detail = String::new();
-        if !d.ty.is_empty() && !d.ty.ends_with("()") && !d.ty.contains("::") {
-            detail.push_str(&d.ty);
-        }
-        let place = if d.container.is_empty() {
-            key.rsplit('/').next().unwrap_or("")
-        } else {
-            &d.container
-        };
-        self.add(
-            &d.name,
+    }
+
+    fn symbol_eligible(&mut self, d: &Symbol, rank: char, key: &str) {
+        self.add_eligible(&d.name, rank, || {
+            let mut detail = String::new();
+            if !d.ty.is_empty() && !d.ty.ends_with("()") && !d.ty.contains("::") {
+                detail.push_str(&d.ty);
+            }
+            let place = if d.container.is_empty() {
+                key.rsplit('/').next().unwrap_or("")
+            } else {
+                &d.container
+            };
             json!({
                 "kind":item_kind(d.kind),"detail":detail,"labelDetails":{"description":place}
-            }),
-            rank,
-        );
+            })
+        });
     }
-    fn add(&mut self, name: &str, mut item: Value, rank: char) {
-        if name.is_empty() || !matches(name, self.query) || self.seen.contains(name) {
-            return;
+
+    fn add(&mut self, name: &str, item: Value, rank: char) {
+        if self.eligible(name) {
+            self.add_eligible(name, rank, || item);
         }
-        // `.a` and `--a` are names of different kinds in style sheets, and a
-        // quoted key cannot follow a dot.
-        if self.lang == Lang::Css && css_sigil(name) != css_sigil(self.query)
-            || name.starts_with(['"', '\''])
-        {
-            return;
-        }
-        if self.list.len() >= MAX_ITEMS {
-            self.more = true;
-            return;
-        }
+    }
+
+    fn add_eligible(&mut self, name: &str, rank: char, build: impl FnOnce() -> Value) {
+        let quality = if self.query.is_empty() {
+            // The unfiltered list is in declaration/traversal order, just as
+            // before fuzzy ranking was introduced; its old sortText remains.
+            if self.list.len() >= MAX_ITEMS {
+                self.more = true;
+                return;
+            }
+            None
+        } else {
+            // Keep lexical scope priority, then favor exact / case-sensitive
+            // prefix / folded prefix / subsequence in the same scope.
+            let quality = if name == self.query {
+                '0'
+            } else if name.starts_with(self.query) {
+                '1'
+            } else {
+                let mut folded_name = name.chars().flat_map(char::to_lowercase);
+                if self
+                    .query
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .all(|c| folded_name.next() == Some(c))
+                {
+                    '2'
+                } else {
+                    '3'
+                }
+            };
+            if self.ranked.len() >= MAX_ITEMS {
+                self.more = true;
+                if self
+                    .ranked
+                    .peek()
+                    .is_some_and(|worst| (rank, quality, name) >= worst.key())
+                {
+                    return;
+                }
+                let worst = self.ranked.pop().expect("full completion heap");
+                self.seen.remove(&worst.name);
+            }
+            Some(quality)
+        };
         self.seen.insert(name.to_owned());
         let label = if self.dollar {
             format!("${name}")
@@ -2481,13 +3223,45 @@ impl Items<'_> {
             name.to_owned()
         };
         let [a, b] = self.edit;
-        item["sortText"] = format!("{rank}{name}").into();
-        item["textEdit"] = json!({"range":span([a.0, a.1, b.0, b.1]),"newText":label});
+        // Do not allocate JSON or description strings for rejected candidates.
+        let mut item = build();
+        item["sortText"] = match quality {
+            Some(q) => format!("{rank}{q}{name}"),
+            None => format!("{rank}{name}"),
+        }
+        .into();
+        let insert = span([a.0, a.1, b.0, b.1]);
+        item["textEdit"] = if let Some(end) = self.replace_end {
+            json!({"insert":insert,"replace":span([a.0,a.1,end.0,end.1]),"newText":label})
+        } else {
+            json!({"range":insert,"newText":label})
+        };
         item["label"] = label.into();
-        self.list.push(item);
+        if let Some(quality) = quality {
+            self.ranked.push(RankedItem {
+                rank,
+                quality,
+                name: name.to_owned(),
+                item,
+            });
+        } else {
+            self.list.push(item);
+        }
     }
+
     fn done(self) -> Value {
-        json!({"isIncomplete":self.more,"items":self.list})
+        // Lightweight clients can present wire order; both branches preserve
+        // their contract, and the heap sorts only its bounded finalists.
+        let items = if self.query.is_empty() {
+            self.list
+        } else {
+            self.ranked
+                .into_sorted_vec()
+                .into_iter()
+                .map(|entry| entry.item)
+                .collect()
+        };
+        json!({"isIncomplete":self.more,"items":items})
     }
 }
 

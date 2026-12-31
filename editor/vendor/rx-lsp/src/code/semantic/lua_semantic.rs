@@ -34,8 +34,13 @@ fn closed_literal(file: &File, src: &str, start: usize) -> Option<usize> {
     let word = file.text(src, i);
     match t.kind {
         Tk::Number => {
-            let digits = word.as_bytes();
-            if digits.is_empty() || digits.len() > 18 || !digits.iter().all(u8::is_ascii_digit) {
+            let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+            if word.len() > 18
+                || !(digits(word)
+                    || word
+                        .split_once('.')
+                        .is_some_and(|(a, b)| digits(a) && digits(b)))
+            {
                 return None;
             }
         }
@@ -133,12 +138,61 @@ fn lexical_context(file: &File, at: usize) -> Option<u32> {
     None
 }
 
+/// An exact semicolon or physical line break after a proven complete
+/// declaration. Lua does not insert semicolons: the caller additionally
+/// confirms each next statement's full parser span.
+fn next_simple(file: &File, src: &str, end: usize) -> Option<usize> {
+    if is(file, src, end, ";") {
+        Some(end + 1)
+    } else if newline(file, src, end.checked_sub(1)?, end) {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+/// One independent plain local with exact single scalar initializer and
+/// parser declaration span, in the same lexical block as the const. No
+/// attributes, multiple formals, calls, construction or same-name shadow.
+fn unrelated_local(
+    file: &File,
+    src: &str,
+    at: usize,
+    constant_name: &str,
+    scope: u32,
+) -> Option<usize> {
+    let name = at + 1;
+    if !is(file, src, at, "local")
+        || !ident(file, src, name)
+        || file.text(src, name) == constant_name
+        || !is(file, src, name + 1, "=")
+    {
+        return None;
+    }
+    let end = closed_literal(file, src, name + 2)?;
+    let sym = &file.symbols[file.declaration(name)?];
+    let token = file.tokens.get(name)?;
+    if sym.kind != Kind::Variable
+        || sym.scope != scope
+        || sym.rename_unsafe
+        || sym.import.is_some()
+        || sym.at != (token.start, token.end)
+        || sym.full != (file.tokens[at].start, file.tokens.get(end - 1)?.end)
+        || sym.head != sym.full
+        || sym.from != sym.full.1
+        || (at..end).any(|i| file.scope_of.get(i).copied() != Some(scope))
+    {
+        return None;
+    }
+    next_simple(file, src, end)
+}
+
 fn constant(file: &File, src: &str, at: usize) -> Option<(Span, String)> {
     let name = at + 1;
     if !statement_start(file, src, at)
         || !ident(file, src, name)
         || !is(file, src, name + 1, "<")
-        || !is(file, src, name + 2, "const")
+        || !(is(file, src, name + 2, "const") || is(file, src, name + 2, "close"))
         || !is(file, src, name + 3, ">")
         || !is(file, src, name + 4, "=")
         || file.roles.get(&((name + 2) as u32)) != Some(&Role::Ignore)
@@ -146,6 +200,13 @@ fn constant(file: &File, src: &str, at: usize) -> Option<(Span, String)> {
         return None;
     }
     let end = closed_literal(file, src, name + 5)?;
+    // Lua 5.4 to-be-closed locals cannot be reassigned either. Restrict the
+    // initial value to nil/false, which need no closing metamethod.
+    if is(file, src, name + 2, "close")
+        && !(is(file, src, name + 5, "nil") || is(file, src, name + 5, "false"))
+    {
+        return None;
+    }
     let id = file.declaration(name)?;
     let s = &file.symbols[id];
     let t = file.tokens.get(name)?;
@@ -166,13 +227,21 @@ fn constant(file: &File, src: &str, at: usize) -> Option<(Span, String)> {
     // Explicit delimiter or physical line break before the exact bare
     // assignment grammar below; the declaration's complete parser span
     // independently excludes expression continuation.
-    let lhs = if is(file, src, end, ";") {
-        end + 1
-    } else if newline(file, src, end - 1, end) {
-        end
-    } else {
+    let mut lhs = next_simple(file, src, end)?;
+    // A bounded sequence of independent exact local declarations cannot
+    // change the constant's lexical identity. Stop at any other statement
+    // rather than approximating arbitrary control flow or binding changes.
+    let mut skipped = 0;
+    while is(file, src, lhs, "local") {
+        if skipped >= 8 || lhs - at > 64 {
+            return None;
+        }
+        lhs = unrelated_local(file, src, lhs, &s.name, s.scope)?;
+        skipped += 1;
+    }
+    if lhs - at > 64 {
         return None;
-    };
+    }
     let token = file.tokens.get(lhs)?;
     if !ident(file, src, lhs)
         || file.text(src, lhs) != s.name.as_ref()
@@ -521,8 +590,16 @@ mod tests {
             "local x<const> = 'a'; x='b'",
             "local x<const> = true; x=false",
             "local x<const> = nil; x=1",
+            "local x<const> = -1.25; x=2.5",
+            "local x<close> = nil; x=2",
+            "local x<close> = false; x=nil",
             "do local x<const> = -1; x=2 end",
             "local function f() local x<const> = 1; x=2 end",
+            "local x<const> = 1; local y=2; x=3",
+            "local x<const> = 1\nlocal y=2\nx=3",
+            "local x<close> = nil; local y=false; x=3",
+            "do local x<const> = 1; local y=2; x=3 end",
+            "local function f() local x<const> = 1; local y=2; local z='a'; x=3 end",
         ] {
             let d = checks(src);
             assert_eq!(d.len(), 1, "{src}: {d:?}");
@@ -536,7 +613,9 @@ mod tests {
             "local x<const> = 1; local x=2; x=3",
             "local x<const> = 1; do local x=2; x=3 end",
             "local x=1; x=2",
-            "local x<close> = nil; x=2",
+            "local x<close> = f(); x=2",
+            "local x<close> = nil; return x",
+            "local x<close> = nil; local x=2; x=3",
             "local x<const> = 1; do x=2 end",
             "local x<const> = 1; x,y=2,3",
             "local x<const> = f(); x=2",
@@ -544,9 +623,31 @@ mod tests {
             "local x<const> = 1; x=f()",
             "local x<const> = 1; x=2+3",
             "local x<const> = 1; x=2\nprint(x)",
+            "local x<const> = 1; local y=2; return x",
+            "local x<const> = 1; local y=2; local x=3; x=4",
+            "local x<const> = 1; local y=f(); x=3",
+            "local x<const> = 1; do local y=2; x=3 end",
+            "local x<const> = 1; local y=2; y=3; x=4",
+            "local x<const> = 1; local y,z=2,3; x=4",
+            "local x<const> = 1; local y; x=4",
+            "local x<const> = 1; local y=2; x=3+4",
         ] {
             assert!(checks(src).is_empty(), "{src}: {:?}", checks(src));
         }
+    }
+
+    #[test]
+    fn constant_sequence_has_small_explicit_work_bound() {
+        let seq = |n| {
+            format!(
+                "local x<const> = 1; {}x=3",
+                (0..n)
+                    .map(|i| format!("local y{i}=2; "))
+                    .collect::<String>()
+            )
+        };
+        assert_eq!(checks(&seq(8)).len(), 1);
+        assert!(checks(&seq(9)).is_empty());
     }
 
     #[test]

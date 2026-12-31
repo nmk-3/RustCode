@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::plugin::guard::{inside, probe_is_safe};
 #[cfg(windows)]
-use crate::plugin::guard::python_launcher;
+use crate::plugin::guard::reject_python_launcher;
 
 /// 拡張子を省略したときに、順に試すもの。
 #[cfg(windows)]
@@ -46,7 +46,9 @@ pub(super) fn program(name: &str, dir: &Path, search: Option<&OsStr>) -> Result<
                 path = path.display()
             ));
         }
-        return existing_file(&path).ok_or_else(|| crate::tr!("The program does not exist: {path}", path = path.display()));
+        let program = existing_file(&path).ok_or_else(|| crate::tr!("The program does not exist: {path}", path = path.display()))?;
+        reject_python_launcher(&program)?;
+        return Ok(program);
     }
     let missing = || crate::tr!("The program \"{name}\" was not found in PATH (check that it is installed)", name = name);
     if name.contains(':') {
@@ -55,13 +57,14 @@ pub(super) fn program(name: &str, dir: &Path, search: Option<&OsStr>) -> Result<
     let search = search.unwrap_or_default();
     // 大文字小文字、短い名前、リンクの違いで、同梱のファイルを拾わないように、実際の場所でも比べる。
     let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-    std::env::split_paths(search)
+    let program = std::env::split_paths(search)
         // 相対の項目は、今のフォルダーしだいで別の場所になる。ネットワークの項目は、調べると待たされる。
         .filter(|entry| entry.is_absolute() && !inside(entry, &dir) && probe_is_safe(entry, None))
         .filter(|entry| !entry.canonicalize().is_ok_and(|real| inside(&real, &real_dir)))
         .find_map(|entry| existing_file(&entry.join(name)))
-        .map(|program| python_launcher(program, search, &dir))
-        .ok_or_else(missing)
+        .ok_or_else(missing)?;
+    reject_python_launcher(&program)?;
+    Ok(program)
 }
 
 #[cfg(not(windows))]

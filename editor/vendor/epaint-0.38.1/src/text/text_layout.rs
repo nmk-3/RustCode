@@ -199,6 +199,7 @@ struct ShapingContext {
     font_size: f32,
     line_height: f32,
     extra_letter_spacing: f32,
+    editor_whitespace: Option<[f32; 2]>,
     section_index: u32,
     font_metrics: StyledMetrics,
     is_first_glyph_in_section: bool,
@@ -330,7 +331,35 @@ fn layout_shaped_run(
         }
         ctx.prev_cluster = Some(cluster);
 
-        let glyph = if glyph_id == skrifa::GlyphId::NOTDEF {
+        // The editor's explicit whitespace cells are independent of fonts:
+        // a fullwidth space occupies two ASCII space cells, and a tab moves
+        // to the next logical paragraph stop. Don't simulate a tab's width
+        // with inter-letter spacing: that shifts preceding glyph boundaries.
+        // A whitespace grapheme with attached marks keeps native shaping.
+        let editor_advance = ctx.editor_whitespace
+            .filter(|[cell, stop]| cell.is_finite() && *cell > 0.0 && stop.is_finite() && *stop > 0.0)
+            .filter(|_| is_new_cluster && matches!(chr, '\t' | '\u{3000}'))
+            .filter(|_| unicode_segmentation::UnicodeSegmentation::graphemes(
+                &run_text[cluster as usize..], true,
+            ).next().is_some_and(|g| g.len() == chr.len_utf8()))
+            .map(|[cell, stop]| {
+                if chr == '\t' {
+                    let stop = stop * ctx.pixels_per_point;
+                    let x = paragraph.cursor_x_px;
+                    // Avoid interpreting floating-point noise near a stop
+                    // as a tab of nearly zero width.
+                    let col = x / stop;
+                    ((col + 0.00001).floor() + 1.0) * stop - x
+                } else {
+                    2.0 * cell * ctx.pixels_per_point
+                }
+            });
+
+        let glyph = if let Some(advance) = editor_advance {
+            let x_px = paragraph.cursor_x_px.round() as i32;
+            paragraph.cursor_x_px += advance;
+            ctx.glyph(chr, x_px, advance, face_metrics, GlyphAllocation::default())
+        } else if glyph_id == skrifa::GlyphId::NOTDEF {
             // The shaper couldn't map this character. Drop combining marks and duplicate
             // NOTDEF glyphs within the same cluster. The first base character is rasterized,
             // or rendered as the `.notdef` glyph ("tofu") if no rasterizer can handle the cluster.
@@ -581,6 +610,7 @@ fn layout_section(
         font_size,
         line_height,
         extra_letter_spacing,
+        editor_whitespace: format.editor_whitespace,
         section_index,
         font_metrics,
         is_first_glyph_in_section: paragraph.glyphs.is_empty(),

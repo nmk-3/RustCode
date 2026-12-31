@@ -159,6 +159,21 @@ impl Go<'_> {
             // `[]int{…}`, or an element with its type left out.
             return !b.newline_before(i);
         }
+        // Anonymous struct type followed by a composite literal:
+        // for _, v := range []struct{ X int }{{X: 1}} { ... }
+        // The first closing brace belongs to the type, not to a statement
+        // or previous literal. Verify reciprocal mates before skipping it.
+        if b.is(i - 1, "}") && !b.newline_before(i) {
+            let open = b.mate[i - 1] as usize;
+            if open > 0
+                && open < i - 1
+                && b.is(open, "{")
+                && b.is(open - 1, "struct")
+                && b.close(open) == i - 1
+            {
+                return true;
+            }
+        }
         if !b.ident(i - 1) || b.newline_before(i) {
             return false;
         }
@@ -759,6 +774,26 @@ func main() {
                 "Variable x",
             ]
         );
+    }
+
+    #[test]
+    fn anonymous_struct_initializer_keeps_control_scope() {
+        for source in [
+            "package p\nimport \"strings\"\nfunc f(){ _=strings.Contains(\"a\",\"b\"); for _, strings := range []struct{Contains func(int) bool}{{Contains: func(n int)bool{return n>0}}} { _=strings.Contains(1) }; _=strings.Contains(\"a\",\"b\") }",
+            "package p\nimport \"strings\"\nfunc f(){ _=strings.Contains(\"a\",\"b\"); if strings := struct{Contains func(int)bool}{Contains: func(n int)bool{return n>0}}; strings.Contains(1) { _=strings.Contains(1) }; _=strings.Contains(\"a\",\"b\") }",
+        ] {
+            no_errors(Lang::Go, source);
+            let f = parse(source);
+            let kinds: Vec<_> = f.tokens.iter().enumerate()
+                .filter(|(i,_)| f.text(source,*i)=="strings" && f.text(source,*i+1)=="." && f.text(source,*i+2)=="Contains")
+                .map(|(i,t)| {
+                    let id=f.lookup("strings",f.scope_of[i],t.start, |_|true).unwrap();
+                    f.symbols[id].kind
+                }).collect();
+            assert_eq!(kinds.first(),Some(&Kind::Import),"{source}");
+            assert_eq!(kinds.last(),Some(&Kind::Import),"{source}");
+            assert!(kinds[1..kinds.len()-1].iter().all(|k|*k==Kind::Variable),"{source}: {kinds:?}");
+        }
     }
 
     #[test]

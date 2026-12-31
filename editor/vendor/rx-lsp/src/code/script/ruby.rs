@@ -755,6 +755,73 @@ fn attribute_names(raw: &str, splat: bool) -> Option<Vec<(usize, usize, &str)>> 
     Some(words)
 }
 
+/// An existing simple attribute atom with its exact lexical name span.
+/// Literal splat words retain the original percent-literal behaviour.
+fn append_attribute_atom<'a>(
+    b: &Builder<'a>,
+    start: usize,
+    limit: usize,
+    splat: bool,
+    declarations: &mut Vec<(usize, (u32, u32), &'a str)>,
+) -> Option<usize> {
+    if start >= limit {
+        return None;
+    }
+    let n = if start + 1 < limit
+        && b.is(start, ":")
+        && b.end(start) == b.start(start + 1)
+        && (b.ident(start + 1) || b.kind(start + 1) == Some(Tk::Str))
+    {
+        start + 1
+    } else if b.kind(start) == Some(Tk::Str) {
+        start
+    } else {
+        return None;
+    };
+    let names = attribute_names(b.text(n), splat)?;
+    for (lo, hi, name) in names {
+        if declarations.len() >= 512 {
+            return None;
+        }
+        declarations.push((n, (b.start(n) + lo as u32, b.start(n) + hi as u32), name));
+    }
+    Some(n + 1)
+}
+
+/// A literal flat array expanded by an explicit splat, e.g.
+/// attr_reader(*[:name, "color"]). No evaluation, interpolation, nested
+/// arrays, computed entries or unsplatted array calls are accepted.
+fn append_attribute_array<'a>(
+    b: &Builder<'a>,
+    open: usize,
+    limit: usize,
+    declarations: &mut Vec<(usize, (u32, u32), &'a str)>,
+) -> Option<usize> {
+    if !b.is(open, "[") {
+        return None;
+    }
+    let close = b.close(open);
+    if close <= open
+        || close >= limit
+        || close - open > 512
+        || !b.is(close, "]")
+        || b.mate.get(close) != Some(&(open as u32))
+    {
+        return None;
+    }
+    let mut k = open + 1;
+    while k < close {
+        k = append_attribute_atom(b, k, close, false, declarations)?;
+        if k < close {
+            if !b.is(k, ",") {
+                return None;
+            }
+            k += 1;
+        }
+    }
+    Some(close + 1)
+}
+
 fn simple_local(b: &Builder, k: usize) -> bool {
     b.ident(k)
         && b.text(k)
@@ -796,6 +863,41 @@ pub fn parse(src: &str) -> File {
     };
     lex.code(false, 0);
     let mut b = Builder::new(src, Lang::Ruby, lex.l.out, KEYWORDS);
+    // Expanded-array attributes add generated names only in ordinary source.
+    // Explicit metaprogramming or a same-file attr DSL override can change
+    // what such a call does, even if its argument array is literal. Scan
+    // once, not once per declaration. Legacy scalar/percent forms keep
+    // their previous behaviour.
+    let array_attribute_context_uncertain = (0..b.len()).any(|i| {
+        b.kind(i) == Some(Tk::Ident)
+            && (b.any(
+                i,
+                &[
+                    "send",
+                    "__send__",
+                    "public_send",
+                    "eval",
+                    "class_eval",
+                    "module_eval",
+                    "instance_eval",
+                    "define_method",
+                    "define_singleton_method",
+                    "alias",
+                    "alias_method",
+                    "undef",
+                    "undef_method",
+                    "remove_method",
+                    "prepend",
+                    "extend",
+                    "include",
+                    "method_added",
+                    "singleton_method_added",
+                ],
+            ) || b.is(i, "def")
+                && (i + 1..(i + 4).min(b.len()))
+                    .any(|k| b.any(k, &["attr", "attr_reader", "attr_writer", "attr_accessor"])))
+    });
+
     // Ruby's overloaded slash and shift operators can make bracket diagnosis
     // ambiguous. Never report a bracket error from an uncertain tokenization.
     if !lex.certain {
@@ -1132,6 +1234,7 @@ pub fn parse(src: &str) -> File {
             let mut declarations = Vec::new();
             let mut k = a;
             let mut valid = z < b.len() || !paren;
+            let mut array_splat = false;
             while valid && k < z {
                 if k - a > 512 {
                     valid = false;
@@ -1139,29 +1242,17 @@ pub fn parse(src: &str) -> File {
                 }
                 let splat = b.is(k, "*");
                 let k0 = k + usize::from(splat);
-                let n = if b.is(k0, ":")
-                    && b.end(k0) == b.start(k0 + 1)
-                    && (b.ident(k0 + 1) || b.kind(k0 + 1) == Some(Tk::Str))
-                {
-                    k0 + 1
-                } else if b.kind(k0) == Some(Tk::Str) {
-                    k0
+                let next = if splat && b.is(k0, "[") {
+                    array_splat = true;
+                    append_attribute_array(&b, k0, z, &mut declarations)
                 } else {
+                    append_attribute_atom(&b, k0, z, splat, &mut declarations)
+                };
+                let Some(next) = next else {
                     valid = false;
                     break;
                 };
-                let Some(names) = attribute_names(b.text(n), splat) else {
-                    valid = false;
-                    break;
-                };
-                for (lo, hi, name) in names {
-                    declarations.push((n, (b.start(n) + lo as u32, b.start(n) + hi as u32), name));
-                    if declarations.len() > 512 {
-                        valid = false;
-                        break;
-                    }
-                }
-                k = n + 1;
+                k = next;
                 if k == z {
                     break;
                 }
@@ -1170,6 +1261,17 @@ pub fn parse(src: &str) -> File {
                     break;
                 }
                 k += 1;
+            }
+            if array_splat {
+                // The new form must not infer conditional/deferred generated
+                // attributes or choose one of repeated name declarations.
+                let mut seen = std::collections::HashSet::new();
+                valid &= !array_attribute_context_uncertain
+                    && declarations.iter().all(|(_, _, n)| seen.insert(*n));
+                if paren && z + 1 < b.len() {
+                    valid &= b.is(z + 1, ";")
+                        || b.newline_before(z + 1) && !b.any(z + 1, &[".", "&.", "::", "{", "do"]);
+                }
             }
             if valid {
                 let reader = !b.is(i, "attr_writer");
@@ -1864,6 +1966,97 @@ mod attribute_regressions {
     use super::*;
     use crate::code::testing::{goto, no_errors, robust, Project};
     use serde_json::json;
+
+    #[test]
+    fn flat_literal_array_splats_index_only_complete_static_attributes() {
+        let src = "class C\n attr_reader(*[:radius, \"color\",])\n attr_writer *[:height, :length]\n attr_accessor(*[:width, \"age\"], :depth)\nend\nc=C.new\nc.§";
+        let p = Project::new(&[("a.rb", src)]);
+        let labels = p.labels();
+        for expected in [
+            "radius", "color", "height=", "length=", "width", "width=", "age", "age=", "depth",
+            "depth=",
+        ] {
+            assert!(
+                labels.contains(&expected.to_owned()),
+                "{expected}: {labels:?}"
+            );
+        }
+        for absent in ["radius=", "color=", "height", "length"] {
+            assert!(!labels.contains(&absent.to_owned()), "{absent}: {labels:?}");
+        }
+        goto(&[("a.rb","class C\n attr_reader(*[:¤radius, \"color\"])\nend\nclass D\n attr_reader :radius\nend\nc=C.new\nc.§radius")]);
+        goto(&[(
+            "a.rb",
+            "class C\n attr_writer(*[:height,\"¤length\"])\nend\nc=C.new\nc.§length = 2",
+        )]);
+        goto(&[(
+            "a.rb",
+            "class C\n attr_accessor *[:width,\"¤age\"]\nend\nc=C.new\nc.§age",
+        )]);
+        goto(&[(
+            "a.rb",
+            "class C\n attr_accessor *[:width,\"¤age\"]\nend\nc=C.new\nc.§age=1",
+        )]);
+        for text in [
+            "class C\n attr_accessor(*[:radius,:size])\nend\nc=C.new\nc.§radius",
+            "class C\n attr_writer(*[:radius,:size])\nend\nc=C.new\nc.§radius=1",
+            "class C\n attr_reader(*[:radius,:size])\n def init\n §@radius=1\n end\nend",
+        ] {
+            assert!(
+                Project::new(&[("a.rb", text)]).rename("updated").is_err(),
+                "{text}"
+            );
+        }
+        for call in [
+            "attr_reader([:radius])",
+            "attr_reader(*[:radius, dynamic_name])",
+            "attr_reader(*[:radius, *names])",
+            "attr_reader(*[:radius, [:nested]])",
+            "attr_reader(*[:radius, :radius])",
+            "attr_reader(*[:radius, \"#{name}\"])",
+            "attr_reader(*[:radius]) if enabled",
+            "attr_reader(*[:radius]).other",
+            "attr_reader(*[:radius]) { puts :other }",
+        ] {
+            let src = format!("class C\n {call}\nend");
+            let f = parse(&src);
+            assert!(
+                !f.symbols.iter().any(|s| s.kind == Kind::Method
+                    && s.container.as_ref() == "C"
+                    && s.name.as_ref() == "radius"),
+                "{call}"
+            );
+            assert!(f.rename_incomplete, "{call}");
+        }
+        for before in [
+            "def self.attr_reader(*names)\n nil\n end",
+            "define_singleton_method(:attr_reader) { |*names| nil }",
+            "class_eval { nil }",
+        ] {
+            let text = format!("class C\n {before}\n attr_reader(*[:radius])\nend\nclass D\n attr_reader :radius\nend\nc=C.new\nc.§radius");
+            goto(&[("a.rb", &text)]);
+            assert!(
+                Project::new(&[("a.rb", &text)]).rename("updated").is_err(),
+                "{before}"
+            );
+        }
+        for call in [
+            "attr_reader(*[:radius, dynamic_name])",
+            "attr_reader(*[:radius, :radius])",
+            "attr_reader(*[:radius]) if enabled",
+        ] {
+            let text = format!(
+                "class C\n {call}\nend\nclass D\n attr_reader :radius\nend\nc=C.new\nc.§radius"
+            );
+            goto(&[("a.rb", &text)]);
+            assert!(
+                Project::new(&[("a.rb", &text)]).rename("updated").is_err(),
+                "{call}"
+            );
+        }
+        let f = parse("class C\n attr_reader(*[])\nend");
+        assert!(!f.symbols.iter().any(|s| s.kind == Kind::Method));
+    }
 
     #[test]
     fn generated_attributes() {

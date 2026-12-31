@@ -30,6 +30,7 @@ pub(crate) struct SettingsPage {
     only_plugin: Option<String>, // Plugin ID, not its possibly non-unique display name.
     reset_scroll: bool,
     shortcut_filter: super::shortcut_settings::Filter,
+    external_picker: super::external_lsp_settings::Picker,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -451,7 +452,8 @@ impl SettingsPage {
                 continue;
             }
             let mut rows = ROWS.iter().filter(|r| r.category == category && r.matches(&query)).peekable();
-            if rows.peek().is_none() {
+            let provider_card = category == Category::Language && super::external_lsp_settings::Picker::matches(&query);
+            if rows.peek().is_none() && !provider_card {
                 continue;
             }
             ui.add_space(12.0);
@@ -461,6 +463,10 @@ impl SettingsPage {
             for row in rows {
                 shown += 1;
                 changed |= setting(ui, theme, row, settings, themes);
+            }
+            if provider_card {
+                shown += 1;
+                changed |= self.external_picker.draw(ui, theme, settings);
             }
         }
         if filter.is_none_or(|c| c == Category::Plugins) {

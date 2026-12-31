@@ -49,6 +49,7 @@ struct Node {
     shape: Shape,
     at: Span,
     from_call: bool,
+    from_binding: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,6 +90,7 @@ impl<'a> Parser<'a> {
                 shape,
                 at: (self.file.tokens[start].start, self.file.tokens[end - 1].end),
                 from_call: false,
+                from_binding: false,
             },
             end,
         ))
@@ -175,6 +177,7 @@ impl<'a> Parser<'a> {
                 shape: Shape::Primitive(primitive),
                 at,
                 from_call: true,
+                from_binding: false,
             })
         };
         let structure = match shape {
@@ -190,6 +193,7 @@ impl<'a> Parser<'a> {
                 shape: structure,
                 at,
                 from_call: true,
+                from_binding: false,
             },
             end,
         ))
@@ -219,6 +223,7 @@ impl<'a> Parser<'a> {
                     let item = items.pop()?;
                     let (mut node, end) = self.node(item.shape, start, next + 1)?;
                     node.from_call = item.from_call;
+                    node.from_binding = item.from_binding;
                     return Some((node, end));
                 }
                 self.node(Shape::Tuple(items), start, next + 1)
@@ -265,6 +270,21 @@ impl<'a> Parser<'a> {
                     if let Some(found) = self.generic_value(start) {
                         return Some(found);
                     }
+                    if let Some(category) =
+                        super::typed::rust_scalar_binding(self.file, self.src, start)
+                    {
+                        let kind = match category {
+                            "boolean" => Primitive::Boolean,
+                            "character" => Primitive::Character,
+                            "integer" => Primitive::Integer,
+                            "floating-point" => Primitive::Float,
+                            _ => return None,
+                        };
+                        let (mut node, end) =
+                            self.node(Shape::Primitive(kind), start, start + 1)?;
+                        node.from_binding = true;
+                        return Some((node, end));
+                    }
                 }
                 let (kind, next) = if mode == Mode::Type {
                     self.primitive_type(start)?
@@ -286,6 +306,8 @@ fn mismatch(expected: &Node, actual: &Node) -> Option<(Span, String)> {
             b.description(),
             if actual.from_call {
                 "return value"
+            } else if actual.from_binding {
+                "value"
             } else {
                 "literal"
             }

@@ -89,6 +89,32 @@ fn nav_row(
     indent: f32,
     height: f32,
 ) -> egui::Response {
+    navigation_row(ui, theme, (label, None), detail, selected, indent, height)
+}
+
+/// Reserve the same disclosure gutter for parent and leaf outline rows. The
+/// file tree's chevron painter supplies the exact stroke and orientation.
+fn outline_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    open: Option<bool>,
+    selected: bool,
+    indent: f32,
+    height: f32,
+) -> egui::Response {
+    navigation_row(ui, theme, (label, Some(open)), "", selected, indent, height)
+}
+
+fn navigation_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    (label, disclosure): (&str, Option<Option<bool>>),
+    detail: &str,
+    selected: bool,
+    indent: f32,
+    height: f32,
+) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width().max(1.0), height), Sense::click());
     if selected {
@@ -104,7 +130,13 @@ fn nav_row(
         .size()
         .x
         .min(rect.width() * 0.42);
-    let left = (rect.left() + 6.0 + indent).min(rect.right());
+    let base = (rect.left() + 6.0 + indent).min(rect.right());
+    if let Some(Some(open)) = disclosure {
+        crate::explorer::icons::chevron(
+            &painter, egui::pos2(base + 6.0, rect.center().y), open, theme.text_dim,
+        );
+    }
+    let left = (base + if disclosure.is_some() { 18.0 } else { 0.0 }).min(rect.right());
     let right = (rect.right() - detail_width - 12.0).max(left);
     painter
         .with_clip_rect(egui::Rect::from_min_max(
@@ -138,10 +170,27 @@ fn nav_row(
             egui::Role::Button,
             ui.is_enabled(),
             selected,
-            format!("{label} {detail}"),
+            // Keep the original accessible disclosure-state hint even though
+            // the chevron is now a painted path instead of a visible glyph.
+            match disclosure {
+                Some(Some(true)) => format!("▾ {label} {detail}"),
+                Some(Some(false)) => format!("▸ {label} {detail}"),
+                _ => format!("{label} {detail}"),
+            },
         )
     });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn empty_outline_message(ui: &mut egui::Ui, theme: &Theme) -> egui::Response {
+    egui::Frame::new()
+        .inner_margin(egui::Margin { left: 10, right: 10, top: 6, bottom: 0 })
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(
+                RichText::new(t("No active document")).color(theme.text_dim),
+            ).wrap())
+        })
+        .inner
 }
 
 fn visible_outline(rows: &[FeatureRow], collapsed: &BTreeSet<usize>) -> Vec<usize> {
@@ -288,9 +337,7 @@ impl App {
             .frame(egui::Frame::new().fill(theme.side_bar))
             .show(ui, |ui| {
                 ui.separator();
-                let header = if outline.expanded { "▾" } else { "▸" };
-                let text = format!("{header}  {}", t("Outline"));
-                if nav_row(ui, &theme, &text, "", false, 5.0, 24.0).clicked() {
+                if outline_row(ui, &theme, &t("Outline"), Some(outline.expanded), false, 0.0, 24.0).clicked() {
                     outline.expanded = !outline.expanded;
                     outline.clear();
                     ui.ctx().request_repaint();
@@ -299,12 +346,7 @@ impl App {
                     return;
                 }
                 if current.is_none() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(t("No active document")).color(theme.text_dim),
-                        )
-                        .wrap(),
-                    );
+                    empty_outline_message(ui, &theme);
                     return;
                 }
                 let fresh = outline.key == current;
@@ -339,23 +381,14 @@ impl App {
                                 .rows
                                 .get(idx + 1)
                                 .is_some_and(|n| n.depth > row.depth);
-                            let prefix = if has_children {
-                                if outline.collapsed.contains(&idx) {
-                                    "▸"
-                                } else {
-                                    "▾"
-                                }
-                            } else {
-                                " "
-                            };
-                            let label =
-                                format!("{prefix} {}  {}", symbol_icon(row.kind), row.label);
+                            let open = has_children.then(|| !outline.collapsed.contains(&idx));
+                            let label = format!("{}  {}", symbol_icon(row.kind), row.label);
                             let indent = row.depth.min(12) as f32 * 11.0;
-                            let response = nav_row(
+                            let response = outline_row(
                                 ui,
                                 &theme,
                                 &label,
-                                "",
+                                open,
                                 selected == Some(idx),
                                 indent,
                                 22.0,
@@ -906,4 +939,58 @@ mod tests {
             vec![0, 1, 3, 4, 5]
         );
     }
+
+    #[test]
+    fn outline_disclosure_uses_folder_chevrons_and_reserves_leaf_gutter() {
+        let theme = Theme::builtin().remove(0);
+        let ctx = egui::Context::default();
+        let mut rows = Vec::new();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 180.0))),
+                ..Default::default()
+            },
+            |ui| {
+                rows.push(outline_row(ui, &theme, "Outline", Some(false), false, 0.0, 24.0).rect);
+                rows.push(outline_row(ui, &theme, "Parent", Some(true), true, 11.0, 22.0).rect);
+                rows.push(outline_row(ui, &theme, "Child", None, false, 22.0, 22.0).rect);
+            },
+        );
+        output.textures_delta.clear();
+        let paths: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Path(path) if path.points.len() == 3 && path.stroke.width == 1.3 => Some(path),
+            _ => None,
+        }).collect();
+        assert_eq!(paths.len(), 2, "only actual disclosure nodes paint chevrons");
+        let closed = egui::pos2(rows[0].left() + 12.0, rows[0].center().y);
+        let opened = egui::pos2(rows[1].left() + 23.0, rows[1].center().y);
+        assert_eq!(paths[0].points, [closed+vec2(-2.0,-4.0),closed+vec2(2.0,0.0),closed+vec2(-2.0,4.0)]);
+        assert_eq!(paths[1].points, [opened+vec2(-4.0,-2.0),opened+vec2(0.0,2.0),opened+vec2(4.0,-2.0)]);
+        assert!(paths.iter().all(|p| !p.closed && p.fill == Color32::TRANSPARENT));
+        assert_eq!(rows[0].height(),24.0);
+        assert_eq!(rows[1].height(),22.0);
+        assert_eq!(rows[2].height(),22.0);
+    }
+
+    #[test]
+    fn outline_empty_message_inset_is_modest_and_wraps_at_narrow_width() {
+        let theme = Theme::builtin().remove(0);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(130.0, 160.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let before = ui.next_widget_position();
+                let right = ui.max_rect().right();
+                let label = empty_outline_message(ui,&theme);
+                assert!((label.rect.left()-before.x - 10.0).abs() <= 1.0);
+                assert!((label.rect.top()-before.y - 6.0).abs() <= 1.0);
+                assert!(label.rect.right() <= right - 9.0);
+            },
+        );
+        output.textures_delta.clear();
+    }
+
 }

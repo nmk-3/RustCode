@@ -527,6 +527,9 @@ fn a_language_written_by_the_first_version_does_not_pin_english() {
 #[test]
 fn trust_and_destructive_prompts_are_locked() {
     for locked in [
+        "External language servers run with your OS permissions. They can read files, execute project code and access the network. Only enable an executable you trust. No server is installed or downloaded automatically.",
+        "Enable external server",
+        "The selected external language server ({server}) may execute project code and access the network with your OS permissions. Trusting this folder also lets Git run its hooks and filters. Continue only if you trust the server and folder authors.",
         "Trust and Enable",
         "Not Now",
         "The built-in language server ({server}) reads source files for code intelligence. Trusting this folder also lets Git run its hooks and filters without asking. Continue only if you trust its authors.",

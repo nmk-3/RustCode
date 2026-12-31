@@ -288,6 +288,66 @@ pub(super) fn inferred_shape(
     Some((shape, p.next))
 }
 
+/// Resolve the same bounded independent generic slots to exact intrinsic
+/// primitive spellings for a read-only editor hint. Unlike the diagnostic
+/// categories, a numeric argument must have an explicitly proven width.
+/// The callback accepts exactly one ordinary literal token; no default
+/// numeric inference, coercion, subtype guessing or arbitrary expression.
+pub(super) fn exact_result_label(
+    file: &File,
+    src: &str,
+    start: usize,
+    mut exact_literal: impl FnMut(usize) -> Option<&'static str>,
+) -> Option<(String, usize)> {
+    let close = closing(file, src, start + 1, "(", ")")?;
+    if close == start + 2 || close - start > MAX_CALL_TOKENS {
+        return None;
+    }
+    let name = proven_rust_free_fn(file, src, start)?;
+    let sig = signature(file, src, name)?;
+    let mut args: [Option<&str>; MAX_SLOTS] = [None; MAX_SLOTS];
+    let mut i = start + 2;
+    let mut count = 0;
+    while i < close {
+        let slot = *sig.slots.get(count)?;
+        let exact = exact_literal(i)?;
+        match args[slot] {
+            None => args[slot] = Some(exact),
+            Some(previous) if previous != exact => return None,
+            _ => {}
+        }
+        i += 1;
+        count += 1;
+        if i == close {
+            break;
+        }
+        if !op(file, src, i, ",") {
+            return None;
+        }
+        i += 1;
+    }
+    if i != close || count != sig.slots.len() {
+        return None;
+    }
+    let label = match sig.returns {
+        ReturnSpec::Scalar(slot) => args[slot]?.to_owned(),
+        ReturnSpec::Tuple(slots) => {
+            let items = slots
+                .into_iter()
+                .map(|slot| args[slot])
+                .collect::<Option<Vec<_>>>()?;
+            if items.len() == 1 {
+                format!("({},)", items[0])
+            } else {
+                format!("({})", items.join(", "))
+            }
+        }
+        ReturnSpec::Array { slot, len } => format!("[{}; {len}]", args[slot]?),
+        ReturnSpec::Unit => return None,
+    };
+    (label.len() <= 128).then_some((label, close + 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

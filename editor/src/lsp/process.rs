@@ -34,6 +34,7 @@ pub struct Program {
 pub(super) struct LaunchRequest {
     pub kind: ServerKind,
     pub managed: bool,
+    pub external_approval: Option<super::external::ExternalServer>,
     pub program: Program,
     pub cwd: PathBuf,
     pub canonical_root: PathBuf,
@@ -292,7 +293,7 @@ fn selected_edit_gate_forwards_only_one_bounded_request() {
     let (events, incoming) = channel();
     let session = Session {
         proc:link.proc.clone(), cancelled:link.cancelled.clone(), tx:link.tx.clone(),
-        settings:Value::Null, folders:Value::Null, generation:7, selected_edit:link.selected_edit.clone(),
+        settings:Value::Null, folders:Value::Null, generation:7, selected_edit:link.selected_edit.clone(), external_scope:None,
         events,ctx:egui::Context::default(),
     };
     let at=json!({"line":0,"character":5});
@@ -347,7 +348,8 @@ pub(super) fn launch(
         selected_edit: selected_edit.clone() };
     let folders = request.initialize["workspaceFolders"].clone();
     let settings = std::mem::take(&mut request.settings);
-    let session = Session { proc, cancelled, tx, settings, folders, generation, selected_edit,
+    let external_scope = request.external_approval.as_ref().map(|_| request.canonical_root.clone());
+    let session = Session { proc, cancelled, tx, settings, folders, generation, selected_edit, external_scope,
         events: events.clone(), ctx: ctx.clone() };
     let spawned = thread::Builder::new()
         .name("lsp-read".into())
@@ -372,6 +374,7 @@ struct Session {
     settings: Value,
     /// workspace/workspaceFolders への返事。
     folders: Value,
+    external_scope: Option<PathBuf>,
     generation: u64,
     selected_edit: Arc<SelectedGate>,
     events: Events,
@@ -390,17 +393,24 @@ impl Session {
         if self.cancelled.load(Ordering::Acquire) || !request.authorized() {
             return self.emit(cancelled());
         }
-        // Production can execute only this installed RustCode binary in the
-        // dedicated stdio child mode. Test fakes are not a release code path.
-        if (!cfg!(test) || request.managed) && !discover::validate_bundled(&request.program) {
+        // Only the bundled self endpoint or a user-approved global local image
+        // can start. Unapproved test fakes do not exist in production.
+        let external = request.external_approval.as_ref();
+        if let Some(approved) = external {
+            if request.managed || request.kind == ServerKind::Rx
+                || approved.validate(&request.canonical_root, &request.program).is_err() {
+                return self.emit(failed(crate::i18n::t("External language server could not be verified. Check its path and approve it again in Settings.").into_owned()));
+            }
+        } else if (!cfg!(test) || request.managed) && !discover::validate_bundled(&request.program) {
             return self.emit(failed(crate::i18n::t("Managed language server verification failed").into_owned()));
         }
         let mut command = Command::new(&request.program.program);
-        if request.managed || !cfg!(test) { command.env_clear(); }
+        if request.managed || external.is_some() || !cfg!(test) { command.env_clear(); }
+        if external.is_some() { command.envs(super::external::environment(&request.canonical_root)); }
         command
             .args(&request.program.args)
             .envs(request.program.env.iter().map(|(k, v)| (k, v)))
-            .current_dir(if request.managed || !cfg!(test) { request.program.program.parent().unwrap_or(&request.cwd) } else { &request.cwd })
+            .current_dir(if external.is_some() || (!request.managed && cfg!(test)) { &request.cwd } else { request.program.program.parent().unwrap_or(&request.cwd) })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -563,7 +573,7 @@ impl Session {
             (Some(method), None) => match method.as_str() {
                 "textDocument/publishDiagnostics" => {
                     let params = message["params"].take();
-                    let disk = read_for_diagnostics(&params);
+                    let disk = read_for_diagnostics(&params, self.external_scope.as_deref());
                     let _ = self.events.send((self.generation, Incoming::Diagnostics { params, disk }));
                     self.ctx.request_repaint_after(Duration::from_millis(30));
                 }
@@ -618,11 +628,16 @@ fn server_request(method: &str, params: &Value, settings: &Value) -> Option<Valu
     }
 }
 
-fn read_for_diagnostics(params: &Value) -> Option<String> {
+fn read_for_diagnostics(params: &Value, external_scope: Option<&Path>) -> Option<String> {
     if params["diagnostics"].as_array().is_none_or(Vec::is_empty) {
         return None;
     }
     let path = super::text::uri_to_path(params["uri"].as_str()?)?;
+    if let Some(root) = external_scope {
+        let canonical = path.canonicalize().ok()?;
+        if !canonical.starts_with(root) { return None; }
+        return read_text(&canonical);
+    }
     read_text(&path)
 }
 

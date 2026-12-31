@@ -70,6 +70,7 @@ impl App {
         actions: &mut Vec<AppAction>,
         intel: &mut IntelRequests,
     ) {
+        self.retain_visible_images();
         let mut ops = Vec::new();
         let frame = Frame::new().fill(self.theme.editor_bg);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
@@ -91,6 +92,7 @@ impl App {
         for op in ops {
             self.apply_tab_op(op, ui.ctx());
         }
+        self.retain_visible_images();
     }
 
     fn apply_tab_op(&mut self, op: TabOp, ctx: &egui::Context) {
@@ -255,6 +257,7 @@ impl App {
                         actions.extend(state.ui(ui, &self.theme, &doc.text, doc.revision, size));
                     }
                 }
+                Some(TabContent::Image(path)) => self.image_previews.ui(ui, &self.theme, path),
                 Some(TabContent::Welcome) => welcome = true,
                 Some(TabContent::Text(_)) | None => empty = true,
             }

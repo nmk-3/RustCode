@@ -17,7 +17,7 @@ use super::{CallCx, HostCall, HostError, Outcome};
 use crate::job::Job;
 use crate::plugin::guard::{entry_id, probe_is_safe, verified_under};
 #[cfg(windows)]
-use crate::plugin::guard::python_launcher;
+use crate::plugin::guard::{known_python_launcher, reject_python_launcher};
 use crate::plugin::tasks::{RELOAD_DOCUMENTS, TaskSink};
 
 const MAX_ARGS: usize = 256;
@@ -88,8 +88,7 @@ fn find_program(name: &str, plugin_dir: &Path, path: Option<std::ffi::OsString>)
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute() && probe_is_safe(dir, None))
         .flat_map(|dir| extensions.iter().map(move |ext| dir.join(format!("{name}{ext}"))))
-        .find(|candidate| candidate.is_file())
-        .map(|program| python_launcher(program, &path, plugin_dir))
+        .find(|candidate| candidate.is_file() || known_python_launcher(candidate))
 }
 
 /// "D:sub\\tool" の形。基準のフォルダーにつながらず、そのドライブの「今のフォルダー」を指す。
@@ -167,6 +166,8 @@ fn spec(cx: &CallCx, command: Vec<String>, cwd: Option<String>) -> Result<Spec, 
     if !probe_is_safe(&found, Some(&cx.info.dir)) && !in_plugin {
         return Err(HostError::failed(crate::tr!("Programs on network locations cannot be started: {path}", path = found.display())));
     }
+    #[cfg(windows)]
+    reject_python_launcher(&found).map_err(HostError::failed)?;
     Ok(Spec { program: found, args, cwd, trusted_workspace, requested_root, requested_cwd,
         canonical_root, root_id, cwd_id, trust, workspace_epoch, epoch })
 }
@@ -259,6 +260,8 @@ impl Running {
         }
         // 止めた状態で作ってジョブに入れてから動かすので、孫のプロセスも必ず止められる。
         // コンソールの窓も出さない。ジョブに入れられなければ起動しない。
+        #[cfg(windows)]
+        reject_python_launcher(&spec.program).map_err(HostError::failed)?;
         let (child, job) = Job::spawn(&mut command)
             .map_err(|e| HostError::io(crate::tr!("Cannot start {program}: {error}", program = spec.program.display(), error = e)))?;
         let job = Arc::new(job);
@@ -565,6 +568,42 @@ mod tests {
         std::fs::write(&expected, b"fixture, not executed").unwrap();
         let path = std::env::join_paths([dir.path()]).unwrap();
         assert_eq!(find_program("audit-tool.11", dir.path(), Some(path)), Some(expected));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_selected_python_manager_shortcut_is_refused_not_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = root.path().join("AppData/Local/Python/bin");
+        let direct = root.path().join("runtime");
+        for dir in [&manager, &direct] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("python.exe"), b"ordinary fixture, not executed").unwrap();
+        }
+        std::fs::write(manager.join("python.exe.__target__"), b"metadata not read").unwrap();
+        let search = std::env::join_paths([&manager, &direct]).unwrap();
+        let selected = find_program("python", root.path(), Some(search)).unwrap();
+        assert_eq!(selected, manager.join("python.exe"));
+        assert!(reject_python_launcher(&selected).is_err());
+        let selected = find_program(manager.join("python.exe").to_str().unwrap(), root.path(), None).unwrap();
+        assert!(reject_python_launcher(&selected).is_err());
+        let search = std::env::join_paths([&direct, &manager]).unwrap();
+        let selected = find_program("python", root.path(), Some(search)).unwrap();
+        assert_eq!(selected, direct.join("python.exe"));
+        assert!(reject_python_launcher(&selected).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn actual_python_app_alias_api_is_refused_when_supplied() {
+        let Some(alias) = std::env::var_os("RUSTCODE_TEST_WINDOWS_PYTHON_ALIAS").map(PathBuf::from) else { return };
+        let root = tempfile::tempdir().unwrap();
+        let search = std::env::join_paths([alias.parent().unwrap()]).unwrap();
+        let selected = find_program("python", root.path(), Some(search)).unwrap();
+        assert_eq!(selected, alias);
+        assert!(reject_python_launcher(&selected).is_err());
+        let selected = find_program(alias.to_str().unwrap(), root.path(), None).unwrap();
+        assert!(reject_python_launcher(&selected).is_err());
     }
 
     #[test]

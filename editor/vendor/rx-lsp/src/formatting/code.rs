@@ -369,7 +369,7 @@ fn lex(lang: Lang, line: &str) -> Option<Vec<Token<'_>>> {
             Kind::Literal
         } else if c == '"' || c == '\'' {
             // Keep literal bytes intact. Prefixes and suffixes are rejected
-            // below; triple quotes and escaped/interpolated text need a
+            // below; triple quotes and general escaped/interpolated text need a
             // language-specific lexer. In PHP/Ruby etc interpolation can be
             // introduced by $, # or { even when no escape occurs.
             if lang == Lang::Rust && c == '\'' {
@@ -382,6 +382,19 @@ fn lex(lang: Lang, line: &str) -> Option<Vec<Token<'_>>> {
             }
             i += 1;
             while i < bytes.len() && bytes[i] != quote {
+                // In ordinary Rust/Go double-quoted strings these fixed
+                // escapes consume exactly one following byte. Keep both
+                // bytes opaque; do not decode, normalize, or infer a
+                // delimiter from an escaped quotation mark. All other
+                // escapes, literal kinds and dialects remain unsupported.
+                if bytes[i] == b'\\'
+                    && quote == b'"'
+                    && matches!(lang, Lang::Rust | Lang::Go)
+                    && matches!(bytes.get(i + 1), Some(b'\\' | b'"' | b'n' | b'r' | b't'))
+                {
+                    i += 2;
+                    continue;
+                }
                 if matches!(bytes[i], b'\\' | b'\r' | b'\n' | b'\0')
                     // A PHP double-quoted literal is opaque only when no
                     // interpolation or escape syntax can alter its grammar.
@@ -1130,6 +1143,112 @@ mod tests {
             "let a = 1 .toString();\na + +b;\nreturn\na;",
         );
         check(Lang::Rust, "let x=2/1;", "let x = 2 / 1;");
+    }
+
+    #[test]
+    fn rust_go_plain_fixed_escapes_keep_literal_bytes_and_layout() {
+        check(
+            Lang::Rust,
+            r#"fn f()->String{
+let s="line\nsecond\r\t\\\"quoted\" 😀  ";
+s.to_string()
+}
+"#,
+            r#"fn f() -> String {
+  let s = "line\nsecond\r\t\\\"quoted\" 😀  ";
+  s.to_string()
+}
+"#,
+        );
+        check(
+            Lang::Go,
+            r#"package p
+func f()string{
+s:="line\nsecond\r\t\\\"quoted\" 😀  "
+return s
+}
+"#,
+            r#"package p
+func f()string {
+  s := "line\nsecond\r\t\\\"quoted\" 😀  "
+  return s
+}
+"#,
+        );
+        // Even backslash run before the closing quote and odd run before
+        // an embedded quote must not consume the following code/comment.
+        for lang in [Lang::Rust, Lang::Go] {
+            check(
+                lang,
+                r#"x="end\\"; y="\\\"hi\"";  // 😀 text }"#,
+                r#"x = "end\\"; y = "\\\"hi\"";  // 😀 text }"#,
+            );
+        }
+        let src = "fn f(){\r\nlet s=\"😀\\n  \";  \r\n}\r\n";
+        let trim = Options {
+            trim_trailing_whitespace: true,
+            ..options()
+        };
+        assert_eq!(
+            super::super::format(Lang::Rust, src, &trim).as_deref(),
+            Some("fn f() {\r\n  let s = \"😀\\n  \";\r\n}\r\n")
+        );
+        let line_start = src.find("let s=").unwrap();
+        let line_end = src[line_start..].find("\r\n").unwrap() + line_start;
+        assert_eq!(
+            super::super::format_range(Lang::Rust, src, &trim, line_start..line_end).as_deref(),
+            Some("  let s = \"😀\\n  \";")
+        );
+        // A partial range can't silently absorb indentation/spacing edits.
+        assert!(
+            super::super::format_range(Lang::Rust, src, &options(), line_start + 4..line_end)
+                .is_none()
+        );
+        assert!(super::super::format(Lang::Go, r#"x="line\n"; // keep  "#, &trim).is_none());
+    }
+
+    #[test]
+    fn fixed_escape_formatter_refuses_unproved_literals_and_other_dialects() {
+        for lang in [Lang::Rust, Lang::Go] {
+            for text in [
+                r#"x="unknown\q";"#,
+                r#"x="nul\0";"#,
+                r#"x="hex\x41";"#,
+                r#"x="unicode\u{41}";"#,
+                r#"x="unterminated\""#,
+                "x=\"line\\\nnext\";",
+                "x=\"line\nnext\";",
+                r#"x=r"raw\n";"#,
+                r#"x=b"byte\n";"#,
+                r#"x="first\n"suffix;"#,
+                "x=\"line\\n\";\r\ny=1;\n",
+            ] {
+                assert!(
+                    format(lang, text, &options()).is_none(),
+                    "{lang:?}: {text:?}"
+                );
+            }
+        }
+        for lang in [
+            Lang::Java,
+            Lang::CSharp,
+            Lang::C,
+            Lang::Cpp,
+            Lang::JS,
+            Lang::Python,
+            Lang::Kotlin,
+            Lang::Swift,
+            Lang::Ruby,
+            Lang::Lua,
+        ] {
+            assert!(
+                format(lang, r#"x="line\n";"#, &options()).is_none(),
+                "{lang:?}"
+            );
+        }
+        assert!(format(Lang::Go, r#"x='\n';"#, &options()).is_none());
+        assert!(format(Lang::Rust, r#"let x='a';"#, &options()).is_none());
+        assert!(format(Lang::Go, "x=`raw\\n`", &options()).is_none());
     }
 
     #[test]

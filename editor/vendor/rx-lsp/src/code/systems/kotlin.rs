@@ -104,6 +104,35 @@ fun main() {
 }
 "####;
     #[test]
+    fn direct_typed_local_copy_navigation_and_completion() {
+        let prefix = "data class User(val name: String)\ndata class Other(val name: String, val count: Int)\n";
+        let ordinary =
+            format!("{prefix}fun f(source: User) {{ val copy = source; println(copy.name) }}");
+        assert!(outline(Lang::Kotlin, &ordinary).contains(&"Constant copy: User".into()));
+        goto(&[("A.kt", "data class User(val ¤name: String)\ndata class Other(val name: String)\nfun f(source: User) { val copy = source; println(copy.§name) }")]);
+        let content = format!("{prefix}fun f(source: User) {{ val copy = source; copy.§ }}");
+        let p = Project::new(&[("A.kt", &content)]);
+        assert!(p.labels().contains(&"name".into()));
+        assert!(!p.labels().contains(&"count".into()));
+        for suffix in [
+            "fun f(source: User) { val copy = source.name; println(copy) }",
+            "fun create():User=User(\"test\")\nfun f(){ val copy=create().name; println(copy) }",
+            "fun f(source: User) { val copy = (source); println(copy) }",
+            "fun <User> f(source: User) { val copy = source; println(copy) }",
+        ] {
+            assert!(
+                outline(Lang::Kotlin, &format!("{prefix}{suffix}"))
+                    .contains(&"Constant copy".into()),
+                "{suffix}"
+            );
+        }
+        let invalid_receiver = format!(
+            "{prefix}fun f(source: User) {{ val copy = source.name; println(copy.§name) }}"
+        );
+        let p = Project::new(&[("A.kt", &invalid_receiver)]);
+        assert!(p.rename("changed").is_err());
+    }
+    #[test]
     fn declarations_and_lexing() {
         no_errors(Lang::Kotlin, SAMPLE);
         robust(Lang::Kotlin, SAMPLE);

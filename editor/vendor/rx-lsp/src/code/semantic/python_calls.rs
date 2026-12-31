@@ -1,8 +1,12 @@
 //! Python is dynamic; this is not general runtime arity analysis. Diagnose
 //! only the first direct literal-argument call following the definition
-//! of an ordinary, undecorated local function. Plain positional-only (/)
+//! of an ordinary, undecorated local function, including an exact bare
+//! assignment or an enclosing-function return statement, with optional bounded
+//! parentheses enclosing the entire call. Plain positional-only (/)
 //! and keyword-only (*) separators and ordinary named variadics are
-//! supported; parameter annotations and arbitrary defaults are not. There is no
+//! supported, including bounded closed container literals and exact atomic
+//! list/tuple positional unpacking; parameter annotations
+//! and arbitrary defaults are not. There is no
 //! intervening statement, dynamic argument evaluation, or body execution
 //! that could rebind the function or alter its defaults/code object.
 
@@ -181,7 +185,7 @@ fn params<'a>(file: &File, src: &'a str, open: usize) -> Option<Params<'a>> {
 /// Closed atoms only; notably no f-strings, calls, comprehensions,
 /// attribute lookups, starred arguments or arbitrary
 /// expressions whose evaluation could mutate the function itself.
-fn literal_end(file: &File, src: &str, i: usize) -> Option<usize> {
+fn atom_end(file: &File, src: &str, i: usize) -> Option<usize> {
     let t = file.tokens.get(i)?;
     match t.kind {
         Tk::Number => Some(i + 1),
@@ -202,10 +206,175 @@ fn literal_end(file: &File, src: &str, i: usize) -> Option<usize> {
     }
 }
 
+/// The Python lexer deliberately recovers malformed numbers. For strict
+/// scalar recognition, accept a small closed numeric grammar rather than assuming
+/// every Number token is a valid builtin value. No underscore or imaginary
+/// suffix inference, no numeric conversion, and a fixed per-atom byte cap.
+fn closed_scalar_number(text: &str) -> bool {
+    if text.is_empty() || text.len() > 128 {
+        return false;
+    }
+    for (lower, upper, radix) in [("0x", "0X", 16), ("0o", "0O", 8), ("0b", "0B", 2)] {
+        if let Some(digits) = text
+            .strip_prefix(lower)
+            .or_else(|| text.strip_prefix(upper))
+        {
+            return !digits.is_empty() && digits.chars().all(|c| c.is_ascii() && c.is_digit(radix));
+        }
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (mantissa, exponent) = text
+        .split_once(['e', 'E'])
+        .map_or((text, None), |(m, e)| (m, Some(e)));
+    if let Some(e) = exponent {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        if !digits(e) {
+            return false;
+        }
+    }
+    if let Some((left, right)) = mantissa.split_once('.') {
+        return (digits(left) || digits(right))
+            && (left.is_empty() || digits(left))
+            && (right.is_empty() || digits(right));
+    }
+    digits(mantissa)
+        && (exponent.is_some() || !mantissa.starts_with('0') || mantissa.bytes().all(|b| b == b'0'))
+}
+
+/// Strict ordinary builtin scalar values shared by atomic set recognition
+/// and exact list/tuple unpacking. No lookup, interpolation, arbitrary
+/// string escape or nested container. Set cardinality and element types
+/// are never inferred; list/tuple spreads count positional entries only.
+fn closed_scalar_end(file: &File, src: &str, i: usize) -> Option<usize> {
+    let end = atom_end(file, src, i)?;
+    let value = if is(file, src, i, "+") || is(file, src, i, "-") {
+        i + 1
+    } else {
+        i
+    };
+    let text = file.text(src, value);
+    match file.tokens.get(value)?.kind {
+        Tk::Number => closed_scalar_number(text).then_some(end),
+        Tk::Ident => matches!(text, "True" | "False" | "None").then_some(end),
+        Tk::Str => {
+            let quote = text.chars().next()?;
+            (text.len() <= 1024
+                && text
+                    .get(1..text.len() - 1)?
+                    .chars()
+                    .all(|c| c != quote && c != '\\' && !c.is_control()))
+            .then_some(end)
+        }
+        _ => None,
+    }
+}
+
+/// Prove bounded ordinary list, tuple/group, dictionary and nonempty
+/// atomic set literals. Only atomic builtin literals are dictionary keys
+/// or set elements; no lookups, unpacking, comprehensions, arbitrary
+/// operators, or user-defined hash evaluation.
+fn literal_end(file: &File, src: &str, i: usize) -> Option<usize> {
+    fn nested(file: &File, src: &str, start: usize, depth: usize) -> Option<usize> {
+        if depth > 8 {
+            return None;
+        }
+        let right = match file.text(src, start) {
+            "[" if is(file, src, start, "[") => "]",
+            "(" if is(file, src, start, "(") => ")",
+            "{" if is(file, src, start, "{") => "}",
+            _ => return atom_end(file, src, start),
+        };
+        let end = *file.mate.get(start)? as usize;
+        if end <= start
+            || end - start > MAX_CALL_TOKENS
+            || !is(file, src, end, right)
+            || file.mate.get(end) != Some(&(start as u32))
+        {
+            return None;
+        }
+        let mut i = start + 1;
+        // {} is the ordinary empty dictionary. A nonempty brace literal
+        // whose first atom is followed by ':' takes the unchanged dict
+        // path. Anything else must be an exact comma-separated set of
+        // closed builtin scalar atoms, never mixed dict/set syntax.
+        if right == "}" && i < end && !is(file, src, atom_end(file, src, i)?, ":") {
+            while i < end {
+                i = closed_scalar_end(file, src, i)?;
+                if i == end {
+                    break;
+                }
+                if i > end || !is(file, src, i, ",") {
+                    return None;
+                }
+                i += 1;
+            }
+            return (i == end).then_some(end + 1);
+        }
+        while i < end {
+            if right == "}" {
+                i = atom_end(file, src, i)?;
+                if !is(file, src, i, ":") {
+                    return None;
+                }
+                i += 1;
+            }
+            i = nested(file, src, i, depth + 1)?;
+            if i == end {
+                break;
+            }
+            if i > end || !is(file, src, i, ",") {
+                return None;
+            }
+            i += 1;
+        }
+        (i == end).then_some(end + 1)
+    }
+    nested(file, src, i, 0)
+}
+
 struct Args<'a> {
     positional: usize,
     keywords: Vec<(usize, &'a str)>,
     end: usize,
+}
+
+/// Expand only a literal builtin list or tuple whose every entry is a
+/// proven scalar. A one-expression parenthesized group is not a tuple
+/// without the comma; never infer iterator behavior for it, a lookup,
+/// generator, composite value, or nested/unpacked element.
+fn unpacked_positional(file: &File, src: &str, open: usize) -> Option<(usize, usize)> {
+    let (right, tuple) = match file.text(src, open) {
+        "[" if is(file, src, open, "[") => ("]", false),
+        "(" if is(file, src, open, "(") => (")", true),
+        _ => return None,
+    };
+    let end = *file.mate.get(open)? as usize;
+    if end <= open
+        || end - open > MAX_CALL_TOKENS
+        || !is(file, src, end, right)
+        || file.mate.get(end) != Some(&(open as u32))
+    {
+        return None;
+    }
+    let mut i = open + 1;
+    let mut count = 0;
+    let mut comma = false;
+    while i < end {
+        if count == MAX_ARGS {
+            return None;
+        }
+        i = closed_scalar_end(file, src, i)?;
+        count += 1;
+        if i == end {
+            break;
+        }
+        if i > end || !is(file, src, i, ",") {
+            return None;
+        }
+        comma = true;
+        i += 1;
+    }
+    (i == end && (!tuple || count != 1 || comma)).then_some((count, end + 1))
 }
 
 fn args<'a>(file: &File, src: &'a str, open: usize) -> Option<Args<'a>> {
@@ -220,16 +389,28 @@ fn args<'a>(file: &File, src: &'a str, open: usize) -> Option<Args<'a>> {
         if positional + keywords.len() >= MAX_ARGS {
             return None;
         }
-        if name(file, src, i) && is(file, src, i + 1, "=") {
-            keywords.push((i, file.text(src, i)));
-            i += 2;
-        } else {
-            if !keywords.is_empty() {
+        if is(file, src, i, "*") {
+            // Python permits a starred positional expression even after
+            // an explicit keyword. All positional values bind before
+            // keywords. Only the closed literal subset above is known.
+            let (count, next) = unpacked_positional(file, src, i + 1)?;
+            if count > MAX_ARGS - positional - keywords.len() {
                 return None;
             }
-            positional += 1;
+            positional += count;
+            i = next;
+        } else {
+            if name(file, src, i) && is(file, src, i + 1, "=") {
+                keywords.push((i, file.text(src, i)));
+                i += 2;
+            } else {
+                if !keywords.is_empty() {
+                    return None;
+                }
+                positional += 1;
+            }
+            i = literal_end(file, src, i)?;
         }
-        i = literal_end(file, src, i)?;
         if i > end {
             return None;
         }
@@ -340,6 +521,14 @@ fn binding_error(
     )
 }
 
+fn horizontal_gap(file: &File, src: &str, left: usize, right: usize) -> bool {
+    file.tokens
+        .get(left)
+        .zip(file.tokens.get(right))
+        .and_then(|(a, b)| src.get(a.end as usize..b.start as usize))
+        .is_some_and(|gap| gap.bytes().all(|b| matches!(b, b' ' | b'\t')))
+}
+
 fn first_call(file: &File, src: &str, def: usize) -> Option<(Span, String)> {
     let def_t = file.tokens.get(def)?;
     let col = indentation(src, def_t.start)?;
@@ -372,15 +561,63 @@ fn first_call(file: &File, src: &str, def: usize) -> Option<(Span, String)> {
     }
     // The parser records the final token of the suite in Symbol.full.
     // Find its immediate successor, not an arbitrary later occurrence.
-    let call = file.tokens.partition_point(|t| t.end <= s.full.1);
-    let t = file.tokens.get(call)?;
-    if call <= param_end + 2
-        || file.tokens.get(call - 1)?.end != s.full.1
-        || indentation(src, t.start) != Some(col)
+    let statement = file.tokens.partition_point(|t| t.end <= s.full.1);
+    let leading = file.tokens.get(statement)?;
+    if statement <= param_end + 2
+        || file.tokens.get(statement - 1)?.end != s.full.1
+        || indentation(src, leading.start) != Some(col)
         || !src
-            .get(s.full.1 as usize..t.start as usize)?
+            .get(s.full.1 as usize..leading.start as usize)?
             .contains(['\r', '\n'])
-        || !is(file, src, call, &s.name)
+        || file.scope_of.get(statement).copied() != Some(s.scope)
+    {
+        return None;
+    }
+    // Python evaluates the RHS before binding a bare name. Permit only an
+    // exact new local binding, or an ordinary return inside this enclosing
+    // function. Attribute/subscript targets, chained assignments, annotations,
+    // and otherwise computed RHS forms remain unrecognized.
+    let mut call = if is(file, src, statement, "return") {
+        if scope.kind != ScopeKind::Function || !horizontal_gap(file, src, statement, statement + 1)
+        {
+            return None;
+        }
+        statement + 1
+    } else if name(file, src, statement) && is(file, src, statement + 1, "=") {
+        let binding = file.declaration(statement)?;
+        let local = &file.symbols[binding];
+        if local.kind != Kind::Variable
+            || local.scope != s.scope
+            || local.at != (leading.start, leading.end)
+            || local.name == s.name
+            || local.rename_unsafe
+            || local.import.is_some()
+            || file.named(&local.name).any(|other| other != binding)
+            || !horizontal_gap(file, src, statement, statement + 1)
+            || !horizontal_gap(file, src, statement + 1, statement + 2)
+        {
+            return None;
+        }
+        statement + 2
+    } else {
+        statement
+    };
+    // Peel only consecutive, properly mated grouping parentheses. Their
+    // closing tokens must be immediately after the complete direct call:
+    // a tuple, operator, attribute, subscript or additional call is not
+    // transparent grouping. Bound wrapper depth independently of arguments.
+    let mut groups = [0; 8];
+    let mut group_count = 0;
+    while is(file, src, call, "(") {
+        if group_count == groups.len() {
+            return None;
+        }
+        groups[group_count] = close(file, src, call)?;
+        group_count += 1;
+        call += 1;
+    }
+    let t = file.tokens.get(call)?;
+    if !is(file, src, call, &s.name)
         || file.scope_of.get(call).copied() != Some(s.scope)
         || file.declaration(call).is_some()
         || file.roles.contains_key(&(call as u32))
@@ -390,7 +627,13 @@ fn first_call(file: &File, src: &str, def: usize) -> Option<(Span, String)> {
         return None;
     }
     let args = args(file, src, call + 1)?;
-    let end = args.end;
+    let mut end = args.end;
+    for &group_end in groups[..group_count].iter().rev() {
+        if group_end != end + 1 {
+            return None;
+        }
+        end = group_end;
+    }
     // Whole direct statement only, never a following attribute, subscript,
     // semicolon expression or explicit line continuation.
     if let Some(next) = file.tokens.get(end + 1) {
@@ -503,6 +746,234 @@ mod tests {
         );
         bad("def f(a): pass\nf('x', None)\n", "f", "received 2");
     }
+    #[test]
+    fn direct_assignment_and_return_binding() {
+        for (src, span, message) in [
+            ("def f(a,b):\n    pass\nresult=f(1)\n", "f", "received 1"),
+            ("def f(a):\n    pass\nresult = f(1,2)\n", "f", "received 2"),
+            (
+                "def f(a,b=[]):\n    pass\nresult = f(b=[1])\n",
+                "f",
+                "missing required argument",
+            ),
+            (
+                "def outer():\n    def f(a,b):\n        pass\n    return f(1)\n",
+                "f",
+                "received 1",
+            ),
+            (
+                "def outer():\n    def f(a):\n        pass\n    return f(other=1)\n",
+                "other",
+                "no parameter named",
+            ),
+        ] {
+            bad(src, span, message);
+        }
+        for src in [
+            "def f(a,b):\n    pass\nresult=f(1,2)\n",
+            "def outer():\n    def f(a,b):\n        pass\n    return f(1,2)\n",
+            "def f(a):\n    pass\nobj.result=f(1,2)\n",
+            "def f(a):\n    pass\nitems[0]=f(1,2)\n",
+            "def f(a):\n    pass\nx,y=f(1,2)\n",
+            "def f(a):\n    pass\nresult=other=f(1,2)\n",
+            "def f(a):\n    pass\nresult:int=f(1,2)\n",
+            "def f(a):\n    pass\nresult=(f(1,2),)\n",
+            "def f(a):\n    pass\nresult=f(g(),1)\n",
+            "def f(a):\n    pass\nresult=f(1,2).attr\n",
+            "def f(a):\n    pass\nf=other\nresult=f(1,2)\n",
+            "def f(a):\n    pass\nf(1)\nresult=f(1,2)\n",
+            "def f(a):\n    pass\nf=f(1,2)\n",
+            "def f(a):\n    pass\nreturn f(1,2)\n",
+            "def outer():\n    def f(a):\n        pass\n    return f(1,2).attr\n",
+        ] {
+            assert!(checks(src).is_empty(), "{src}: {:?}", checks(src));
+        }
+    }
+
+    #[test]
+    fn direct_call_grouping_preserves_only_whole_call() {
+        for src in [
+            "def f(a):\n    pass\nresult=(f())\n",
+            "def f(a):\n    pass\nresult=((f()))\n",
+            "def f(a):\n    pass\n(f())\n",
+            "def outer():\n    def f(a):\n        pass\n    return (f())\n",
+        ] {
+            bad(src, "f", "received 0");
+        }
+        for src in [
+            "def f(a):\n    pass\nresult=((f(1)))\n",
+            "def outer():\n    def f(a):\n        pass\n    return (f(1))\n",
+            "def f(a):\n    pass\nresult=(f(),)\n",
+            "def f(a):\n    pass\nresult=(f()+1)\n",
+            "def f(a):\n    pass\nresult=(f()).value\n",
+            "def f(a):\n    pass\nresult=(f())[0]\n",
+            "def f(a):\n    pass\nresult=(f())()\n",
+            "def f(a):\n    pass\nresult=(f(g(),1))\n",
+            "def f(a):\n    pass\nresult=((f())) + 1\n",
+            "def f(a):\n    pass\nresult=(((((((((f())))))))))\n",
+        ] {
+            assert!(checks(src).is_empty(), "{src}: {:?}", checks(src));
+        }
+    }
+
+    #[test]
+    fn closed_container_literals_preserve_call_binding() {
+        for (src, span, message) in [
+            ("def f(a,b):\n    pass\nf([1, 2])\n", "f", "received 1"),
+            ("def f(a):\n    pass\nf((1, 2), {})\n", "f", "received 2"),
+            (
+                "def f(a,b=[]):\n    pass\nf(b=[(1,), {'k': [None]}])\n",
+                "f",
+                "missing required argument",
+            ),
+            (
+                "def f(a={}):\n    pass\nf(other={'x': []})\n",
+                "other",
+                "no parameter named",
+            ),
+        ] {
+            bad(src, span, message);
+        }
+        for src in [
+            "def f(a,b=[]):\n    pass\nf({'x': (1, 2)})\n",
+            "def f(a):\n    pass\nf([1, call()], 2)\n",
+            "def f(a):\n    pass\nf([i for i in ()], 2)\n",
+            "def f(a):\n    pass\nf({**opts}, 2)\n",
+            "def f(a):\n    pass\nf({[]: 1}, 2)\n",
+            "def f(a):\n    pass\nf({call(): 1}, 2)\n",
+            "def f(a):\n    pass\nf([*values], 2)\n",
+            "def f(a=b[0]):\n    pass\nf(1, 2)\n",
+        ] {
+            assert!(checks(src).is_empty(), "{src}: {:?}", checks(src));
+        }
+    }
+
+    #[test]
+    fn atomic_nonempty_sets_preserve_only_exact_call_binding() {
+        for (src, span, message) in [
+            (
+                "def f(a):\n    pass\nf({1,-2,'s',True,None},2)\n",
+                "f",
+                "received 2",
+            ),
+            (
+                "def f(a,b={1,2}):\n    pass\nf()\n",
+                "f",
+                "missing required argument",
+            ),
+            ("def f(a):\n    pass\nf([{'a',2}],3)\n", "f", "received 2"),
+            ("def f(a):\n    pass\nf({'k':{1,2}},3)\n", "f", "received 2"),
+            (
+                "def f(a):\n    pass\nf({0x10,0o7,0b1,1.5,.5,2.,1e-3},2)\n",
+                "f",
+                "received 2",
+            ),
+            (
+                "def f(a):\n    pass\nf({1,1.0,True,1,},2)\n",
+                "f",
+                "received 2",
+            ),
+            (
+                "def f(a):\n    pass\nf(other={1,2})\n",
+                "other",
+                "no parameter named",
+            ),
+            ("def f(a):\n    pass\nf({},2)\n", "f", "received 2"),
+        ] {
+            bad(src, span, message);
+        }
+        for src in [
+            "def f(a):\n    pass\nf({1,-2,'s',True,None})\n",
+            "def f(a):\n    pass\nf({1,1.0,True,1,})\n",
+            "def f(a):\n    pass\nf({'k':1})\n",
+            "def f(a):\n    pass\nf({})\n",
+            "def f(a,b={1,2}):\n    pass\nf(1)\n",
+            "def f(a):\n    pass\nf({[1]},2)\n",
+            "def f(a):\n    pass\nf({(1,2)},2)\n",
+            "def f(a):\n    pass\nf({x for x in [1]},2)\n",
+            "def f(a):\n    pass\nf({*[1]},2)\n",
+            "def f(a):\n    pass\nf({call()},2)\n",
+            "def f(a):\n    pass\nf({1_000},2)\n",
+            "def f(a):\n    pass\nf({1j},2)\n",
+            "def f(a):\n    pass\nf({r'a'},2)\n",
+            "def f(a):\n    pass\nf({'a\\n'},2)\n",
+            "def f(a):\n    pass\nf({'a' 'b'},2)\n",
+            "def f(a):\n    pass\nf({f'{1}'},2)\n",
+            "def f(a):\n    pass\nf({1:2,3},2)\n",
+            "def f(a):\n    pass\nf({1,2:3},2)\n",
+            "def f(a):\n    pass\nf({1,,2},2)\n",
+            "def f(a):\n    pass\nf({012},2)\n",
+            "def f(a):\n    pass\nf({0xG},2)\n",
+            "def f(a):\n    pass\nf({0b102},2)\n",
+            "def f(a):\n    pass\nf({1L},2)\n",
+        ] {
+            assert!(checks(src).is_empty(), "{src}: {:?}", checks(src));
+        }
+    }
+
+    #[test]
+    fn closed_builtin_positional_unpacking_preserves_exact_binding() {
+        for (src, span, message) in [
+            ("def f(a,b):\n    pass\nf(*[1])\n", "f", "received 1"),
+            ("def f(a):\n    pass\nf(*(1,2))\n", "f", "received 2"),
+            ("def f(a,b):\n    pass\nf(*(1,))\n", "f", "received 1"),
+            ("def f(a):\n    pass\nf(*[])\n", "f", "received 0"),
+            ("def f(a):\n    pass\nf(*())\n", "f", "received 0"),
+            ("def f(a):\n    pass\nf(*[1],2)\n", "f", "received 2"),
+            ("def f(a):\n    pass\nf(*[1],*(2,))\n", "f", "received 2"),
+            ("def f(a):\n    pass\nf(a=2,*[1])\n", "a", "multiple values"),
+            (
+                "def f(a):\n    pass\nf(*(),a=2,*[1])\n",
+                "a",
+                "multiple values",
+            ),
+            (
+                "def f(a,*rest,b):\n    pass\nf(*[1,2])\n",
+                "f",
+                "missing required argument `b`",
+            ),
+            (
+                "def f(a,/,**kw):\n    pass\nf(a=2,*[])\n",
+                "f",
+                "missing required argument `a`",
+            ),
+            (
+                "def f(a):\n    pass\nf(*[0x10,-2,'s',None,True])\n",
+                "f",
+                "received 5",
+            ),
+        ] {
+            bad(src, span, message);
+        }
+        for src in [
+            "def f(a,b):\n    pass\nf(*[1,2])\n",
+            "def f(a):\n    pass\nf(*(1,))\n",
+            "def f():\n    pass\nf(*[],*())\n",
+            "def f(a,b):\n    pass\nf(b=2,*[1])\n",
+            "def f(a,*rest,b):\n    pass\nf(*[1,2],b=3)\n",
+            "def f(a,/,**kw):\n    pass\nf(a=2,*[1])\n",
+            "def f(a):\n    pass\nf(*[],a=1)\n",
+            "def f(a):\n    pass\nf(*(1))\n",
+            "def f(a):\n    pass\nf(*('abc'))\n",
+            "def f(a):\n    pass\nf(*([1,2]))\n",
+            "def f(a):\n    pass\nf(*((1,2)))\n",
+            "def f(a):\n    pass\nf(*items)\n",
+            "def f(a):\n    pass\nf(*[call(),1])\n",
+            "def f(a):\n    pass\nf(*[[1],[2]])\n",
+            "def f(a):\n    pass\nf(*[1,*[2]])\n",
+            "def f(a):\n    pass\nf(*(x for x in [1,2]))\n",
+            "def f(a):\n    pass\nf(*[f'{1}',2])\n",
+            "def f(a):\n    pass\nf(*{'a','b'})\n",
+            "def f(a):\n    pass\nf(**{'a':1})\n",
+            "def f(a):\n    pass\nf(*[1:2])\n",
+            "def f(a):\n    pass\nf(*[1,,2])\n",
+            "def f(a):\n    pass\nf(a=2,*[1],3)\n",
+            "def f(a):\n    pass\nf(*[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16])\n",
+        ] {
+            assert!(checks(src).is_empty(), "{src}: {:?}", checks(src));
+        }
+    }
+
     #[test]
     fn unsupported_and_valid_calls_decline() {
         for src in [

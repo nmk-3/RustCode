@@ -5,7 +5,7 @@
 use crate::{
     code::{
         keywords,
-        model::{File, Span, Tk, NONE},
+        model::{File, Kind, ScopeKind, Span, Tk, NONE},
     },
     scan::Lang,
 };
@@ -409,9 +409,16 @@ fn php_parameters(v: &View<'_>, parts: Vec<Range<usize>>) -> Option<Vec<Paramete
 }
 
 /// A single ordinary Ruby literal default, with no user-code execution or
-/// command argument ambiguity. Interpolation, symbols, container expressions,
-/// and arbitrary operators are deliberately outside this small grammar.
+/// command argument ambiguity. Also accept exact empty containers and simple
+/// unquoted symbols; interpolation and arbitrary expressions remain outside.
 fn ruby_literal_default(v: &View<'_>, start: usize, end: usize) -> bool {
+    if start + 2 == end
+        && (v.close(start, "[", "]") == Some(start + 1)
+            || v.close(start, "{", "}") == Some(start + 1)
+            || v.is(start, ":") && v.gap(start, start + 1) == Some("") && v.named(start + 1, false))
+    {
+        return true;
+    }
     let signed = v.is(start, "-") || v.is(start, "+");
     let at = start + usize::from(signed);
     if at + 1 != end {
@@ -480,6 +487,53 @@ fn ruby_parameters(v: &View<'_>, parts: Vec<Range<usize>>) -> Option<Vec<Paramet
         }
     }
     Some(result)
+}
+
+/// An exact optional scalar or ordinary flat positional literal array.
+fn php_scalar_end(v: &View<'_>, start: usize) -> Option<usize> {
+    let signed = v.is(start, "+") || v.is(start, "-");
+    let i = start + usize::from(signed);
+    let scalar = v.kind(i) == Some(Tk::Number)
+        || !signed
+            && (v.kind(i) == Some(Tk::Str)
+                && whole_string(v.text(i), Lang::Php)
+                && !v.text(i).contains(['$', '\\'])
+                || v.kind(i) == Some(Tk::Ident) && matches!(v.text(i), "true" | "false" | "null"));
+    scalar.then_some(i + 1)
+}
+
+fn php_literal_default(v: &View<'_>, start: usize, end: usize) -> bool {
+    if php_scalar_end(v, start) == Some(end) {
+        return true;
+    }
+    let group = if v.is(start, "[") {
+        v.close(start, "[", "]").map(|close| (start, close))
+    } else if v.is(start, "array") {
+        v.close(start + 1, "(", ")").map(|close| (start + 1, close))
+    } else {
+        None
+    };
+    let Some((open, close)) = group else {
+        return false;
+    };
+    if close + 1 != end {
+        return false;
+    }
+    let mut i = open + 1;
+    while i < close {
+        let Some(next) = php_scalar_end(v, i) else {
+            return false;
+        };
+        i = next;
+        if i == close {
+            break;
+        }
+        if i > close || !v.is(i, ",") {
+            return false;
+        }
+        i += 1;
+    }
+    i == close
 }
 
 /// Independently prove simple PHP parameter modifier order. The navigation
@@ -552,18 +606,7 @@ fn php_modifier_order(
             if !v.is(at + 1, "=") {
                 return None;
             }
-            let value = at + 2;
-            let scalar = value + 1 == part.end
-                && (v.kind(value) == Some(Tk::Number)
-                    || v.kind(value) == Some(Tk::Str)
-                        && whole_string(v.text(value), Lang::Php)
-                        && !v.text(value).contains(['$', '\\'])
-                    || matches!(v.text(value), "true" | "false" | "null"));
-            let empty_array = value + 2 == part.end && v.is(value, "[") && v.is(value + 1, "]");
-            let signed = value + 2 == part.end
-                && (v.is(value, "+") || v.is(value, "-"))
-                && v.kind(value + 1) == Some(Tk::Number);
-            if !scalar && !empty_array && !signed {
+            if !php_literal_default(v, at + 2, part.end) {
                 return None;
             }
         }
@@ -785,6 +828,128 @@ fn js_function_header(v: &View<'_>, i: usize) -> Option<(usize, usize, bool)> {
     Some((open, close, strict))
 }
 
+/// PHP user-defined functions permit extra positional arguments, but a
+/// direct call missing a required argument is an ArgumentCountError. Prove
+/// only the first top-level ordinary definition and immediately following
+/// complete standalone call, with fixed required scalar/untyped formals.
+/// This deliberately does not guess namespaced, named, spread, dynamic,
+/// conditional, defaulted, reference or variadic calls.
+fn php_required_call(v: &View<'_>) -> Option<(Span, String)> {
+    let file = v.file;
+    if v.src.len() > 16 * 1024
+        || file.tokens.len() > 512
+        || !simple_modifier_source(Lang::Php, v.src)
+        || !file.namespace.is_empty()
+        || !v.is(0, "function")
+        || !v.named(1, false)
+    {
+        return None;
+    }
+    // Before the first token, only the exact opening tag and whitespace.
+    let prefix = v.src.get(..file.tokens.first()?.start as usize)?;
+    if !prefix.trim().eq_ignore_ascii_case("<?php") {
+        return None;
+    }
+    let name = v.text(1);
+    let open = 2;
+    let close = v.close(open, "(", ")")?;
+    let mut body = close + 1;
+    let scalar_type = |i| {
+        v.kind(i) == Some(Tk::Ident)
+            && matches!(v.text(i), "int" | "float" | "bool" | "string" | "array")
+    };
+    if v.is(body, ":") {
+        if !scalar_type(body + 1) && !v.is(body + 1, "void") {
+            return None;
+        }
+        body += 2;
+    }
+    let end = v.close(body, "{", "}")?;
+    let symbol = file.symbols.get(file.declaration(1)?)?;
+    if symbol.kind != Kind::Function
+        || symbol.scope != 0
+        || symbol.full != (v.span(0).0, v.span(end).1)
+        || symbol.head != (v.span(0).0, v.span(body - 1).1)
+        || symbol.args != Some((v.span(open).1, v.span(close).0))
+        || file
+            .symbols
+            .iter()
+            .filter(|s| s.kind == Kind::Function && s.name.eq_ignore_ascii_case(name))
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let scope = file.scope_at(v.span(open).0);
+    let owner = file.scopes.get(scope as usize)?;
+    if owner.kind != ScopeKind::Function
+        || owner.parent != 0
+        || owner.span != (v.span(open).0, v.span(end).1)
+    {
+        return None;
+    }
+    let mut budget = 128;
+    let params = v.parts(open, close, &mut budget)?;
+    if params.is_empty() || params.len() > 16 {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    for part in &params {
+        let n = part.start + usize::from(scalar_type(part.start));
+        if n + 1 != part.end
+            || !v.named(n, true)
+            || !v.text(n).starts_with('$')
+            || !seen.insert(v.text(n))
+        {
+            return None;
+        }
+        let param = file.symbols.get(file.declaration(n)?)?;
+        if param.kind != Kind::Parameter
+            || param.scope != scope
+            || param.full != (v.span(part.start).0, v.span(n).1)
+        {
+            return None;
+        }
+    }
+    let call = end + 1;
+    if !v.is(call, name)
+        || v.kind(call) != Some(Tk::Ident)
+        || file.scope_at(v.span(call).0) != 0
+        || file.lookup(name, 0, v.span(call).0, |s| s.kind == Kind::Function) != file.declaration(1)
+    {
+        return None;
+    }
+    let finish = v.close(call + 1, "(", ")")?;
+    if !v.is(finish + 1, ";") || finish + 2 != file.tokens.len() {
+        return None;
+    }
+    // No skipped source after the actual final semicolon.
+    if !v
+        .src
+        .get(v.span(finish + 1).1 as usize..)?
+        .trim()
+        .is_empty()
+    {
+        return None;
+    }
+    let args = v.parts(call + 1, finish, &mut budget)?;
+    if args.len() >= params.len()
+        || !args
+            .iter()
+            .all(|part| php_literal_default(v, part.start, part.end))
+    {
+        return None;
+    }
+    Some((
+        v.span(call),
+        format!(
+            "Function {name} requires at least {} positional arguments; received {}.",
+            params.len(),
+            args.len()
+        ),
+    ))
+}
+
 pub(super) fn check(file: &File, src: &str, errors: &mut Vec<(Span, String)>) {
     let v = View { file, src };
     if !matches!(file.lang, Lang::Python | Lang::Php | Lang::Ruby | Lang::JS) {
@@ -879,6 +1044,12 @@ pub(super) fn check(file: &File, src: &str, errors: &mut Vec<(Span, String)>) {
             continue;
         }
         report(&v, params, file.lang == Lang::Python, errors);
+    }
+    if file.lang != Lang::Php || !errors.is_empty() {
+        return;
+    }
+    if let Some(issue) = php_required_call(&v) {
+        errors.push(issue);
     }
 }
 
@@ -1265,6 +1436,9 @@ mod tests {
     fn ruby_scalar_defaults_and_keyword_formals_keep_exact_duplicate_names() {
         for args in [
             "a=1,a=2",
+            "a=[],a={}",
+            "a=:value,a: :other",
+            "a: {},a: []",
             "a:,a:",
             "a:1,a:2",
             "a,a:",
@@ -1279,6 +1453,10 @@ mod tests {
         }
         for args in [
             "a=1,b",
+            "a=[],b: {}",
+            "a=:value,b: :other",
+            "a=[call()],a=[]",
+            "a={foo: call()},a=1",
             "a:,b: true",
             "a='word',b: nil",
             "a,*r,b:,**kw,&blk",
@@ -1303,6 +1481,44 @@ mod tests {
             assert_eq!(
                 errors(Lang::Ruby, &format!("def f({args})\nend")),
                 vec![(at, message.into())],
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn php_flat_literal_array_defaults() {
+        for args in [
+            "...$a=[1, -2, true, 'item', null]",
+            "...$a=array(1, false,)",
+            "array ...$a=array()",
+        ] {
+            assert_eq!(
+                errors(Lang::Php, &format!("<?php function f({args}) {{}}")),
+                vec![(
+                    "$a",
+                    "A variadic parameter cannot have a default value.".into()
+                )],
+                "{args}"
+            );
+        }
+        assert_eq!(
+            errors(Lang::Php, "<?php function f($x=[1, false], ...$a, $b) {}"),
+            vec![(
+                "$a",
+                "A variadic parameter must be the last parameter.".into()
+            )]
+        );
+        for args in [
+            "$a=[1, -2], ...$b",
+            "$a=array(), ...$b",
+            "...$a=[call()]",
+            "...$a=['key' => 1]",
+            "...$a=[...$xs]",
+            "...$a=[[1]]",
+        ] {
+            assert!(
+                errors(Lang::Php, &format!("<?php function f({args}) {{}}")).is_empty(),
                 "{args}"
             );
         }

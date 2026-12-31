@@ -159,6 +159,40 @@ fn literal(file: &File, src: &str, i: usize) -> Option<Literal> {
     }
 }
 
+/// An exact explicit primitive numeric suffix, restricted to ordinary
+/// nonnegative decimal values known to fit every supported width even on
+/// narrower targets. No range diagnostics or suffix inference.
+fn exact_numeric_suffix(file: &File, src: &str, i: usize) -> Option<&'static str> {
+    if file.tokens.get(i)?.kind != Tk::Number {
+        return None;
+    }
+    let text = file.text(src, i);
+    if text.len() > 21 || !text.bytes().any(|b| matches!(b, b'i' | b'u' | b'f')) {
+        return None;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    [
+        "i128", "u128", "isize", "usize", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8",
+        "f32", "f64",
+    ]
+    .into_iter()
+    .find(|ty| {
+        let Some(body) = text.strip_suffix(*ty) else {
+            return false;
+        };
+        if matches!(*ty, "f32" | "f64") {
+            body.len() <= 16
+                && (digits(body)
+                    || body
+                        .split_once('.')
+                        .is_some_and(|(a, b)| digits(a) && digits(b)))
+                && body.parse::<f32>().is_ok_and(f32::is_finite)
+        } else {
+            body.len() <= 3 && digits(body) && body.parse::<u8>().is_ok_and(|value| value <= 127)
+        }
+    })
+}
+
 fn function_context(file: &File, i: usize) -> bool {
     let Some(&initial_scope) = file.scope_of.get(i) else {
         return false;
@@ -185,7 +219,7 @@ fn function_context(file: &File, i: usize) -> bool {
 /// literal, ... };. Patterns, updates, shorthand, calls and expressions are
 /// not approximated. Every field must be marked as a literal member by the
 /// Rust parser independently of this lexical recognition.
-fn construction(file: &File, src: &str, i: usize) -> Option<Vec<usize>> {
+fn construction(file: &File, src: &str, i: usize, numeric_suffix: bool) -> Option<Vec<usize>> {
     if i < 3
         || file.text(src, i - 3) != "let"
         || !identifier(file, src, i - 2)
@@ -206,7 +240,8 @@ fn construction(file: &File, src: &str, i: usize) -> Option<Vec<usize>> {
             || !identifier(file, src, n)
             || file.roles.get(&(n as u32)) != Some(&Role::Member)
             || file.text(src, n + 1) != ":"
-            || literal(file, src, n + 2).is_none()
+            || !(literal(file, src, n + 2).is_some()
+                || numeric_suffix && exact_numeric_suffix(file, src, n + 2).is_some())
             || members.len() >= MAX_FIELDS
         {
             return None;
@@ -254,7 +289,7 @@ struct Candidates<'a> {
     instances: Vec<(usize, &'a str, Vec<usize>)>,
 }
 
-fn candidates<'a>(file: &File, src: &'a str) -> Option<Candidates<'a>> {
+fn candidates<'a>(file: &File, src: &'a str, numeric_suffix: bool) -> Option<Candidates<'a>> {
     let mut records = HashMap::new();
     // Walk only lexical top-level tokens as a second check on the parser's
     // symbol scope. A record inside a function/anonymous const/block is not
@@ -296,7 +331,7 @@ fn candidates<'a>(file: &File, src: &'a str) -> Option<Candidates<'a>> {
         if i == r.name || uncertain.contains(name) {
             continue;
         }
-        if let Some(members) = construction(file, src, i) {
+        if let Some(members) = construction(file, src, i, numeric_suffix) {
             instances.push((i, name, members));
         } else {
             uncertain.insert(name);
@@ -318,7 +353,7 @@ pub(super) fn nominal_hints<'a>(file: &File, src: &'a str) -> HashMap<usize, &'a
         records,
         uncertain,
         instances,
-    }) = candidates(file, src)
+    }) = candidates(file, src, false)
     else {
         return hints;
     };
@@ -379,7 +414,7 @@ pub(super) fn check(file: &File, src: &str, errors: &mut Vec<(Span, String)>) {
         records,
         uncertain,
         instances,
-    }) = candidates(file, src)
+    }) = candidates(file, src, false)
     else {
         return;
     };
@@ -437,6 +472,65 @@ pub(super) fn check(file: &File, src: &str, errors: &mut Vec<(Span, String)>) {
                 errors.push((
                     (t.start, t.end),
                     format!("Struct '{name}' is missing field '{field}'."),
+                ));
+            }
+        }
+    }
+    check_numeric_suffix_fields(file, src, errors);
+}
+
+/// Separate proof for explicit numeric suffixes. Do not make the existing
+/// structural diagnostics or nominal hints treat previously unknown
+/// suffix forms as ordinary literal initializers. A complete named record
+/// (no missing/duplicate/unknown fields) is required before reporting.
+fn check_numeric_suffix_fields(file: &File, src: &str, errors: &mut Vec<(Span, String)>) {
+    if errors.len() >= super::MAX_DIAGNOSTICS
+        || !file
+            .tokens
+            .iter()
+            .enumerate()
+            .any(|(i, _)| exact_numeric_suffix(file, src, i).is_some())
+    {
+        return;
+    }
+    let Some(Candidates {
+        records,
+        uncertain,
+        instances,
+    }) = candidates(file, src, true)
+    else {
+        return;
+    };
+    for (_, name, members) in instances {
+        if uncertain.contains(name) {
+            continue;
+        }
+        let r = &records[name];
+        if members.len() != r.fields.len() {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        if !members.iter().all(|&member| {
+            let field = file.text(src, member);
+            r.field_types.contains_key(field) && seen.insert(field)
+        }) {
+            continue;
+        }
+        for member in members {
+            if errors.len() >= super::MAX_DIAGNOSTICS {
+                return;
+            }
+            let at = member + 2;
+            let Some(actual) = exact_numeric_suffix(file, src, at) else {
+                continue;
+            };
+            let field = file.text(src, member);
+            let (expected, _) = r.field_types[field];
+            if actual != expected && file.named(expected).next().is_none() {
+                let t = file.tokens[at];
+                errors.push((
+                    (t.start, t.end),
+                    format!("Field '{field}' of struct '{name}' expects '{expected}', but this literal has the explicitly different primitive type '{actual}'."),
                 ));
             }
         }
@@ -575,7 +669,7 @@ mod tests {
         for src in [
             "struct S { x: bool, y: char, z: f32, w:u64 } fn f(){let p=S{x:true,y:'x',z:1.5,w:12};}",
             "struct S { x: f32 } fn f(){let p=S{x:1};}", // numeric conversion intentionally unproven
-            "struct S { x: u8 } fn f(){let p=S{x:1u16};}", // no suffix or range inference
+            "struct S { x: u8 } fn f(){let p=S{x:128i8};}", // unproved literal range
             "struct S { x: u8 } fn f(){let p=S{x:1+2};}",
             "struct S { x: bool } fn f(){let p=S{x:false}; let z=p.x;}",
             "struct S { x: bool } fn f(){let p=S{x:false}; let z=p.other;}", // could deref via an impl in another file
@@ -583,6 +677,60 @@ mod tests {
         ] {
             assert!(diagnostics(src).is_empty(), "{src:?}");
         }
+    }
+
+    #[test]
+    fn exact_explicit_numeric_suffix_field_types() {
+        for (ty, value, actual) in [
+            ("u8", "1u16", "u16"),
+            ("i32", "127u8", "u8"),
+            ("f32", "1.5f64", "f64"),
+            ("f64", "1f32", "f32"),
+            ("bool", "1u8", "u8"),
+            ("char", "1i8", "i8"),
+            ("usize", "1u32", "u32"),
+            ("isize", "1i16", "i16"),
+            ("i128", "1u128", "u128"),
+            ("u64", "1i64", "i64"),
+        ] {
+            let src = format!("struct S{{x:{ty}}} fn f(){{let p=S{{x:{value}}};}}");
+            let found = diagnostics(&src);
+            assert_eq!(found.len(), 1, "{src}: {found:?}");
+            let ((a, b), message) = &found[0];
+            assert_eq!(&src[*a as usize..*b as usize], value);
+            assert!(message.contains(&format!("expects '{ty}'")), "{message}");
+            assert!(
+                message.contains(&format!("explicitly different primitive type '{actual}'")),
+                "{message}"
+            );
+        }
+        for src in [
+            "struct S{x:u8} fn f(){let p=S{x:1u8};}",
+            "struct S{x:i8} fn f(){let p=S{x:127i8};}",
+            "struct S{x:f32} fn f(){let p=S{x:1.5f32};}",
+            "struct S{x:f64} fn f(){let p=S{x:1f64};}",
+            "struct S{x:usize} fn f(){let p=S{x:1usize};}",
+            "struct S{x:u8} fn f(){let p=S{x:1u16 as u8};}",
+            "struct S{x:i8} fn f(){let p=S{x:128i8};}",
+            "struct S{x:u8} fn f(){let p=S{x:128u16};}",
+            "struct S{x:u8} fn f(){let p=S{x:0xffu16};}",
+            "struct S{x:i32} fn f(){let p=S{x:-1i16};}",
+            "struct S{x:f32} fn f(){let p=S{x:1e2f64};}",
+            "struct S{x:u8} fn f(){let p=S{x:1_0u16};}",
+            "struct S{x:u8} fn f(){let p=S{x:1u16+1};}",
+            "struct S{x:u8} fn f(){let p=S{x:1u16}; m!();}",
+            "struct S{x:u8,y:bool} fn f(){let p=S{x:1u16};}",
+            "struct S{x:u8,y:bool} fn f(){let p=S{x:1u16,x:2u8};}",
+            "type T=u8; struct S{x:T} fn f(){let p=S{x:1u16};}",
+            "struct u8{} struct S{x:u8} fn f(){let p=S{x:1u16};}",
+            "struct S{x:u8} fn f(){let x=1u16;let p=S{x};}",
+        ] {
+            assert!(diagnostics(src).is_empty(), "{src}");
+        }
+        // Existing nominal hint behavior is unchanged for suffix forms.
+        let src = "struct S{x:u8} fn f(){let p=S{x:1u8};}";
+        let file = crate::code::analyze(Lang::Rust, src).unwrap();
+        assert!(nominal_hints(&file, src).is_empty());
     }
 
     #[test]

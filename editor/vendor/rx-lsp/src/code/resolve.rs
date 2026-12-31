@@ -7,8 +7,8 @@
 use super::{
     family,
     index::{go_test_file, same_go_package, Entry, Index, Source},
-    keywords,
-    model::{bare, Import, Kind, Role, ScopeKind, Symbol, Tk, NONE},
+    keywords, kotlin_origin,
+    model::{bare, Import, Kind, Role, ScopeKind, Span, Symbol, Tk, NONE},
 };
 use crate::scan::Lang;
 use std::{
@@ -16,6 +16,7 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+mod php_static;
 pub mod rust;
 
 /// The path of a static HTML hyperlink is not a language module name.
@@ -92,6 +93,9 @@ impl Def {
 pub struct Found {
     pub defs: Vec<Def>,
     pub certain: bool,
+    /// A deferred initializer or relative static call is navigation-only. Even
+    /// an empty result must veto a potential same-name partial member rename.
+    pub call_derived: bool,
 }
 
 impl Found {
@@ -99,14 +103,31 @@ impl Found {
         Self {
             defs,
             certain: true,
+            call_derived: false,
         }
     }
     fn maybe(defs: Vec<Def>) -> Self {
         Self {
             defs,
             certain: false,
+            call_derived: false,
         }
     }
+    fn derived(defs: Vec<Def>) -> Self {
+        Self {
+            defs,
+            certain: false,
+            call_derived: true,
+        }
+    }
+}
+
+/// Exact nominal identity for a proven read-only initializer call.
+#[derive(Debug, Clone)]
+pub struct CallType {
+    key: String,
+    nominal: Span,
+    name: Box<str>,
 }
 
 /// What stands before a member operator.
@@ -114,6 +135,9 @@ impl Found {
 pub enum Receiver {
     Types(Vec<Box<str>>),
     Module(Box<str>),
+    /// An ordinary call-derived receiver with a proven nominal
+    /// type, or an intentionally unresolved call. Neither is a rename proof.
+    CallDerived(Option<CallType>),
     Unknown,
 }
 
@@ -942,6 +966,7 @@ impl<'a> Resolver<'a> {
             return Found {
                 defs: found,
                 certain,
+                call_derived: false,
             };
         }
         // Inherited members named without a receiver.
@@ -957,6 +982,7 @@ impl<'a> Resolver<'a> {
                     return Found {
                         defs: found,
                         certain,
+                        call_derived: false,
                     };
                 }
                 if self.lang() == Lang::Ruby {
@@ -1025,6 +1051,7 @@ impl<'a> Resolver<'a> {
         Found {
             defs: found,
             certain,
+            call_derived: false,
         }
     }
 
@@ -1086,6 +1113,7 @@ impl<'a> Resolver<'a> {
             return Found {
                 defs: found,
                 certain,
+                call_derived: false,
             };
         }
         if open > 0
@@ -1093,6 +1121,11 @@ impl<'a> Resolver<'a> {
             && (!script(self.lang()) || self.text(open) != "(")
         {
             let mut callee = self.resolve_at(open - 1, depth + 1);
+            if callee.call_derived || callee.defs.iter().any(|d| self.modern_marker(d)) {
+                // An unresolved derived receiver must also keep a named
+                // argument unresolved, rather than losing the rename veto.
+                return Found::derived(Vec::new());
+            }
             if matches!(self.lang(), Lang::Swift | Lang::Kotlin)
                 && (!callee.certain || callee.defs.len() != 1)
             {
@@ -1166,6 +1199,7 @@ impl<'a> Resolver<'a> {
                             return Found {
                                 defs: vec![self.own(p)],
                                 certain: callee.certain,
+                                call_derived: false,
                             };
                         }
                     }
@@ -1186,7 +1220,7 @@ impl<'a> Resolver<'a> {
         if found.is_empty() {
             found = self.members(&[self.field_type(outer, depth + 1)?], Some(field));
         }
-        self.value_type(found.first()?.symbol.as_ref()?, depth + 1)
+        self.value_type_def(found.first()?, depth + 1)
     }
 
     fn any_member(&self, name: &str) -> Vec<Def> {
@@ -1465,6 +1499,12 @@ impl<'a> Resolver<'a> {
             return Found::default();
         }
         match self.receiver(i - 2, depth) {
+            Receiver::CallDerived(ty) => {
+                let mut found =
+                    ty.map_or_else(Vec::new, |t| self.modern_call_members(&t, Some(name)));
+                self.by_syntax(i, &mut found);
+                Found::derived(found)
+            }
             Receiver::Types(types) => {
                 let mut found = self.members(&types, Some(name));
                 self.by_syntax(i, &mut found);
@@ -1477,6 +1517,7 @@ impl<'a> Resolver<'a> {
                     return Found {
                         defs: found,
                         certain,
+                        call_derived: false,
                     };
                 }
                 if self.lang() == Lang::CSharp {
@@ -1576,6 +1617,14 @@ impl<'a> Resolver<'a> {
             }
             if text == ")" && f.mate[r] != NONE && f.mate[r] > 0 {
                 let callee = f.mate[r] as usize - 1;
+                if self.lang() == Lang::Php {
+                    if let Some(derived) = self.php_static_group(callee + 1, r, depth) {
+                        return derived;
+                    }
+                }
+                if let Some(derived) = self.modern_group(callee + 1, r, depth) {
+                    return derived;
+                }
                 if self.lang() == Lang::Php && self.text(callee + 2) == "new" {
                     // `(new Foo(…))->x`
                     let mut k = callee + 3;
@@ -1678,6 +1727,25 @@ impl<'a> Resolver<'a> {
                 });
         }
         let found = self.resolve_at(r, depth + 1);
+        if found.call_derived {
+            // A further member's declared type is not a fresh proof of its
+            // initializer call; conservatively retain the provenance.
+            return Receiver::CallDerived(None);
+        }
+        if self.lang() == Lang::Php && found.defs.iter().any(|d| self.php_static_marker(d)) {
+            let ty = match found.defs.as_slice() {
+                [d] if found.certain => self.php_static_initializer(d, r, depth + 1),
+                _ => None,
+            };
+            return Receiver::CallDerived(ty);
+        }
+        if found.defs.iter().any(|d| self.modern_marker(d)) {
+            let ty = match found.defs.as_slice() {
+                [d] if found.certain => self.modern_call_type(d, depth + 1),
+                _ => None,
+            };
+            return Receiver::CallDerived(ty);
+        }
         let mut types: Vec<Box<str>> = Vec::new();
         for d in found.defs.iter().take(16) {
             match &d.symbol {
@@ -1701,7 +1769,7 @@ impl<'a> Resolver<'a> {
                         || s.kind == Kind::EnumMember
                         || self.lang() == Lang::Ruby =>
                 {
-                    match self.value_type(s, depth) {
+                    match self.value_type_def(d, depth) {
                         Some(t) => {
                             if self.lang() == Lang::Lua {
                                 // `local r = Rect.new()` where Rect is a module.
@@ -1778,8 +1846,10 @@ impl<'a> Resolver<'a> {
     }
     /// An element of the array that ends at token `r`.
     fn element(&self, r: usize, depth: usize) -> Receiver {
-        let Receiver::Types(types) = self.receiver(r, depth + 1) else {
-            return Receiver::Unknown;
+        let types = match self.receiver(r, depth + 1) {
+            Receiver::Types(types) => types,
+            Receiver::CallDerived(_) => return Receiver::CallDerived(None),
+            _ => return Receiver::Unknown,
         };
         if matches!(self.lang(), Lang::C | Lang::Cpp) {
             // Arrays and pointers have the type of what they hold.
@@ -1804,12 +1874,21 @@ impl<'a> Resolver<'a> {
             return self.receiver(callee, depth + 1);
         }
         let found = self.resolve_at(callee, depth + 1);
+        if found.call_derived || found.defs.iter().any(|d| self.modern_marker(d)) {
+            return Receiver::CallDerived(None);
+        }
+        if self.lang() == Lang::Php
+            && (found.defs.iter().any(|d| self.php_static_marker(d))
+                || !found.certain && self.php_static_named_candidate(self.text(callee)))
+        {
+            return Receiver::CallDerived(self.php_static_call(callee, &found, depth + 1));
+        }
         let mut types: Vec<Box<str>> = Vec::new();
         for d in &found.defs {
             match &d.symbol {
                 Some(s) if self.is_type(s) => types.push(self.type_of(s)),
                 Some(s) if s.kind == Kind::Constructor => types.push(s.container.clone()),
-                Some(s) if s.kind.is_callable() => match self.value_type(s, depth) {
+                Some(s) if s.kind.is_callable() => match self.value_type_def(d, depth) {
                     Some(t) => types.push(t),
                     None => return Receiver::Unknown,
                 },
@@ -1822,8 +1901,625 @@ impl<'a> Resolver<'a> {
             _ => Receiver::Unknown,
         }
     }
+    /// Only actual members of the proven type identity. Inherited and
+    /// extension candidates need more than an exact nominal return proof.
+    pub(super) fn modern_call_members(&self, ty: &CallType, name: Option<&str>) -> Vec<Def> {
+        if self.lang() == Lang::Php {
+            return self.php_static_members(ty, name);
+        }
+        let f = &self.source.file;
+        if ty.key == self.source.key {
+            return self
+                .members(std::slice::from_ref(&ty.name), name)
+                .into_iter()
+                .filter(|d| {
+                    d.key == self.source.key
+                        && d.symbol.as_ref().is_some_and(|s| {
+                            s.container == ty.name
+                                && f.first_at(s.at.0).is_some_and(|i| {
+                                    let own = &f.symbols[i];
+                                    let scope = &f.scopes[own.scope as usize];
+                                    scope.kind == ScopeKind::Type && scope.owner == ty.name
+                                })
+                        })
+                })
+                .collect();
+        }
+        let Some(entry) = self.index.entries.get(&ty.key) else {
+            return Vec::new();
+        };
+        let mut owners = entry.symbols.iter().filter(|s| {
+            s.kind.is_type() && s.name == ty.name && s.at == ty.nominal && s.container.is_empty()
+        });
+        let Some(owner) = owners.next() else {
+            return Vec::new();
+        };
+        if entry.lang != Lang::Kotlin || owners.next().is_some() {
+            return Vec::new();
+        }
+        // Only declarations physically within this exact indexed nominal
+        // declaration. Top-level extension methods and inherited names are
+        // not positive type/member evidence.
+        entry
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                !s.repeats_type()
+                    && s.container == ty.name
+                    && owner.full.0 <= s.at.0
+                    && s.at.1 <= owner.full.1
+                    && entry.witnessed_kotlin_member(s.at)
+                    && name.is_none_or(|n| s.name.as_ref() == n)
+            })
+            .map(|(i, _)| Self::global(&ty.key, entry, i))
+            .collect()
+    }
+
+    fn modern_marker(&self, d: &Def) -> bool {
+        matches!(self.lang(), Lang::Kotlin | Lang::Swift)
+            && d.symbol
+                .as_ref()
+                .is_some_and(|s| s.kind.is_value() && s.ty.ends_with("()"))
+    }
+
+    /// Def-aware modern initializer call proof. Other languages and plain
+    /// explicit type annotations continue through the original resolver.
+    /// A foreign source's shortened Symbol::ty is never a call-site proof.
+    pub fn value_type_def(&self, d: &Def, depth: usize) -> Option<Box<str>> {
+        if self.lang() == Lang::Php && self.php_static_marker(d) {
+            // No receiver/call-site origin is available in this API.
+            return None;
+        }
+        if self.modern_marker(d) {
+            return self.modern_call_type(d, depth + 1).map(|t| t.name);
+        }
+        self.value_type(d.symbol.as_ref()?, depth)
+    }
+
+    fn modern_ident(&self, i: usize) -> bool {
+        let f = &self.source.file;
+        let Some(tok) = f.tokens.get(i) else {
+            return false;
+        };
+        let word = self.text(i);
+        let mut bytes = word.bytes();
+        tok.kind == Tk::Ident
+            && bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !keywords(self.lang()).contains(&word)
+            && self
+                .source
+                .text
+                .as_bytes()
+                .get(tok.start.saturating_sub(1) as usize)
+                != Some(&b'`')
+            && self.source.text.as_bytes().get(tok.end as usize) != Some(&b'`')
+    }
+
+    fn modern_pair(&self, open: usize, a: &str, b: &str) -> Option<usize> {
+        let f = &self.source.file;
+        let end = *f.mate.get(open)? as usize;
+        (end > open
+            && self.text(open) == a
+            && self.text(end) == b
+            && f.mate.get(end).copied() == Some(open as u32))
+        .then_some(end)
+    }
+
+    /// Only the simple grouping of an already call-derived receiver (possibly
+    /// followed by ordinary member/index/call postfixes). Do not turn a
+    /// grouping or an invocation in normal code into a new inference.
+    fn modern_group(&self, open: usize, close: usize, depth: usize) -> Option<Receiver> {
+        if !matches!(self.lang(), Lang::Kotlin | Lang::Swift)
+            || depth >= DEPTH
+            || close.saturating_sub(open) > 128
+            || self.modern_pair(open, "(", ")") != Some(close)
+            || open.checked_sub(1).is_some_and(|i| {
+                !matches!(
+                    self.text(i),
+                    "=" | "(" | "[" | "{" | "," | ";" | "return" | "->"
+                )
+            })
+        {
+            return None;
+        }
+        let first = open + 1;
+        let inner = if self.modern_ident(first) {
+            first
+        } else if self.text(first) == "(" {
+            self.modern_pair(first, "(", ")")?
+        } else {
+            return None;
+        };
+        if inner >= close {
+            return None;
+        }
+        let Receiver::CallDerived(ty) = self.receiver(inner, depth + 1) else {
+            return None;
+        };
+        let mut i = inner + 1;
+        if i == close {
+            return Some(Receiver::CallDerived(ty));
+        }
+        while i < close {
+            if member_op(self.lang(), self.text(i)) && self.modern_ident(i + 1) {
+                i += 2;
+            } else if matches!(self.text(i), "!" | "!!" | "?") {
+                i += 1;
+            } else if self.text(i) == "(" {
+                i = self.modern_pair(i, "(", ")")? + 1;
+            } else if self.text(i) == "[" {
+                i = self.modern_pair(i, "[", "]")? + 1;
+            } else {
+                return None;
+            }
+        }
+        (i == close).then_some(Receiver::CallDerived(None))
+    }
+
+    fn modern_atom_count(&self, mut i: usize, z: usize) -> Option<usize> {
+        let f = &self.source.file;
+        let mut count = 0;
+        while i < z {
+            let token = f.tokens.get(i)?;
+            if !matches!(token.kind, Tk::Ident | Tk::Number | Tk::Str) {
+                return None;
+            }
+            count += 1;
+            i += 1;
+            if i < z {
+                if self.text(i) != "," {
+                    return None;
+                }
+                i += 1;
+                if i == z {
+                    return None;
+                }
+            }
+        }
+        Some(count)
+    }
+
+    /// Exact spelling of an explicit Kotlin import alias. The shortened
+    /// Import object alone is not evidence of the path tokens.
+    fn kotlin_alias(&self, id: usize, at: u32) -> Option<(&str, &str)> {
+        let f = &self.source.file;
+        let alias = f.symbols.get(id)?;
+        let imp = alias.import.as_ref()?;
+        if alias.kind != Kind::Import
+            || f.scopes[alias.scope as usize].kind != ScopeKind::File
+            || imp.module.is_empty()
+            || imp.name.is_empty()
+            || alias.rename_unsafe
+            || f.named(&alias.name)
+                .filter(|&i| f.symbols[i].scope == alias.scope && f.visible(i, at, true))
+                .take(2)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let n = f
+            .tokens
+            .binary_search_by_key(&alias.at.0, |t| t.start)
+            .ok()?;
+        let start = f
+            .tokens
+            .binary_search_by_key(&alias.full.0, |t| t.start)
+            .ok()?;
+        if self.text(start) != "import"
+            || f.declaration(n) != Some(id)
+            || !self.modern_ident(n)
+            || f.tokens[n].end != alias.full.1
+            || n.checked_sub(1).is_none_or(|i| self.text(i) != "as")
+        {
+            return None;
+        }
+        let mut i = start + 1;
+        for (number, part) in imp.module.split('.').enumerate() {
+            if number >= 32
+                || !self.modern_ident(i)
+                || self.text(i) != part
+                || self.text(i + 1) != "."
+            {
+                return None;
+            }
+            i += 2;
+        }
+        if !self.modern_ident(i) || self.text(i) != imp.name.as_ref() || i + 2 != n {
+            return None;
+        }
+        Some((&imp.module, &imp.name))
+    }
+
+    /// Preflight the ordinary name-index lookup before collecting Defs or
+    /// resolving the alias. No unbounded same-name candidate allocation.
+    fn bounded_kotlin_name(&self, name: &str) -> bool {
+        let mut scanned = 0usize;
+        for (n, k) in self.index.files_with(name).enumerate() {
+            if n >= 64 {
+                return false;
+            }
+            let Some(e) = self.index.entries.get(k) else {
+                return false;
+            };
+            scanned = scanned.saturating_add(e.symbols.len());
+            if scanned > 8192 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Exact package plus explicit import/lexical context has already been
+    /// proved by the caller. This is a bounded uniqueness check, not an
+    /// arbitrary global search or a fallback to a similarly named function.
+    fn kotlin_package_candidate(&self, package: &str, name: &str) -> Option<Option<Def>> {
+        if !self.bounded_kotlin_name(name) {
+            return None;
+        }
+        let mut result = None;
+        for k in self.index.files_with(name) {
+            let e = self.index.entries.get(k)?;
+            if e.lang != Lang::Kotlin || e.namespace.as_ref() != package {
+                continue;
+            }
+            for (i, _) in e
+                .symbols
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.name.as_ref() == name && s.container.is_empty())
+            {
+                // A second declaration, including a noncallable/type, is
+                // ambiguity rather than a candidate to guess between.
+                if result.is_some() {
+                    return None;
+                }
+                result = Some(Self::global(k, e, i));
+            }
+        }
+        Some(result)
+    }
+
+    /// Foreign Kotlin call result only when the actual resolved top-level
+    /// function has a sparse, current-open-source return witness. The
+    /// complete registered index is used for identity/uniqueness, not for
+    /// reading foreign files or inferring a callable from its spelling.
+    fn kotlin_foreign_call(
+        &self,
+        callee: usize,
+        import: Option<usize>,
+        arity: usize,
+        depth: usize,
+    ) -> Option<CallType> {
+        let f = &self.source.file;
+        let at = f.tokens.get(callee)?.start;
+        if self.lang() != Lang::Kotlin
+            || depth > DEPTH
+            || !self.source.key.ends_with(".kt")
+            || !self.index.complete_for_semantic()
+            || f.enclosing_type(f.scope_of[callee]).is_some()
+            || !f.errors.is_empty()
+            || !kotlin_origin::exact_package(self.source)
+        {
+            return None;
+        }
+        let root = self.index.semantic_root_of(&self.source.key)?;
+        let written = self.text(callee);
+        let (package, name) = if let Some(id) = import {
+            self.kotlin_alias(id, at)?
+        } else {
+            (f.namespace.as_ref(), written)
+        };
+        if package.is_empty() {
+            return None;
+        }
+        // The alias spelling must not also name a declaration in the caller's
+        // package. No speculative overload or import-priority decisions.
+        if import.is_some()
+            && !matches!(
+                self.kotlin_package_candidate(&f.namespace, written),
+                Some(None)
+            )
+        {
+            return None;
+        }
+        let d = self.kotlin_package_candidate(package, name)??;
+        // For an ordinary same-package reference, also verify the actual
+        // plain resolver chose this exact candidate. For an explicit alias,
+        // the already verified lexical Import binding and exact package path
+        // identify it directly, avoiding the generic all-package follow scan.
+        if import.is_none() {
+            let found = self.resolve_at(callee, depth + 1);
+            let [actual] = found.defs.as_slice() else {
+                return None;
+            };
+            if !found.certain || !actual.same(&d) {
+                return None;
+            }
+        }
+        let target = d.symbol.as_ref()?;
+        if d.local
+            || d.key == self.source.key
+            || !d.key.ends_with(".kt")
+            || target.kind != Kind::Function
+            || !target.container.is_empty()
+            || target.name.as_ref() != name
+            || self.index.semantic_root_of(&d.key) != Some(root)
+        {
+            return None;
+        }
+        let e = self.index.entries.get(&d.key)?;
+        if e.lang != Lang::Kotlin || e.namespace.as_ref() != package {
+            return None;
+        }
+        let proof = self.index.current_kotlin_return(&d.key, target.at)?;
+        if proof.arity as usize != arity {
+            return None;
+        }
+        let mut nominals = e
+            .symbols
+            .iter()
+            .filter(|s| s.at == proof.nominal && s.kind.is_type() && s.container.is_empty());
+        let nominal = nominals.next()?;
+        if nominals.next().is_some() || nominal.name != target.ty {
+            return None;
+        }
+        // The return identity is proven in its own source. Keep the existing
+        // legacy simple-name type API from silently choosing a different
+        // type when another package has the same nominal spelling.
+        if !self.bounded_kotlin_name(&nominal.name) {
+            return None;
+        }
+        let types = self.types(&nominal.name);
+        let [known] = types.as_slice() else {
+            return None;
+        };
+        if known.key != d.key || known.symbol.as_ref()?.at != nominal.at {
+            return None;
+        }
+        Some(CallType {
+            key: d.key.clone(),
+            nominal: nominal.at,
+            name: nominal.name.clone(),
+        })
+    }
+
+    /// A bounded exact ordinary call initializer, actual lexical callable,
+    /// and explicit simple nominal return in the current document, or an
+    /// exact Kotlin foreign open-source witness. Calls through fields,
+    /// closures, constructors, overloads and complex returns are declined.
+    fn modern_call_type(&self, d: &Def, depth: usize) -> Option<CallType> {
+        let f = &self.source.file;
+        let s = d.symbol.as_ref()?;
+        if depth > DEPTH
+            || d.key != self.source.key
+            || !d.local
+            || !matches!(s.kind, Kind::Variable | Kind::Constant)
+            || f.rename_incomplete
+            || f.rename_member_incomplete
+            || s.rename_unsafe
+            || !f.globs.is_empty()
+            || self.lang() == Lang::Swift && self.source.text.contains("#if")
+        {
+            return None;
+        }
+        let name = f.tokens.binary_search_by_key(&s.at.0, |t| t.start).ok()?;
+        let ident = f.declaration(name)?;
+        if f.symbols[ident].at != s.at
+            || f.symbols[ident].ty != s.ty
+            || f.scope_of.get(name).copied() != Some(s.scope)
+            || !self.modern_ident(name)
+            || s.from != s.full.1
+        {
+            return None;
+        }
+        let kw = name.checked_sub(1)?;
+        let callee = name + 2;
+        let open = callee + 1;
+        let close = self.modern_pair(open, "(", ")")?;
+        if f.tokens[kw].start != s.full.0
+            || !matches!(self.text(kw), "let" | "val" | "var")
+            || self.text(name + 1) != "="
+            || !self.modern_ident(callee)
+            || self.text(callee) != s.ty.strip_suffix("()")?
+            || f.tokens[close].end != s.full.1
+            || close.saturating_sub(open) > 128
+        {
+            return None;
+        }
+        let actual_arity = self.modern_atom_count(open + 1, close)?;
+        let call_scope = f.scope_of[callee];
+        let at = f.tokens[callee].start;
+        let local = f.lookup(self.text(callee), call_scope, at, |_| true);
+        // Never fall back past an existing lexical binding. Only an exact
+        // explicit import alias, or an absent lexical binding in the same
+        // declared Kotlin package, can obtain a foreign return witness.
+        if self.lang() == Lang::Kotlin && local.is_none_or(|id| f.symbols[id].kind == Kind::Import)
+        {
+            return self.kotlin_foreign_call(callee, local, actual_arity, depth + 1);
+        }
+        let id = local?;
+        let target = &f.symbols[id];
+        let scope = &f.scopes[target.scope as usize];
+        // Local function names can shadow globals; do not use only group(),
+        // which deliberately returns a singleton for a local declaration.
+        if target.kind != Kind::Function
+            || !target.container.is_empty()
+            || target.at.0 >= at
+            || target.import.is_some()
+            || target.rename_unsafe
+            || f.named(self.text(callee))
+                .filter(|&o| {
+                    let other = &f.symbols[o];
+                    other.scope == target.scope && f.visible(o, at, true)
+                })
+                .take(2)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        if scope.kind == ScopeKind::File {
+            // Top-level overloads can live in other files. A complete
+            // registered snapshot is required; only use other entries as
+            // a veto, never as a source of a returned type.
+            if !self.index.complete_for_semantic()
+                || self.index.semantic_root_of(&self.source.key).is_none()
+            {
+                return None;
+            }
+            let mut inspected = 0usize;
+            for key in self.index.files_with(self.text(callee)).take(65) {
+                if key == &self.source.key {
+                    continue;
+                }
+                let e = self.index.entries.get(key)?;
+                if e.lang != self.lang()
+                    || self.lang() == Lang::Kotlin && e.namespace != f.namespace
+                {
+                    continue;
+                }
+                inspected = inspected.checked_add(e.symbols.len())?;
+                if inspected > 8192
+                    || e.symbols
+                        .iter()
+                        .any(|o| o.name == target.name && o.container.is_empty())
+                {
+                    return None;
+                }
+            }
+            if self.index.files_with(self.text(callee)).take(65).count() > 64 {
+                return None;
+            }
+        } else if !matches!(scope.kind, ScopeKind::Function | ScopeKind::Block) {
+            return None;
+        }
+        let found = self.resolve_at(callee, depth + 1);
+        let [actual] = found.defs.as_slice() else {
+            return None;
+        };
+        if !found.certain
+            || actual.key != self.source.key
+            || actual.symbol.as_ref()?.at != target.at
+        {
+            return None;
+        }
+
+        // Re-read the actual declaration's explicit result instead of
+        // trusting a shortened type name from an arbitrary indexed symbol.
+        let fn_name = f
+            .tokens
+            .binary_search_by_key(&target.at.0, |t| t.start)
+            .ok()?;
+        let fn_kw = fn_name.checked_sub(1)?;
+        if self.text(fn_kw)
+            != if self.lang() == Lang::Kotlin {
+                "fun"
+            } else {
+                "func"
+            }
+            || f.tokens[fn_kw].start != target.full.0
+            || !self.modern_ident(fn_name)
+        {
+            return None;
+        }
+        let params = fn_name + 1;
+        let param_close = self.modern_pair(params, "(", ")")?;
+        let ret = param_close + 2;
+        if self.text(param_close + 1)
+            != if self.lang() == Lang::Kotlin {
+                ":"
+            } else {
+                "->"
+            }
+            || !self.modern_ident(ret)
+            || target.ty.as_ref() != self.text(ret)
+            || !matches!(self.text(ret + 1), "{" | "=")
+            || f.tokens.get(ret + 1)?.start != target.head.1
+            || param_close.saturating_sub(params) > 128
+        {
+            return None;
+        }
+
+        // Match the already checked actual argument count against ordinary
+        // typed parameters, with no defaults or variadic arguments.
+        let mut p = params + 1;
+        let mut count = 0usize;
+        while p < param_close {
+            if self.lang() == Lang::Swift {
+                if self.text(p) != "_" {
+                    return None;
+                }
+                p += 1;
+            }
+            if !self.modern_ident(p) || self.text(p + 1) != ":" || !self.modern_ident(p + 2) {
+                return None;
+            }
+            count += 1;
+            p += 3;
+            if p < param_close {
+                if self.text(p) != "," {
+                    return None;
+                }
+                p += 1;
+                if p == param_close {
+                    return None;
+                }
+            }
+        }
+        if actual_arity != count {
+            return None;
+        }
+
+        // The return name must denote an actual local file-level nominal
+        // declaration, not an alias, type parameter or external same name.
+        let ty = self.text(ret);
+        let tid = f.lookup(ty, f.scope_of[ret], f.tokens[ret].start, names_type)?;
+        let nominal = &f.symbols[tid];
+        if !matches!(
+            nominal.kind,
+            Kind::Class | Kind::Struct | Kind::Interface | Kind::Enum
+        ) || f.scopes[nominal.scope as usize].kind != ScopeKind::File
+            || f.named(ty)
+                .filter(|&n| names_type(&f.symbols[n]))
+                .take(2)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let found_type = self.resolve_at(ret, depth + 1);
+        let [actual_type] = found_type.defs.as_slice() else {
+            return None;
+        };
+        if !found_type.certain
+            || actual_type.key != self.source.key
+            || actual_type.symbol.as_ref()?.at != nominal.at
+        {
+            return None;
+        }
+        // Until member indexing carries qualified type identities, a duplicate
+        // nominal name anywhere in the workspace must remain unproven.
+        let types = self.types(ty);
+        let [known] = types.as_slice() else {
+            return None;
+        };
+        if known.key != self.source.key || known.symbol.as_ref()?.at != nominal.at {
+            return None;
+        }
+        Some(CallType {
+            key: self.source.key.clone(),
+            nominal: nominal.at,
+            name: ty.into(),
+        })
+    }
+
     /// The declared type of a symbol; `Self` means its container.
-    pub fn value_type(&self, s: &Symbol, depth: usize) -> Option<Box<str>> {
+    fn value_type(&self, s: &Symbol, depth: usize) -> Option<Box<str>> {
         if self.lang() == Lang::Ruby {
             let ty = &*s.ty;
             if ty.is_empty()
@@ -1835,6 +2531,12 @@ impl<'a> Resolver<'a> {
                 return None;
             }
             return Some(ty.into());
+        }
+        if matches!(self.lang(), Lang::Kotlin | Lang::Swift)
+            && s.kind.is_value()
+            && s.ty.ends_with("()")
+        {
+            return None;
         }
         self.named_type(&s.ty, &s.container, depth)
     }
@@ -1851,9 +2553,7 @@ impl<'a> Resolver<'a> {
             }
             let mut found = self.members(&[of], Some(name.trim_end_matches("()")));
             found.retain(|d| d.kind().is_some_and(|k| k.is_callable() == called));
-            let mut types = found
-                .iter()
-                .map(|d| self.value_type(d.symbol.as_ref().unwrap(), depth + 1));
+            let mut types = found.iter().map(|d| self.value_type_def(d, depth + 1));
             let first = types.next()??;
             return types.all(|t| t.as_ref() == Some(&first)).then_some(first);
         }
@@ -1868,11 +2568,12 @@ impl<'a> Resolver<'a> {
                     o.kind.is_callable() && (!script(self.lang()) || o.container.is_empty())
                 }),
             };
-            let mut types = found
-                .iter()
-                .map(|d| self.value_type(d.symbol.as_ref().unwrap(), depth + 1));
+            let mut types = found.iter().map(|d| self.value_type_def(d, depth + 1));
             let first = types.next()??;
             return types.all(|t| t.as_ref() == Some(&first)).then_some(first);
+        }
+        if ty == "static" && self.lang() == Lang::Php {
+            return None;
         }
         if matches!(ty, "Self" | "self" | "static" | "this") {
             return (!container.is_empty()).then(|| container.into());

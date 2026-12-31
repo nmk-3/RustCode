@@ -49,7 +49,7 @@ impl PluginHost {
             crate::tr!("Reload").into_owned(),
             crate::tr!("How to Write Plugins").into_owned(),
             crate::tr!("Open Plugins Folder").into_owned(),
-        ].map(|label| egui::WidgetText::from(label).into_galley(
+        ].map(|label| egui::WidgetText::from(RichText::new(label).color(ui.visuals().hyperlink_color)).into_galley(
             ui, Some(egui::TextWrapMode::Wrap), footer_width, egui::FontSelection::Default,
         ));
         let spacing = ui.spacing().item_spacing.y;
@@ -470,6 +470,53 @@ mod tests {
                 assert!(has(&expanded, &settings));
             }
             assert!(!expanded.iter().any(|(text, _)| text.starts_with("Permissions")));
+        }
+    }
+
+    #[test]
+    fn extension_footer_uses_theme_hyperlink_color_and_keeps_all_actions() {
+        crate::i18n::set_language("en");
+        for theme in [Theme::dark_modern(), Theme::light()] {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let link_color = theme.accent_text(theme.editor_bg);
+            assert_ne!(link_color, theme.text);
+            let mut host = PluginHost::default();
+            let mut time = 0.0;
+            let mut draw = |events| {
+                time += 0.1;
+                let mut actions = Vec::new();
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(270.0, 400.0))),
+                    time: Some(time), focused: true, events, ..Default::default()
+                }, |ui| actions.extend(host.extensions_ui(ui, &theme)));
+                output.textures_delta.clear();
+                let positions = ["Reload", "How to Write Plugins", "Open Plugins Folder"].map(|label| {
+                    output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            assert_eq!(text.fallback_color, link_color);
+                            assert!(text.galley.job.sections.iter().all(|section| section.format.color == link_color));
+                            Some(text.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    }).expect("visible footer link")
+                });
+                (positions, actions)
+            };
+            let (positions, _) = draw(Vec::new());
+            for (index, pos) in positions.into_iter().enumerate() {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+                let (_, actions) = draw(vec![button(false)]);
+                match index {
+                    0 => assert!(matches!(actions.as_slice(), [AppAction::RunCommand(id)] if id == "plugins.reload")),
+                    1 => assert!(matches!(actions.as_slice(), [AppAction::RunCommand(id)] if id == "help.plugins")),
+                    2 => assert!(matches!(actions.as_slice(), [AppAction::OpenPluginsFolder])),
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 

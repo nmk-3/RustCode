@@ -124,6 +124,106 @@ func main() {
 }
 "####;
     #[test]
+    fn shorthand_optional_binding_preserves_rename_fence_and_precise_type() {
+        let head =
+            "struct User { let name: String }\nstruct Other { let name: String; let count: Int }\n";
+        for body in [
+            "func f(_ user: User?) { if let user { print(user.name) } }",
+            "func f(_ user: User?) { while let user { print(user.name); break } }",
+            "func f(){ let user: User? = nil; if let user { print(user.name) } }",
+        ] {
+            assert!(
+                outline(Lang::Swift, &format!("{head}{body}"))
+                    .contains(&"Variable user: User".into()),
+                "{body}"
+            );
+        }
+        goto(&[("A.swift","struct User { let ¤name: String }\nstruct Other { let name: String }\nfunc f(_ user: User?) { if let user { print(user.§name) } }")]);
+        goto(&[("A.swift","struct User { let name: String }\nfunc f(_ user: User?) { if let ¤user { print(§user.name) } }")]);
+        let src = format!("{head}func f(_ user: User?) {{ if let user {{ user.§ }} }}");
+        let p = Project::new(&[("A.swift", &src)]);
+        assert!(p.labels().contains(&"name".into()));
+        assert!(!p.labels().contains(&"count".into()));
+        for src in [
+            "struct User { let name: String }\nfunc f(_ §user: User?) { if let user { print(user.name) } }",
+            "struct User { let name: String }\nfunc f(_ user: User?) { if let §user { print(user.name) } }",
+            "struct User { let name: String }\nfunc f(_ user: User?) { if let user { print(§user.name) } }",
+        ] {
+            assert!(Project::new(&[("A.swift",src)]).rename("updated").is_err(), "{src}");
+        }
+        for body in [
+            "func f(_ user: User) { if let user { print(user) } }",
+            "func f(_ user: User??) { if let user { print(user) } }",
+            "func f<User>(_ user: User?) { if let user { print(user) } }",
+            "func f(_ user: User?) { if let user, true { print(user) } }",
+        ] {
+            let decl = outline(Lang::Swift, &format!("{head}{body}"));
+            assert!(decl.contains(&"Variable user".into()), "{body}: {decl:?}");
+            assert!(
+                !decl.contains(&"Variable user: User".into()),
+                "{body}: {decl:?}"
+            );
+        }
+    }
+    #[test]
+    fn explicit_optional_binding_infers_only_exact_unwrapped_nominal_type() {
+        let prefix =
+            "struct User { let name: String }\nstruct Other { let name: String; let count: Int }\n";
+        for body in [
+            "func f(_ candidate: User?) { if let actual = candidate { print(actual.name) } }",
+            "func f(_ candidate: User?) { while let actual = candidate { print(actual.name); break } }",
+            "func f() { let candidate: User? = nil; if let actual = candidate { print(actual.name) } }",
+        ] {
+            let content = format!("{prefix}{body}");
+            assert!(outline(Lang::Swift, &content).contains(&"Variable actual: User".into()), "{body}");
+        }
+        goto(&[("A.swift", "struct User { let ¤name: String }\nstruct Other { let name: String }\nfunc f(_ candidate: User?) { if let actual = candidate { print(actual.§name) } }")]);
+        let content = format!(
+            "{prefix}func f(_ candidate: User?) {{ if let actual = candidate {{ actual.§ }} }}"
+        );
+        let p = Project::new(&[("A.swift", &content)]);
+        assert!(p.labels().contains(&"name".into()));
+        assert!(!p.labels().contains(&"count".into()));
+        for body in [
+            "func f(_ candidate: User) { if let actual = candidate { print(actual) } }",
+            "func f(_ candidate: User??) { if let actual = candidate { print(actual) } }",
+            "func f<User>(_ candidate: User?) { if let actual = candidate { print(actual) } }",
+            "func f(_ candidate: User?) { if let actual = candidate, true { print(actual) } }",
+            "func f(_ candidate: User?) { if let actual = (candidate) { print(actual) } }",
+            "func f(_ candidate: User?) { if let actual = make(candidate) { print(actual) } }",
+            "func f(_ candidate: User?) { guard let actual = candidate else { return }; print(actual) }",
+        ] {
+            assert!(!outline(Lang::Swift, &format!("{prefix}{body}")).contains(&"Variable actual: User".into()), "{body}");
+        }
+    }
+
+    #[test]
+    fn direct_typed_local_copy_navigation_and_completion() {
+        let prefix =
+            "struct User { let name: String }\nstruct Other { let name: String; let count: Int }\n";
+        let ordinary =
+            format!("{prefix}func f(_ source: User) {{ let copy = source; print(copy.name) }}");
+        assert!(outline(Lang::Swift, &ordinary).contains(&"Constant copy: User".into()));
+        goto(&[("A.swift", "struct User { let ¤name: String }\nstruct Other { let name: String }\nfunc f(_ source: User) { let copy = source; print(copy.§name) }")]);
+        let content = format!("{prefix}func f(_ source: User) {{ let copy = source; copy.§ }}");
+        let p = Project::new(&[("A.swift", &content)]);
+        assert!(p.labels().contains(&"name".into()));
+        assert!(!p.labels().contains(&"count".into()));
+        for suffix in [
+            "func f(_ source: User) { let copy = source.name; print(copy) }",
+            "func create()->User{ User(name: \"test\") }\nfunc f(){ let copy=create().name; print(copy) }",
+            "func f(_ source: User) { let copy = (source); print(copy) }",
+            "func f<User>(_ source: User) { let copy = source; print(copy) }",
+        ] {
+            assert!(outline(Lang::Swift, &format!("{prefix}{suffix}")).contains(&"Constant copy".into()), "{suffix}");
+        }
+        let invalid_receiver = format!(
+            "{prefix}func f(_ source: User) {{ let copy = source.name; print(copy.§name) }}"
+        );
+        let p = Project::new(&[("A.swift", &invalid_receiver)]);
+        assert!(p.rename("changed").is_err());
+    }
+    #[test]
     fn declarations_and_lexing() {
         no_errors(Lang::Swift, SAMPLE);
         robust(Lang::Swift, SAMPLE);

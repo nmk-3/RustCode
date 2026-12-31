@@ -1249,6 +1249,159 @@ fn go_literal_category(
     }
 }
 
+/// Check a preselected direct ordinary Go return literal only after the
+/// same complete-package proof used by existing argument diagnostics.
+pub(super) fn go_return_literal_check(
+    caller: &super::super::index::Source,
+    site: &super::go_return_arity::LiteralReturnSite,
+    proof: &GoWorkspaceLiteralProof<'_>,
+    errors: &mut Vec<(Span, String)>,
+) {
+    if errors.len() >= super::MAX_DIAGNOSTICS {
+        return;
+    }
+    let f = &caller.file;
+    let src = &caller.text;
+    let spelling = f.text(src, site.ty);
+    let Some(expected) = go_type_category(spelling) else {
+        return;
+    };
+    if !proof.types.contains(spelling) {
+        return;
+    }
+    let Some(actual) = go_literal_category(caller, site.start, site.next, proof) else {
+        return;
+    };
+    if actual != expected {
+        errors.push((
+            (f.tokens[site.start].start, f.tokens[site.next - 1].end),
+            format!(
+                "Return expects `{spelling}`, found an incompatible {} literal.",
+                actual.description()
+            ),
+        ));
+    }
+}
+
+/// Only a single direct, explicitly typed primitive local or ordinary
+/// named parameter. Called solely after the existing whole-package proof;
+/// neither Symbol.ty inference nor a name-only/foreign scope guess suffices.
+fn go_direct_typed_argument(
+    caller: &super::super::index::Source,
+    at: usize,
+    next: usize,
+    proof: &GoWorkspaceLiteralProof<'_>,
+) -> Option<GoLiteralCategory> {
+    let f = &caller.file;
+    let src = &caller.text;
+    if next != at + 1
+        || !identifier(f, src, at)
+        || f.declaration(at).is_some()
+        || f.roles.contains_key(&(at as u32))
+        || f.aliased.contains_key(&(at as u32))
+    {
+        return None;
+    }
+    let token = f.tokens.get(at)?;
+    let mut named = f.named(f.text(src, at));
+    let id = named.next()?;
+    if named.next().is_some() {
+        return None;
+    }
+    let sym = f.symbols.get(id)?;
+    let scope = f.scopes.get(sym.scope as usize)?;
+    if sym.rename_unsafe
+        || sym.import.is_some()
+        || !sym.container.is_empty()
+        || sym.at.0 >= token.start
+        || sym.from > token.start
+        || sym.scope == 0
+        || f.scope_of.get(at).copied() != Some(sym.scope)
+        || !matches!(scope.kind, ScopeKind::Function | ScopeKind::Block)
+        || !f.visible(id, token.start, true)
+    {
+        return None;
+    }
+    let decl = f.tokens.binary_search_by_key(&sym.at.0, |t| t.start).ok()?;
+    // Independently veto potential hidden same-name declarations, including
+    // short/range bindings or partially recovered declaration groups. The
+    // exact use and declaration are exempt; other lexical ambiguous uses
+    // intentionally suppress this optional diagnostic.
+    if f.tokens.iter().enumerate().take(at).any(|(i, t)| {
+        i != decl
+            && t.kind == Tk::Ident
+            && f.text(src, i) == f.text(src, at)
+            && (possible_go_package_binding(f, src, i)
+                || matches!(f.text(src, i + 1), "=" | ":=" | "," | ":"))
+    }) {
+        return None;
+    }
+    let ty = decl + 1;
+    let spelling = f.text(src, ty);
+    let category = go_type_category(spelling)?;
+    if sym.ty.as_ref() != spelling
+        || f.declaration(decl) != Some(id)
+        || !go_local_annotation_unshadowed(caller, ty, proof)
+    {
+        return None;
+    }
+    match sym.kind {
+        Kind::Variable => {
+            let var = decl.checked_sub(1)?;
+            if !is(f, src, var, "var") || !go_statement_start(f, src, var) {
+                return None;
+            }
+            // An ordinary explicit scalar declaration, optionally followed
+            // by a single atomic initializer. Recheck the parser's exact
+            // span and statement ending, never scan for a later semicolon.
+            let end = f.tokens.binary_search_by_key(&sym.full.1, |t| t.end).ok()?;
+            if end != ty
+                && (!is(f, src, ty + 1, "=") || argument_atom(f, src, ty + 2, end + 1) != Some(end))
+            {
+                return None;
+            }
+            if !matches!(f.text(src, end + 1), ";" | "}")
+                && !go_statement_after(f, src, end, end + 1)
+            {
+                return None;
+            }
+            if exact_go_local_annotation(f, src, decl, ty, end) != Some(id) {
+                return None;
+            }
+        }
+        Kind::Parameter => {
+            if scope.kind != ScopeKind::Function
+                || !matches!(f.text(src, ty + 1), "," | ")")
+                || !declared_parameter(f, src, decl)
+            {
+                return None;
+            }
+            // Its enclosing function must itself pass the same exact
+            // signature proof; do not accept a closure, receiver, named
+            // result, variadic, or a recovered parameter in an unknown body.
+            let function = f
+                .tokens
+                .binary_search_by_key(&scope.span.0, |t| t.start)
+                .ok()?;
+            if !is(f, src, function, "func") {
+                return None;
+            }
+            let sig = signature(f, src, f.declaration(function + 1)?)?;
+            if decl < sig.name + 2
+                || ty >= sig.params_close
+                || f.scope_of.get(decl).copied() != Some(sym.scope)
+            {
+                return None;
+            }
+            if f.tokens.get(sig.body_close)?.end != scope.span.1 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(category)
+}
+
 fn go_workspace_argument_types(
     target: &super::super::index::Source,
     sig: Signature,
@@ -1311,7 +1464,20 @@ fn go_workspace_argument_types(
                         ));
                     }
                 } else {
+                    // Keep the existing literal-only result-annotation
+                    // dependency unchanged; these typed values add only
+                    // a direct argument category mismatch diagnostic.
                     all_proven = false;
+                    if let Some(actual) =
+                        go_direct_typed_argument(caller, arg, actual_arg.next, proof)
+                    {
+                        if expected != actual {
+                            errors.push((
+                                (cf.tokens[arg].start,cf.tokens[arg].end),
+                                format!("Function '{name}' argument {number} expects `{spelling}`, found an incompatible {} value.",actual.description()),
+                            ));
+                        }
+                    }
                 }
             } else {
                 all_proven = false;
@@ -1716,6 +1882,69 @@ mod tests {
             text.into(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn go_workspace_return_literal_categories_require_predeclared_proof() {
+        for (body, peer, wanted) in [
+            (
+                "func f() bool { return 1 }",
+                "",
+                Some(("1", "bool", "numeric")),
+            ),
+            (
+                "func f() int { return \"🌱\" }",
+                "",
+                Some(("\"🌱\"", "int", "string")),
+            ),
+            (
+                "func f() string { return true }",
+                "",
+                Some(("true", "string", "boolean")),
+            ),
+            ("func f() bool { return 1 }", "type bool int", None),
+            (
+                "func f() string { return true }",
+                "const true = \"x\"",
+                None,
+            ),
+            ("func f() int { return 1 }", "", None),
+            ("func f() string { return \"x\" }", "", None),
+            ("func f() bool { return false }", "", None),
+            ("func f() bool { return (1) }", "", None),
+            ("func f() (x bool) { return 1 }", "", None),
+            (
+                "func f() bool { if 1 == 1 { return 1 }; return false }",
+                "",
+                None,
+            ),
+            ("func f() any { return 1 }", "", None),
+            ("func f(n int) bool { return n }", "", None),
+            ("func f() bool { return 1, 2 }", "", None),
+            ("func f() bool { return\n1 }", "", None),
+        ] {
+            let src = format!("package p\n{body}");
+            let caller = go_source("caller", &src);
+            let peer = go_source("peer", &format!("package p\n{peer}"));
+            let proof = go_workspace_literal_proof([&caller, &peer].into_iter());
+            let sites =
+                super::super::go_return_arity::literal_sites(&caller.file, &caller.text, 24);
+            let mut errors = Vec::new();
+            for site in &sites {
+                go_return_literal_check(&caller, site, &proof, &mut errors);
+            }
+            if let Some((span, ty, cat)) = wanted {
+                assert_eq!(errors.len(), 1, "{body:?} {errors:?}");
+                let ((a, b), msg) = &errors[0];
+                assert_eq!(&src[*a as usize..*b as usize], span);
+                assert_eq!(
+                    msg,
+                    &format!("Return expects `{ty}`, found an incompatible {cat} literal.")
+                );
+            } else {
+                assert!(errors.is_empty(), "{body:?} {errors:?}");
+            }
+        }
     }
 
     #[test]

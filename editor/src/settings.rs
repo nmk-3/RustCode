@@ -42,6 +42,9 @@ pub struct Settings {
     /// フォルダーの名前で色を分ける（既定はオフ）。
     pub colored_folders: bool,
     pub lsp_enabled: bool,
+    /// Only explicit, user-global external LSP choices. Empty means bundled rx-lsp.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) external_lsp_servers: crate::lsp::external::ExternalServers,
     /// Legacy setup preference retained for compatibility with existing profiles; no longer used.
     pub lsp_setup_seen: bool,
     /// 安定版の更新を確認する。アーカイブ版のダウンロードには毎回の同意が必要。
@@ -110,6 +113,7 @@ impl Default for Settings {
             show_status_bar: true,
             colored_folders: false,
             lsp_enabled: true,
+            external_lsp_servers: Default::default(),
             lsp_setup_seen: false,
             auto_update: true,
             recent_folders: Vec::new(),
@@ -243,7 +247,7 @@ impl Settings {
         let after = after.as_object().ok_or(io::ErrorKind::InvalidData)?;
         let target = merged.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
         for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-            if matches!(key.as_str(), "disabled_plugins" | "shortcut_overrides" | "recent_folders" | "recent_commands")
+            if matches!(key.as_str(), "disabled_plugins" | "shortcut_overrides" | "recent_folders" | "recent_commands" | "external_lsp_servers")
                 || before.get(key) == after.get(key) { continue; }
             match after.get(key) {
                 Some(value) => { target.insert(key.clone(), value.clone()); }
@@ -265,6 +269,13 @@ impl Settings {
             match self.shortcut_overrides.get(key) {
                 Some(value) => { merged.shortcut_overrides.insert(key.clone(), value.clone()); }
                 None => { merged.shortcut_overrides.remove(key); }
+            }
+        }
+        for key in baseline.external_lsp_servers.keys().chain(self.external_lsp_servers.keys()).collect::<BTreeSet<_>>() {
+            if baseline.external_lsp_servers.get(key) == self.external_lsp_servers.get(key) { continue; }
+            match self.external_lsp_servers.get(key) {
+                Some(value) => { merged.external_lsp_servers.insert(key.clone(), value.clone()); }
+                None => { merged.external_lsp_servers.remove(key); }
             }
         }
         merge_recent(&baseline.recent_folders, &self.recent_folders, &mut merged.recent_folders, MAX_RECENT_FOLDERS);
@@ -628,5 +639,29 @@ mod tests {
         s.remember_folder(Path::new("C:\\10"));
         assert_eq!(s.recent_folders.len(), MAX_RECENT_FOLDERS);
         assert_eq!(s.recent_folders[..2], [PathBuf::from("C:\\10"), PathBuf::from("C:\\14")]);
+    }
+}
+
+
+#[cfg(test)]
+mod external_lsp_settings_tests {
+    use super::*;
+
+    #[test]
+    fn old_profiles_use_bundled_and_independent_provider_edits_merge() {
+        let base = Settings::parse(r#"{"lsp_enabled":true}"#).unwrap();
+        assert!(base.external_lsp_servers.is_empty());
+        assert!(!serde_json::to_value(&base).unwrap().as_object().unwrap().contains_key("external_lsp_servers"));
+        let mut first = base.clone();
+        let mut second = base.clone();
+        first.external_lsp_servers.insert("rust".into(),crate::lsp::external::ExternalServer::default());
+        second.external_lsp_servers.insert("python".into(),crate::lsp::external::ExternalServer::default());
+        let merged = second.merge_delta(&base,&first).unwrap();
+        assert_eq!(merged.external_lsp_servers.len(),2);
+        let mut remove = merged.clone();
+        remove.external_lsp_servers.remove("rust");
+        let result = remove.merge_delta(&merged,&merged).unwrap();
+        assert!(result.external_lsp_servers.contains_key("python"));
+        assert!(!result.external_lsp_servers.contains_key("rust"));
     }
 }

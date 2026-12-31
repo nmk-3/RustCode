@@ -83,6 +83,76 @@ public class Store<T> extends Base implements Service {
     }
 
     #[test]
+    fn unresolved_qualified_type_or_static_qualifier_blocks_partial_rename() {
+        for use_body in [
+            "lib.Point p;",
+            "lib.Point[] p;",
+            "lib.Point p = new lib.Point(1);",
+            "int f(lib.Point p){return 1;}",
+            "int f(){return lib.Point.answer();}",
+            "int f(){return lib.Point.VALUE;}",
+            "Class<?> f(){return lib.Point.class;}",
+            "java.util.function.IntFunction<lib.Point> f(){return lib.Point::new;}",
+        ] {
+            let target = "package lib; public class §Point {public Point(int n){} public static int answer(){return 1;} public static final int VALUE=1;}";
+            let caller = format!("package use; class Use {{ {use_body} }}");
+            let p = Project::new(&[("lib/Point.java", target), ("use/Use.java", &caller)]);
+            assert!(p.rename("Renamed").is_err(), "{use_body}");
+        }
+        let p = Project::new(&[
+            ("lib/Point.java", "package lib; public class Point {}"),
+            ("use/Use.java", "package use; class Use { lib.§Point p; }"),
+        ]);
+        assert!(p.rename("Renamed").is_err());
+    }
+
+    #[test]
+    fn qualified_type_completeness_veto_preserves_other_proven_renames() {
+        let p = Project::new(&[
+            ("lib/Point.java", "package lib; public class §Point {}"),
+            ("other/Point.java", "package other; public class Point {}"),
+            (
+                "use/OtherUse.java",
+                "package use; class OtherUse { other.Point p; }",
+            ),
+            (
+                "use/Use.java",
+                "package use; import lib.Point; class Use { Point p; }",
+            ),
+        ]);
+        let renamed = p.rename("Renamed").unwrap();
+        assert_eq!(renamed[1], "package other; public class Point {}");
+        assert_eq!(renamed[2], "package use; class OtherUse { other.Point p; }");
+        assert_eq!(
+            renamed[3],
+            "package use; import lib.Renamed; class Use { Renamed p; }"
+        );
+
+        let p = Project::new(&[
+            ("lib/Point.java", "package lib; public class §Point {}"),
+            ("use/Use.java", "package use; class Use { static class lib { static class Point {} } lib.Point p; }"),
+        ]);
+        let renamed = p.rename("Renamed").unwrap();
+        assert_eq!(
+            renamed[1],
+            "package use; class Use { static class lib { static class Point {} } lib.Point p; }"
+        );
+
+        let p = Project::new(&[
+            ("lib/Point.java", "package lib; public class Point {}"),
+            (
+                "use/Use.java",
+                "package use; class Use { lib.Point p; int §value; int f(){return value;} }",
+            ),
+        ]);
+        let renamed = p.rename("count").unwrap();
+        assert_eq!(
+            renamed[1],
+            "package use; class Use { lib.Point p; int count; int f(){return count;} }"
+        );
+    }
+
+    #[test]
     fn java_navigation_and_rename() {
         goto(&[(
             "Demo.java",

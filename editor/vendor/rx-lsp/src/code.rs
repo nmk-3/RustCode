@@ -1,11 +1,15 @@
 //! Understanding of ordinary code: declarations, scopes and names across the
 //! workspace. This is not a complete type checker; see `resolve` for what is inferred.
+mod builtin_members;
 mod clike;
 pub mod features;
 pub mod index;
 pub mod inlay_hints;
+mod kotlin_origin;
 mod lex;
 pub mod model;
+pub mod quickfix;
+pub mod refactor;
 mod resolve;
 mod script;
 mod semantic;

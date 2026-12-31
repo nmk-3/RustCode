@@ -7,10 +7,12 @@
 mod c_calls;
 mod c_formals;
 mod calls;
+mod closed_members;
 mod go_const;
 mod go_literal_operators;
 mod go_return_arity;
 mod immutable_assignments;
+mod js_literal_numeric;
 mod kotlin_checks;
 mod kotlin_when;
 mod lua_semantic;
@@ -62,6 +64,17 @@ pub(super) fn rust_exact_zero_arg_return_type(
     callee_token: usize,
 ) -> Option<&'static str> {
     typed::rust_exact_zero_arg_return_type(file, src, callee_token)
+}
+
+/// Share the exact local generic signature proof with read-only type
+/// hints without exposing the diagnostic parser or broad category types.
+pub(super) fn rust_exact_generic_result(
+    file: &File,
+    src: &str,
+    start: usize,
+    exact_literal: impl FnMut(usize) -> Option<&'static str>,
+) -> Option<(String, usize)> {
+    typed::rust_exact_generic_result(file, src, start, exact_literal)
 }
 
 /// Bounded exact TypeScript local call return annotations for inlay labels.
@@ -148,6 +161,7 @@ pub(super) fn diagnostics(file: &File, src: &str) -> Vec<(Span, String)> {
             go_const::check,
             go_literal_operators::check,
             go_return_arity::check,
+            js_literal_numeric::check,
             immutable_assignments::check,
             c_calls::check,
             c_formals::check,
@@ -176,6 +190,7 @@ pub(super) fn diagnostics(file: &File, src: &str) -> Vec<(Span, String)> {
             managed_calls::check,
             managed_constructors::check,
             managed_return_arity::check,
+            closed_members::check,
         ],
     );
     finish(src, &mut errors);

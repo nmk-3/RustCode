@@ -1,6 +1,8 @@
 //! Declarations of every source file in the workspace, and path handling.
 use super::{
-    analyze, language_of,
+    analyze,
+    kotlin_origin::{self, KotlinReturn, KotlinWitnesses},
+    language_of,
     model::{File, Import, Kind, ScopeKind, Symbol, Tk},
 };
 use crate::scan::Lang;
@@ -24,6 +26,23 @@ pub const WORKSPACE_SEMANTIC_SUPPORTED: bool = cfg!(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ));
+// Linux UAPI fcntl flags: x86_64 uses asm-generic/fcntl.h, while arm64
+// overrides O_DIRECTORY and O_NOFOLLOW in asm/fcntl.h. Keep these values
+// shared by the three Linux-only open paths to prevent arch drift.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const O_DIRECTORY: i32 = 0o200000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_DIRECTORY: i32 = 0o40000;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const O_NONBLOCK: i32 = 0o4000;
+
 pub const MAX_CODE: usize = 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_ROOTS: usize = 16;
@@ -336,6 +355,8 @@ pub struct Entry {
     pub imports: Vec<Symbol>,
     pub rust_imports: Vec<(Box<str>, Box<str>, Import)>,
     pub hidden: Vec<Symbol>,
+    // Sparse, open-buffer-only exact Kotlin return identities.
+    kotlin_witnesses: Option<Box<KotlinWitnesses>>,
     // Change detection, not authorization; actual edits are still client-side.
     pub stamp: u64,
     // A conservative input-size budget plus a distinct declaration budget;
@@ -358,7 +379,17 @@ impl Entry {
             + self.imports.len()
             + self.rust_imports.len()
             + self.hidden.len()
+            + self.kotlin_witnesses.as_ref().map_or(0, |w| w.items())
     }
+    /// Membership of a public-default direct member in this exact open
+    /// source's witnessed nominal declarations. Caller holds the same
+    /// immutable complete index used to prove the foreign return identity.
+    pub(super) fn witnessed_kotlin_member(&self, at: super::model::Span) -> bool {
+        self.kotlin_witnesses
+            .as_ref()
+            .is_some_and(|w| w.members.binary_search(&at).is_ok())
+    }
+
     pub fn new(source: &Source) -> Self {
         let f = &source.file;
         let outer = |s: &Symbol| {
@@ -420,6 +451,7 @@ impl Entry {
                 .filter_map(|s| Some((s.container.clone(), s.name.clone(), s.import.clone()?)))
                 .collect(),
             globs: f.globs.clone(),
+            kotlin_witnesses: None,
             stamp: text_stamp(&source.text),
             source_bytes: source.text.len(),
         }
@@ -1001,9 +1033,6 @@ impl Index {
             },
             path::Component,
         };
-        const O_NOFOLLOW: i32 = 0o400000;
-        const O_NONBLOCK: i32 = 0o4000;
-        const O_DIRECTORY: i32 = 0o200000;
         fn same_dir(a: &fs::Metadata, b: &fs::Metadata) -> bool {
             a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()
         }
@@ -1161,9 +1190,6 @@ impl Index {
             },
             path::Component,
         };
-        const O_NOFOLLOW: i32 = 0o400000;
-        const O_NONBLOCK: i32 = 0o4000;
-        const O_DIRECTORY: i32 = 0o200000;
         const MAX_DIRECTORY_ENTRIES: usize = 128;
         const MAX_PACKAGE_FILES: usize = 32;
         const FOREIGN: &[&str] = &[
@@ -1501,11 +1527,6 @@ impl Index {
             },
             path::Component,
         };
-        // Known Linux x86_64/aarch64 UAPI flags; deliberately unavailable on
-        // other targets rather than guessing their native open flags.
-        const O_NOFOLLOW: i32 = 0o400000;
-        const O_NONBLOCK: i32 = 0o4000;
-        const O_DIRECTORY: i32 = 0o200000;
         fn same_dir(a: &fs::Metadata, b: &fs::Metadata) -> bool {
             a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()
         }
@@ -1657,7 +1678,34 @@ impl Index {
     }
     pub fn put(&mut self, source: &Source) {
         self.note_open(&source.key);
-        self.insert(source.key.clone(), Entry::new(source));
+        let mut entry = Entry::new(source);
+        entry.kotlin_witnesses = kotlin_origin::witnesses(source);
+        self.insert(source.key.clone(), entry);
+    }
+
+    /// A return witness belongs only to a current analyzed open buffer.
+    /// Invalidation removes the indexed entry before any deferred update;
+    /// closing/re-reading a file installs an entry without this evidence.
+    pub(super) fn current_kotlin_return(
+        &self,
+        k: &str,
+        callable: super::model::Span,
+    ) -> Option<KotlinReturn> {
+        if !self.complete_for_semantic() || !self.open.contains(k) {
+            return None;
+        }
+        let e = self.entries.get(k)?;
+        if e.lang != Lang::Kotlin || key(&e.uri) != k {
+            return None;
+        }
+        let mut found = e
+            .kotlin_witnesses
+            .as_ref()?
+            .returns
+            .iter()
+            .filter(|p| p.callable == callable);
+        let proof = *found.next()?;
+        found.next().is_none().then_some(proof)
     }
     /// Re-read a file that changed on disk or is no longer open.
     pub fn refresh(&mut self, uri: &str, closed: bool) {
@@ -1965,6 +2013,42 @@ mod tests {
         fs::write(dir.join("big.go"), vec![b'x'; MAX_CODE + 1]).unwrap();
         assert!(read_text(&dir.join("big.go")).is_none());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn semantic_native_open_flags_accept_ordinary_directory_and_file() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rx-lsp-native-open-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Cargo.toml");
+        fs::write(&path, "[workspace]\n").unwrap();
+
+        let opened_dir = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+            .open(&dir)
+            .unwrap();
+        assert!(opened_dir.metadata().unwrap().is_dir());
+
+        let mut opened_file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let mut text = String::new();
+        opened_file.read_to_string(&mut text).unwrap();
+        assert!(opened_file.metadata().unwrap().is_file());
+        assert_eq!(text, "[workspace]\n");
+
+        drop(opened_file);
+        drop(opened_dir);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

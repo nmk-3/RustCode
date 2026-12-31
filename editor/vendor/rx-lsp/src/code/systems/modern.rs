@@ -243,8 +243,259 @@ pub(super) fn parse(src: &str, lang: Lang, keywords: &'static [&'static str]) ->
     if lang == Lang::Swift && (0..p.0.len()).any(|i| p.0.is(i, "#") && p.0.is(i + 1, "if")) {
         p.0.file.errors.clear(); // alternative compilation branches may have different braces
     }
-    p.0.finish()
+    let mut file = p.0.finish();
+    infer_local_copies(&mut file, src);
+    infer_swift_optional_bindings(&mut file, src);
+    file
 }
+
+/// Infer only a direct local copy of a uniquely visible, already annotated
+/// local or parameter in the same scope. No global/member lookup, call
+/// inference, mutable flow analysis or overload resolution is attempted.
+/// The bound avoids repeatedly scanning large files with dense declarations.
+fn infer_local_copies(file: &mut File, src: &str) {
+    if file.symbols.len() > 4096
+        || !file.errors.is_empty()
+        || file.rename_incomplete
+        || file.rename_member_incomplete
+        || file.lang == Lang::Swift && src.contains("#if")
+    {
+        return;
+    }
+    let mut inferred = Vec::new();
+    for (id, symbol) in file.symbols.iter().enumerate() {
+        if !matches!(symbol.kind, Kind::Constant | Kind::Variable)
+            || !symbol.ty.is_empty()
+            || !matches!(
+                file.scopes[symbol.scope as usize].kind,
+                ScopeKind::Function | ScopeKind::Block
+            )
+        {
+            continue;
+        }
+        let Some(name) = file.token_at(symbol.at.0) else {
+            continue;
+        };
+        let Some(keyword) = name.checked_sub(1) else {
+            continue;
+        };
+        let rhs = name + 2;
+        let Some(value) = file.tokens.get(rhs) else {
+            continue;
+        };
+        if !matches!(file.text(src, keyword), "let" | "var" | "val")
+            || file.tokens[keyword].start != symbol.full.0
+            || file.text(src, name + 1) != "="
+            || value.kind != Tk::Ident
+            || value.end != symbol.full.1
+            || file.scope_of[rhs] != symbol.scope
+            || file.text(src, rhs) == symbol.name.as_ref()
+            || matches!(
+                file.text(src, keyword.saturating_sub(1)),
+                "if" | "guard" | "while"
+            )
+        {
+            continue;
+        }
+        let word = file.text(src, rhs);
+        let mut candidates = file.named(word).filter(|&other| {
+            let source = &file.symbols[other];
+            source.scope == symbol.scope && file.visible(other, value.start, true)
+        });
+        let Some(other) = candidates.next() else {
+            continue;
+        };
+        let source = &file.symbols[other];
+        if candidates.next().is_some()
+            || source.from > value.start
+            || !matches!(
+                source.kind,
+                Kind::Constant | Kind::Variable | Kind::Parameter
+            )
+        {
+            continue;
+        }
+        // Copy only a proven explicit nominal annotation, not a deferred
+        // callable marker or a type parameter. Re-check the source spelling.
+        let Some(source_name) = file.token_at(source.at.0) else {
+            continue;
+        };
+        if file.text(src, source_name + 1) != ":"
+            || file.text(src, source_name + 2) != source.ty.as_ref()
+            || !file
+                .tokens
+                .get(source_name + 2)
+                .is_some_and(|t| t.kind == Tk::Ident)
+            || source.ty.is_empty()
+            || !file.named(&source.ty).any(|i| {
+                let ty = &file.symbols[i];
+                file.scopes[ty.scope as usize].kind == ScopeKind::File
+                    && matches!(ty.kind, Kind::Class | Kind::Struct | Kind::Interface | Kind::Enum)
+            })
+            // A generic parameter or import can shadow a nominal type even
+            // if the parser's ordinary type-kind helper excludes it.
+            || file.named(&source.ty).filter(|&i| {
+                let kind = file.symbols[i].kind;
+                kind.is_type() || matches!(kind, Kind::TypeParam | Kind::Import)
+            }).count() != 1
+        {
+            continue;
+        }
+        // Accept an ordinary type annotation, optionally nullable, only.
+        // Generic element/tuple/function/qualified types remain unknown.
+        let tail = source_name + 3;
+        let tail = tail + usize::from(file.text(src, tail) == "?");
+        if !matches!(file.text(src, tail), "" | "=" | ";" | ")" | "," | "}") {
+            let Some(next) = file.tokens.get(tail) else {
+                continue;
+            };
+            let before = file.tokens[tail - 1].end;
+            if !matches!(source.kind, Kind::Constant | Kind::Variable)
+                || !matches!(file.text(src, tail), "let" | "val" | "var" | "return")
+                || !src
+                    .get(before as usize..next.start as usize)
+                    .is_some_and(|gap| gap.contains(['\r', '\n']))
+            {
+                continue;
+            }
+        }
+        inferred.push((id, source.ty.clone()));
+    }
+    for (id, ty) in inferred {
+        file.symbols[id].ty = ty;
+    }
+}
+/// Infer the unwrapped nominal type for a single explicit Swift optional
+/// binding from a uniquely visible, annotated outer local or parameter.
+/// Shorthand is accepted only when the parser has already protected both
+/// same-spelled bindings from independent rename. Calls, patterns, multiple
+/// conditions and conditional-compilation branches remain out of scope.
+fn infer_swift_optional_bindings(file: &mut File, src: &str) {
+    if file.lang != Lang::Swift
+        || file.symbols.len() > 4096
+        || !file.errors.is_empty()
+        || file.rename_incomplete
+        || file.rename_member_incomplete
+        || src.contains("#if")
+    {
+        return;
+    }
+    let mut inferred = Vec::new();
+    for (id, binding) in file.symbols.iter().enumerate() {
+        if binding.kind != Kind::Variable || !binding.ty.is_empty() {
+            continue;
+        }
+        let Some(name) = file.token_at(binding.at.0) else {
+            continue;
+        };
+        let Some(if_token) = name.checked_sub(2) else {
+            continue;
+        };
+        let shorthand = file.text(src, name + 1) == "{";
+        let rhs = if shorthand { name } else { name + 2 };
+        let open = if shorthand { name + 1 } else { name + 3 };
+        let (Some(value), Some(brace)) = (file.tokens.get(rhs), file.tokens.get(open)) else {
+            continue;
+        };
+        let scope = &file.scopes[binding.scope as usize];
+        if scope.kind != ScopeKind::Block
+            || scope.parent == NONE
+            || !matches!(
+                file.scopes[scope.parent as usize].kind,
+                ScopeKind::Function | ScopeKind::Block
+            )
+            || !matches!(file.text(src, if_token), "if" | "while")
+            || scope.span.0 != file.tokens[if_token].start
+            || file.text(src, name - 1) != "let"
+            || !shorthand && file.text(src, name + 1) != "="
+            || file.text(src, open) != "{"
+            || binding.from != brace.start
+            || value.kind != Tk::Ident
+            || !shorthand && file.text(src, rhs) == binding.name.as_ref()
+            || shorthand && !binding.rename_unsafe
+            || file.declaration(name) != Some(id)
+        {
+            continue;
+        }
+        let Some(close) = file.mate.get(open).copied().filter(|m| *m != NONE) else {
+            continue;
+        };
+        if close as usize <= open
+            || file.text(src, close as usize) != "}"
+            || file.tokens[close as usize].end != scope.span.1
+        {
+            continue;
+        }
+        let mut candidates = file.named(file.text(src, rhs)).filter(|&other| {
+            let source = &file.symbols[other];
+            source.scope == scope.parent && file.visible(other, value.start, true)
+        });
+        let Some(other) = candidates.next() else {
+            continue;
+        };
+        let source = &file.symbols[other];
+        if candidates.next().is_some()
+            || source.from > value.start
+            || shorthand && (!source.rename_unsafe || source.from > file.tokens[if_token].start)
+            || !matches!(
+                source.kind,
+                Kind::Parameter | Kind::Constant | Kind::Variable
+            )
+        {
+            continue;
+        }
+        let Some(n) = file.token_at(source.at.0) else {
+            continue;
+        };
+        if file.text(src, n + 1) != ":"
+            || source.ty.is_empty()
+            || file.text(src, n + 2) != source.ty.as_ref()
+            || !file.tokens.get(n + 2).is_some_and(|t| t.kind == Tk::Ident)
+            || file.text(src, n + 3) != "?"
+            || !file.named(&source.ty).any(|i| {
+                let ty = &file.symbols[i];
+                file.scopes[ty.scope as usize].kind == ScopeKind::File
+                    && matches!(
+                        ty.kind,
+                        Kind::Class | Kind::Struct | Kind::Interface | Kind::Enum
+                    )
+            })
+            || file
+                .named(&source.ty)
+                .filter(|&i| {
+                    let kind = file.symbols[i].kind;
+                    kind.is_type() || matches!(kind, Kind::TypeParam | Kind::Import)
+                })
+                .count()
+                != 1
+        {
+            continue;
+        }
+        // No double optional, generic/qualified type, casts or function type.
+        let tail = n + 4;
+        if !matches!(file.text(src, tail), "" | "=" | ";" | ")" | "," | "}") {
+            let Some(next) = file.tokens.get(tail) else {
+                continue;
+            };
+            if !matches!(source.kind, Kind::Constant | Kind::Variable)
+                || !matches!(
+                    file.text(src, tail),
+                    "let" | "var" | "if" | "while" | "return"
+                )
+                || !src
+                    .get(file.tokens[tail - 1].end as usize..next.start as usize)
+                    .is_some_and(|gap| gap.contains(['\r', '\n']))
+            {
+                continue;
+            }
+        }
+        inferred.push((id, source.ty.clone()));
+    }
+    for (id, ty) in inferred {
+        file.symbols[id].ty = ty;
+    }
+}
+
 struct Modern<'a>(Builder<'a>);
 
 /// The shared type helper looks through Rust and C++ pointer-style wrappers.
@@ -478,7 +729,21 @@ impl Modern<'_> {
     }
     fn import(&mut self, i: usize, hi: usize, parent: u32, package: bool) -> usize {
         let b = &self.0;
-        let end = self.line_end(i + 1, hi);
+        let mut end = self.line_end(i + 1, hi);
+        // In a Kotlin import the terminal wildcard is not a binary
+        // multiplication operator. Do not consume the following declaration
+        // as an expression continuation across the newline.
+        if !self.swift() && !package {
+            for k in i + 2..end {
+                if b.is(k - 1, ".")
+                    && b.is(k, "*")
+                    && (k + 1 == hi || b.newline_before(k + 1) || b.is(k + 1, ";"))
+                {
+                    end = k + 1;
+                    break;
+                }
+            }
+        }
         let mut start = i + 1;
         if self.swift()
             && b.any(
@@ -913,8 +1178,16 @@ impl Modern<'_> {
         let ty = if b.is(a, ":") {
             nominal_type(b, a + 1, eq.unwrap_or(end))
         } else if names.len() == 1 {
-            eq.filter(|&k| self.ident(k + 1) && b.is(k + 2, "("))
-                .map_or("".into(), |k| format!("{}()", b.text(k + 1)).into())
+            // A call marker denotes the entire initializer, never only its
+            // first subexpression (e.g. make().other(), make() ?: fallback).
+            eq.filter(|&k| {
+                self.ident(k + 1)
+                    && b.is(k + 2, "(")
+                    && b.mate
+                        .get(k + 2)
+                        .is_some_and(|&z| z != NONE && z as usize + 1 == end)
+            })
+            .map_or("".into(), |k| format!("{}()", b.text(k + 1)).into())
         } else {
             "".into()
         };

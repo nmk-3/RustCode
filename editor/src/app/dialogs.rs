@@ -555,7 +555,7 @@ impl App {
                         let detail = format!(
                             "{}\n\n{}",
                             review.canonical,
-                            t("Trusting a folder enables the built-in language server and lets Git run its hooks and filters without asking. Only trust folders whose authors you trust.")
+                            t("Trusting a folder enables the configured language servers and lets Git run its hooks and filters without asking. External servers may execute project code and access the network. Only trust folders whose authors you trust.")
                         );
                         let text_right = compact_warning_heading(ui, &theme, &t("Do you trust this folder?"), &detail);
                         match aligned_confirmation_buttons(ui, &theme, text_right, &[&t("Trust"), &t("Cancel")]) {

@@ -10,7 +10,7 @@ struct PlainStyle {
     font: FontId,
     color: Color32,
     line_height: u32,
-    tab_spacing: u32,
+    whitespace: Option<[u32; 2]>,
     width: u32,
     deferred: bool,
 }
@@ -29,7 +29,7 @@ impl PlainLayout {
     ) -> Arc<egui::Galley> {
         let requested = PlainStyle {
             font: style.font.clone(), color: style.color,
-            line_height: style.line_height.to_bits(), tab_spacing: style.tab_spacing.to_bits(),
+            line_height: style.line_height.to_bits(), whitespace: style.whitespace.map(|w| w.map(f32::to_bits)),
             width: width.to_bits(), deferred,
         };
         if let Some(previous) = slot.as_ref()
@@ -102,7 +102,7 @@ mod tests {
     fn style() -> Style<'static> {
         Style {
             syntax: builtin_syntax_set().find_syntax_plain_text(), theme_name: "test",
-            color: Color32::WHITE, font: FontId::monospace(14.0), line_height: 20.0, tab_spacing: 0.0,
+            color: Color32::WHITE, font: FontId::monospace(14.0), line_height: 20.0, whitespace: None,
         }
     }
 

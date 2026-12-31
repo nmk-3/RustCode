@@ -499,6 +499,11 @@ pub struct TextFormat {
     /// Default: 0.0.
     pub extra_letter_spacing: f32,
 
+    /// Optional editor-only whitespace geometry in points: one ASCII space
+    /// cell and one tab-stop interval. Ordinary UI text keeps font advances.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub editor_whitespace: Option<[f32; 2]>,
+
     /// Explicit line height of the text in points.
     ///
     /// This is the distance between the bottom row of two subsequent lines of text.
@@ -584,6 +589,7 @@ impl Default for TextFormat {
         Self {
             font_id: FontId::default(),
             extra_letter_spacing: 0.0,
+            editor_whitespace: None,
             line_height: None,
             color: Color32::GRAY,
             background: Color32::TRANSPARENT,
@@ -606,6 +612,7 @@ impl core::hash::Hash for TextFormat {
         let Self {
             font_id,
             extra_letter_spacing,
+            editor_whitespace,
             line_height,
             color,
             background,
@@ -621,6 +628,7 @@ impl core::hash::Hash for TextFormat {
         } = self;
         font_id.hash(state);
         emath::OrderedFloat(*extra_letter_spacing).hash(state);
+        editor_whitespace.map(|widths| widths.map(emath::OrderedFloat)).hash(state);
         if let Some(line_height) = *line_height {
             emath::OrderedFloat(line_height).hash(state);
         }

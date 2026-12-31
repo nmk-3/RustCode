@@ -130,6 +130,20 @@ pub fn indent_guides(
     }
 }
 
+/// Snap only the paint marker, not the text cell. Mesh rectangles are
+/// rasterized directly: a 1.8-point unsnapped square sometimes covers only
+/// one device-pixel column, depending on its fractional center.
+fn whitespace_dot(center: Pos2, pixels_per_point: f32) -> Rect {
+    let size_px = (1.8 * pixels_per_point).round().max(1.0);
+    let half_px = size_px * 0.5;
+    let x = (center.x * pixels_per_point - half_px).round();
+    let y = (center.y * pixels_per_point - half_px).round();
+    Rect::from_min_max(
+        pos2(x / pixels_per_point, y / pixels_per_point),
+        pos2((x + size_px) / pixels_per_point, (y + size_px) / pixels_per_point),
+    )
+}
+
 /// 空白の印。`all` でなければ選択範囲の中だけに付ける。全角空白は `wide` なら常に囲む。
 pub fn whitespace(
     painter: &egui::Painter,
@@ -141,6 +155,7 @@ pub fn whitespace(
 ) {
     let painter = painter.with_clip_rect(page.clip.intersect(painter.clip_rect()));
     let mut dots = Mesh::default();
+    let pixels_per_point = painter.pixels_per_point();
     let stroke = Stroke::new(1.0, theme.whitespace);
     for i in page.visible.clone() {
         let row = &page.galley.rows[i];
@@ -164,7 +179,7 @@ pub fn whitespace(
             match ch {
                 ' ' if marked => {
                     let center = pos2((x + right) / 2.0, y);
-                    dots.add_colored_rect(Rect::from_center_size(center, vec2(1.8, 1.8)), theme.whitespace);
+                    dots.add_colored_rect(whitespace_dot(center, pixels_per_point), theme.whitespace);
                 }
                 '\t' if marked => {
                     let (from, to) = (x + 2.0, (right - 2.0).max(x + 3.0));
@@ -329,4 +344,30 @@ pub fn overview_ruler(
     let pointer = response.interact_pointer_pos().filter(|_| response.is_pointer_button_down_on())?;
     let row = ((pointer.y - rect.top()) / scale).max(0.0) as usize;
     Some(row.min(total_rows.saturating_sub(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whitespace_dots_have_equal_device_pixel_sizes() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 2.5] {
+            let size = (1.8_f32 * scale).round().max(1.0);
+            for x in [0.0, 0.1, 0.49, 0.5, 5.5, 17.25, 29.9, 41.75, -0.5] {
+                for y in [0.0, 0.25, 0.5, 4.9, 14.1, -0.25] {
+                    let center = pos2(x, y);
+                    let rect = whitespace_dot(center, scale);
+                    for edge in [rect.min.x, rect.min.y, rect.max.x, rect.max.y] {
+                        let px = edge * scale;
+                        assert!((px - px.round()).abs() < 0.0001);
+                    }
+                    assert!((rect.width() * scale - size).abs() < 0.0001);
+                    assert!((rect.height() * scale - size).abs() < 0.0001);
+                    assert!((rect.center().x - center.x).abs() * scale <= 0.5001);
+                    assert!((rect.center().y - center.y).abs() * scale <= 0.5001);
+                }
+            }
+        }
+    }
 }

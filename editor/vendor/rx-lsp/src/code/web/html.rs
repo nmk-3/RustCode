@@ -7,7 +7,7 @@ use super::{
 };
 use crate::code::{
     index::decode,
-    model::{File, HtmlFragment, Kind, Role, Span, Tk, Token},
+    model::{File, HtmlFragment, Kind, Role, ScopeKind, Span, Tk, Token},
 };
 use crate::scan::Lang;
 use std::collections::{HashMap, HashSet};
@@ -446,7 +446,7 @@ impl Html<'_> {
                         | "textarea",
                         "form",
                     )
-                    | ("button", "popovertarget")
+                    | ("button", "popovertarget" | "commandfor")
                     | (_, "aria-activedescendant" | "aria-errormessage" | "aria-details") => {
                         Some(false)
                     }
@@ -687,8 +687,17 @@ pub const BUILTINS: &[&str] = &[
     "button",
     "canvas",
     "code",
+    "dd",
+    "datalist",
+    "data",
+    "colgroup",
+    "col",
     "details",
     "dialog",
+    "embed",
+    "em",
+    "dt",
+    "dl",
     "div",
     "fieldset",
     "figure",
@@ -698,31 +707,44 @@ pub const BUILTINS: &[&str] = &[
     "h2",
     "h3",
     "h4",
+    "h6",
+    "h5",
     "head",
     "header",
     "hr",
     "html",
     "iframe",
     "img",
+    "ins",
     "input",
     "label",
     "legend",
     "li",
     "link",
     "main",
+    "meter",
+    "mark",
+    "map",
     "meta",
     "nav",
     "ol",
     "option",
+    "output",
+    "optgroup",
     "p",
     "picture",
     "pre",
+    "progress",
     "script",
     "section",
+    "small",
     "select",
     "source",
+    "samp",
     "span",
     "strong",
+    "sup",
+    "sub",
     "style",
     "summary",
     "svg",
@@ -735,11 +757,47 @@ pub const BUILTINS: &[&str] = &[
     "th",
     "thead",
     "title",
+    "track",
+    "time",
     "tr",
     "ul",
     "video",
+    "abbr",
+    "address",
+    "area",
+    "b",
+    "base",
+    "bdi",
+    "bdo",
+    "blockquote",
+    "caption",
+    "cite",
+    "del",
+    "dfn",
+    "i",
+    "kbd",
+    "noscript",
+    "object",
+    "q",
+    "s",
+    "u",
+    "var",
+    "wbr",
     // Attributes
     "action",
+    "aria-pressed",
+    "aria-owns",
+    "aria-live",
+    "aria-labelledby",
+    "aria-invalid",
+    "aria-hidden",
+    "aria-flowto",
+    "aria-expanded",
+    "aria-errormessage",
+    "aria-details",
+    "aria-describedby",
+    "aria-controls",
+    "aria-activedescendant",
     "alt",
     "aria-label",
     "async",
@@ -748,6 +806,8 @@ pub const BUILTINS: &[&str] = &[
     "charset",
     "checked",
     "class",
+    "commandfor",
+    "command",
     "colspan",
     "content",
     "controls",
@@ -756,11 +816,19 @@ pub const BUILTINS: &[&str] = &[
     "disabled",
     "download",
     "for",
+    "formtarget",
+    "formnovalidate",
+    "formmethod",
+    "formenctype",
+    "formaction",
     "height",
+    "headers",
     "hidden",
     "href",
     "id",
+    "inert",
     "lang",
+    "list",
     "loading",
     "max",
     "maxlength",
@@ -776,9 +844,13 @@ pub const BUILTINS: &[&str] = &[
     "onsubmit",
     "pattern",
     "placeholder",
+    "popovertargetaction",
+    "popovertarget",
+    "popover",
     "readonly",
     "rel",
     "required",
+    "reversed",
     "role",
     "rows",
     "rowspan",
@@ -788,8 +860,678 @@ pub const BUILTINS: &[&str] = &[
     "srcset",
     "step",
     "tabindex",
+    "scope",
     "target",
     "type",
     "value",
     "width",
 ];
+
+/// Global attributes and ordinary element-specific attributes. These are a
+/// completion catalog, not a validator or browser support matrix.
+const GLOBAL_ATTRIBUTES: &[&str] = &[
+    "accesskey",
+    "autocapitalize",
+    "autofocus",
+    "class",
+    "contenteditable",
+    "data-",
+    "dir",
+    "draggable",
+    "hidden",
+    "id",
+    "inert",
+    "lang",
+    "popover",
+    "role",
+    "spellcheck",
+    "style",
+    "tabindex",
+    "title",
+    "translate",
+    "aria-activedescendant",
+    "aria-controls",
+    "aria-describedby",
+    "aria-details",
+    "aria-errormessage",
+    "aria-expanded",
+    "aria-flowto",
+    "aria-hidden",
+    "aria-invalid",
+    "aria-label",
+    "aria-labelledby",
+    "aria-live",
+    "aria-owns",
+    "aria-pressed",
+    "onclick",
+    "onchange",
+    "oninput",
+    "onsubmit",
+];
+
+fn element_attributes(tag: &str) -> &'static [&'static str] {
+    match tag {
+        "a" => &[
+            "download",
+            "href",
+            "hreflang",
+            "ping",
+            "referrerpolicy",
+            "rel",
+            "target",
+            "type",
+        ],
+        "area" => &[
+            "alt",
+            "coords",
+            "download",
+            "href",
+            "ping",
+            "referrerpolicy",
+            "rel",
+            "shape",
+            "target",
+        ],
+        "audio" => &[
+            "autoplay",
+            "controls",
+            "crossorigin",
+            "loop",
+            "muted",
+            "preload",
+            "src",
+        ],
+        "video" => &[
+            "autoplay",
+            "controls",
+            "crossorigin",
+            "height",
+            "loop",
+            "muted",
+            "playsinline",
+            "poster",
+            "preload",
+            "src",
+            "width",
+        ],
+        "base" => &["href", "target"],
+        "blockquote" | "q" => &["cite"],
+        "col" | "colgroup" => &["span"],
+        "button" => &[
+            "command",
+            "commandfor",
+            "disabled",
+            "form",
+            "formaction",
+            "formenctype",
+            "formmethod",
+            "formnovalidate",
+            "formtarget",
+            "name",
+            "popovertarget",
+            "popovertargetaction",
+            "type",
+            "value",
+        ],
+        "canvas" => &["height", "width"],
+        "details" => &["name", "open"],
+        "dialog" => &["open"],
+        "fieldset" => &["disabled", "form", "name"],
+        "form" => &[
+            "action",
+            "autocomplete",
+            "enctype",
+            "method",
+            "name",
+            "novalidate",
+            "target",
+        ],
+        "iframe" => &[
+            "allow",
+            "height",
+            "loading",
+            "name",
+            "referrerpolicy",
+            "sandbox",
+            "src",
+            "srcdoc",
+            "width",
+        ],
+        "img" => &[
+            "alt",
+            "crossorigin",
+            "decoding",
+            "fetchpriority",
+            "height",
+            "loading",
+            "referrerpolicy",
+            "sizes",
+            "src",
+            "srcset",
+            "width",
+        ],
+        "input" => &[
+            "accept",
+            "alt",
+            "autocomplete",
+            "checked",
+            "disabled",
+            "form",
+            "formaction",
+            "formenctype",
+            "formmethod",
+            "formnovalidate",
+            "formtarget",
+            "height",
+            "list",
+            "max",
+            "maxlength",
+            "min",
+            "minlength",
+            "multiple",
+            "name",
+            "pattern",
+            "placeholder",
+            "popovertarget",
+            "popovertargetaction",
+            "readonly",
+            "required",
+            "size",
+            "src",
+            "step",
+            "type",
+            "value",
+            "width",
+        ],
+        "label" => &["for"],
+        "link" => &[
+            "as",
+            "crossorigin",
+            "href",
+            "hreflang",
+            "integrity",
+            "media",
+            "rel",
+            "sizes",
+            "type",
+        ],
+        "meta" => &["charset", "content", "http-equiv", "name"],
+        "meter" => &["high", "low", "max", "min", "optimum", "value"],
+        "ol" => &["reversed", "start", "type"],
+        "li" => &["value"],
+        "option" => &["disabled", "label", "selected", "value"],
+        "optgroup" => &["disabled", "label"],
+        "output" => &["for", "form", "name"],
+        "progress" => &["max", "value"],
+        "script" => &[
+            "async",
+            "crossorigin",
+            "defer",
+            "integrity",
+            "nomodule",
+            "referrerpolicy",
+            "src",
+            "type",
+        ],
+        "select" => &[
+            "autocomplete",
+            "disabled",
+            "form",
+            "multiple",
+            "name",
+            "required",
+            "size",
+        ],
+        "source" => &["media", "sizes", "src", "srcset", "type"],
+        "td" => &["colspan", "headers", "rowspan"],
+        "th" => &["abbr", "colspan", "headers", "rowspan", "scope"],
+        "textarea" => &[
+            "autocomplete",
+            "cols",
+            "disabled",
+            "form",
+            "maxlength",
+            "minlength",
+            "name",
+            "placeholder",
+            "readonly",
+            "required",
+            "rows",
+            "wrap",
+        ],
+        "time" => &["datetime"],
+        "style" => &["media"],
+        "object" => &["data", "form", "height", "name", "type", "width"],
+        "track" => &["default", "kind", "label", "src", "srclang"],
+        _ => &[],
+    }
+}
+
+fn name_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')
+}
+
+fn space_byte(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+/// An actual bounded a/area start tag with exactly one href attribute.
+/// A second attribute, embedded handler grammar or malformed tag makes
+/// this first completion deliberately unavailable.
+fn unique_href(file: &File, src: &str, value: usize) -> bool {
+    let mut opener = None;
+    for i in (value.saturating_sub(128)..value).rev() {
+        let t = file.tokens[i];
+        if file.lang_at(t.start) != Lang::Html {
+            return false;
+        }
+        if t.kind == Tk::Op {
+            match file.text(src, i) {
+                ">" | "/>" | "</" => return false,
+                "<" => {
+                    opener = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let Some(start) = opener else {
+        return false;
+    };
+    if !matches!(
+        &*file.text(src, start + 1).to_ascii_lowercase(),
+        "a" | "area"
+    ) {
+        return false;
+    }
+    let mut count = 0;
+    for i in start + 2..file.tokens.len().min(start + 129) {
+        let t = file.tokens[i];
+        if t.end - file.tokens[start].start > 4096 || file.lang_at(t.start) != Lang::Html {
+            return false;
+        }
+        match t.kind {
+            Tk::Ident if file.text(src, i).eq_ignore_ascii_case("href") => count += 1,
+            Tk::Op => match file.text(src, i) {
+                ">" | "/>" => return i > value && count == 1,
+                "<" | "</" => return false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Completion at a *recognized* nonempty same-document ID reference. The
+/// markup parser already provides exact source spans, ignoring inert and
+/// dynamic markup. Reuse those facts, rather than guessing from strings.
+pub(super) fn idref_completion<'a>(
+    file: &File,
+    src: &'a str,
+    offset: u32,
+) -> Option<super::ContextCompletion<'a>> {
+    if file.lang != Lang::Html
+        || file.html_anchor_incomplete
+        || src.len() > 256 * 1024
+        || file.tokens.len() > 32_768
+        || file.html_fragments.len() > 20_000
+        || file.symbols.len() > 20_000
+        || !src.is_char_boundary(offset as usize)
+    {
+        return None;
+    }
+    let safe_id = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 256
+            && !name.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '"' | '\'' | '&' | '<' | '>' | '{' | '}' | '\\')
+            })
+    };
+    // First reject an ordinary tag/attribute-name completion without
+    // traversing the document's IDREF list. A whole quoted attribute value
+    // and its two preceding tokens prove the attribute name and '='.
+    // Generic ARIA references and commandfor, plus plain same-document
+    // hyperlink fragments. Typed form/list/label target rules remain separate.
+    let value_i = file
+        .tokens
+        .partition_point(|t| t.start < offset)
+        .checked_sub(1)?;
+    let token = file.tokens[value_i];
+    if token.kind != Tk::Str
+        || !(token.start < offset && offset < token.end)
+        || file.lang_at(token.start) != Lang::Html
+    {
+        return None;
+    }
+    let raw = src.get(token.start as usize..token.end as usize)?;
+    if raw.len() > 4096 {
+        return None;
+    }
+    let quote = raw.chars().next()?;
+    if !matches!(quote, '"' | '\'') {
+        return None;
+    }
+    let body = raw.strip_prefix(quote)?.strip_suffix(quote)?;
+    let equals = value_i.checked_sub(1)?;
+    let attr = equals.checked_sub(1)?;
+    if file.tokens[equals].kind != Tk::Op
+        || file.text(src, equals) != "="
+        || file.tokens[attr].kind != Tk::Ident
+    {
+        return None;
+    }
+    let attribute = file.text(src, attr).to_ascii_lowercase();
+    let multiple = match attribute.as_str() {
+        "aria-labelledby" | "aria-describedby" | "aria-controls" | "aria-owns" | "aria-flowto" => {
+            true
+        }
+        "aria-activedescendant" | "aria-errormessage" | "aria-details" | "commandfor" | "href" => {
+            false
+        }
+        _ => return None,
+    };
+
+    let mut fragments = file
+        .html_fragments
+        .iter()
+        .filter(|f| f.module.is_empty() && f.at.0 < offset && offset <= f.at.1);
+    let fragment = fragments.next()?;
+    if fragments.next().is_some() {
+        return None;
+    }
+    let href = attribute == "href";
+    let (mut start, end) = fragment.at;
+    // The HTML parser emits href fragment witnesses only on a/area.
+    // Its span includes '#'; keep that delimiter outside the edit.
+    // Refuse whitespace, encodings, directives and nonlocal URLs.
+    let url_id = |name: &str| safe_id(name) && !name.contains(['%', '#', '?', '/', ':']);
+    if href {
+        let literal = body.strip_prefix('#')?;
+        if !unique_href(file, src, value_i)
+            || !url_id(literal)
+            || start != token.start + 1
+            || end != token.end - 1
+            || literal != fragment.name.as_ref()
+        {
+            return None;
+        }
+        start += 1;
+    }
+    let current = src.get(start as usize..end as usize)?;
+    if !(token.start < start && start < offset && end < token.end)
+        || current != fragment.name.as_ref()
+        || !safe_id(current)
+    {
+        return None;
+    }
+
+    // Confirm that this fragment is exactly one active word; exclude
+    // other words already present in the same IDREFS attribute. A malformed
+    // or partly unknown list is outside the proof.
+    let mut other = HashSet::new();
+    let mut found = false;
+    let mut previous = 0;
+    let body_start = token.start as usize + 1;
+    for (i, word) in body
+        .split(html_space)
+        .filter(|s| !href && !s.is_empty())
+        .enumerate()
+    {
+        if i >= 128 || !safe_id(word) {
+            return None;
+        }
+        let lo = previous + body[previous..].find(word)?;
+        let hi = lo + word.len();
+        previous = hi;
+        if (body_start + lo, body_start + hi) == (start as usize, end as usize) {
+            found = true;
+        } else {
+            other.insert(word);
+        }
+    }
+    if !href && (!found || !multiple && body != current) {
+        return None;
+    }
+
+    // The existing symbol representation uses Key with empty container
+    // for an HTML ID (embedded CSS outline keys use container "rule").
+    // Count every matching spelling before generating candidates, so even
+    // a later duplicate never creates a unique-looking suggestion.
+    let prefix = src.get(start as usize..offset as usize)?;
+    let mut names: HashMap<&str, u8> = HashMap::new();
+    for sym in &file.symbols {
+        if sym.kind != Kind::Key
+            || !sym.container.is_empty()
+            || !file.scopes.get(sym.scope as usize).is_some_and(|scope| {
+                scope.kind == ScopeKind::Type
+                    && scope.parent == 0
+                    && scope.span == (0, 0)
+                    && scope.owner.is_empty()
+            })
+        {
+            continue;
+        }
+        let Some(id) = src.get(sym.at.0 as usize..sym.at.1 as usize) else {
+            continue;
+        };
+        if sym.name.as_ref() != id
+            || !safe_id(id)
+            || href && !url_id(id)
+            || !id.starts_with(prefix)
+            || other.contains(id)
+        {
+            continue;
+        }
+        let count = names.entry(id).or_default();
+        *count = count.saturating_add(1);
+    }
+    let mut candidates: Vec<_> = names
+        .into_iter()
+        .filter_map(|(id, count)| (count == 1).then_some(id))
+        .collect();
+    // Lexical spelling order is deterministic, independent of hash order.
+    candidates.sort_unstable();
+    Some(super::ContextCompletion {
+        start,
+        end,
+        candidates,
+        kind: 18,
+        detail: Some("Static HTML ID in this document"),
+    })
+}
+
+/// Trust only a markup-opening token emitted by the actual HTML scanner.
+/// Parse the small current start tag to distinguish attributes from values.
+/// Incomplete tag names are supported, but uncertain markup is declined.
+/// No guessing based on a '<' inside raw text, comments or quoted values.
+pub(super) fn completion(
+    file: &File,
+    src: &str,
+    offset: u32,
+) -> Option<super::ContextCompletion<'static>> {
+    if file.lang != Lang::Html || file.html_anchor_incomplete {
+        return None;
+    }
+    let offset = offset as usize;
+    let bytes = src.as_bytes();
+    if !src.is_char_boundary(offset) {
+        return None;
+    }
+    let last = file.tokens.partition_point(|t| (t.start as usize) < offset);
+    let mut opener = None;
+    for i in (last.saturating_sub(256)..last).rev() {
+        let t = file.tokens[i];
+        if offset.saturating_sub(t.start as usize) > 4096 {
+            return None;
+        }
+        if t.kind != Tk::Op {
+            continue;
+        }
+        match file.text(src, i) {
+            ">" | "/>" | "</" => return None,
+            "<" if file.lang_at(t.start) == Lang::Html => {
+                opener = Some(t.end as usize);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let tag_start = opener?;
+    // Refuse unreasonably long tags instead of scanning the whole document.
+    let limit = bytes.len().min(tag_start.saturating_add(4096));
+    let mut i = tag_start;
+    while i < limit && name_byte(bytes[i]) {
+        i += 1;
+    }
+    if i == limit && limit != bytes.len() {
+        return None;
+    }
+    let tag_end = i;
+    let tag_word = src.get(tag_start..tag_end)?;
+    let tag_boundary = |i: usize| {
+        i == bytes.len()
+            || bytes
+                .get(i)
+                .is_some_and(|&c| space_byte(c) || matches!(c, b'>' | b'/'))
+    };
+    if (!tag_word.is_empty() && !tag_word.as_bytes()[0].is_ascii_alphabetic())
+        || !tag_boundary(tag_end)
+    {
+        return None;
+    }
+    let tags = &BUILTINS[..BUILTINS.iter().position(|&s| s == "action")?];
+    if offset <= tag_end {
+        if offset < tag_start {
+            return None;
+        }
+        let prefix = src.get(tag_start..offset)?;
+        let candidates = tags
+            .iter()
+            .copied()
+            .filter(|s| {
+                s.get(..prefix.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            })
+            .collect();
+        return Some(super::ContextCompletion {
+            start: tag_start as u32,
+            end: tag_end as u32,
+            candidates,
+            kind: 10,
+            detail: None,
+        });
+    }
+    if !bytes.get(i).copied().is_some_and(space_byte) || tag_word.is_empty() {
+        return None;
+    }
+    let tag = tag_word.to_ascii_lowercase();
+    if !tags.contains(&tag.as_str()) {
+        return None;
+    }
+    let mut active = None;
+    let mut seen = HashSet::new();
+    loop {
+        let gap = i;
+        while i < limit && space_byte(bytes[i]) {
+            i += 1;
+        }
+        if i == gap {
+            if i == bytes.len() || bytes.get(i) == Some(&b'>') || bytes.get(i..i + 2) == Some(b"/>")
+            {
+                break;
+            }
+            return None;
+        }
+        if gap < offset && offset < i {
+            active = Some((offset, offset));
+        }
+        if i == bytes.len() || bytes.get(i) == Some(&b'>') || bytes.get(i..i + 2) == Some(b"/>") {
+            if offset == i && gap < i {
+                active = Some((offset, offset));
+            }
+            break;
+        }
+        if i >= limit {
+            return None;
+        }
+        let start = i;
+        while i < limit && name_byte(bytes[i]) {
+            i += 1;
+        }
+        if i == start || i >= limit && limit != bytes.len() {
+            return None;
+        }
+        let end = i;
+        let active_name = start <= offset && offset <= end;
+        if active_name {
+            active = Some((start, end));
+        } else {
+            seen.insert(src.get(start..end)?.to_ascii_lowercase());
+        }
+        // Inspect whitespace for a subsequent '=' without treating it as
+        // an attribute gap when it actually belongs to the current value.
+        let mut after = i;
+        while after < limit && space_byte(bytes[after]) {
+            after += 1;
+        }
+        if bytes.get(after) != Some(&b'=') {
+            continue;
+        }
+        if end < offset && offset <= after {
+            return None;
+        }
+        i = after + 1;
+        while i < limit && space_byte(bytes[i]) {
+            i += 1;
+        }
+        let value_start = i;
+        if let Some(q @ (b'"' | b'\'')) = bytes.get(i).copied() {
+            i += 1;
+            while i < limit && bytes[i] != q {
+                i += 1;
+            }
+            if i == limit {
+                return None;
+            }
+            i += 1;
+        } else {
+            while i < limit && !space_byte(bytes[i]) && bytes[i] != b'>' {
+                if matches!(bytes[i], b'<' | b'"' | b'\'' | b'=' | b'`') {
+                    return None;
+                }
+                i += 1;
+            }
+            if i == value_start {
+                return None;
+            }
+        }
+        if after < offset && offset <= i {
+            // At a completed value's end, do not insert a new attribute
+            // until the user has entered a whitespace separator.
+            return None;
+        }
+    }
+    let (start, end) = active?;
+    let prefix = src.get(start..offset)?;
+    let candidates = GLOBAL_ATTRIBUTES
+        .iter()
+        .chain(element_attributes(&tag))
+        .copied()
+        .filter(|s| {
+            !seen.contains(*s)
+                && s.get(..prefix.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        })
+        .collect();
+    Some(super::ContextCompletion {
+        start: start as u32,
+        end: end as u32,
+        candidates,
+        kind: 10,
+        detail: None,
+    })
+}
