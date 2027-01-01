@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 REPO = Path(__file__).resolve().parents[2]
 SAMPLES = json.loads((REPO / "editor/vendor/rx-lsp/tests/languages.json").read_text(encoding="utf-8"))
@@ -16,6 +17,9 @@ MODE = "--rx-lsp"
 MAX_HEADER = 8192
 MAX_BODY = 32 * 1024 * 1024
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+IMAGE_SHARE_WAIT = 4.0
+IMAGE_SHARE_INTERVAL = 0.1
+ERROR_SHARING_VIOLATION = 32
 
 
 def require(condition, message):
@@ -69,7 +73,41 @@ def visible_windows(pid):
     return found
 
 
-def verify_exclusive_image_open(exe):
+def wait_exclusive_image_open(create, close, last_error, invalid_handle, lane,
+                              *, monotonic=time.monotonic, sleep=time.sleep):
+    """Require a real exclusive handle; tolerate only a brief sharing violation."""
+    start = monotonic()
+    deadline = start + IMAGE_SHARE_WAIT
+    first_error = None
+    while True:
+        handle = create()
+        if handle not in (None, invalid_handle):
+            acquired = monotonic()
+            require(close(handle), f"{lane}: Could not close exclusive verification handle")
+            if first_error is not None:
+                require(acquired < deadline,
+                        f"{lane}: exclusive image verification succeeded after its deadline "
+                        f"(first Win32 error {first_error}, elapsed {acquired - start:.3f}s)")
+                print(f"{lane}: exclusive image verification passed after {acquired - start:.3f}s "
+                      f"(first Win32 error {first_error})", flush=True)
+            return
+        error = last_error()
+        if first_error is None:
+            first_error = error
+            print(f"{lane}: exclusive image verification first Win32 error {first_error} "
+                  f"at {monotonic() - start:.3f}s", flush=True)
+        # Do not retry access/permission errors or any unobserved failure.
+        remaining = deadline - monotonic()
+        if error != ERROR_SHARING_VIOLATION or remaining <= 0:
+            break
+        sleep(min(IMAGE_SHARE_INTERVAL, remaining))
+        if monotonic() >= deadline:
+            break
+    raise RuntimeError(f"{lane}: Worker image still held: Win32 error {error} "
+                       f"(first error {first_error}, elapsed {monotonic() - start:.3f}s)")
+
+
+def verify_exclusive_image_open(exe, lane):
     if os.name != "nt":
         return
     # Ask for an exclusive read/delete-capable handle, without modifying the
@@ -82,10 +120,9 @@ def verify_exclusive_image_open(exe):
     kernel.CreateFileW.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
-    handle = kernel.CreateFileW(str(exe), 0x80010000, 0, None, 3, 0x80, None)
-    require(handle not in (None, ctypes.c_void_p(-1).value),
-            f"Worker image still held: Win32 error {ctypes.get_last_error()}")
-    require(kernel.CloseHandle(handle), "Could not close exclusive verification handle")
+    wait_exclusive_image_open(
+        lambda: kernel.CreateFileW(str(exe), 0x80010000, 0, None, 3, 0x80, None),
+        kernel.CloseHandle, ctypes.get_last_error, ctypes.c_void_p(-1).value, lane)
 
 
 def package_snapshot(exe, notice):
@@ -126,7 +163,10 @@ def smoke(exe, notice):
         smoke_lane(exe, production)
         require(package_snapshot(exe, notice) == before, "Worker changed the package tree")
         if notice:
-            verify_exclusive_image_open(exe)
+            verify_exclusive_image_open(exe, "production" if production else "sentinel")
+            if os.name == "nt":
+                require(package_snapshot(exe, notice) == before,
+                        "Worker changed the package tree during exclusive verification")
     print(f"Bundled rx-lsp 1.0.0: {len(SAMPLES)} languages, diagnostics, hover, local definition/rename, clean exit (sentinel and production environments)")
 
 
