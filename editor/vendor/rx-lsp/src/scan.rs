@@ -151,7 +151,44 @@ pub struct Pattern<'a> {
 
 // When a literal is the final token on a line the following line may turn
 // it into a concatenation, or supply an option disabling regex syntax.
-// Look one line ahead only. Document::rescan includes the preceding line.
+// All dialects except Python use one following line. Python implicit string
+// concatenation permits intervening comment/blank lines inside calls.
+// Document's incremental scanner rewinds across the same bounded window.
+pub(crate) const PYTHON_REGEX_LOOKAHEAD_LINES: usize = 8;
+const PYTHON_REGEX_LOOKAHEAD_BYTES: usize = 4096;
+
+fn python_regex_following(mut tail: &str) -> Option<&str> {
+    let original_len = tail.len();
+    for _ in 0..PYTHON_REGEX_LOOKAHEAD_LINES {
+        tail = tail
+            .strip_prefix("\r\n")
+            .or_else(|| tail.strip_prefix(['\n', '\r']))?;
+        let used = original_len - tail.len();
+        let remaining = PYTHON_REGEX_LOOKAHEAD_BYTES.checked_sub(used)?;
+        // Measure a complete physical line without traversing an unbounded
+        // suffix. An ambiguous budget exhaustion suppresses diagnostics.
+        let bytes = tail.as_bytes();
+        let limit = bytes.len().min(remaining);
+        let n = bytes[..limit]
+            .iter()
+            .position(|&b| matches!(b, b'\r' | b'\n'));
+        let n = match n {
+            Some(n) => n,
+            None if bytes.len() <= remaining => bytes.len(),
+            None => return None,
+        };
+        let line = tail.get(..n)?.trim_start();
+        if !line.is_empty() && !line.starts_with('#') {
+            return Some(line);
+        }
+        if n == tail.len() {
+            return Some("");
+        }
+        tail = tail.get(n..)?;
+    }
+    None
+}
+
 impl Pattern<'_> {
     pub fn confirmed(&mut self, lang: Lang, line: &str, following: &str) -> bool {
         if !matches!(
@@ -183,13 +220,20 @@ impl Pattern<'_> {
         if after.is_ok_and(|s| !blank(s)) {
             return true;
         }
-        let mut next = following
-            .strip_prefix("\r\n")
-            .or_else(|| following.strip_prefix(['\n', '\r']))
-            .unwrap_or(following)
-            .split(['\n', '\r'])
-            .next()
-            .unwrap_or_default();
+        let mut next = if lang == Python {
+            let Some(next) = python_regex_following(following) else {
+                return false;
+            };
+            next
+        } else {
+            following
+                .strip_prefix("\r\n")
+                .or_else(|| following.strip_prefix(['\n', '\r']))
+                .unwrap_or(following)
+                .split(['\n', '\r'])
+                .next()
+                .unwrap_or_default()
+        };
         if let Err(comment) = after {
             // Resume after a block comment left open on the first line.
             let Some(tail) = comment.end(next) else {

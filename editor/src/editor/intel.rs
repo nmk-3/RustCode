@@ -267,7 +267,7 @@ impl IntelState {
                         state.busy_resolves += 1;
                         state.resolve_retry_at = Some(-1.0);
                     } else {
-                        // Resolve is optional; retain the original item and stop retrying it.
+                        // The missing response can contain additional edits. Decline the item.
                         state.resolve_retry_at = None;
                         state.merge(token.1, None, None);
                     }
@@ -458,6 +458,7 @@ impl IntelState {
 
     fn finish_accept(&mut self, text: &str, caret: usize, index: usize) -> Option<Edit> {
         let state = self.completion.take()?;
+        if state.rejected(index) || state.needs_resolve(index) { return None; }
         let item = state.items.get(index)?;
         // ほかの表示やプラグインが前の行を変えていたら、位置がずれて別の場所を壊すので、確定しない。
         if state.before != hash_before(text, state.anchor) {
@@ -751,8 +752,14 @@ impl IntelState {
 
         // 詳しい情報を待っていた確定。
         if let Some((index, since)) = self.completion.as_ref().and_then(|c| c.accepting) {
-            let ready = self.completion.as_ref().is_some_and(|c| !c.needs_resolve(index));
-            if ready || time - since >= RESOLVE_WAIT {
+            if time - since >= RESOLVE_WAIT {
+                // Expire the user's previous choice even if a valid response
+                // arrived just before this delayed frame. An explicit new
+                // choice can use the result without editing unexpectedly.
+                if let Some(state) = &mut self.completion { state.accepting = None; }
+                return None;
+            }
+            if self.completion.as_ref().is_some_and(|c| !c.needs_resolve(index)) {
                 return self.finish_accept(frame.text, caret, index);
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(RESOLVE_WAIT));

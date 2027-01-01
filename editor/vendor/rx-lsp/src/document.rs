@@ -207,6 +207,7 @@ impl Document {
         let rewind = match self.lang {
             Lang::Ruby => crate::scan::RUBY_HEREDOC_LOOKAHEAD_LINES + 1,
             Lang::Bash => crate::scan::BASH_HEREDOC_LOOKAHEAD_LINES + 1,
+            Lang::Python => crate::scan::PYTHON_REGEX_LOOKAHEAD_LINES + 1,
             _ => 1,
         };
         let first = self.block(line.saturating_sub(rewind));
@@ -649,6 +650,29 @@ mod tests {
             assert_eq!(doc.errors.len(), 1, "{example}");
             matches_fresh(&doc);
         }
+    }
+
+    #[test]
+    fn python_regex_comments_and_blank_lines_revalidate_prior_block() {
+        for newline in ["\n", "\r\n", "\r"] {
+            let example =
+                ["re.compile(r'('", " # comment", "", " # second", " r')')"].join(newline);
+            let mut doc = Document::new(Lang::Python, format!("{}{}", newline.repeat(63), example));
+            assert!(doc.errors.is_empty(), "concatenated literal {newline:?}");
+            assert!(doc.change(&[edit(67, 0, 200, ")")]));
+            assert_eq!(doc.errors.len(), 1, "complete invalid literal {newline:?}");
+            assert_eq!(doc.errors[0].line, 63);
+            matches_fresh(&doc);
+            assert!(doc.change(&[edit(67, 0, 200, " r')')")]));
+            assert!(doc.errors.is_empty());
+            matches_fresh(&doc);
+        }
+        // Never classify an ambiguous argument when the bounded proof
+        // cannot reach the first significant line.
+        let example = format!("re.compile(r'('\n{} r')')", " # comment\n".repeat(8));
+        assert!(Document::new(Lang::Python, example).errors.is_empty());
+        let example = format!("re.compile(r'('\n # {}\n r')')", "x".repeat(4096));
+        assert!(Document::new(Lang::Python, example).errors.is_empty());
     }
 
     #[test]

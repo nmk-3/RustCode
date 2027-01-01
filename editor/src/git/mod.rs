@@ -46,6 +46,8 @@ type CommitFiles = Result<Arc<[CommitFile]>, String>;
 
 /// これより大きい本文には、行の印を付けない。
 const MAX_MARKER_BYTES: usize = 2 * 1024 * 1024;
+/// Keep only a small working set, even if a file is renamed repeatedly.
+const MAX_MARKER_FILES: usize = 16;
 /// 監視で気づいてから読み直すまでと、読み直しの最短の間隔。
 const WATCH_DELAY: Duration = Duration::from_millis(400);
 const WATCH_INTERVAL: Duration = Duration::from_millis(1500);
@@ -160,13 +162,16 @@ enum Msg {
     Ignored(u64, ignored::Ticket, Option<ignored::Answer>),
     CommitFiles(u64, String, Result<Vec<CommitFile>, String>),
     Done(u64, Op, Result<ops::Done, Failure>),
-    Base { generation: u64, key: String, text: Option<Arc<str>> },
-    Markers { generation: u64, key: String, version: (u64, u64), markers: Arc<[LineMarker]> },
+    Base { generation: u64, key: String, incarnation: u64, text: Option<Arc<str>> },
+    Markers { generation: u64, key: String, incarnation: u64, version: (u64, u64), markers: Arc<[LineMarker]> },
 }
 
 /// ファイル 1 つ分の行の印。
 #[derive(Default)]
 struct Marker {
+    /// Identifies this cache entry even after close/eviction and reopen.
+    incarnation: u64,
+    last_used: u64,
     /// 比べる元(インデックス)の本文。
     base: Option<Arc<str>>,
     /// `base` が変わるたびに増える。
@@ -178,6 +183,25 @@ struct Marker {
     computed: (u64, u64),
     computing: bool,
     markers: Arc<[LineMarker]>,
+}
+
+fn marker_for_key<'a>(
+    markers: &'a mut HashMap<String, Marker>,
+    clock: &mut u64,
+    key: &str,
+) -> &'a mut Marker {
+    *clock = clock.wrapping_add(1);
+    if !markers.contains_key(key) {
+        if markers.len() >= MAX_MARKER_FILES
+            && let Some(oldest) = markers.iter().min_by_key(|(_, marker)| marker.last_used).map(|(key, _)| key.clone())
+        {
+            markers.remove(&oldest);
+        }
+        markers.insert(key.to_owned(), Marker { incarnation: *clock, ..Marker::default() });
+    }
+    let marker = markers.get_mut(key).expect("marker inserted");
+    marker.last_used = *clock;
+    marker
 }
 
 struct Job {
@@ -210,6 +234,7 @@ pub struct GitState {
     watch_tried: bool,
     label: Option<String>,
     markers: HashMap<String, Marker>,
+    marker_clock: u64,
     explorer_ignores: ignored::Cache,
     panel: panel::PanelState,
     dialog: Option<dialogs::Dialog>,
@@ -353,8 +378,8 @@ impl GitState {
                 self.busy = self.busy.saturating_sub(1);
                 self.finished(op, result, ctx, actions);
             }
-            Msg::Base { generation, key, text } if generation == self.generation => {
-                if let Some(marker) = self.markers.get_mut(&key) {
+            Msg::Base { generation, key, incarnation, text } if generation == self.generation => {
+                if let Some(marker) = self.markers.get_mut(&key).filter(|m| m.incarnation == incarnation) {
                     marker.loading = false;
                     if marker.base != text || marker.base_version == 0 {
                         marker.base = text;
@@ -362,8 +387,8 @@ impl GitState {
                     }
                 }
             }
-            Msg::Markers { generation, key, version, markers } if generation == self.generation => {
-                if let Some(marker) = self.markers.get_mut(&key) {
+            Msg::Markers { generation, key, incarnation, version, markers } if generation == self.generation => {
+                if let Some(marker) = self.markers.get_mut(&key).filter(|m| m.incarnation == incarnation) {
                     marker.computing = false;
                     marker.computed = version;
                     marker.markers = markers;
@@ -626,6 +651,13 @@ impl GitState {
         self.explorer_ignores.contains(path)
     }
 
+    /// Release the last closed document's cached base and marker arrays.
+    pub(crate) fn forget_line_markers(&mut self, path: &Path) {
+        if !self.markers.is_empty() {
+            self.markers.remove(&status::key(path));
+        }
+    }
+
     /// 編集中の本文と HEAD(またはインデックス)の違い。`revision` が同じなら同じ本文。
     /// 計算は別スレッドで行い、できるまでは前の結果を返す。
     pub fn line_markers(
@@ -643,7 +675,8 @@ impl GitState {
         let Some(rel) = snapshot.relative(path) else { return none() };
         let (epoch, generation) = (self.epoch, self.generation);
         let key = status::key(path);
-        let marker = self.markers.entry(key.clone()).or_default();
+        let marker = marker_for_key(&mut self.markers, &mut self.marker_clock, &key);
+        let incarnation = marker.incarnation;
         let mut load = None;
         if marker.asked != epoch && !marker.loading {
             (marker.asked, marker.loading) = (epoch, true);
@@ -676,14 +709,14 @@ impl GitState {
                     })
                     .and_then(|bytes| crate::document::decode_lf(&bytes))
                     .map(Arc::from);
-                Msg::Base { generation, key, text }
+                Msg::Base { generation, key, incarnation, text }
             });
         }
         if let Some(base) = compare {
             let text = text.to_owned();
             self.spawn(ctx, move || {
                 let markers = lines::markers(&base, &text).into();
-                Msg::Markers { generation, key, version, markers }
+                Msg::Markers { generation, key, incarnation, version, markers }
             });
         }
         result

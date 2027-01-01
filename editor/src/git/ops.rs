@@ -187,18 +187,49 @@ pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
             said(tf("Switched branch: {name}", &[("name", &name)]))
         }
         Op::StashAndSwitch { name, remote } => {
-            let before = stash_top(dir);
-            let note = format!("RustCode: changes before switching to {name}");
-            exec::write(dir, &["stash", "push", "--quiet", "--include-untracked", "-m", &note], None)?;
-            // 何も退避していないのに、前の退避を戻してしまわないように。
-            let stashed = stash_top(dir) != before;
-            if let Err(e) = switch(dir, name, *remote) {
-                if stashed {
-                    stash_pop(dir)?;
+            let origin = switch_origin(dir)?;
+            let before = stash_top(dir)?;
+            let note = stash_switch_note(name)?;
+            exec::write(dir, &["stash", "push", "--quiet", "--include-untracked", "-m", &note], None)
+                .map_err(stash_push_failed)?;
+            let after = stash_top(dir).map_err(|_| stash_kept("Could not verify the new stash."))?;
+            let created = if after == before {
+                None // Nothing stashed: never restore a pre-existing stash.
+            } else {
+                let created = after.ok_or_else(|| stash_kept("Could not identify the new stash."))?;
+                if !is_our_stash(dir, &created, &origin, &note).unwrap_or(false) {
+                    return Err(stash_kept("Could not identify the new stash."));
                 }
-                return Err(e);
+                Some(created)
+            };
+            if switch_origin(dir).as_ref().ok() != Some(&origin) {
+                return Err(stash_kept("The original branch or HEAD changed before switching."));
             }
-            said(tf("Stashed your changes and switched to {name}", &[("name", &name)]))
+            if created.as_ref().is_some_and(|created| stash_top(dir).ok().flatten().as_ref() != Some(created)) {
+                return Err(stash_kept("The stash changed before switching."));
+            }
+            if let Err(error) = switch(dir, name, *remote) {
+                let Some(created) = created else { return Err(error) };
+                let current_origin = switch_origin(dir).ok();
+                let current_top = stash_top(dir).ok().flatten();
+                let clean = exec::read(dir, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=dirty"])
+                    .is_ok_and(|status| status.is_empty());
+                if !rollback_matches(&origin, current_origin.as_ref(), &created, current_top.as_deref(), clean) {
+                    return Err(stash_kept("Branch, HEAD, working tree or stash changed; not restored automatically."));
+                }
+                // Apply the exact object, never pop a mutable stash slot. Even
+                // after success the backup stays in the stash list: deleting
+                // stash@{0} can race with another Git client moving that slot.
+                if exec::write(dir, &["stash", "apply", "--quiet", "--index", &created], None).is_err() {
+                    return Err(stash_kept("Automatic restoration failed; inspect the working tree before retrying."));
+                }
+                return Err(stash_kept("Branch switch failed. Your changes were restored; the stash is kept as a backup."));
+            }
+            if created.is_some() {
+                said(tf("Stashed your changes and switched to {name}", &[("name", &name)]))
+            } else {
+                said(tf("Switched branch: {name}", &[("name", &name)]))
+            }
         }
         Op::CreateBranch { name, from } => {
             if name.starts_with('-') || exec::read(dir, &["check-ref-format", "--branch", name]).is_err() {
@@ -236,22 +267,29 @@ pub fn run(dir: &Path, op: &Op, trash: Trash) -> Result<Done, Failure> {
         }
         Op::UndoCommit(expected) => {
             check_head(dir, expected)?;
-            let message = exec::read(dir, &["log", "-1", "--encoding=UTF-8", "--format=%B"])?;
+            // Read the commit object, not only HEAD~1: a merge also has a
+            // first parent, and shallow boundaries may hide real parents.
+            let commit = exec::read(dir, &["--no-replace-objects", "cat-file", "commit", expected])?;
+            let parents = commit_parents(&commit)?;
+            if parents.len() > 1 {
+                return Err(fail(&format!("{}: Cannot undo a merge commit with multiple parents.", t("Operation cancelled"))));
+            }
+            let message = exec::read(dir, &["log", "-1", "--encoding=UTF-8", "--format=%B", expected])?;
             let message = std::str::from_utf8(&message).map_err(|_| Failure::Blocked)?;
-            if exec::read(dir, &["rev-parse", "-q", "--verify", "HEAD~1"]).is_ok() {
-                exec::write(dir, &["reset", "--quiet", "--soft", "HEAD~1"], None)?;
-            } else {
-                // 浅いクローンでは、親があっても取り出せない。ブランチを消してしまわないように調べる。
-                let commit = exec::read(dir, &["cat-file", "commit", "HEAD"])?;
-                let header = String::from_utf8_lossy(&commit);
-                if header.lines().take_while(|l| !l.is_empty()).any(|l| l.starts_with("parent ")) {
+            if let Some(parent) = parents.first() {
+                let resolved = exec::read(dir, &["rev-parse", "-q", "--verify", "HEAD~1"]);
+                if resolved.ok().and_then(|raw| oid(&raw).ok()).as_ref() != Some(parent) {
                     return Err(fail(&t("Cannot undo because the previous commit is not in this clone")));
                 }
+                check_head(dir, expected)?;
+                exec::write(dir, &["reset", "--quiet", "--soft", parent], None)?;
+            } else {
                 if exec::read(dir, &["symbolic-ref", "-q", "HEAD"]).is_err() {
                     return Err(fail(&t("The first commit cannot be undone while not on a branch")));
                 }
-                // 最初のコミットは、ブランチを空の状態に戻す。
-                exec::write(dir, &["update-ref", "-d", "HEAD"], None)?;
+                check_head(dir, expected)?;
+                // Compare the old object when clearing the first ref.
+                exec::write(dir, &["update-ref", "-d", "HEAD", expected], None)?;
             }
             Ok(Done {
                 toast: t("Undid the last commit (its changes remain staged)").into_owned(),
@@ -770,8 +808,76 @@ fn switch(dir: &Path, name: &str, remote: bool) -> Result<(), Failure> {
     exec::write(dir, &args, None).map(|_| ()).map_err(blocked)
 }
 
-fn stash_top(dir: &Path) -> Option<Vec<u8>> {
-    exec::read(dir, &["rev-parse", "-q", "--verify", "refs/stash"]).ok()
+#[derive(Debug, PartialEq, Eq)]
+struct SwitchOrigin {
+    branch: Option<Vec<u8>>,
+    head: String,
+}
+
+fn switch_origin(dir: &Path) -> Result<SwitchOrigin, Failure> {
+    let branch = exec::run(dir, &["symbolic-ref", "-q", "HEAD"], None, false)?;
+    let branch = if branch.ok && branch.stdout.starts_with(b"refs/heads/") {
+        Some(branch.stdout)
+    } else if branch.exit_code == Some(1) && branch.stdout.is_empty() && branch.stderr.is_empty() {
+        None // detached HEAD, distinct from any named branch at the same commit
+    } else {
+        return Err(fail(&t("Operation cancelled")));
+    };
+    let head = commit_oid(dir, "HEAD^{commit}")?;
+    Ok(SwitchOrigin { branch, head })
+}
+
+fn stash_top(dir: &Path) -> Result<Option<String>, Failure> {
+    let output = exec::run(dir, &["rev-parse", "-q", "--verify", "refs/stash"], None, false)?;
+    if output.ok {
+        Ok(Some(oid(&output.stdout)?))
+    } else if output.exit_code == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
+        Ok(None)
+    } else {
+        Err(fail(&t("Operation cancelled")))
+    }
+}
+
+fn stash_switch_note(name: &str) -> Result<String, Failure> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut nonce = [0u8; 16];
+    SystemRandom::new().fill(&mut nonce).map_err(|_| fail(&t("Operation cancelled")))?;
+    let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("RustCode: changes before switching to {name} [{nonce}]"))
+}
+
+fn commit_parents(raw: &[u8]) -> Result<Vec<String>, Failure> {
+    let end = raw.windows(2).position(|part| part == b"\n\n")
+        .ok_or_else(|| fail(&t("Operation cancelled")))?;
+    raw[..end].split(|&byte| byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"parent "))
+        .map(oid).collect()
+}
+
+fn is_our_stash(dir: &Path, created: &str, origin: &SwitchOrigin, note: &str) -> Result<bool, Failure> {
+    let object = exec::read(dir, &["--no-replace-objects", "cat-file", "commit", created])?;
+    let parents = commit_parents(&object)?;
+    if parents.len() < 2 || parents.first() != Some(&origin.head) {
+        return Ok(false);
+    }
+    let subject = exec::read(dir, &["log", "-1", "--encoding=UTF-8", "--format=%s", created])?;
+    let subject = std::str::from_utf8(&subject).map_err(|_| fail(&t("Operation cancelled")))?;
+    Ok(subject.trim_end().ends_with(&format!(": {note}")))
+}
+
+fn rollback_matches(origin: &SwitchOrigin, current: Option<&SwitchOrigin>, created: &str, top: Option<&str>, clean: bool) -> bool {
+    current == Some(origin) && top == Some(created) && clean
+}
+
+fn stash_push_failed(stderr: String) -> Failure {
+    fail(&format!(
+        "{}: {}. Stash creation may have partially completed. Review the stash and working tree before retrying; no stash was restored or removed automatically.",
+        t("Operation cancelled"), exec::describe(&stderr),
+    ))
+}
+
+fn stash_kept(detail: &str) -> Failure {
+    fail(&format!("{}: {detail} No stash was removed automatically; review Source Control.", t("Operation cancelled")))
 }
 
 fn stash_pop(dir: &Path) -> Result<(), Failure> {
@@ -1053,5 +1159,54 @@ mod tests {
         assert_eq!(splice(b"a\nb\n", &(0..1), b"", &(0..0)), b"b\n");
         // CRLF のファイルには CRLF を補う。
         assert_eq!(splice(b"a\r\nb", &(2..2), b"a\r\nb\r\nc", &(2..3)), b"a\r\nb\r\nc");
+    }
+}
+
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn stash_creation_failure_preserves_git_reason_and_warns_to_review_state() {
+        let Failure::Other(reason) = stash_push_failed("fixture error".into()) else {
+            panic!("expected a descriptive error");
+        };
+        assert!(reason.contains("fixture error"));
+        assert!(reason.contains("stash and working tree"));
+        assert!(reason.contains("no stash was restored or removed automatically"));
+    }
+
+    #[test]
+    fn raw_commit_header_distinguishes_zero_one_and_multiple_parents() {
+        let tree = "a".repeat(40);
+        let first = "b".repeat(40);
+        let second = "c".repeat(40);
+        let root = format!("tree {tree}\n\nparent {first} is only a message\n");
+        let normal = format!("tree {tree}\nparent {first}\n\nmessage\n");
+        let merge = format!("tree {tree}\nparent {first}\nparent {second}\n\nmessage\n");
+        assert!(commit_parents(root.as_bytes()).unwrap().is_empty());
+        assert_eq!(commit_parents(normal.as_bytes()).unwrap().as_slice(), std::slice::from_ref(&first));
+        assert_eq!(commit_parents(merge.as_bytes()).unwrap(), [first, second]);
+        assert!(commit_parents(b"tree incomplete").is_err());
+    }
+
+    #[test]
+    fn automatic_stash_rollback_requires_exact_known_state() {
+        let orig = SwitchOrigin { branch: Some(b"refs/heads/main\n".to_vec()), head: "a".repeat(40) };
+        let switched = SwitchOrigin { branch: Some(b"refs/heads/other\n".to_vec()), head: orig.head.clone() };
+        let new_head = SwitchOrigin { branch: orig.branch.clone(), head: "b".repeat(40) };
+        let detached = SwitchOrigin { branch: None, head: orig.head.clone() };
+        let created = "c".repeat(40);
+        let other_stash = "d".repeat(40);
+        let allowed = |current, top, clean| rollback_matches(&orig, current, &created, top, clean);
+        assert!(allowed(Some(&orig), Some(&created), true));
+        assert!(!allowed(Some(&switched), Some(&created), true));
+        assert!(!allowed(Some(&new_head), Some(&created), true));
+        assert!(!allowed(Some(&detached), Some(&created), true));
+        assert!(!allowed(None, Some(&created), true));
+        assert!(!allowed(Some(&orig), Some(&other_stash), true));
+        assert!(!allowed(Some(&orig), None, true));
+        assert!(!allowed(Some(&orig), Some(&created), false));
     }
 }

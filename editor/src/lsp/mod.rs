@@ -109,6 +109,35 @@ struct Doc {
     pull_failed: bool,
 }
 
+/// The exact synchronized document known to the provider. Application
+/// revisions are independent of the LSP wire version. A weak reference to
+/// the sent text distinguishes close/reopen and edit/revert without retaining
+/// old document contents or relying on a version that can restart at one.
+#[derive(Clone, Debug)]
+pub(crate) struct FeatureVersion {
+    kind: ServerKind,
+    generation: u64,
+    version: i32,
+    sent: Weak<String>,
+}
+
+impl PartialEq for FeatureVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.generation == other.generation
+            && self.version == other.version && self.sent.ptr_eq(&other.sent)
+    }
+}
+impl Eq for FeatureVersion {}
+
+impl FeatureVersion {
+    /// A version is meaningful only for documents synchronized with the
+    /// provider which returned the edit, and at the exact captured state.
+    pub(crate) fn matches_edit(&self, origin: &Self, current: &Self, version: i32) -> bool {
+        self.kind == origin.kind && self.generation == origin.generation
+            && self.version == version && self == current
+    }
+}
+
 struct PullDiagnostic {
     id: RequestId,
     key: String,
@@ -211,7 +240,9 @@ impl Request {
 
 struct Pending {
     request: Request,
+    document: String,
     params: Value,
+    cancelled: bool,
     /// 依頼した時点の本文(返事の位置の変換に使う)。
     text: Arc<String>,
     retries: u8,
@@ -754,6 +785,26 @@ impl LanguageService {
                 json!({"textDocument": {"uri": text::path_to_uri(&doc.path)}}),
             );
         }
+        // Keep only requests belonging to documents which are still open.
+        // Kotlin's serialized completion/resolve slot must remain fenced until
+        // its response, but the cancelled request no longer needs its snapshot.
+        let link = &server.link;
+        let latest = &mut server.kotlin.latest;
+        let events = &mut self.events;
+        server.pending.retain(|id, pending| {
+            if pending.document != key || pending.cancelled { return true; }
+            link.notify("$/cancelRequest", json!({"id": id}));
+            events.push(pending.request.empty(*id));
+            if *latest == Some(*id) { *latest = None; }
+            if doc.kind == ServerKind::Kotlin && matches!(pending.request, Request::Completion | Request::Resolve) {
+                pending.cancelled = true;
+                pending.params = Value::Null;
+                pending.text = Arc::new(String::new());
+                true
+            } else {
+                false
+            }
+        });
         if server.capabilities.pull.is_some() {
             if let Some(pull) = server.pull.as_mut().filter(|p| p.key == key && !p.cancelled) {
                 server.link.notify("$/cancelRequest", json!({"id": pull.id}));
@@ -807,7 +858,7 @@ impl LanguageService {
         let options = Value::Null;
         let settings = json!({});
         self.generation += 1;
-        let mut initialize = protocol::initialize_params(&root, options, pull_kind(kind));
+        let mut initialize = protocol::initialize_params(&root, options, pull_kind(kind), kind == ServerKind::Rx);
         if kind != ServerKind::Rx {
             // Only the bundled worker receives RustCode's bounded index watcher.
             initialize["capabilities"]["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"] = false.into();
@@ -841,7 +892,9 @@ impl LanguageService {
         if kind == ServerKind::Rx { self.clear_pending_watch(); }
         self.events.extend(server.kotlin.finish(&server.link));
         for (id, pending) in server.pending {
-            self.events.push(pending.request.empty(id));
+            if !pending.cancelled {
+                self.events.push(pending.request.empty(id));
+            }
         }
         if server.ready {
             let id = self.next_id;
@@ -1282,6 +1335,7 @@ impl LanguageService {
         }
         let Some(server) = self.servers.get_mut(&kind) else { return };
         let Some(mut pending) = server.pending.remove(&id) else { return };
+        if pending.cancelled { return; }
         if let Some(error) = message.get("error") {
             let unchanged = self.docs.values().any(|d| Arc::ptr_eq(&d.text, &pending.text) && self.scope.contains_now(&d.path));
             if error["code"] == protocol::CONTENT_MODIFIED && pending.retries < MAX_RETRIES && unchanged {
@@ -1303,15 +1357,17 @@ impl LanguageService {
                     .map_or_else(|| (Vec::new(), false), |at| {
                         if kind == ServerKind::Kotlin {
                             let context = kotlin::OfferContext::new(server,id,&pending,&lines,at);
-                            protocol::completion_with_kotlin(result,&lines,resolvable,at,context.as_ref())
-                        } else {
+                            protocol::completion_with_kotlin(result,&lines,resolvable,at,context.as_ref(),false)
+                        } else if kind == ServerKind::Rx {
                             protocol::completion(result,&lines,resolvable,at)
+                        } else {
+                            protocol::completion_with_kotlin(result,&lines,resolvable,at,None,false)
                         }
                     });
                 LspEvent::Completion { id, items, incomplete, source: Some(pending.text.clone()) }
             }
             Request::Resolve => {
-                LspEvent::Resolved { id, item: protocol::completion_item(result, &lines, true, None), source: Some(pending.text.clone()) }
+                LspEvent::Resolved { id, item: protocol::completion_item_with_snippets(result, &lines, true, None, kind == ServerKind::Rx), source: Some(pending.text.clone()) }
             }
             Request::Hover => LspEvent::Hover { id, hover: protocol::hover(&result, &lines) },
             Request::Definition => {
@@ -1555,7 +1611,10 @@ impl LanguageService {
         } else if doc.kind == ServerKind::Kotlin && request == Request::Resolve {
             server.kotlin.latest = None;
         }
-        let pending = Pending { request, params, text: doc.sent.clone(), retries: 0, kotlin_version };
+        let pending = Pending {
+            request, document: key, params, cancelled: false,
+            text: doc.sent.clone(), retries: 0, kotlin_version,
+        };
         server.pending.insert(id, pending);
         Some(id)
     }
@@ -1657,17 +1716,42 @@ impl LanguageService {
         let path = features::strict_local_uri(uri)?;
         let root = self.root.as_deref()?;
         if !self.trust.trusted_now(root) { return None; }
-        let anchor = if path.starts_with(root) { root.to_owned() } else { root.canonicalize().ok()? };
+        let anchor = if path.starts_with(root) {
+            root.to_owned()
+        } else {
+            let canonical = root.canonicalize().ok()?;
+            #[cfg(windows)]
+            {
+                // Local LSP URIs use ordinary drive paths, while the selected
+                // or canonical workspace can use a verbatim drive prefix.
+                // Only drop that prefix when the ordinary anchor still denotes
+                // the exact same physical root. Keep the normal child verifier.
+                let ordinary = text::normalize(&canonical);
+                if !path.starts_with(&ordinary)
+                    || !crate::plugin::probe_is_safe(&ordinary, Some(root))
+                    || ordinary.canonicalize().ok()? != canonical
+                {
+                    return None;
+                }
+                ordinary
+            }
+            #[cfg(not(windows))]
+            { canonical }
+        };
         let (_, real)=crate::plugin::verified_under(&anchor, &path).ok()?;
         self.scope.contains_now(&path).then_some(real)
     }
 
-    pub(crate) fn feature_origin(&self, path: &Path) -> Option<(u64, i32)> {
+    pub(crate) fn feature_origin(&self, path: &Path, text: &str) -> Option<FeatureVersion> {
         if !self.enabled || !self.trusted() || !self.scope.contains_now(path) { return None; }
         let doc = self.docs.get(&text::key(path))?;
         let server = self.servers.get(&doc.kind)?;
-        (server.ready && doc.opened == Some(server.generation) && doc.sent == doc.text)
-            .then_some((server.generation, doc.version))
+        (server.ready && server.capabilities.sync.open_close
+            && doc.opened == Some(server.generation) && doc.sent == doc.text
+            && doc.sent.as_str() == text).then(|| FeatureVersion {
+                kind: doc.kind, generation: server.generation, version: doc.version,
+                sent: Arc::downgrade(&doc.sent),
+            })
     }
 
     pub(crate) fn signature_help(&mut self, path: &Path, pos: Pos) -> Option<RequestId> {
@@ -1715,6 +1799,36 @@ impl LanguageService {
     #[cfg(test)]
     pub(crate) fn require_trust(&mut self) {
         self.trust = Trust::load(None);
+    }
+
+    /// In-memory feature provider for application regression tests. It
+    /// never starts a process. The optional separate provider models a
+    /// document routed to another language server in the same workspace.
+    #[cfg(test)]
+    pub(crate) fn test_feature_link(&mut self, path: &Path, separate: bool) -> Receiver<Value> {
+        let doc = self.docs.get_mut(&text::key(path)).expect("test document opened");
+        if separate {
+            assert!(doc.opened.is_none());
+            doc.kind = language_of(path).expect("test language").0;
+            assert_ne!(doc.kind, ServerKind::Rx);
+        }
+        let kind = doc.kind;
+        assert!(!self.servers.contains_key(&kind));
+        self.generation += 1;
+        let (link, output) = process::test_selected_link();
+        self.servers.insert(kind, Server {
+            name: "fixture", generation: self.generation, link, ready: true, started: Instant::now(),
+            capabilities: Capabilities::read(&json!({
+                "textDocumentSync": {"openClose": true, "change": 2},
+                "codeActionProvider": true, "renameProvider": true,
+            })),
+            pending: HashMap::new(), pull: None, pull_timeout: None,
+            kotlin: kotlin::State::default(), progress: BTreeMap::new(), quiescent: true, unhealthy: false,
+        });
+        let keys: Vec<_> = self.docs.iter().filter(|(_, doc)| doc.kind == kind)
+            .map(|(key, _)| key.clone()).collect();
+        for key in keys { self.send_open(&key); }
+        output
     }
 
     /// Only test harnesses may provide an explicit executable for a real self-mode smoke.

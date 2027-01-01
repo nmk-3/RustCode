@@ -206,14 +206,14 @@ impl SaveTarget {
 // Optional read-only identity, including change time where available. Unsupported
 // filesystems still open using the previous length/mtime checks; saving retains
 // its independent strict Snapshot guard.
-#[derive(PartialEq, Eq)]
-pub(super) struct ReadIdentity {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReadIdentity {
     volume: u64,
     id: [u8; 16],
     changed: Option<i64>,
 }
 
-pub(super) fn read_identity(file: &File) -> Option<ReadIdentity> {
+pub(crate) fn read_identity(file: &File) -> Option<ReadIdentity> {
     // SAFETY: the information classes match the native output types.
     let id: FILE_ID_INFO = unsafe { info(file, FileIdInfo).ok()? };
     if id.FileId.Identifier == [0; 16] { return None; }

@@ -277,6 +277,38 @@ fn completion_results_are_converted() {
 }
 
 #[test]
+fn external_completion_disables_snippets_and_rejects_inherited_and_explicit_snippets() {
+    let temp = TempDir::new("snippet-caps");
+    for supported in [false, true] {
+        let init = protocol::initialize_params(&temp.0, Value::Null, false, supported);
+        assert_eq!(init["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"], supported);
+    }
+    let lines = LineIndex::new("fo");
+    let at = Pos { line: 1, col: 3 };
+    let range = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":0}});
+    let mirrored = json!({"label":"foo", "insertTextFormat":2, "insertText":"fn ${1:foo}() { $1(); }",
+        "additionalTextEdits":[{"range":range,"newText":"// import\n"}]});
+    let plain = json!({"label":"foo", "insertTextFormat":1, "insertText":"$foo"});
+    let simple = json!({"label":"food", "insertTextFormat":2, "insertText":"food($0)"});
+    let ordinary = json!({"label":"foobar"});
+    let reply = json!([mirrored.clone(), plain.clone(), simple.clone(), ordinary.clone()]);
+    let (items, _) = protocol::completion_with_kotlin(reply.clone(), &lines, true, at, None, false);
+    assert_eq!(items.iter().map(|i| i.insert_text.as_str()).collect::<Vec<_>>(), ["$foo", "foobar"]);
+    assert!(items.iter().all(|i| !i.snippet && i.extra_edits.is_empty()));
+    let (bundled, _) = protocol::completion(reply, &lines, true, at);
+    assert_eq!(bundled.len(), 4);
+    assert!(bundled[0].snippet && bundled[2].snippet);
+    assert!(protocol::completion_item_with_snippets(mirrored, &lines, true, None, false).is_none());
+    assert!(protocol::completion_item_with_snippets(simple, &lines, true, None, false).is_none());
+
+    let defaults = json!({"isIncomplete":false,"itemDefaults":{"insertTextFormat":2},
+        "items":[ordinary, plain]});
+    let (items, _) = protocol::completion_with_kotlin(defaults, &lines, true, at, None, false);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].insert_text, "$foo");
+}
+
+#[test]
 fn completion_response_bounds_preserve_normal_candidates_and_exact_insertions() {
     let text = "a".repeat(100_000);
     let lines = LineIndex::new(&text);
@@ -1105,8 +1137,8 @@ fn pull_diagnostics_are_opt_in_and_reject_invalid_full_reports() {
     assert!(Capabilities::read(&json!({"diagnosticProvider":true})).pull.is_none());
     assert!(pull_kind(ServerKind::Ruby) && pull_kind(ServerKind::Kotlin));
     assert!(!pull_kind(ServerKind::Rx));
-    let no_pull = protocol::initialize_params(&temp.0, Value::Null, false);
-    let pull = protocol::initialize_params(&temp.0, Value::Null, true);
+    let no_pull = protocol::initialize_params(&temp.0, Value::Null, false, true);
+    let pull = protocol::initialize_params(&temp.0, Value::Null, true, false);
     assert!(no_pull["capabilities"]["textDocument"]["diagnostic"].is_null());
     assert_eq!(pull["capabilities"]["textDocument"]["diagnostic"]["relatedDocumentSupport"], false);
     let lines = LineIndex::new("a😀\n");
@@ -1763,4 +1795,77 @@ fn untrusted_and_changed_external_programs_do_not_launch_or_fallback() {
     assert!(poll_until(&mut service,10,|s,events|s.slots.get(&ServerKind::Rust).is_some_and(|slot|slot.failed)
         && events.iter().any(|e|matches!(e,LspEvent::Message(m) if m.contains("External language server could not be verified")))));
     assert!(service.servers.is_empty());
+}
+
+#[test]
+fn closing_document_releases_only_its_pending_snapshots() {
+    let temp = TempDir::new("closed-pending");
+    let first = temp.0.join("first.rs");
+    let peer = temp.0.join("peer.rs");
+    let mut service = LanguageService::default();
+    service.specs.wanted = false;
+    service.configure(true, Some(&temp.0), &egui::Context::default());
+    assert!(service.did_open(&first, 1, "fn first() {}"));
+    assert!(service.did_open(&peer, 1, "fn peer() {}"));
+    let outbound = service.test_feature_link(&first, false);
+    let caps = &mut service.servers.get_mut(&ServerKind::Rx).unwrap().capabilities;
+    caps.hover = true;
+    caps.completion = true;
+    let at = Pos { line: 1, col: 4 };
+    let old = service.hover(&first, at).unwrap();
+    let weak_old = Arc::downgrade(&service.servers[&ServerKind::Rx].pending[&old].text);
+    assert!(service.did_change(&first, 2, "fn first_new() {}"));
+    let new = service.completion(&first, at, None).unwrap();
+    let weak_new = Arc::downgrade(&service.servers[&ServerKind::Rx].pending[&new].text);
+    let other = service.hover(&peer, at).unwrap();
+    let weak_peer = Arc::downgrade(&service.servers[&ServerKind::Rx].pending[&other].text);
+    while outbound.try_recv().is_ok() {}
+    service.events.clear();
+
+    service.did_close(&first);
+    assert!(weak_old.upgrade().is_none());
+    assert!(weak_new.upgrade().is_none());
+    assert!(weak_peer.upgrade().is_some());
+    let pending = &service.servers[&ServerKind::Rx].pending;
+    assert_eq!(pending.len(), 1);
+    assert!(pending.contains_key(&other));
+    let cancelled: BTreeSet<_> = outbound.try_iter()
+        .filter(|message| message["method"] == "$/cancelRequest")
+        .filter_map(|message| message["params"]["id"].as_u64())
+        .collect();
+    assert_eq!(cancelled, BTreeSet::from([old, new]));
+    assert!(service.events.iter().any(|event| matches!(event, LspEvent::Hover { id, hover: None } if *id == old)));
+    assert!(service.events.iter().any(|event| matches!(event, LspEvent::Completion { id, items, source: None, .. } if *id == new && items.is_empty())));
+    service.events.clear();
+    service.response(ServerKind::Rx, json!({"id":old,"result":{"contents":"late"}}));
+    service.response(ServerKind::Rx, json!({"id":new,"result":[]}));
+    assert!(service.events.is_empty());
+    service.response(ServerKind::Rx, json!({"id":other,"result":null}));
+    assert!(service.events.iter().any(|event| matches!(event, LspEvent::Hover { id, .. } if *id == other)));
+}
+
+#[test]
+fn closing_kotlin_completion_releases_text_but_keeps_serial_fence() {
+    let temp = TempDir::new("closed-kotlin-pending");
+    let first = temp.0.join("first.kt");
+    let mut service = LanguageService::default();
+    service.specs.wanted = false;
+    service.configure(true, Some(&temp.0), &egui::Context::default());
+    assert!(service.did_open(&first, 1, "fun first() {}"));
+    let outbound = service.test_feature_link(&first, true);
+    service.servers.get_mut(&ServerKind::Kotlin).unwrap().capabilities.completion = true;
+    let at = Pos { line: 1, col: 5 };
+    let id = service.completion(&first, at, None).unwrap();
+    let weak = Arc::downgrade(&service.servers[&ServerKind::Kotlin].pending[&id].text);
+    while outbound.try_recv().is_ok() {}
+    service.did_close(&first);
+    assert!(weak.upgrade().is_none());
+    let pending = &service.servers[&ServerKind::Kotlin].pending[&id];
+    assert!(pending.cancelled && pending.text.is_empty() && pending.params.is_null());
+    assert!(service.servers[&ServerKind::Kotlin].kotlin.latest.is_none());
+    assert!(outbound.try_iter().any(|message| message["method"] == "$/cancelRequest" && message["params"]["id"] == id));
+    service.events.clear();
+    service.response(ServerKind::Kotlin, json!({"id":id,"result":[]}));
+    assert!(!service.servers[&ServerKind::Kotlin].pending.contains_key(&id));
+    assert!(service.events.is_empty());
 }

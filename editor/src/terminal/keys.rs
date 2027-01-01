@@ -79,10 +79,13 @@ fn control_code(key: Key) -> Option<u8> {
 
 /// 貼り付ける文字列を変換する。改行は Enter と同じ CR にする。
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    let mut text = text.replace("\r\n", "\r").replace('\n', "\r");
+    // Clipboard content is text, not keyboard input. Keep tabs and normalized
+    // newlines, but discard other control characters in both paste modes.
+    // Unicode text (including combining marks and joiners) is kept intact.
+    text.retain(|c| !c.is_control() || matches!(c, '\r' | '\t'));
     if bracketed {
-        // 本文中の終了マーカーで抜け出せないように ESC を取り除く。
-        format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes()
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
     } else {
         text.into_bytes()
     }
@@ -124,5 +127,23 @@ mod tests {
     fn paste_uses_carriage_returns_and_brackets() {
         assert_eq!(encode_paste("a\r\nb\nc", false), b"a\rb\rc");
         assert_eq!(encode_paste("日本\x1b[201~", true), "\x1b[200~日本[201~\x1b[201~".as_bytes());
+    }
+
+    #[test]
+    fn paste_preserves_unicode_tabs_and_line_breaks_in_both_modes() {
+        let text = "日本\tCafe\u{301}\r\n🙂\u{200d}↔\n終\r点";
+        let normalized = "日本\tCafe\u{301}\r🙂\u{200d}↔\r終\r点";
+        assert_eq!(encode_paste(text, false), normalized.as_bytes());
+        assert_eq!(encode_paste(text, true), format!("\x1b[200~{normalized}\x1b[201~").into_bytes());
+    }
+
+    #[test]
+    fn paste_discards_nontext_controls_in_both_modes() {
+        let text = "ab\x00cd\x08ef\x0cgh\x7fij\u{0085}kl";
+        let filtered = "abcdefghijkl";
+        assert_eq!(encode_paste(text, false), filtered.as_bytes());
+        assert_eq!(encode_paste(text, true), format!("\x1b[200~{filtered}\x1b[201~").into_bytes());
+        assert_eq!(encode_paste("", false), b"");
+        assert_eq!(encode_paste("", true), b"\x1b[200~\x1b[201~");
     }
 }

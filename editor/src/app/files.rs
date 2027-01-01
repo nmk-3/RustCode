@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use super::{App, Dialog, TabContent};
-use crate::document::Document;
+use crate::document::{Document, SaveExpectation};
 use crate::plugin::PluginEvent;
 #[cfg(not(any(target_os = "macos", windows)))]
 use crate::plugin::inside;
@@ -40,6 +40,10 @@ impl OverwriteReview {
     }
 
     pub(super) fn target(&self) -> &Path { &self.target }
+
+    pub(super) fn expectation(&self) -> SaveExpectation {
+        SaveExpectation::Existing { physical: self.physical.clone(), digest: self.digest }
+    }
 }
 
 #[derive(Default)]
@@ -53,6 +57,10 @@ pub(crate) struct FileState {
     // Ordinary paths use no map entry and do not need to be re-probed on each save.
     #[cfg(any(target_os = "macos", windows))]
     spellings: HashMap<u64, Option<PathBuf>>,
+    // Image tabs do not have a Document id. Keep the observed directory
+    // entry spelling separately from their actual read/display path.
+    #[cfg(any(target_os = "macos", windows))]
+    image_spellings: HashMap<PathBuf, PathBuf>,
 }
 
 impl FileState {
@@ -65,6 +73,16 @@ impl FileState {
         self.auto_save.remove(&id);
         #[cfg(any(target_os = "macos", windows))]
         self.spellings.remove(&id);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn remember_image_spelling(&mut self, path: &Path) {
+        let spelling = disk_spelling(path);
+        if spelling != path {
+            self.image_spellings.insert(path.to_owned(), spelling);
+        } else {
+            self.image_spellings.remove(path);
+        }
     }
 
     #[cfg(any(target_os = "macos", windows))]
@@ -176,6 +194,8 @@ impl App {
             if let Some((g, i)) = found {
                 self.activate_tab(g, i);
             } else {
+                #[cfg(any(target_os = "macos", windows))]
+                self.files.remember_image_spelling(&path);
                 self.add_tab(TabContent::Image(path));
             }
             return true;
@@ -206,12 +226,22 @@ impl App {
     /// `path` のファイルを開いているドキュメント(`except` を除く)。
     /// 大文字と小文字の違いやリンクがあっても、同じファイルなら同じとみなす。
     fn doc_of_file(&self, path: &Path, except: Option<u64>) -> Option<u64> {
-        let mut others = self.docs.iter().filter(|d| Some(d.id) != except);
-        if let Some(doc) = others.clone().find(|d| d.path.as_deref() == Some(path)) {
-            return Some(doc.id);
+        let others = self.docs.iter().filter(|d| Some(d.id) != except);
+        // An old retained recovery buffer can share the name but no longer
+        // represent the current file. Prefer the live document (also across
+        // a spelling alias) without changing the normal exact-match fast path.
+        let mut retained = None;
+        for doc in others.clone().filter(|d| d.path.as_deref() == Some(path)) {
+            if !doc.recovery_needed() { return Some(doc.id); }
+            retained.get_or_insert(doc.id);
         }
-        let real = path.canonicalize().ok()?;
-        others.find(|d| d.path.as_ref().is_some_and(|p| p.canonicalize().is_ok_and(|p| p == real))).map(|d| d.id)
+        if let Ok(real) = path.canonicalize() {
+            for doc in others.filter(|d| d.path.as_ref().is_some_and(|p| p.canonicalize().is_ok_and(|p| p == real))) {
+                if !doc.recovery_needed() { return Some(doc.id); }
+                retained.get_or_insert(doc.id);
+            }
+        }
+        retained
     }
 
     /// Preflight every selected target before changing any buffer. The
@@ -355,13 +385,35 @@ impl App {
     }
 
     pub(super) fn save_at(&mut self, index: usize, path: PathBuf, force: bool, export_if_oversize: bool) -> bool {
+        self.save_at_expected(index, path, force, export_if_oversize, None)
+    }
+
+    pub(super) fn save_at_expected(&mut self, index: usize, path: PathBuf, force: bool, export_if_oversize: bool, expectation: Option<SaveExpectation>) -> bool {
         if !self.can_save_text() { return false; }
         let doc = &self.docs[index];
         let id = doc.id;
         // "Overwrite" only confirms an external edit. It cannot authorize replacing an
         // independently edited open tab, including a not-yet-applied edit in a split view.
-        if self.doc_of_file(&path, Some(id)).and_then(|other| self.index_of(other))
-            .is_some_and(|i| self.changed_after_save(i))
+        // Check every matching document, not merely the first path match.
+        let current_live_save = !doc.recovery_needed()
+            && doc.path.as_deref().is_some_and(|source| same_file(source, &path));
+        let real = path.canonicalize().ok();
+        let mut others = self.docs.iter().enumerate().filter(|(_, other)| other.id != id
+            && other.path.as_deref().is_some_and(|other_path| other_path == path
+                || real.as_ref().is_some_and(|real| other_path.canonicalize().is_ok_and(|p| &p == real))));
+        // A recovery buffer from a deleted/unavailable entry is not the live
+        // tab's contents. Even a clean live tab cannot be overwritten or
+        // closed by a recovery Save/Overwrite/Save As, including a Save As
+        // to another name that is already open. Recover to a new file instead.
+        if doc.recovery_needed() && others.clone().any(|(_, other)| !other.recovery_needed()) {
+            let reason = if path.is_file() {
+                tf("The destination {path} already exists", &[("path", &path.display())])
+            } else { path.display().to_string() };
+            self.notify(format!("{} · {} ({})", tf("Cannot save: {error}", &[("error", &reason)]), t("Save As…"), t("New File")));
+            return false;
+        }
+        if others.any(|(i, other)| self.changed_after_save(i)
+            && !(current_live_save && other.recovery_needed()))
         {
             self.notify(crate::tr!("Cannot save over {path}: another open tab has unsaved changes", path = path.display()));
             return false;
@@ -375,10 +427,26 @@ impl App {
             }
             return false;
         }
+        // Keep the approved disk version until the actual save transaction.
+        // For an ordinary Save to the original path this is the opened
+        // document's digest, for confirmed Overwrite it is the reviewed digest,
+        // and for an explicitly missing file it is a no-clobber creation.
+        let expectation = if expectation.is_none()
+            && doc.path.as_deref().is_some_and(|source| same_file(source, &path))
+            && (!force || doc.recovery_needed())
+        {
+            match doc.expected_save(&path) {
+                Ok(expected) => Some(expected),
+                Err(e) => {
+                    self.notify(tf("Cannot save: {error}", &[("error", &e)]));
+                    return false;
+                }
+            }
+        } else { expectation };
         #[cfg(any(target_os = "macos", windows))]
         let refresh_spelling = doc.path.as_deref() != Some(path.as_path())
             || self.files.spellings.get(&id).is_some_and(Option::is_none);
-        match self.docs[index].save_to(&path) {
+        match self.docs[index].save_to_expected(&path, expectation.as_ref()) {
             Ok(()) => {
                 #[cfg(any(target_os = "macos", windows))]
                 if refresh_spelling { self.files.remember_spelling(id, &path); }
@@ -425,6 +493,11 @@ impl App {
         all
     }
 
+    /// A final close must not rely on an already delivered watcher event.
+    pub(super) fn preserve_unavailable_docs(&mut self) {
+        for doc in &mut self.docs { doc.protect_before_close(); }
+    }
+
     /// 保存時のプラグイン処理(on_save)で、保存したあとに本文が変わったか。
     pub(crate) fn changed_after_save(&self, index: usize) -> bool {
         let doc = &self.docs[index];
@@ -460,6 +533,7 @@ impl App {
         let from = from.as_path();
         for doc in &mut self.docs {
             let Some(path) = doc.path.as_deref() else { continue };
+            if doc.recovery_needed() { continue; } // never follow a later entry at the retained path
             #[cfg(any(target_os = "macos", windows))]
             let path = match self.files.spellings.get(&doc.id) {
                 Some(Some(spelling)) => spelling.as_path(),
@@ -477,21 +551,36 @@ impl App {
             let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
             #[cfg(any(target_os = "macos", windows))]
             self.files.remember_spelling(doc.id, &new);
-            doc.path = Some(new);
+            doc.renamed_path(new);
         }
         let mut renamed = false;
+        #[cfg(any(target_os = "macos", windows))]
+        let mut renamed_images = Vec::new();
         for tab in self.groups.iter_mut().flat_map(|g| &mut g.tabs) {
             let TabContent::Image(path) = &mut tab.content else { continue };
+            #[cfg(any(target_os = "macos", windows))]
+            let observed = self.files.image_spellings.get(path).map_or(path.as_path(), PathBuf::as_path);
+            #[cfg(not(any(target_os = "macos", windows)))]
+            let observed = path.as_path();
             #[cfg(target_os = "macos")]
-            let rest = crate::paths::explorer_relative(path, from);
+            let rest = crate::paths::explorer_relative(observed, from);
             #[cfg(not(target_os = "macos"))]
-            let rest = path.strip_prefix(from).ok().map(Path::to_path_buf);
+            let rest = observed.strip_prefix(from).ok();
             if let Some(rest) = rest {
                 *path = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+                #[cfg(any(target_os = "macos", windows))]
+                renamed_images.push(path.clone());
                 renamed = true;
             }
         }
-        if renamed { self.image_previews.invalidate_all(); }
+        if renamed {
+            // Update lookup only after every split tab has followed the same
+            // old spelling; the old entry is no longer present to reprobe.
+            #[cfg(any(target_os = "macos", windows))]
+            for path in renamed_images { self.files.remember_image_spelling(&path); }
+            self.image_previews.invalidate_all();
+            self.retain_visible_images();
+        }
     }
 
     pub(crate) fn file_deleted(&mut self, deleted: &Path) {
@@ -577,12 +666,27 @@ impl App {
         if self.explorer.files_touched(ctx) {
             self.reload_clean_docs(ctx);
         }
+        // Confirm only pending NotFound observations after the atomic-replace
+        // settling interval, without polling healthy open files every frame.
+        let now = Instant::now();
+        for doc in &mut self.docs {
+            if let Some(wait) = doc.missing_recheck_after(now) {
+                if wait.is_zero() {
+                    if doc.reload_if_clean() { ctx.request_repaint(); }
+                } else {
+                    ctx.request_repaint_after(wait);
+                }
+            }
+        }
         self.run_close_queue();
         self.auto_save(ctx);
     }
 
     pub(crate) fn retain_visible_images(&mut self) {
         let groups = &self.groups;
+        #[cfg(any(target_os = "macos", windows))]
+        self.files.image_spellings.retain(|path, _| groups.iter().flat_map(|g| &g.tabs)
+            .any(|tab| matches!(&tab.content, TabContent::Image(p) if p == path)));
         self.image_previews.retain(|path| groups.iter().any(|g|
             g.active_tab().is_some_and(|tab| matches!(&tab.content, TabContent::Image(p) if p == path))));
     }
@@ -623,8 +727,9 @@ impl App {
             let Some(i) = self.index_of(id) else { continue };
             // 削除や外での変更があったファイルは、自動では書かない(手で保存するときに確認する)。
             let doc = &self.docs[i];
-            let deleted = !doc.path.as_deref().is_some_and(Path::is_file);
-            if deleted || doc.conflict_before_save() {
+            let Some(path) = doc.path.clone() else { continue };
+            let deleted = path.metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if deleted || doc.recovery_needed() || doc.conflict_before_save() {
                 let name = self.docs[i].name();
                 self.notify(if deleted {
                     tf("Did not auto save {name} because it was deleted", &[("name", &name)])
@@ -633,8 +738,10 @@ impl App {
                 });
                 continue;
             }
-            // The overwrite check just ran on this same UI thread; avoid rereading the bytes.
-            if self.save(i, false, true)
+            // Auto Save cannot authorize creation of a missing file, even if
+            // it disappeared since the check immediately above.
+            let Ok(expected) = doc.expected_existing_save(&path) else { continue };
+            if self.save_at_expected(i, path, true, false, Some(expected))
                 && self.index_of(id).is_some_and(|i| self.changed_after_save(i))
                 && let Some(entry) = self.files.auto_save.get_mut(&id)
             {
@@ -646,7 +753,7 @@ impl App {
 
 #[cfg(test)]
 mod case_tests {
-    use super::super::tests::Harness;
+    use super::super::{TabContent, tests::Harness};
 
     #[test]
     fn auto_save_timer_lives_until_the_last_split_tab_closes() {
@@ -696,6 +803,69 @@ mod case_tests {
     }
 
     #[test]
+    fn externally_deleted_clean_document_prompts_on_last_tab_and_cancel_retains_it() {
+        let dir = crate::paths::TempDir::new("external-delete-close");
+        let path = dir.file("note.txt", "original");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&path));
+        let i = h.app.active_text_doc().unwrap();
+        let id = h.app.docs[i].id;
+        assert!(!h.app.docs[i].is_dirty());
+        h.app.split_editor();
+        std::fs::remove_file(&path).unwrap();
+        h.app.request_close_tab(h.app.focused, h.app.group().active);
+        assert!(h.app.dialog.is_none(), "one display remains");
+        assert!(h.app.index_of(id).is_some());
+        h.app.request_close_tab(h.app.focused, h.app.group().active);
+        assert!(matches!(h.app.dialog, Some(super::super::Dialog::CloseDirty(d)) if d == id));
+        h.idle();
+        h.press(eframe::egui::Key::Escape, eframe::egui::Modifiers::NONE);
+        h.idle();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.docs[h.app.index_of(id).unwrap()].text, "original");
+        assert!(!path.exists(), "Cancel must not recreate the file");
+    }
+
+    #[test]
+    fn externally_deleted_clean_document_protects_window_close() {
+        let dir = crate::paths::TempDir::new("external-delete-quit");
+        let path = dir.file("note.txt", "original");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&path));
+        let i = h.app.active_text_doc().unwrap();
+        assert!(!h.app.docs[i].is_dirty());
+        std::fs::remove_file(&path).unwrap();
+        h.run(Vec::new(), true, false);
+        h.idle();
+        assert!(matches!(h.app.dialog, Some(super::super::Dialog::Quit)));
+        assert!(!h.app.quit_confirmed);
+        assert_eq!(h.app.docs[i].text, "original");
+    }
+
+    #[test]
+    fn confirmed_missing_buffer_is_not_saved_over_recreated_file() {
+        let dir = crate::paths::TempDir::new("external-recreate-autosave");
+        let path = dir.file("note.txt", "original");
+        let mut h = Harness::new();
+        h.app.settings.auto_save = true;
+        assert!(h.app.open_file(&path));
+        let i = h.app.active_text_doc().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        h.app.docs[i].protect_before_close();
+        assert!(h.app.docs[i].recovery_needed());
+        std::fs::write(&path, "new external version").unwrap();
+        h.app.auto_save(&h.ctx);
+        let id = h.app.docs[i].id;
+        h.app.files.auto_save.get_mut(&id).unwrap().since = std::time::Instant::now() - super::AUTO_SAVE_DELAY;
+        h.app.auto_save(&h.ctx);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new external version");
+        assert_eq!(h.app.docs[i].text, "original");
+        // Explicit save asks for a fresh overwrite review, not silent recreation.
+        assert!(!h.app.save(i, false, false));
+        assert!(matches!(h.app.dialog, Some(super::super::Dialog::Overwrite { .. })));
+    }
+
+    #[test]
     fn explicit_save_can_recreate_a_deleted_document() {
         let dir = crate::paths::TempDir::new("explicit-recreate");
         let path = dir.file("note.txt", "original");
@@ -707,6 +877,123 @@ mod case_tests {
         assert!(h.app.save(i, false, false));
         assert!(h.app.dialog.is_none());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "recovered");
+    }
+
+    #[test]
+    fn recovery_tab_cannot_overwrite_the_live_tab_renamed_to_its_path() {
+        let dir = crate::paths::TempDir::new("recovery-live-tab");
+        let target = dir.file("note.txt", "old recovery content");
+        let source = dir.file("new-note.txt", "current disk content");
+        let rescue = dir.0.join("recovered.txt");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&target));
+        let old = h.app.docs[h.app.active_text_doc().unwrap()].id;
+        assert!(h.app.open_file(&source));
+        let live = h.app.docs[h.app.active_text_doc().unwrap()].id;
+        std::fs::remove_file(&target).unwrap();
+        h.app.file_deleted(&target);
+        std::fs::rename(&source, &target).unwrap();
+        h.app.file_renamed(&source, &target);
+        let old_i = h.app.index_of(old).unwrap();
+        let live_i = h.app.index_of(live).unwrap();
+        assert!(h.app.docs[old_i].recovery_needed());
+        assert!(!h.app.docs[live_i].is_dirty());
+        assert_eq!(h.app.docs[old_i].path.as_deref(), Some(target.as_path()));
+        assert_eq!(h.app.docs[live_i].path.as_deref(), Some(target.as_path()));
+
+        // Opening the current path returns the live tab, not the retained copy.
+        h.app.activate_doc(old);
+        assert!(h.app.open_file(&target));
+        assert_eq!(h.app.active_text_doc(), Some(live_i));
+
+        for dirty in [false, true] {
+            if dirty { h.app.docs[live_i].text = "new unsaved edit".into(); }
+            let live_text = h.app.docs[live_i].text.clone();
+            for force in [false, true] {
+                assert!(!h.app.save_at(old_i, target.clone(), force, false));
+                // A direct Save As to the live path is refused even if its
+                // native file picker already confirmed replacing the file.
+                assert!(!h.app.save_at(old_i, target.clone(), force, true));
+            }
+            // Cover a previously displayed Overwrite review: its digest can
+            // still be valid when another tab now owns the current entry.
+            let review = super::OverwriteReview::capture(&target, &target).unwrap();
+            assert!(!h.app.save_at_expected(old_i, target.clone(), true, false, Some(review.expectation())));
+            assert!(h.app.dialog.is_none());
+            assert_eq!(h.app.docs[old_i].text, "old recovery content");
+            assert_eq!(h.app.docs[live_i].text, live_text);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "current disk content");
+            assert_eq!(h.app.index_of(old), Some(old_i));
+            assert_eq!(h.app.index_of(live), Some(live_i));
+        }
+
+        // Cancel closing the recovery tab, keeping both buffers.
+        h.app.activate_doc(old);
+        h.app.request_close_tab(h.app.focused, h.app.group().active);
+        assert!(matches!(h.app.dialog, Some(super::super::Dialog::CloseDirty(id)) if id == old));
+        h.idle();
+        h.press(eframe::egui::Key::Escape, eframe::egui::Modifiers::NONE);
+        h.idle();
+        assert!(h.app.dialog.is_none());
+        assert!(h.app.index_of(old).is_some() && h.app.index_of(live).is_some());
+
+        // The live tab can save its own version without losing the recovery.
+        h.app.activate_doc(live);
+        assert!(h.app.save(live_i, false, false));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new unsaved edit");
+        assert!(h.app.docs[old_i].recovery_needed());
+        assert_eq!(h.app.docs[old_i].text, "old recovery content");
+        assert!(h.app.save_at(old_i, rescue.clone(), false, true));
+        assert_eq!(std::fs::read_to_string(rescue).unwrap(), "old recovery content");
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "new unsaved edit");
+        assert!(!h.app.docs[old_i].is_dirty());
+        assert!(!h.app.docs[live_i].is_dirty());
+    }
+
+    #[test]
+    fn recovery_save_as_refuses_another_name_owned_by_a_clean_live_tab() {
+        let dir = crate::paths::TempDir::new("recovery-save-as-distinct");
+        let original = dir.file("original.txt", "retained copy");
+        let target = dir.file("different.txt", "clean live copy");
+        let rescue = dir.0.join("recovered.txt");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&original));
+        let old = h.app.docs[h.app.active_text_doc().unwrap()].id;
+        assert!(h.app.open_file(&target));
+        let live = h.app.docs[h.app.active_text_doc().unwrap()].id;
+        std::fs::remove_file(&original).unwrap();
+        h.app.file_deleted(&original);
+        let old_i = h.app.index_of(old).unwrap();
+        let live_i = h.app.index_of(live).unwrap();
+        assert!(h.app.docs[old_i].recovery_needed());
+        assert!(!h.app.docs[live_i].is_dirty());
+        assert!(!h.app.save_at(old_i, target.clone(), true, true));
+        assert_eq!(h.app.docs[old_i].path.as_deref(), Some(original.as_path()));
+        assert_eq!(h.app.docs[old_i].text, "retained copy");
+        assert_eq!(h.app.docs[live_i].text, "clean live copy");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "clean live copy");
+        assert!(!original.exists());
+        assert!(h.app.save_at(old_i, rescue.clone(), false, true));
+        assert_eq!(std::fs::read_to_string(rescue).unwrap(), "retained copy");
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "clean live copy");
+        assert!(h.app.index_of(old).is_some() && h.app.index_of(live).is_some());
+    }
+
+    #[test]
+    fn ordinary_explicit_save_as_can_replace_a_clean_open_destination() {
+        let dir = crate::paths::TempDir::new("ordinary-clean-save-as");
+        let target = dir.file("destination.txt", "existing clean content");
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&target));
+        let replaced = h.app.docs[h.app.active_text_doc().unwrap()].id;
+        h.app.new_file();
+        let i = h.app.active_text_doc().unwrap();
+        let saved = h.app.docs[i].id;
+        h.app.docs[i].text = "explicit replacement".into();
+        assert!(h.app.save_at(i, target.clone(), true, true));
+        assert!(h.app.index_of(replaced).is_none());
+        assert!(h.app.index_of(saved).is_some());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "explicit replacement");
     }
 
     #[test]
@@ -744,6 +1031,64 @@ mod case_tests {
         std::fs::remove_file(&path).unwrap();
         h.app.file_deleted(&path);
         assert!(h.app.docs[i].is_dirty());
+    }
+
+    #[test]
+    fn image_tabs_follow_normal_rename_in_both_split_panes() {
+        let dir = crate::paths::TempDir::new("image-rename");
+        let folder = dir.0.join("Photos");
+        std::fs::create_dir(&folder).unwrap();
+        let source = folder.join("one.bmp");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30])).save(&source).unwrap();
+        let mut h = Harness::new();
+        let docs = h.app.docs.len();
+        assert!(h.app.open_file(&source));
+        h.app.split_editor();
+        let moved = dir.0.join("Summer");
+        std::fs::rename(&folder, &moved).unwrap();
+        h.app.file_renamed(&folder, &moved);
+        let after = moved.join("one.bmp");
+        let renamed = moved.join("two.bmp");
+        std::fs::rename(&after, &renamed).unwrap();
+        h.app.file_renamed(&after, &renamed);
+        assert_eq!(h.app.groups.len(), 2);
+        assert_eq!(h.app.docs.len(), docs);
+        for g in &h.app.groups {
+            assert!(matches!(&g.active_tab().unwrap().content, TabContent::Image(p) if p == &renamed));
+        }
+        assert_eq!(h.app.active_path(), Some(renamed.as_path()));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn image_tabs_follow_only_the_actual_case_spelling_after_rename() {
+        let dir = crate::paths::TempDir::new("image-rename-case");
+        let original = dir.0.join("Note.bmp");
+        let alias = dir.0.join("note.bmp");
+        let target = dir.0.join("Moved.bmp");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([20, 30, 40])).save(&original).unwrap();
+        let same = alias.try_exists().unwrap();
+        if !same {
+            image::RgbImage::from_pixel(4, 4, image::Rgb([40, 30, 20])).save(&alias).unwrap();
+        }
+        let mut h = Harness::new();
+        assert!(h.app.open_file(&alias));
+        assert_eq!(h.app.active_path(), Some(alias.as_path()), "preserve the opened read/display path");
+        h.app.split_editor();
+        std::fs::rename(&original, &target).unwrap();
+        h.app.file_renamed(&original, &target);
+        let expected = if same { &target } else { &alias };
+        for g in &h.app.groups {
+            assert!(matches!(&g.active_tab().unwrap().content, TabContent::Image(p) if p == expected));
+        }
+        assert_eq!(h.app.active_path(), Some(expected.as_path()));
+        // Closing both panes must not retain the alias map.
+        for _ in 0..2 {
+            assert!(h.app.active_path().is_some());
+            h.app.request_close_tab(h.app.focused, h.app.group().active);
+        }
+        assert!(h.app.active_path().is_none());
+        assert!(h.app.files.image_spellings.is_empty());
     }
 
     #[cfg(windows)]

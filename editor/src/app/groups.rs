@@ -209,10 +209,13 @@ impl App {
         let Some(tab) = self.groups.get(group).and_then(|g| g.tabs.get(index)) else { return };
         if let TabContent::Text(id) = tab.content
             && self.text_tabs(id) == 1
-            && self.index_of(id).is_some_and(|i| self.changed_after_save(i))
+            && let Some(i) = self.index_of(id)
         {
-            self.dialog = Some(Dialog::CloseDirty(id));
-            return;
+            self.docs[i].protect_before_close();
+            if self.changed_after_save(i) {
+                self.dialog = Some(Dialog::CloseDirty(id));
+                return;
+            }
         }
         self.close_tab(group, index);
     }
@@ -264,6 +267,7 @@ impl App {
             // on_close は、閉じる処理が終わったあと(plugin_frame)で呼ぶ。
             self.plugin_closed.push(doc.path.clone());
             if let Some(path) = doc.path {
+                self.git.forget_line_markers(&path);
                 self.remember_closed(path);
             }
         }

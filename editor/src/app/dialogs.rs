@@ -387,8 +387,13 @@ impl App {
     }
 
     fn close_after_save(&mut self, id: u64) {
+        if let Some(i) = self.index_of(id) { self.docs[i].protect_before_close(); }
         if self.index_of(id).is_some_and(|i| self.changed_after_save(i)) {
-            self.notify(t("The file was not closed because a plugin changed its content while saving."));
+            if self.index_of(id).is_some_and(|i| self.docs[i].recovery_needed()) {
+                self.notify(t("\nUnsaved content in the editor is kept as is.").trim().to_owned());
+            } else {
+                self.notify(t("The file was not closed because a plugin changed its content while saving."));
+            }
         } else {
             self.close_doc(id);
         }
@@ -533,11 +538,16 @@ impl App {
                             Some(0) => {
                                 keep = false;
                                 if self.save_all() {
+                                    self.preserve_unavailable_docs();
                                     if (0..self.docs.len()).any(|i| self.changed_after_save(i)) {
-                                        self.notify(
-                                            if window_close { t("The window did not close because a plugin changed content while saving.") }
-                                            else { t("The editor did not quit because a plugin changed content while saving.") },
-                                        );
+                                        if self.docs.iter().any(|doc| doc.recovery_needed()) {
+                                            self.notify(t("\nUnsaved content in the editor is kept as is.").trim().to_owned());
+                                        } else {
+                                            self.notify(
+                                                if window_close { t("The window did not close because a plugin changed content while saving.") }
+                                                else { t("The editor did not quit because a plugin changed content while saving.") },
+                                            );
+                                        }
                                     } else {
                                         self.confirm_close(ctx);
                                     }
@@ -593,7 +603,7 @@ impl App {
                             Some(0) => {
                                 keep = false;
                                 let (id, close) = (*id, *close);
-                                if !self.save_at(i, review.target().to_owned(), true, false) {
+                                if !self.save_at_expected(i, review.target().to_owned(), true, false, Some(review.expectation())) {
                                     // 保存できなければ、残りも閉じない。
                                     cancelled = true;
                                 } else if close {

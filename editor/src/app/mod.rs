@@ -295,6 +295,7 @@ impl App {
     fn protect_window_close(&mut self, ctx: &egui::Context) -> bool {
         if self.quit_confirmed { return false; }
         let blocked = self.close_blocked(ctx);
+        if !blocked { self.preserve_unavailable_docs(); }
         let dirty = (0..self.docs.len()).any(|i| self.changed_after_save(i));
         if !blocked && !dirty { return false; }
         Self::cancel_and_surface_close(ctx);

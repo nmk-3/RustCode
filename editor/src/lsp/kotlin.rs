@@ -528,14 +528,14 @@ mod tests {
         raw["kind"]=json!(3);
         assert!(protocol::completion(json!([raw.clone()]),&lines,true,at).0.is_empty());
         let context=OfferContext { request:7,generation:9,version:4,at,utf16:(0,5),prefix:"gre" };
-        let (items,_) = protocol::completion_with_kotlin(json!([raw.clone()]),&lines,true,at,Some(&context));
+        let (items,_) = protocol::completion_with_kotlin(json!([raw.clone()]),&lines,true,at,Some(&context),false);
         let [found] = items.as_slice() else { panic!("missing qualified Kotlin offer") };
         let offer=found.kotlin_offer.as_ref().unwrap();
         assert_eq!(offer.suffix,"et");
         assert!(offer.callable);
         assert!(found.insert_text.is_empty());
         raw["data"]["KotlinCompletionItemKey"]=json!(999);
-        assert!(protocol::completion_with_kotlin(json!([raw]),&lines,true,at,Some(&context)).0.is_empty());
+        assert!(protocol::completion_with_kotlin(json!([raw]),&lines,true,at,Some(&context),false).0.is_empty());
     }
 
     #[test]

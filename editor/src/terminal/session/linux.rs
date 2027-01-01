@@ -31,7 +31,22 @@ pub(super) fn shell(runner: bool) -> CommandBuilder {
             .or_else(|| executable(Path::new("/bin/bash")).then(|| PathBuf::from("/bin/bash")))
             .unwrap_or_else(|| PathBuf::from("/bin/sh"))
     };
-    let mut command = CommandBuilder::new(path);
+    shell_for_path(path, runner)
+}
+
+/// Construct the selected shell without changing the caller's process environment.
+pub(super) fn shell_for_path(path: PathBuf, runner: bool) -> CommandBuilder {
+    let mut command = CommandBuilder::new(&path);
+    // Finder-launched terminals should behave like macOS Terminal: login
+    // shells read their login profiles (e.g. zsh's .zprofile). Do not pass
+    // shell-specific arguments to unknown custom shells or the Run command.
+    #[cfg(target_os = "macos")]
+    if !runner && matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("zsh" | "bash" | "sh" | "ksh" | "csh" | "tcsh" | "fish")
+    ) {
+        command.arg("-l");
+    }
     if runner {
         command.env_remove("ENV");
     }

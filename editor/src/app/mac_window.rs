@@ -122,6 +122,7 @@ impl App {
         self.mac_close.first_visible_pass = false;
         if self.mac_close.requested.is_none() { return; }
         let blocked = self.modal_open(ctx) || self.explorer.delete_dialog_open() || self.is_composing();
+        if !blocked { self.preserve_unavailable_docs(); }
         let dirty = (0..self.docs.len()).any(|i| self.changed_after_save(i));
         match self.mac_close.after_input(blocked, dirty) {
             Decision::Nothing => {}

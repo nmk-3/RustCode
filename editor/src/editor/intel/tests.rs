@@ -490,6 +490,84 @@ fn unresolved_items_wait_briefly_for_details() {
 }
 
 #[test]
+fn completion_resolve_rejects_incomplete_or_mutated_insertions_without_editing_text() {
+    for variant in ["missing", "snippet", "changed"] {
+        let mut d = Driver::new("");
+        d.type_char('H');
+        let mut wanted = item("HashMap");
+        wanted.data = Some(Default::default());
+        let at = position(&d.text, d.sel.head);
+        let sel = d.sel;
+        d.state.command(IntelCommand::Completion { at, items: vec![wanted.clone()], incomplete: false, source: None }, &d.text, d.sel);
+        d.frame(Vec::new(), false);
+        let token = d.state.take_requests().into_iter().find_map(|r| match r {
+            IntelRequest::Resolve { token, .. } => Some(token), _ => None,
+        }).unwrap();
+        assert!(d.press(Key::Tab).0.is_none());
+        wanted.extra_edits = vec![TextChange { span: span((1, 1), (1, 1)), new_text: "use x::HashMap;\n".into() }];
+        let found = match variant {
+            "missing" => None,
+            "snippet" => { wanted.snippet = true; wanted.insert_text = "${1:value}($1)".into(); Some(Box::new(wanted)) }
+            "changed" => { wanted.insert_text = "Different".into(); Some(Box::new(wanted)) }
+            _ => unreachable!(),
+        };
+        d.state.command(IntelCommand::Resolved { token, item: found, at, source: None }, &d.text, d.sel);
+        assert!(d.frame(Vec::new(), false).0.is_none());
+        assert_eq!((d.text.as_str(), d.sel), ("H", sel), "{variant}");
+        assert!(d.shown().is_empty());
+    }
+}
+
+#[test]
+fn completion_timeout_requires_an_explicit_choice_after_a_valid_resolution() {
+    let mut d = Driver::new("");
+    d.type_char('H');
+    let mut wanted = item("HashMap");
+    wanted.data = Some(Default::default());
+    let at = position(&d.text, d.sel.head);
+    let sel = d.sel;
+    d.state.command(IntelCommand::Completion { at, items: vec![wanted.clone()], incomplete: false, source: None }, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    let token = d.state.take_requests().into_iter().find_map(|r| match r {
+        IntelRequest::Resolve { token, .. } => Some(token), _ => None,
+    }).unwrap();
+    assert!(d.press(Key::Tab).0.is_none());
+    for _ in 0..12 { assert!(d.frame(Vec::new(), false).0.is_none()); }
+    assert_eq!((d.text.as_str(), d.sel), ("H", sel));
+    wanted.extra_edits = vec![TextChange { span: span((1, 1), (1, 1)), new_text: "use x::HashMap;\n".into() }];
+    d.state.command(IntelCommand::Resolved { token, item: Some(Box::new(wanted)), at, source: None }, &d.text, d.sel);
+    assert!(d.frame(Vec::new(), false).0.is_none());
+    assert_eq!((d.text.as_str(), d.sel), ("H", sel));
+    assert!(d.press(Key::Tab).0.is_some());
+    assert_eq!(d.text, "use x::HashMap;\nHashMap");
+}
+
+#[test]
+fn completion_resolved_after_deadline_before_next_frame_does_not_auto_confirm() {
+    let mut d = Driver::new("");
+    d.type_char('H');
+    let mut wanted = item("HashMap");
+    wanted.data = Some(Default::default());
+    let at = position(&d.text, d.sel.head);
+    let sel = d.sel;
+    d.state.command(IntelCommand::Completion { at, items: vec![wanted.clone()], incomplete: false, source: None }, &d.text, d.sel);
+    d.frame(Vec::new(), false);
+    let token = d.state.take_requests().into_iter().find_map(|r| match r {
+        IntelRequest::Resolve { token, .. } => Some(token), _ => None,
+    }).unwrap();
+    assert!(d.press(Key::Tab).0.is_none());
+    // No frames occur during the wait; the reply arrives before the next
+    // frame can expire the old acceptance.
+    d.time += RESOLVE_WAIT + 0.1;
+    wanted.extra_edits = vec![TextChange { span: span((1, 1), (1, 1)), new_text: "use x::HashMap;\n".into() }];
+    d.state.command(IntelCommand::Resolved { token, item: Some(Box::new(wanted)), at, source: None }, &d.text, d.sel);
+    assert!(d.frame(Vec::new(), false).0.is_none());
+    assert_eq!((d.text.as_str(), d.sel), ("H", sel));
+    assert!(d.press(Key::Tab).0.is_some());
+    assert_eq!(d.text, "use x::HashMap;\nHashMap");
+}
+
+#[test]
 fn diagnostics_and_popups_draw_over_multibyte_text() {
     let mut d = Driver::new("let 値 = \"😀\";\n\nfn f(");
     let mk = |span, severity, unnecessary| Diagnostic {

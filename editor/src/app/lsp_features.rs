@@ -6,7 +6,7 @@ use crate::{
     editor::EditorRequest,
     i18n::{t, tf},
     lsp::{
-        FeatureEdit, FeatureKind, FeatureRow, LanguageService, Pos, RequestId, checked_position,
+        FeatureEdit, FeatureKind, FeatureRow, FeatureVersion, LanguageService, Pos, RequestId, checked_position,
         checked_ranges, parse_actions, parse_edit, parse_rows, strict_local_uri,
     },
 };
@@ -57,6 +57,7 @@ struct OpenSnapshot {
     id: u64,
     revision: u64,
     source: PathBuf,
+    wire: Option<FeatureVersion>,
 }
 struct Origin {
     salt: u64,
@@ -66,7 +67,7 @@ struct Origin {
     root: PathBuf,
     canonical_root: PathBuf,
     at: Pos,
-    server: (u64, i32),
+    server: FeatureVersion,
     open: Vec<OpenSnapshot>,
     disk: BTreeMap<PathBuf, [u8; 32]>,
 }
@@ -89,6 +90,7 @@ struct PreviewFile {
     after: String,
     open_id: Option<u64>,
     revision: Option<u64>,
+    wire: Option<FeatureVersion>,
     staged: Option<Document>,
     disk: [u8; 32],
     changes: Vec<(usize, String, String)>,
@@ -387,7 +389,7 @@ impl App {
             return None;
         }
         let canonical_root = root.canonicalize().ok()?;
-        let server = self.lsp.feature_origin(&path)?;
+        let server = self.lsp.feature_origin(&path, &doc.text)?;
         let (line, col, _) = self.group().editor.saved_cursor(doc);
         let open = self
             .docs
@@ -397,6 +399,7 @@ impl App {
                     id: d.id,
                     revision: d.revision,
                     source: d.lsp_source.clone()?,
+                    wire: d.path.as_ref().and_then(|p| self.lsp.feature_origin(p, &d.text)),
                 })
             })
             .collect();
@@ -425,8 +428,8 @@ impl App {
                 self.docs[i].id == o.id
                     && self.docs[i].revision == o.revision
                     && self.docs[i].path.as_deref() == Some(o.path.as_path())
+                    && self.lsp.feature_origin(&o.path, &self.docs[i].text).as_ref() == Some(&o.server)
             })
-            && self.lsp.feature_origin(&o.path) == Some(o.server)
     }
 
     fn feature_send(&mut self, p: &mut Panel) {
@@ -524,15 +527,12 @@ impl App {
             {
                 return None;
             }
-            let (staged, id, revision, before) = if let Some(doc) = open {
+            let (staged, id, revision, wire, before) = if let Some(doc) = open {
                 let captured = o
                     .open
                     .iter()
                     .find(|s| s.id == doc.id && s.source == path && s.revision == doc.revision)?;
-                if edit
-                    .version
-                    .is_some_and(|v| v != i32::try_from(captured.revision).unwrap_or(i32::MAX))
-                    || doc.conflict_before_save()
+                if doc.conflict_before_save()
                     || doc.undo.has_preedit()
                     || doc
                         .path
@@ -543,7 +543,17 @@ impl App {
                 {
                     return None;
                 }
-                (None, Some(doc.id), Some(doc.revision), doc.text.clone())
+                let wire = if let Some(version) = edit.version {
+                    let captured = captured.wire.as_ref()?;
+                    let current = self.lsp.feature_origin(doc.path.as_ref()?, &doc.text)?;
+                    if !captured.matches_edit(&o.server, &current, version) {
+                        return None;
+                    }
+                    Some(captured.clone())
+                } else {
+                    None
+                };
+                (None, Some(doc.id), Some(doc.revision), wire, doc.text.clone())
             } else {
                 if edit.version.is_some() {
                     return None;
@@ -560,7 +570,7 @@ impl App {
                     return None;
                 }
                 let before = staged.text.clone();
-                (Some(staged), None, None, before)
+                (Some(staged), None, None, None, before)
             };
             if before.len() > 3 * 1024 * 1024 {
                 return None;
@@ -622,6 +632,7 @@ impl App {
                 after,
                 open_id: id,
                 revision,
+                wire,
                 staged,
                 disk,
                 changes,
@@ -652,6 +663,9 @@ impl App {
                     let d = &self.docs[i];
                     Some(d.revision) == f.revision
                         && d.text == f.before
+                        && f.wire.as_ref().is_none_or(|wire| {
+                            d.path.as_ref().and_then(|p| self.lsp.feature_origin(p, &d.text)).as_ref() == Some(wire)
+                        })
                         && !d.undo.has_preedit()
                         && !d.conflict_before_save()
                         && d.lsp_source.as_deref() == Some(f.path.as_path())
@@ -1049,6 +1063,177 @@ mod rename_ui_tests {
         ]), None);
         assert!(!composing);
         assert_eq!(frame(&ctx, &mut composing, vec![enter(Modifiers::NONE)]), Some(false));
+    }
+
+    const BROKEN_JSON: &str = r#"{"a":1 "b":2}"#;
+
+    struct EditFixture {
+        // Drop the app/server links before its temporary workspace.
+        app: App,
+        ctx: egui::Context,
+        _root: crate::paths::TempDir,
+        main: PathBuf,
+        peer: PathBuf,
+        closed: PathBuf,
+        output: Receiver<Value>,
+        _other: Option<Receiver<Value>>,
+    }
+
+    impl EditFixture {
+        fn new(separate: bool) -> Self {
+            Self::with_root_spelling(separate, false)
+        }
+
+        fn with_root_spelling(separate: bool, ordinary: bool) -> Self {
+            let root = crate::paths::TempDir::new("feature-wire-version");
+            let spelling = |path: PathBuf| {
+                let canonical = path.canonicalize().unwrap();
+                if ordinary { crate::lsp::normalize_path(&canonical) } else { canonical }
+            };
+            let directory = spelling(root.0.clone());
+            let main = spelling(root.file("main.json", BROKEN_JSON));
+            let peer = spelling(root.file("peer.py", "old\n"));
+            let closed = spelling(root.file("closed.py", "old\n"));
+            let mut app = App::with_settings(crate::settings::Settings::default());
+            let ctx = egui::Context::default();
+            app.explorer.set_root(directory.clone());
+            // The request origin stays the active main tab.
+            assert!(app.open_file(&peer));
+            assert!(app.open_file(&main));
+            let i = app.active_text_doc().unwrap();
+            let peer_i = app.docs.iter().position(|doc| doc.path.as_ref() == Some(&peer)).unwrap();
+            app.docs[i].revision = 80_001;
+            app.docs[peer_i].revision = 80_002;
+            app.lsp.configure(true, Some(&directory), &ctx);
+            assert!(app.lsp.did_open(&peer, 80_002, "old\n"));
+            let other = separate.then(|| app.lsp.test_feature_link(&peer, true));
+            assert!(app.lsp.did_open(&main, 80_001, BROKEN_JSON));
+            let output = app.lsp.test_feature_link(&main, false);
+            assert!(output.try_iter().any(|message| {
+                message["method"] == "textDocument/didOpen"
+                    && message["params"]["textDocument"]["version"] == 1
+                    && message["params"]["textDocument"]["text"] == BROKEN_JSON
+            }));
+            Self { app, ctx, _root: root, main, peer, closed, output, _other: other }
+        }
+
+        fn origin(&self) -> Origin {
+            self.app.feature_origin().expect("synchronized origin")
+        }
+    }
+
+    fn replacement(path: &std::path::Path, version: Option<i32>) -> FeatureEdit {
+        FeatureEdit {
+            uri: LanguageService::feature_uri(path), version,
+            edits: vec![(serde_json::json!({"start":{"line":0,"character":0},"end":{"line":0,"character":3}}), "new".into())],
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn versioned_feature_paths_accept_both_windows_root_spellings() {
+        let outside = crate::paths::TempDir::new("feature-outside-root");
+        let foreign = outside.file("other.py", "old\n");
+        for ordinary in [false, true] {
+            let f = EditFixture::with_root_spelling(false, ordinary);
+            let root = f.app.explorer.root().unwrap();
+            let canonical = root.canonicalize().unwrap();
+            let normalized = crate::lsp::normalize_path(&canonical);
+            assert_ne!(canonical, normalized, "fixture needs distinct Windows spellings");
+            assert_eq!(root, if ordinary { normalized.as_path() } else { canonical.as_path() });
+
+            let origin = f.origin();
+            for path in [&f.main, &f.peer, &f.closed] {
+                assert_eq!(f.app.lsp.feature_path(&LanguageService::feature_uri(path)),
+                    Some(path.canonicalize().unwrap()));
+            }
+            assert!(f.app.feature_preview(&origin, vec![replacement(&f.peer, Some(1))]).is_some());
+            assert!(f.app.lsp.feature_path(&LanguageService::feature_uri(&foreign)).is_none());
+            assert!(f.app.feature_preview(&origin, vec![replacement(&foreign, None)]).is_none());
+        }
+    }
+
+    #[test]
+    fn versioned_code_action_uses_lsp_version_not_editor_revision() {
+        let mut f = EditFixture::new(false);
+        assert!(f.app.run_lsp_feature_command("editor.quickFix", &f.ctx));
+        let mut panel = f.app.lsp_glue.feature.take().unwrap();
+        assert_eq!(panel.origin.revision, 80_001);
+        f.app.feature_send(&mut panel);
+        let id = match &panel.stage { Stage::Waiting(id, _) => *id, _ => panic!("code action not sent") };
+        assert!(f.output.try_iter().any(|message| message["method"] == "textDocument/codeAction"));
+        f.app.lsp_glue.feature = Some(panel);
+        // A real bundled rx-lsp JSON action has this versioned documentChanges shape.
+        let action = serde_json::json!([{"title":"Insert missing comma","kind":"quickfix","edit":{"documentChanges":[{
+            "textDocument":{"uri":LanguageService::feature_uri(&f.main),"version":1},
+            "edits":[{"range":{"start":{"line":0,"character":6},"end":{"line":0,"character":6}},"newText":","}]
+        }]}}]);
+        f.app.feature_reply(id, FeatureKind::Actions, Some(action));
+        let panel = f.app.lsp_glue.feature.take().unwrap();
+        let Stage::Actions(mut actions) = panel.stage else { panic!("action not received") };
+        let (_, edits) = actions.pop().unwrap();
+        let preview = f.app.feature_preview(&panel.origin, edits).expect("wire version one is current");
+        assert_eq!(preview[0].after, r#"{"a":1, "b":2}"#);
+        let mut applied = false;
+        let mut pending = Some(preview);
+        let mut output = f.ctx.run_ui(RawInput::default(), |ui| {
+            // A repeated layout pass must not try to apply the same edit twice.
+            if let Some(files) = pending.take() {
+                applied = f.app.feature_apply(&panel.origin, files, ui.ctx());
+            }
+        });
+        output.textures_delta.clear();
+        assert!(applied);
+        let i = f.app.active_text_doc().unwrap();
+        assert_eq!(f.app.docs[i].text, r#"{"a":1, "b":2}"#);
+        assert_eq!(std::fs::read_to_string(&f.main).unwrap(), BROKEN_JSON);
+    }
+
+    #[test]
+    fn versioned_edits_validate_target_provider_and_captured_wire_state() {
+        let mut f = EditFixture::new(false);
+        let origin = f.origin();
+        assert!(f.app.feature_preview(&origin, vec![replacement(&f.peer, Some(1))]).is_some());
+        assert!(f.app.feature_preview(&origin, vec![replacement(&f.peer, Some(80_002))]).is_none());
+        assert!(f.app.feature_preview(&origin, vec![replacement(&f.peer, Some(0))]).is_none());
+        assert!(f.app.feature_preview(&origin, vec![replacement(&f.peer, None)]).is_some());
+        let peer_i = f.app.docs.iter().position(|doc| doc.path.as_ref() == Some(&f.peer)).unwrap();
+        f.app.docs[peer_i].text.push('x');
+        assert!(f.app.docs[peer_i].sync_revision());
+        assert!(f.app.feature_preview(&origin, vec![replacement(&f.peer, Some(1))]).is_none());
+
+        let separate = EditFixture::new(true);
+        let origin = separate.origin();
+        assert!(separate.app.feature_preview(&origin, vec![replacement(&separate.peer, Some(1))]).is_none());
+        // Unversioned edits retain the existing all-source local revision/disk guards.
+        assert!(separate.app.feature_preview(&origin, vec![replacement(&separate.peer, None)]).is_some());
+    }
+
+    #[test]
+    fn versioned_edits_recheck_reopened_target_and_reject_closed_files() {
+        let mut f = EditFixture::new(false);
+        let mut origin = f.origin();
+        origin.disk.insert(f.closed.clone(), crate::document::disk_content_digest(&f.closed).unwrap());
+        assert!(f.app.feature_preview(&origin, vec![replacement(&f.closed, Some(1))]).is_none());
+        assert!(f.app.feature_preview(&origin, vec![replacement(&f.closed, None)]).is_some());
+        let preview = f.app.feature_preview(&origin, vec![replacement(&f.peer, Some(1))]).unwrap();
+        // Reopening within a live provider restarts wire version one. Keep
+        // the app text and local revision unchanged to isolate wire identity.
+        f.app.lsp.did_close(&f.peer);
+        assert!(f.app.lsp.did_open(&f.peer, 80_002, "old\n"));
+        assert!(f.app.feature_preview(&origin, vec![replacement(&f.peer, Some(1))]).is_none());
+        let mut pending = Some(preview);
+        let mut applied = true;
+        let mut output = f.ctx.run_ui(RawInput::default(), |ui| {
+            if let Some(files) = pending.take() {
+                applied = f.app.feature_apply(&origin, files, ui.ctx());
+            }
+        });
+        output.textures_delta.clear();
+        assert!(!applied);
+        assert_eq!(std::fs::read_to_string(&f.peer).unwrap(), "old\n");
+        let peer_i = f.app.docs.iter().position(|doc| doc.path.as_ref() == Some(&f.peer)).unwrap();
+        assert_eq!(f.app.docs[peer_i].text, "old\n");
     }
 
     #[test]

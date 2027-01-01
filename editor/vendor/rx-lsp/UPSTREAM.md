@@ -21,3 +21,23 @@ an external language server. Users may explicitly approve an optional
 external server in global Settings; the bundled default remains rx-lsp.
 Server-side language capabilities are not a claim that RustCode exposes
 every protocol operation through its editor UI.
+
+## Local RustCode review candidate (2027-01-01)
+
+This isolated RustCode-only follow-up tightens rename edit proof for ordinary
+Python and JavaScript/TypeScript binding writes, Python identifiers, labels
+and special methods, and PHP case-insensitive function/type spelling, with
+conservative language-specific name restrictions and regression tests. It is
+a local candidate, not an upstream published commit or a claim that the
+standalone repository is synchronized. Unproven covered cases decline edits;
+read-only navigation is unchanged. This is not full dynamic-language or
+compiler-backed semantic equivalence.
+
+## Local regex diagnostics candidate (2027-01-01)
+
+This isolated RustCode-only follow-up corrects dialect-specific scalar
+ordering for control/bell escapes, treats unresolved named Unicode
+characters conservatively, handles Java quoted literal sequences in classes,
+and bounds Python call-literal lookahead across comments and blank lines
+with corresponding incremental scanner rewind. It is not an upstream
+published commit or synchronized standalone release.

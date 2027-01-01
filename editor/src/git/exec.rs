@@ -150,9 +150,20 @@ fn execute(dir: &Path, args: &[&str], input: Option<&[u8]>, write: bool, trusted
         // フォルダーの中に置かれた裸のリポジトリ(設定を自由に書ける)は使わない。
         .args(["-c", "safe.bareRepository=explicit"])
         .arg("--no-pager");
-    if args.first() == Some(&"check-ignore") {
-        // check-ignore rejects literal pathspec mode. Its stdin operands are
-        // independently validated, NUL-terminated and prefixed with "./".
+    // A whole-tree stash has no user pathspecs. Git itself uses pathspecs
+    // internally to clean and restore untracked files, so global literal
+    // mode must not change their meaning. Match only our fixed commands;
+    // a future stash with explicit paths must keep literal path handling.
+    let whole_tree_stash = input.is_none() && native_paths.is_empty() && (matches!(args,
+        ["stash", "push", "--quiet", "--include-untracked"]
+        | ["stash", "push", "--quiet", "--include-untracked", "-m", _]
+        | ["stash", "pop", "--quiet"]
+        | ["stash", "pop", "--quiet", "--index"])
+        || matches!(args, ["stash", "apply", "--quiet", "--index", oid]
+            if matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())));
+    // check-ignore rejects literal pathspec mode. Its stdin operands are
+    // independently validated, NUL-terminated and prefixed with "./".
+    if args.first() == Some(&"check-ignore") || whole_tree_stash {
         for name in ["GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS"] {
             command.env_remove(name);
         }

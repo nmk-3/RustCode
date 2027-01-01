@@ -308,6 +308,36 @@ mod tests {
     }
 
     #[test]
+    fn control_and_named_range_endpoints_follow_the_dialect() {
+        for (lang, valid, invalid) in [
+            (Java, r"[\cB-\ca]", r"[\ca-\cB]"),
+            (Kotlin, r"[\cB-\ca]", r"[\ca-\cB]"),
+            (Go, r"[\a-\n]", r"[\n-\a]"),
+            (CSharp, r"[\a-\n]", r"[\n-\a]"),
+            (Php, r"[\a-\n]", r"[\n-\a]"),
+            (Python, r"[a-\N{LATIN SMALL LETTER Z}]", r"[a-\d]"),
+            (Java, r"[a-\N{LATIN SMALL LETTER Z}]", r"[a-\d]"),
+            (Java, r"[a-\Qcz\E]", r"[z-\Qab\E]"),
+            (Java, r"[\Qab\E-c]", r"[\Qaz\E-c]"),
+            (JS, r"[\ca-\cB]", r"[\cB-\ca]"),
+        ] {
+            assert_eq!(
+                validate(lang, valid, "", false, Flavor::Default),
+                Ok(()),
+                "{lang:?} {valid}"
+            );
+            assert!(
+                validate(lang, invalid, "", false, Flavor::Default).is_err(),
+                "{lang:?} {invalid}"
+            );
+        }
+        for lang in [Python, Java] {
+            assert!(validate(lang, r"[a-\N{}]", "", false, Flavor::Default).is_err());
+            assert!(validate(lang, r"[z-a]", "", false, Flavor::Default).is_err());
+        }
+    }
+
+    #[test]
     fn sets_in_html_and_javascript() {
         for (lang, flags) in [(Html, ""), (JS, "v")] {
             for s in [

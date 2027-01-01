@@ -426,31 +426,57 @@ impl Painter<'_> {
     }
 
     fn table(&mut self, ui: &mut egui::Ui, index: usize, align: &[Alignment], rows: &[Vec<Inlines>], color: Color32) {
-        let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
-        let cell = ((ui.available_width() - 24.0) / columns as f32 - 16.0).max(80.0);
+        const GAP: f32 = 16.0;
+        const ROW_GAP: f32 = 6.0;
+        const FRAME_MARGIN: f32 = 10.0;
+        let columns = align.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
+        let gaps = columns.saturating_sub(1) as f32 * GAP;
+        let cell = ((ui.available_width() - 2.0 * (FRAME_MARGIN + 1.0) - gaps) / columns as f32)
+            .floor().max(80.0);
+        let width = cell * columns as f32 + gaps;
         let theme = self.theme;
         egui::ScrollArea::horizontal().id_salt(("preview-table", index)).show(ui, |ui| {
-            let frame = Frame::new().stroke(Stroke::new(1.0, theme.border_soft())).corner_radius(8.0).inner_margin(10.0);
+            let frame = Frame::new().stroke(Stroke::new(1.0, theme.border_soft())).corner_radius(8.0).inner_margin(FRAME_MARGIN);
             frame.show(ui, |ui| {
-                egui::Grid::new(("preview-grid", index))
-                    .striped(true)
-                    .spacing(vec2(16.0, 6.0))
-                    .max_col_width(cell)
-                    .show(ui, |ui| {
-                        for (r, row) in rows.iter().enumerate() {
-                            for (c, inlines) in row.iter().enumerate() {
-                                let layout = match align.get(c) {
-                                    Some(Alignment::Right) => egui::Layout::right_to_left(egui::Align::Min),
-                                    Some(Alignment::Center) => egui::Layout::top_down(egui::Align::Center),
-                                    _ => egui::Layout::top_down(egui::Align::Min),
-                                };
-                                ui.with_layout(layout, |ui| {
-                                    self.text(ui, inlines, self.size, color, r == 0);
-                                });
-                            }
-                            ui.end_row();
-                        }
-                    });
+                ui.set_min_width(width);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (r, row) in rows.iter().enumerate() {
+                    let origin = ui.next_widget_position();
+                    // Use the same explicit column positions in every row. Grid's previous-frame
+                    // column measurements can be narrower than the laid-out cell, especially when
+                    // the available width changes or the cell uses right/center alignment.
+                    let stripe = (r % 2 == 1).then(|| ui.painter().add(egui::Shape::Noop));
+                    let mut height = ui.spacing().interact_size.y;
+                    for (c, inlines) in row.iter().enumerate() {
+                        let alignment = match align.get(c) {
+                            Some(Alignment::Right) => egui::Align::Max,
+                            Some(Alignment::Center) => egui::Align::Center,
+                            _ => egui::Align::Min,
+                        };
+                        let min = origin + vec2(c as f32 * (cell + GAP), 0.0);
+                        let rect = Rect::from_min_size(min, vec2(cell, f32::INFINITY));
+                        let mut child = ui.new_child(egui::UiBuilder::new()
+                            .id_salt(("preview-cell", r, c))
+                            .max_rect(rect)
+                            .layout(egui::Layout::top_down(alignment)));
+                        child.set_width(cell);
+                        // Keep exceptional over-wide glyphs and inline decoration from entering
+                        // neighboring columns; normal text still wraps inside the whole width.
+                        child.set_clip_rect(ui.clip_rect().intersect(rect));
+                        self.text(&mut child, inlines, self.size, color, r == 0);
+                        height = height.max(child.min_rect().bottom() - origin.y);
+                    }
+                    let rect = Rect::from_min_size(origin, vec2(width, height));
+                    ui.advance_cursor_after_rect(rect);
+                    if let Some(stripe) = stripe {
+                        ui.painter().set(stripe, egui::Shape::rect_filled(
+                            rect.expand2(vec2(2.0, ROW_GAP * 0.5)), 2.0, ui.visuals().grid_stripe_fill(),
+                        ));
+                    }
+                    if r + 1 < rows.len() {
+                        ui.add_space(ROW_GAP);
+                    }
+                }
             });
         });
     }
@@ -491,6 +517,96 @@ impl Painter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_shape_bounds(shape: &egui::Shape, text: &str) -> Option<Rect> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+            egui::Shape::Vec(items) => items.iter().find_map(|shape| text_shape_bounds(shape, text)),
+            _ => None,
+        }
+    }
+
+    fn cell_bounds(shapes: &[egui::epaint::ClippedShape], label: &str, visible: bool) -> Option<Rect> {
+        shapes.iter().find_map(|shape| {
+            let bounds = text_shape_bounds(&shape.shape, label)?;
+            (!visible || shape.clip_rect.intersects(bounds)).then_some(bounds)
+        })
+    }
+
+    #[test]
+    fn markdown_table_columns_remain_separate_after_resize() {
+        let source = "| レビュー元 | 元報告の項目数 | この台帳でのID |\n| :--- | :---: | ---: |\n| Dot 夜間レビュー | 64件 | D01〜D64 |\n| Claude 全体精査 | 33 （表は32行、g3-2/g5-1が同じ行） mixed text | F-patches-1 |\n| LongUnbrokenIdentifier0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ | 153項目ID／152行 | tail |";
+        let blocks = crate::preview::parse::parse(source);
+        let cell_labels = [
+            ["レビュー元", "元報告の項目数", "この台帳でのID"],
+            ["Dot 夜間レビュー", "64件", "D01〜D64"],
+            ["Claude 全体精査", "33 （表は32行、g3-2/g5-1が同じ行） mixed text", "F-patches-1"],
+            ["LongUnbrokenIdentifier0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", "153項目ID／152行", "tail"],
+        ];
+        let theme = Theme::dark();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        crate::theme::install_fonts(&ctx);
+        let mut layout = Layout::default();
+        let mut actions = Vec::new();
+        // Start wide, shrink to a horizontally scrollable table, then expand again.
+        // Reuse the same context/layout to exercise stale layout state on the resize frame.
+        for (step, (width, size)) in [(860.0, 14.0), (260.0, 14.0), (720.0, 18.0), (720.0, 18.0)].into_iter().enumerate() {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 1200.0));
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(step as f64), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| show(ui, &theme, &blocks, &mut layout, size, &mut actions));
+            let assert_separate = |shapes: &[egui::epaint::ClippedShape], wide: bool| {
+                for labels in cell_labels {
+                    let bounds = labels.map(|label| cell_bounds(shapes, label, !wide));
+                    if wide {
+                        assert!(bounds.iter().all(Option::is_some), "frame {step}: missing cells {labels:?}");
+                    }
+                    let drawn: Vec<_> = bounds.into_iter().flatten().collect();
+                    for cells in drawn.windows(2) {
+                        assert!(cells[0].right() <= cells[1].left(), "frame {step}: overlapping cells {cells:?}");
+                    }
+                }
+            };
+            assert_separate(&output.shapes, step != 1);
+            let x = if step == 1 {
+                assert!(cell_bounds(&output.shapes, cell_labels[0][0], true).is_some());
+                cell_bounds(&output.shapes, cell_labels[0][1], true).expect("middle header visible").left()
+            } else { 0.0 };
+            output.textures_delta.clear();
+            if step == 1 {
+                let mut moved = x;
+                let mut right_visible = false;
+                // A real pointer scroll inside the narrow preview must reveal more of the table.
+                for frame in 0..6 {
+                    let events = if frame == 0 {
+                        vec![
+                            egui::Event::PointerMoved(pos2(90.0, 45.0)),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: vec2(-200.0, 0.0),
+                                phase: egui::TouchPhase::Move,
+                                source: egui::MouseWheelSource::Wheel,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]
+                    } else { Vec::new() };
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen), time: Some(1.0 + (frame + 1) as f64 / 20.0),
+                        events, ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| show(ui, &theme, &blocks, &mut layout, size, &mut actions));
+                    assert_separate(&output.shapes, false);
+                    if let Some(bounds) = cell_bounds(&output.shapes, cell_labels[0][1], true) {
+                        moved = moved.min(bounds.left());
+                    }
+                    right_visible |= cell_bounds(&output.shapes, cell_labels[0][2], true).is_some();
+                    output.textures_delta.clear();
+                }
+                assert!(moved < x - 1.0, "narrow table did not scroll horizontally: {x} -> {moved}");
+                assert!(right_visible, "horizontal scrolling never revealed the final column");
+            }
+        }
+    }
 
     #[test]
     fn anchor_targets_only_match_headings_when_requested() {

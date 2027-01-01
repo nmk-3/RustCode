@@ -415,6 +415,61 @@ mod tests {
         assert_eq!(args[args.len() - 2], if cfg!(windows) { "-Command" } else { "-c" });
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn posix_login_flags_are_only_for_known_macos_interactive_shells() {
+        use std::path::PathBuf;
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/sh", "/bin/ksh", "/bin/csh", "/bin/tcsh", "/opt/homebrew/bin/fish"] {
+            let command = posix::shell_for_path(PathBuf::from(shell), false);
+            let argv = command.get_argv();
+            assert_eq!(argv[0], shell);
+            if cfg!(target_os = "macos") {
+                assert_eq!(argv.len(), 2);
+                assert_eq!(argv[1], "-l");
+            } else {
+                assert_eq!(argv.len(), 1);
+            }
+        }
+        let custom = posix::shell_for_path(PathBuf::from("/path/to/custom-shell"), false);
+        assert_eq!(custom.get_argv().len(), 1);
+        let runner = runner_command(None, "printf hello".into());
+        assert_eq!(runner.get_argv(), &["/bin/sh", "-c", "printf hello"].map(std::ffi::OsString::from));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_interactive_zsh_reads_login_profile_but_runner_does_not() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".zprofile"),
+            "export RUSTCODE_TEST_LOGIN_PROFILE=loaded\nprintf 'RC-LOGIN-PROFILE-READY\\n'\n").unwrap();
+        std::fs::write(home.path().join(".zshrc"),
+            "PS1='RC-ZSH> '\nprintf 'RC-INTERACTIVE-READY\\n'\n").unwrap();
+        let mut command = posix::shell_for_path("/bin/zsh".into(), false);
+        command.env("HOME", home.path());
+        command.env("ZDOTDIR", home.path());
+        command.env_remove("RUSTCODE_TEST_LOGIN_PROFILE");
+        let session = Session::spawn(command, 20, 100, || {}).expect("isolated login zsh");
+        wait_for(&session, "login profile", |s| screen_contains(s, "RC-LOGIN-PROFILE-READY"));
+        wait_for(&session, "interactive profile", |s| screen_contains(s, "RC-INTERACTIVE-READY"));
+        session.send("printf 'RC-%s\\n' \"$RUSTCODE_TEST_LOGIN_PROFILE\"\r".as_bytes());
+        wait_for(&session, "login environment", |s| screen_contains(s, "RC-loaded"));
+        session.send("exit 0\r".as_bytes());
+        wait_for(&session, "login zsh exit", |s| s.exit_code().is_some());
+        assert_eq!(session.exit_code(), Some(0));
+
+        let mut command = runner_command(None,
+            "test -z \"${RUSTCODE_TEST_LOGIN_PROFILE-}\" && printf 'RC-RUNNER-NO-PROFILE\\n'".into());
+        command.env("HOME", home.path());
+        command.env("ZDOTDIR", home.path());
+        command.env_remove("RUSTCODE_TEST_LOGIN_PROFILE");
+        let runner = Session::spawn(command, 20, 100, || {}).expect("isolated non-login runner");
+        wait_for(&runner, "runner exit", |s| s.exit_code().is_some());
+        wait_for(&runner, "runner drain", Session::can_reuse);
+        assert_eq!(runner.exit_code(), Some(0));
+        assert!(screen_contains(&runner, "RC-RUNNER-NO-PROFILE"));
+        assert!(!screen_contains(&runner, "RC-LOGIN-PROFILE-READY"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn terminal_keeps_parent_path_even_without_a_bundled_toolchain() {

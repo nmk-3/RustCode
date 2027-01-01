@@ -130,6 +130,7 @@ pub(super) struct Completion {
     pub source: Option<(Arc<String>, Pos)>,
     pub extra_sources: HashMap<usize, (Arc<String>, Pos)>,
     pub resolved: HashSet<usize>,
+    rejected: HashSet<usize>,
     /// 詳しい情報を待ってから確定する: (候補の番号, 待ち始めた時刻)。
     pub accepting: Option<(usize, f64)>,
     /// 直近に描いた範囲(一覧と説明)。
@@ -169,6 +170,7 @@ impl Completion {
             source: None,
             extra_sources: HashMap::new(),
             resolved: HashSet::new(),
+            rejected: HashSet::new(),
             accepting: None,
             rects: Vec::new(),
             before: 0,
@@ -202,6 +204,7 @@ impl Completion {
         self.resolving.clear();
         self.extra_sources.clear();
         self.resolved.clear();
+        self.rejected.clear();
         self.accepting = None;
         self.filter(text, caret);
         if let Some(at) = keep.and_then(|label| self.filtered.iter().position(|&i| self.items[i].label == label))
@@ -267,6 +270,7 @@ impl Completion {
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
+                if self.rejected.contains(&i) { return None; }
                 // textEdit の正しい範囲があれば、その候補だけの入力範囲で照合。
                 // ハイフンの途中だけを見て別の候補が最上位になることを防ぐ。
                 let prefix = self.item_prefix(item)?;
@@ -325,10 +329,27 @@ impl Completion {
         self.items.get(index).is_some_and(|i| i.data.is_some() && i.kotlin_offer.is_none()) && !self.resolved.contains(&index)
     }
 
+    pub fn rejected(&self, index: usize) -> bool { self.rejected.contains(&index) }
+
     /// 詳しい情報を取り込む。
     pub fn merge(&mut self, index: usize, detail: Option<CompletionItem>, source: Option<(Arc<String>, Pos)>) {
         self.resolved.insert(index);
-        let (Some(item), Some(found)) = (self.items.get_mut(index), detail) else { return };
+        self.resolving.remove(&index);
+        if self.rejected(index) { return; }
+        let Some(item) = self.items.get(index) else { return };
+        // Resolve cannot modify the insertion fields. In particular, a server
+        // may not turn an ordinary completion into an unsupported snippet.
+        let Some(found) = detail.filter(|found| found.insert_text == item.insert_text
+            && found.snippet == item.snippet && found.replace == item.replace) else {
+            self.rejected.insert(index);
+            let selected = self.current();
+            self.filtered.retain(|&i| i != index);
+            self.selected = selected.and_then(|i| self.filtered.iter().position(|&v| v == i))
+                .unwrap_or_else(|| self.selected.min(self.filtered.len().saturating_sub(1)));
+            if self.accepting.is_some_and(|(i, _)| i == index) { self.accepting = None; }
+            return;
+        };
+        let item = &mut self.items[index];
         if !found.documentation.is_empty() {
             item.documentation = found.documentation;
         }

@@ -352,6 +352,81 @@ fn switching_branches_does_not_lose_work() {
 }
 
 #[test]
+fn stash_round_trip_restores_untracked_files_and_index() {
+    let mut f = Fixture::new("stash-untracked");
+    f.write("staged.txt", "old staged\n");
+    f.write("unstaged.txt", "old unstaged\n");
+    f.write(".gitignore", "ignored.txt\n");
+    f.commit_all("base");
+    f.write("staged.txt", "new staged\n");
+    f.git(&["add", "--", "staged.txt"]);
+    f.write("unstaged.txt", "new unstaged\n");
+    f.write("新規 [1].txt", "untracked\n");
+    f.write("新規  フォルダー/中身.txt", "nested\n");
+    f.write("ignored.txt", "ignored\n");
+    f.open(&f.dir.clone());
+
+    f.run(GitAction::Stash);
+    assert_eq!(f.snapshot().stashes, 1, "{:?}", f.notices);
+    assert_eq!(f.state.change_count(), 0, "{:?}", f.notices);
+    assert_eq!(f.read("staged.txt"), "old staged\n");
+    assert_eq!(f.read("unstaged.txt"), "old unstaged\n");
+    assert!(!f.path("新規 [1].txt").exists());
+    assert!(!f.path("新規  フォルダー/中身.txt").exists());
+    assert_eq!(f.read("ignored.txt"), "ignored\n");
+
+    f.run(GitAction::StashPop);
+    assert_eq!(f.snapshot().stashes, 0, "{:?}", f.notices);
+    assert_eq!(f.read("staged.txt"), "new staged\n");
+    assert_eq!(f.read("unstaged.txt"), "new unstaged\n");
+    assert_eq!(f.read("新規 [1].txt"), "untracked\n");
+    assert_eq!(f.read("新規  フォルダー/中身.txt"), "nested\n");
+    assert_eq!(f.read("ignored.txt"), "ignored\n");
+    assert_eq!(f.entry("staged.txt"), pair("M", "-"));
+    assert_eq!(f.entry("unstaged.txt"), pair("-", "M"));
+    assert_eq!(f.entry("新規 [1].txt"), pair("-", "U"));
+}
+
+#[test]
+fn stash_and_switch_restores_untracked_work_after_failure() {
+    let mut f = Fixture::new("stash-switch-untracked");
+    f.write("base.txt", "main\n");
+    f.commit_all("base");
+    f.git(&["switch", "-c", "work"]);
+    f.write("new.txt", "committed on work\n");
+    f.commit_all("work");
+    f.git(&["switch", "main"]);
+    f.write("new.txt", "untracked on main\n");
+    f.open(&f.dir.clone());
+    let ctx = f.ctx.clone();
+
+    // The untracked file prevents a normal switch. Stash-and-switch must
+    // remove it, then restore it when we return to the original branch.
+    f.state.start(Op::Switch { name: "work".into(), remote: false }, &ctx);
+    f.settle();
+    assert_eq!(f.state.dialog_title(), Some("Cannot Switch"), "{:?}", f.notices);
+    f.accept();
+    assert_eq!(f.snapshot().head.name, "work", "{:?}", f.notices);
+    assert_eq!(f.read("new.txt"), "committed on work\n");
+    assert_eq!(f.snapshot().stashes, 1);
+    f.state.start(Op::Switch { name: "main".into(), remote: false }, &ctx);
+    f.settle();
+    f.run(GitAction::StashPop);
+    assert_eq!(f.snapshot().stashes, 0, "{:?}", f.notices);
+    assert_eq!(f.read("new.txt"), "untracked on main\n");
+
+    // If switching fails with unchanged branch and HEAD, restore exactly
+    // the new stash but leave its backup until the user chooses to remove it.
+    f.state.start(Op::StashAndSwitch { name: "missing-branch".into(), remote: false }, &ctx);
+    f.settle();
+    assert_eq!(f.snapshot().head.name, "main");
+    assert_eq!(f.snapshot().stashes, 1, "{:?}", f.notices);
+    assert_eq!(f.read("new.txt"), "untracked on main\n");
+    assert_eq!(f.entry("new.txt"), pair("-", "U"));
+    assert!(f.notices.iter().any(|message| message.contains("restored") && message.contains("backup")), "{:?}", f.notices);
+}
+
+#[test]
 fn single_hunks_can_be_staged_and_unstaged() {
     let mut f = Fixture::new("hunk");
     f.git(&["config", "core.autocrlf", "true"]);
@@ -1580,4 +1655,127 @@ fn submodule_discard_command_reports_no_applicable_changes() {
     let actions = f.state.command("git.discardFile", Some(&f.path("module")), &f.ctx);
     assert!(actions.iter().any(|a| matches!(a, AppAction::Notify(n) if n.contains("no applicable changes"))));
     assert_eq!(f.read("module/file.txt"), "changed");
+}
+
+#[test]
+fn marker_cache_releases_closed_entries_and_rejects_old_worker_results() {
+    let mut state = GitState::default();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file.txt");
+    std::fs::write(&path, "old").unwrap();
+    let key = status::key(&path);
+    let marker = marker_for_key(&mut state.markers, &mut state.marker_clock, &key);
+    let old_incarnation = marker.incarnation;
+    marker.base = Some(Arc::from("old"));
+    marker.markers = Arc::from([LineMarker { start: 1, end: 1, kind: MarkerKind::Modified }]);
+    let weak_base = Arc::downgrade(marker.base.as_ref().unwrap());
+    let weak_markers = Arc::downgrade(&marker.markers);
+    state.forget_line_markers(&path);
+    assert!(weak_base.upgrade().is_none());
+    assert!(weak_markers.upgrade().is_none());
+    assert!(state.markers.is_empty());
+    let marker = marker_for_key(&mut state.markers, &mut state.marker_clock, &key);
+    let incarnation = marker.incarnation;
+    assert_ne!(incarnation, old_incarnation);
+    marker.loading = true;
+    marker.computing = true;
+    let ctx = egui::Context::default();
+    let mut actions = Vec::new();
+    let generation = state.generation;
+    state.receive(Msg::Base { generation, key: key.clone(), incarnation: old_incarnation, text: Some(Arc::from("stale")) }, &ctx, &mut actions);
+    state.receive(Msg::Markers { generation, key: key.clone(), incarnation: old_incarnation, version: (1, 1), markers: Arc::from([LineMarker { start: 1, end: 1, kind: MarkerKind::Modified }]) }, &ctx, &mut actions);
+    assert!(state.markers[&key].base.is_none());
+    assert!(state.markers[&key].markers.is_empty());
+    assert!(state.markers[&key].loading && state.markers[&key].computing);
+    state.receive(Msg::Base { generation, key: key.clone(), incarnation, text: Some(Arc::from("fresh")) }, &ctx, &mut actions);
+    state.receive(Msg::Markers { generation, key: key.clone(), incarnation, version: (2, 1), markers: Arc::from([LineMarker { start: 2, end: 2, kind: MarkerKind::Modified }]) }, &ctx, &mut actions);
+    assert_eq!(state.markers[&key].base.as_deref(), Some("fresh"));
+    assert_eq!(state.markers[&key].markers[0].start, 2);
+    assert!(!state.markers[&key].loading && !state.markers[&key].computing);
+}
+
+#[test]
+fn marker_cache_is_bounded_and_keeps_recent_entries() {
+    let mut state = GitState::default();
+    for i in 0..MAX_MARKER_FILES {
+        marker_for_key(&mut state.markers, &mut state.marker_clock, &format!("file-{i}"));
+    }
+    marker_for_key(&mut state.markers, &mut state.marker_clock, "file-0");
+    marker_for_key(&mut state.markers, &mut state.marker_clock, "another");
+    assert_eq!(state.markers.len(), MAX_MARKER_FILES);
+    assert!(state.markers.contains_key("file-0"));
+    assert!(!state.markers.contains_key("file-1"));
+    assert!(state.markers.contains_key("another"));
+}
+
+
+#[test]
+fn generic_undo_refuses_a_merge_commit_and_keeps_worktree_and_index() {
+    let mut f = Fixture::new("undo-merge");
+    f.write("base.txt", "base\n");
+    f.commit_all("base");
+    f.git(&["switch", "-c", "topic"]);
+    f.write("topic.txt", "topic\n");
+    f.commit_all("topic");
+    f.git(&["switch", "main"]);
+    f.write("main.txt", "main\n");
+    f.commit_all("main");
+    f.git(&["merge", "--no-ff", "-m", "merge", "topic"]);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let index = f.git(&["ls-files", "--stage"]);
+    let parents = f.git(&["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(parents.split_whitespace().count(), 3);
+    f.open(&f.dir.clone());
+    f.run(GitAction::UndoCommit);
+    f.accept();
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(f.git(&["ls-files", "--stage"]), index);
+    assert_eq!(f.read("topic.txt"), "topic\n");
+    assert_eq!(f.read("main.txt"), "main\n");
+    assert_eq!(f.state.change_count(), 0);
+    assert!(f.notices.iter().any(|message| message.contains("merge commit")), "{:?}", f.notices);
+}
+
+#[test]
+fn failed_switch_with_no_new_stash_keeps_preexisting_stash_unapplied() {
+    let mut f = Fixture::new("stash-no-new");
+    f.write("file.txt", "base\n");
+    f.commit_all("base");
+    f.write("file.txt", "previous stash\n");
+    f.git(&["stash", "push", "-m", "previous"]);
+    let stash = f.git(&["rev-parse", "refs/stash"]);
+    f.open(&f.dir.clone());
+    let ctx = f.ctx.clone();
+    f.state.start(Op::StashAndSwitch { name: "missing-branch".into(), remote: false }, &ctx);
+    f.settle();
+    assert_eq!(f.snapshot().head.name, "main");
+    assert_eq!(f.snapshot().stashes, 1);
+    assert_eq!(f.git(&["rev-parse", "refs/stash"]), stash);
+    assert_eq!(f.read("file.txt"), "base\n");
+    assert_eq!(f.state.change_count(), 0);
+}
+
+
+#[test]
+fn failed_switch_restores_exact_new_stash_and_keeps_older_backup() {
+    let mut f = Fixture::new("stash-failed-exact");
+    f.write("file.txt", "base\n");
+    f.commit_all("base");
+    f.write("file.txt", "older stash\n");
+    f.git(&["stash", "push", "-m", "older"]);
+    let older = f.git(&["rev-parse", "refs/stash"]);
+    f.write("file.txt", "new staged\n");
+    f.git(&["add", "file.txt"]);
+    f.write("note.txt", "new untracked\n");
+    f.open(&f.dir.clone());
+    let ctx = f.ctx.clone();
+    f.state.start(Op::StashAndSwitch { name: "missing-branch".into(), remote: false }, &ctx);
+    f.settle();
+    assert_eq!(f.snapshot().head.name, "main");
+    assert_eq!(f.snapshot().stashes, 2);
+    assert_eq!(f.git(&["rev-parse", "stash@{1}"]), older);
+    assert_eq!(f.read("file.txt"), "new staged\n");
+    assert_eq!(f.read("note.txt"), "new untracked\n");
+    assert_eq!(f.entry("file.txt"), pair("M", "-"));
+    assert_eq!(f.entry("note.txt"), pair("-", "U"));
 }

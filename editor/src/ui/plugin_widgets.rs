@@ -845,13 +845,60 @@ mod tests {
         for case in cases {
             let name = case[0]["type"].as_str().unwrap().to_owned();
             let mut page = Page::new(case);
+            // The real application installs its UI/CJK fonts before drawing.
+            // A bare egui context measures thousands of missing-glyph fallbacks,
+            // not the application's text layout. Still include the first cold
+            // layout in the original three-frame timing budget.
+            crate::theme::install_fonts(&page.ctx);
             let started = std::time::Instant::now();
             for _ in 0..3 {
-                page.frame(Vec::new());
+                assert!(page.frame(Vec::new()).is_empty());
             }
             let each = started.elapsed() / 3;
             eprintln!("{name}: {each:?}");
             assert!(each < std::time::Duration::from_millis(600), "{name}: 1 フレーム {each:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_unicode_input_preserves_the_value_and_events_even_with_default_fonts() {
+        // The parser keeps 20,000 characters plus its existing omission marker,
+        // not 20,000 bytes. Keep this boundary and the entire editable value.
+        let unit = "あ🙂";
+        let big = unit.repeat(15_000);
+        let expected = format!("{}…", unit.repeat(10_000));
+        for use_app_fonts in [false, true] {
+            let mut page = Page::new(json!([{
+                "type": "input", "id": "long", "value": big, "command": "go", "arg": "A"
+            }]));
+            if use_app_fonts {
+                crate::theme::install_fonts(&page.ctx);
+            }
+            assert_eq!(page.state.values["long"], json!(expected));
+            for _ in 0..3 {
+                assert!(page.frame(Vec::new()).is_empty());
+                assert_eq!(page.state.values["long"], json!(expected));
+                assert!(page.has(&expected));
+            }
+            // Focus the existing input, then use ordinary keyboard events.
+            let id = Id::unique(("plugin-widgets", "p", "v")).with("long");
+            page.ctx.memory_mut(|m| m.request_focus(id));
+            let key = |key| Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+            };
+            let events = page.frame(vec![key(Key::End), Event::Text("Z".into())]);
+            let edited = format!("{expected}Z");
+            let change = events.iter().find(|e| e.kind == UiEventKind::Change).expect("edit");
+            assert_eq!(change.widget, "long");
+            assert_eq!(change.value, json!(edited));
+            assert_eq!(change.command, None);
+            // The host stores the change before the next frame.
+            page.state.values.insert("long".into(), json!(edited));
+            let events = page.frame(vec![key(Key::Enter)]);
+            let submit = events.iter().find(|e| e.kind == UiEventKind::Submit).expect("submit");
+            assert_eq!(submit.value, json!(edited));
+            assert_eq!(submit.command.as_deref(), Some("plugin.p.go"));
+            assert_eq!(submit.arg, json!("A"));
         }
     }
 }

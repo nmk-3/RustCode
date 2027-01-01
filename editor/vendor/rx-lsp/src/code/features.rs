@@ -828,8 +828,311 @@ impl Code {
         })
     }
 
+    // This is an edit-only proof; navigation retains the more permissive
+    // inference used for hover/completion. The parser's short type name is
+    // not evidence that a runtime receiver has kept its initial class.
+    fn plain_binding(s: &Source, i: usize) -> Option<usize> {
+        let f = &s.file;
+        let t = f.tokens.get(i)?;
+        if t.kind != Tk::Ident
+            || i > 0 && member_op(f.lang, f.text(&s.text, i - 1))
+            || matches!(
+                f.roles.get(&(i as u32)),
+                Some(Role::Member | Role::Ignore | Role::Type)
+            )
+        {
+            return None;
+        }
+        f.declaration(i)
+            .or_else(|| f.aliased.get(&(i as u32)).map(|&id| id as usize))
+            .or_else(|| f.lookup(f.text(&s.text, i), f.scope_of[i], t.start, |_| true))
+    }
+
+    /// Record ordinary writes against lexical bindings, including the
+    /// declaration's initializer. Unknown RHS is a veto, never a guessed type.
+    fn receiver_writes(s: &Source) -> HashMap<usize, Vec<Option<usize>>> {
+        let f = &s.file;
+        let text = |i| f.text(&s.text, i);
+        let mut writes: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
+        for (i, t) in f.tokens.iter().enumerate() {
+            if t.kind != Tk::Ident {
+                continue;
+            }
+            if f.lang == Lang::Python && i > 0 && matches!(text(i - 1), "def" | "class") {
+                // The parser collapses a repeated declaration, and the name
+                // token can be marked as a non-reference. Check its binding
+                // independently of that annotation.
+                let scope = f.scope_of[i - 1];
+                if let Some(id) = f.lookup(text(i), scope, t.start, |_| true) {
+                    let symbol = &f.symbols[id];
+                    if symbol.kind == Kind::Class && symbol.at.0 != t.start && symbol.scope == scope
+                    {
+                        writes.insert(id, vec![None]);
+                    }
+                }
+            }
+            let mut op = i + 1;
+            if text(op) == ":" && matches!(f.lang, Lang::Python | Lang::JS | Lang::Jsx | Lang::Html)
+            {
+                // A shallow simple annotation before an assignment. The
+                // real parser handles annotations; an unknown shape is not
+                // used here to establish a class binding.
+                let start = t.end as usize;
+                op = (op + 1..f.tokens.len().min(op + 32))
+                    .take_while(|&j| {
+                        !matches!(text(j), ";" | "," | "{" | "}" | "(" | ")")
+                            && s.text
+                                .get(start..f.tokens[j].start as usize)
+                                .is_some_and(|gap| !gap.contains('\n'))
+                    })
+                    .find(|&j| text(j) == "=")
+                    .unwrap_or(i + 1);
+            }
+            let direct = matches!(text(op), "=" | ":=");
+            // Parser declarations are intentionally collapsed for repeated
+            // Python spellings. A later def/class of the same binding or a
+            // loop rebinding is not proof of the earlier class's identity.
+            let rebinding = f.lang == Lang::Python
+                && i > 0
+                && matches!(text(i - 1), "def" | "class")
+                && f.declaration(i).is_none()
+                || matches!(text(i + 1), "in" | "of")
+                    && i > 0
+                    && (text(i - 1) == "for" || i > 1 && text(i - 2) == "for");
+            let other = rebinding
+                || matches!(
+                    text(op),
+                    "+=" | "-="
+                        | "*="
+                        | "/="
+                        | "//="
+                        | "%="
+                        | "**="
+                        | "&="
+                        | "|="
+                        | "^="
+                        | "<<="
+                        | ">>="
+                        | "&&="
+                        | "||="
+                        | "??="
+                        | "++"
+                        | "--"
+                )
+                || i > 0 && matches!(text(i - 1), "++" | "--");
+            if !direct && !other {
+                continue;
+            }
+            let Some(id) = Self::plain_binding(s, i) else {
+                continue;
+            };
+            let vals = writes.entry(id).or_default();
+            // 8 observations are sufficient for common repeated initializers;
+            // beyond that limit retain an explicit unknown observation.
+            if vals.len() == 8 {
+                vals.push(None);
+            } else if vals.len() < 8 {
+                vals.push(direct.then_some(op + 1));
+            }
+        }
+        // Pattern assignments have no single identifier immediately before
+        // '='. Do not certify those bindings from their earlier initializer.
+        for (eq, _) in f.tokens.iter().enumerate().filter(|(i, _)| text(*i) == "=") {
+            if eq < 2 {
+                continue;
+            }
+            let close = eq - 1;
+            if !matches!(text(close), "]" | "}" | ")") {
+                continue;
+            }
+            let open = f.mate[close] as usize;
+            if open >= close || close - open > 128 {
+                continue;
+            }
+            // Exclude ordinary indexing or call expressions from this
+            // lexical pattern. Array/tuple/object patterns are admitted
+            // only at an evident statement/assignment boundary.
+            if open > 0
+                && !matches!(
+                    text(open - 1),
+                    ";" | "(" | "{" | "}" | "let" | "const" | "var" | "="
+                )
+                && !s
+                    .text
+                    .get(f.tokens[open - 1].end as usize..f.tokens[open].start as usize)
+                    .is_some_and(|gap| gap.contains('\n'))
+            {
+                continue;
+            }
+            for i in open + 1..close {
+                if let Some(id) = Self::plain_binding(s, i) {
+                    writes.insert(id, vec![None]);
+                }
+            }
+        }
+        writes
+    }
+
+    fn expression_ends(s: &Source, i: usize) -> bool {
+        let f = &s.file;
+        if i >= f.tokens.len() {
+            return true;
+        }
+        let next = f.text(&s.text, i);
+        if matches!(next, ";" | "," | "}" | ")") {
+            return true;
+        }
+        i > 0
+            && s.text
+                .get(f.tokens[i - 1].end as usize..f.tokens[i].start as usize)
+                .is_some_and(|gap| gap.contains('\n'))
+    }
+
+    fn direct_constructor(
+        s: &Source,
+        callee: usize,
+        writes: &HashMap<usize, Vec<Option<usize>>>,
+    ) -> Option<usize> {
+        let id = Self::plain_binding(s, callee)?;
+        let sym = &s.file.symbols[id];
+        (sym.kind == Kind::Class && !writes.contains_key(&id)).then_some(id)
+    }
+
+    /// Only the simple, exact constructor/alias subset is certified. All
+    /// writes must agree on a declaration identity, including nested lexical
+    /// writes. Annotation strings cannot override contradictory initializers.
+    fn receiver_class(
+        s: &Source,
+        id: usize,
+        writes: &HashMap<usize, Vec<Option<usize>>>,
+        cache: &mut HashMap<usize, Option<usize>>,
+        depth: usize,
+    ) -> Option<usize> {
+        if let Some(result) = cache.get(&id) {
+            return *result;
+        }
+        if depth >= 16 {
+            return None;
+        }
+        // Insert pessimistically to break cycles in aliases (a=b; b=a).
+        cache.insert(id, None);
+        let result = (|| {
+            let f = &s.file;
+            let py = f.lang == Lang::Python;
+            let text = |i| f.text(&s.text, i);
+            let sym = &f.symbols[id];
+            if sym.kind == Kind::Class {
+                return (!writes.contains_key(&id)).then_some(id);
+            }
+            let vals = writes.get(&id)?;
+            let mut class = None;
+            for &val in vals {
+                let mut rhs = val?;
+                let new = !py && text(rhs) == "new";
+                if new {
+                    rhs += 1;
+                }
+                let ctor = if (py || new) && text(rhs + 1) == "(" {
+                    let end = *f.mate.get(rhs + 1)? as usize;
+                    if end == NONE as usize || !Self::expression_ends(s, end + 1) {
+                        return None;
+                    }
+                    Self::direct_constructor(s, rhs, writes)?
+                } else if !py && new && Self::expression_ends(s, rhs + 1) {
+                    Self::direct_constructor(s, rhs, writes)?
+                } else if !new && Self::expression_ends(s, rhs + 1) {
+                    let alias = Self::plain_binding(s, rhs)?;
+                    // A class object and its instance are different
+                    // receivers; a bare class RHS isn't a construction proof.
+                    if f.symbols[alias].kind == Kind::Class {
+                        return None;
+                    }
+                    Self::receiver_class(s, alias, writes, cache, depth + 1)?
+                } else {
+                    return None;
+                };
+                if class.is_some_and(|old| old != ctor) {
+                    return None;
+                }
+                class = Some(ctor);
+            }
+            class
+        })();
+        cache.insert(id, result);
+        result
+    }
+
+    fn uncertain_dynamic_receiver(
+        s: &Source,
+        i: usize,
+        writes: &HashMap<usize, Vec<Option<usize>>>,
+        cache: &mut HashMap<usize, Option<usize>>,
+    ) -> bool {
+        let f = &s.file;
+        if i < 2 || !member_op(f.lang, f.text(&s.text, i - 1)) {
+            return false;
+        }
+        let receiver = i - 2;
+        let recv = f.text(&s.text, receiver);
+        if recv == ")" {
+            let open = f.mate[receiver] as usize;
+            if f.lang == Lang::Python && open > 0 && open < receiver {
+                let callee = open - 1;
+                let spelling = f.text(&s.text, callee);
+                // Only veto our local class spelling when an ordinary
+                // lexical binding/shadowing makes the inference uncertain.
+                return f
+                    .named(spelling)
+                    .any(|id| f.symbols[id].kind == Kind::Class)
+                    && Self::direct_constructor(s, callee, writes).is_none();
+            }
+            return false;
+        }
+        let Some(id) = Self::plain_binding(s, receiver) else {
+            return false;
+        };
+        let sym = &f.symbols[id];
+        if sym.kind == Kind::Class {
+            return writes.contains_key(&id);
+        }
+        // No assignment evidence: parameters, static/import paths and
+        // receiver keywords continue using the pre-existing conservative
+        // resolver. Inferred initializer values, by contrast, are checked.
+        if !writes.contains_key(&id) || !sym.kind.is_value() {
+            return false;
+        }
+        match Self::receiver_class(s, id, writes, cache, 0) {
+            Some(class) => !sym.ty.is_empty() && sym.ty != f.symbols[class].name,
+            None => true,
+        }
+    }
+
+    fn python_identifiers_opaque(s: &Source) -> bool {
+        // Python normalizes identifiers (NFKC). The lightweight lexer
+        // currently uses raw spellings, so it cannot certify a complete
+        // edit in a file with non-ASCII identifier spellings. Ordinary
+        // Unicode text inside comments/strings is not an identifier.
+        s.file.lang == Lang::Python
+            && s.file.tokens.iter().enumerate().any(|(i, t)| {
+                matches!(t.kind, Tk::Ident | Tk::Op) && !s.file.text(&s.text, i).is_ascii()
+            })
+    }
+
+    fn python_restricted_name(name: &str) -> bool {
+        // No NFKC/XID implementation yet: do not emit unverifiable edits.
+        // Double underscores may denote language hooks or mangled names.
+        !name.is_ascii() || name.starts_with("__")
+    }
+
     /// Occurrences of the declarations `targets` in one file.
-    fn hits(&self, index: &Index, s: &Source, targets: &[Def], out: &mut Vec<Hit>) -> bool {
+    fn hits(
+        &self,
+        index: &Index,
+        s: &Source,
+        targets: &[Def],
+        out: &mut Vec<Hit>,
+        edit_proof: bool,
+    ) -> bool {
         let r = Resolver::new(index, s);
         let names: HashSet<&str> = targets
             .iter()
@@ -849,7 +1152,20 @@ impl Code {
             .map(|d| &*d.name)
             .collect();
         let is_target = |d: &Def| targets.iter().any(|t| t.same(d));
-        let mut complete = !c_rename::opaque_target_mention(s, targets, &names);
+        let mut complete = !c_rename::opaque_target_mention(s, targets, &names)
+            && (!edit_proof || !Self::python_identifiers_opaque(s));
+        let dynamic_members = edit_proof
+            && matches!(
+                s.file.lang,
+                Lang::Python | Lang::JS | Lang::Jsx | Lang::Html
+            )
+            && targets.iter().any(|d| {
+                d.symbol.as_ref().is_some_and(|sym| {
+                    matches!(sym.kind, Kind::Method | Kind::Field | Kind::Constructor)
+                })
+            });
+        let writes = dynamic_members.then(|| Self::receiver_writes(s));
+        let mut receiver_cache = HashMap::new();
         let mut c_hit_proof = None;
         // A constructor spelling belongs to the type being renamed, not
         // to a separate callable. The resolver has already linked the type
@@ -1002,6 +1318,20 @@ impl Code {
                 {
                     complete = false;
                 }
+                if edit_proof
+                    && s.file.lang == Lang::Php
+                    && !text.starts_with('$')
+                    && targets.iter().any(|d| {
+                        d.symbol.as_ref().is_some_and(|sym| {
+                            matches!(
+                                sym.kind,
+                                Kind::Function | Kind::Class | Kind::Interface | Kind::Enum
+                            ) && sym.name.eq_ignore_ascii_case(bare)
+                        })
+                    })
+                {
+                    complete = false;
+                }
                 continue;
             }
             if s.file.roles.get(&(i as u32)) == Some(&Role::Uncertain)
@@ -1011,6 +1341,11 @@ impl Code {
                 // No guessed reference location; block a partial rename.
                 complete = false;
                 continue;
+            }
+            if let Some(writes) = &writes {
+                if Self::uncertain_dynamic_receiver(s, i, writes, &mut receiver_cache) {
+                    complete = false;
+                }
             }
             let short = s.file.roles.get(&(i as u32)) == Some(&Role::Shorthand);
             let mut found = r.resolve(i);
@@ -1086,10 +1421,16 @@ impl Code {
     }
 
     /// Return partial results for navigation, but never use them for rename.
-    fn all_hits(&self, index: &Index, s: &Source, targets: &[Def]) -> (Vec<Hit>, bool) {
+    fn all_hits(
+        &self,
+        index: &Index,
+        s: &Source,
+        targets: &[Def],
+        edit_proof: bool,
+    ) -> (Vec<Hit>, bool) {
         let mut out = Vec::new();
         if targets.iter().all(|t| t.local) {
-            let complete = self.hits(index, s, targets, &mut out);
+            let complete = self.hits(index, s, targets, &mut out, edit_proof);
             return (out, complete);
         }
         let mut complete = true;
@@ -1101,7 +1442,7 @@ impl Code {
                 if scanned > MAX_MATCH_BYTES {
                     return (out, false);
                 }
-                complete &= self.hits(index, open, targets, &mut out);
+                complete &= self.hits(index, open, targets, &mut out, edit_proof);
                 if out.len() == MAX_HITS {
                     return (out, false);
                 }
@@ -1131,20 +1472,36 @@ impl Code {
                             && text.contains(t.name.trim_start_matches('@'))
                             || t.name.ends_with('=') && text.contains(t.name.trim_end_matches('=')))
             }) || e.lang == Lang::Php
-                && targets
-                    .iter()
-                    .any(|t| t.symbol.as_ref().is_some_and(|s| s.kind == Kind::Method))
+                && targets.iter().any(|t| {
+                    t.symbol.as_ref().is_some_and(|s| {
+                        s.kind == Kind::Method
+                            || edit_proof
+                                && matches!(
+                                    s.kind,
+                                    Kind::Function | Kind::Class | Kind::Interface | Kind::Enum
+                                )
+                    })
+                })
                 && {
                     // Closed-file prefilter must also retain case variants
                     // for the PHP member-use completeness veto above.
                     let folded = text.to_ascii_lowercase();
                     targets.iter().filter_map(|t| t.symbol.as_ref()).any(|t| {
-                        t.kind == Kind::Method && folded.contains(&t.name.to_ascii_lowercase())
+                        (t.kind == Kind::Method
+                            || edit_proof
+                                && matches!(
+                                    t.kind,
+                                    Kind::Function | Kind::Class | Kind::Interface | Kind::Enum
+                                ))
+                            && folded.contains(&t.name.to_ascii_lowercase())
                     })
                 };
-            if mentions {
+            // NFKC-equivalent spellings can exist without the literal old
+            // name. Do not drop a Python closed file from the proof solely
+            // because the raw spelling does not occur there.
+            if mentions || edit_proof && e.lang == Lang::Python && !text.is_ascii() {
                 if let Some(other) = Source::new(e.uri.clone(), e.lang, text) {
-                    complete &= self.hits(index, &other, targets, &mut out);
+                    complete &= self.hits(index, &other, targets, &mut out, edit_proof);
                     if out.len() == MAX_HITS {
                         return (out, false);
                     }
@@ -1175,7 +1532,7 @@ impl Code {
             return json!([]);
         }
         let declarations = params["context"]["includeDeclaration"] != false;
-        self.all_hits(&index, s, &targets)
+        self.all_hits(&index, s, &targets, false)
             .0
             .into_iter()
             .filter(|h| declarations || !h.declares)
@@ -1187,7 +1544,7 @@ impl Code {
         let index = self.shared.lock();
         let targets = self.targets(&index, s, at.offset(s));
         let mut hits = Vec::new();
-        self.hits(&index, s, &targets, &mut hits);
+        self.hits(&index, s, &targets, &mut hits, false);
         hits.into_iter()
             .map(|h| json!({"range":span(h.range),"kind":if h.writes {3} else {2}}))
             .collect()
@@ -1540,6 +1897,13 @@ impl Code {
         let index = self.shared.wait(SCAN_WAIT);
         let targets = self.rename_targets(&index, s, offset);
         if targets.is_empty()
+            || s.file.lang == Lang::Python
+                && (Self::python_identifiers_opaque(s)
+                    || targets.iter().any(|t| {
+                        t.symbol
+                            .as_ref()
+                            .is_some_and(|d| Self::python_restricted_name(&d.name))
+                    }))
             || targets.iter().any(|t| Self::fixed(t).is_some())
             || Self::incomplete_dynamic_rename(&index, s, &targets)
             || Self::incomplete_css_selector_rename(&index, s, &targets)
@@ -1548,6 +1912,24 @@ impl Code {
             return Value::Null;
         }
         let i = s.file.token_at(offset).unwrap();
+        if matches!(
+            s.file.lang,
+            Lang::Python | Lang::JS | Lang::Jsx | Lang::Html
+        ) && targets.iter().any(|d| {
+            d.symbol.as_ref().is_some_and(|sym| {
+                matches!(sym.kind, Kind::Method | Kind::Field | Kind::Constructor)
+            })
+        }) && i > 1
+            && member_op(s.file.lang, s.file.text(&s.text, i - 1))
+            && Self::uncertain_dynamic_receiver(
+                s,
+                i,
+                &Self::receiver_writes(s),
+                &mut HashMap::new(),
+            )
+        {
+            return Value::Null;
+        }
         let t = s.file.tokens[i];
         let text = s.file.text(&s.text, i);
         let skip = (text.len() - bare(s.file.lang, text).len()) as u32;
@@ -1566,6 +1948,11 @@ impl Code {
         let new = bare(lang, new);
         if new.len() > 1024 {
             return Err((INVALID, "Rename name exceeds byte limit".into()));
+        }
+        if lang == Lang::Python
+            && (Self::python_restricted_name(new) || Self::python_identifiers_opaque(s))
+        {
+            return fail("Python識別子の同一性を確認できないため、名前を変更しません".into());
         }
         if lang == Lang::Bash && Self::bash_reserved_name(new) {
             return fail("Bashの予約済み変数名は名前変更できません".into());
@@ -1597,6 +1984,15 @@ impl Code {
                     .into(),
             );
         }
+        if lang == Lang::Python
+            && targets.iter().any(|t| {
+                t.symbol
+                    .as_ref()
+                    .is_some_and(|d| Self::python_restricted_name(&d.name))
+            })
+        {
+            return fail("Pythonの特殊名や正規化が必要な名前は変更しません".into());
+        }
         if let Some(reason) = targets.iter().find_map(Self::fixed) {
             return fail(reason);
         }
@@ -1615,6 +2011,13 @@ impl Code {
         }
         let first = targets[0].symbol.as_ref().unwrap();
         let old = &*first.name;
+        if lang == Lang::Bash && first.kind.is_value() && !new.is_ascii()
+            || lang == Lang::Java
+                && first.kind.is_type()
+                && matches!(new, "record" | "var" | "yield" | "sealed" | "permits")
+        {
+            return fail(format!("「{new}」は名前として使えません"));
+        }
         if targets
             .iter()
             .any(|t| t.symbol.as_ref().unwrap().name != first.name)
@@ -1713,7 +2116,7 @@ impl Code {
                 "パッケージを特定できないGoファイルがあるため、名前を変更できません".into(),
             );
         }
-        let (hits, complete) = self.all_hits(&index, s, &targets);
+        let (hits, complete) = self.all_hits(&index, s, &targets, true);
         if !complete {
             return fail(
                 "ファイルの変更や索引の上限により全体を確認できないため、名前を変更できません"
@@ -1821,7 +2224,9 @@ impl Code {
         };
         let start = |c| lex::ident_start(c) || extra.contains(c);
         let part = |c| lex::ident_part(c) || extra.contains(c);
-        if keywords(lang).contains(&old) {
+        if keywords(lang).contains(&old)
+            || lang == Lang::Python && Self::python_restricted_name(old)
+        {
             return fail("ここには名前を変更できるものがありません".into());
         }
         if !new.starts_with(start) || !new.chars().all(part) || keywords(lang).contains(&new) {
@@ -1871,6 +2276,82 @@ impl Code {
     /// Do not silently leave externally visible argument labels unchanged.
     /// The current index does not store cross-file parameter declarations.
     fn untracked_named_parameter(&self, index: &Index, s: &Source, targets: &[Def]) -> bool {
+        if s.file.lang == Lang::Python {
+            let f = &s.file;
+            let r = Resolver::new(index, s);
+            for target in targets {
+                let Some(param) = target
+                    .symbol
+                    .as_ref()
+                    .filter(|p| p.kind == Kind::Parameter && target.key == s.key)
+                else {
+                    continue;
+                };
+                let Some(owner) = f.symbols.iter().find(|o| {
+                    o.kind.is_callable()
+                        && o.args
+                            .is_some_and(|a| a.0 <= param.at.0 && param.at.1 <= a.1)
+                }) else {
+                    continue;
+                };
+                if matches!(
+                    f.scopes[owner.scope as usize].kind,
+                    ScopeKind::File | ScopeKind::Type
+                ) && (!index.ready()
+                    || index.truncated
+                    || index.has_unanalyzed_open()
+                    || r.related().any(|(key, _)| key != &s.key))
+                {
+                    return true;
+                }
+                let name = if owner.name.as_ref() == "__init__" {
+                    &owner.container
+                } else {
+                    &owner.name
+                };
+                for (i, t) in f.tokens.iter().enumerate() {
+                    let text = f.text(&s.text, i);
+                    if owner.args.is_some_and(|a| a.0 <= t.start && t.end <= a.1) {
+                        continue;
+                    }
+                    if text == "**" && i > 0 && matches!(f.text(&s.text, i - 1), "(" | ",") {
+                        return true; // a dictionary can supply labels invisibly
+                    }
+                    if t.kind != Tk::Ident {
+                        continue;
+                    }
+                    if text == name.as_ref()
+                        && f.declaration(i).is_none()
+                        && f.text(&s.text, i + 1) != "("
+                        && f.roles.get(&(i as u32)) != Some(&Role::Type)
+                    {
+                        let found = r.resolve(i);
+                        if !found.certain
+                            || found.defs.iter().any(|d| {
+                                d.key == s.key
+                                    && d.symbol.as_ref().is_some_and(|o| {
+                                        o.at == owner.at
+                                            || owner.name.as_ref() == "__init__"
+                                                && o.name == *name
+                                                && o.kind == Kind::Class
+                                    })
+                            })
+                        {
+                            return true;
+                        }
+                    }
+                    if text == param.name.as_ref()
+                        && f.roles.get(&(i as u32)) == Some(&Role::Member)
+                    {
+                        let found = r.resolve(i);
+                        if found.defs.is_empty() || !found.certain {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
         if !matches!(s.file.lang, Lang::Swift | Lang::Kotlin) {
             return false;
         }
@@ -2082,7 +2563,20 @@ impl Code {
         for t in targets.iter().filter(|t| !t.local) {
             let symbol = t.symbol.as_ref()?;
             let e = index.entries.get(&t.key)?;
-            let same_name = |o: &Symbol| *o.name == *new && o.container == symbol.container;
+            let same_name = |o: &Symbol| {
+                o.container == symbol.container
+                    && (*o.name == *new
+                        || e.lang == Lang::Php
+                            && matches!(
+                                symbol.kind,
+                                Kind::Method
+                                    | Kind::Function
+                                    | Kind::Class
+                                    | Kind::Interface
+                                    | Kind::Enum
+                            )
+                            && o.name.eq_ignore_ascii_case(new))
+            };
             if e.symbols.iter().any(same_name) {
                 return taken();
             }
@@ -3685,5 +4179,150 @@ mod local_pull_cache_tests {
         let fresh = Source::new("untitled:fresh".into(), Lang::Rust, bad.into()).unwrap();
         assert_eq!(c.local_semantic(&fresh, true).len(), 1);
         assert_eq!(c.local_pull.borrow().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod rename_soundness_regression {
+    use crate::code::testing::Project;
+
+    #[test]
+    fn dynamic_members_refuse_unproven_bindings() {
+        let py = "class A:\n    def m(self): return 1\nclass B:\n    def m(self): return 2\n";
+        let js = "class A { m(){return 1} } class B { m(){return 2} }\n";
+        for (file, base, tail) in [
+            ("a.py", py, "A = B\nobj = A()\nobj.§m()"),
+            ("a.py", py, "obj: A = B()\nobj.§m()"),
+            ("a.py", py, "def A(): return B()\nobj=A()\nobj.§m()"),
+            ("a.py", py, "obj=A()\n(obj, x)=(B(), 1)\nobj.§m()"),
+            (
+                "a.py",
+                py,
+                "obj=A()\ndef f():\n    global obj\n    obj=B()\nf()\nobj.§m()",
+            ),
+            ("a.py", py, "obj=A()\nfor obj in [B()]: pass\nobj.§m()"),
+            ("a.js", js, "let obj=new A(); [obj]=[new B()]; obj.§m()"),
+            ("a.py", py, "obj: A = A()\nobj = B()\nobj.§m()"),
+            (
+                "a.py",
+                py,
+                "def f():\n    def A(): return B()\n    obj = A()\n    obj.§m()",
+            ),
+            ("a.js", js, "let obj = new A(); obj = new B(); obj.§m()"),
+            (
+                "a.js",
+                js,
+                "let obj=new A(); obj=new B(); const copy=obj; copy.§m()",
+            ),
+            (
+                "a.js",
+                js,
+                "let obj=new A(); function swap(){obj=new B()} swap(); obj.§m()",
+            ),
+            ("a.ts", js, "let obj:A = new A(); obj=new B(); obj.§m()"),
+        ] {
+            let from_use = format!("{base}{tail}");
+            let from_decl = from_use.replace('§', "").replacen("def m(", "def §m(", 1);
+            let from_decl = if file.ends_with(".py") {
+                from_decl
+            } else {
+                from_decl.replacen(" m(){", " §m(){", 1)
+            };
+            for src in [&from_use, &from_decl] {
+                let result = Project::new(&[(file, src)]).rename("fresh");
+                assert!(result.is_err(), "{file}: {src}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn python_names_and_labels_require_proven_edits() {
+        for (src, name) in [
+            ("§K=42\nprint(K)", "fresh"),
+            ("K=42\n§other=3\nprint(K,other)", "K"),
+            ("§value=42\nprint(value)", "a²"),
+            ("§value=42\nprint(value)", "__debug__"),
+            (
+                "def func(§value): return value\nalias=func\nprint(alias(value=42))",
+                "fresh",
+            ),
+            (
+                "def func(§value): return value\nprint(func(**{'value':42}))",
+                "fresh",
+            ),
+            (
+                "class A:\n    def §__init__(self, x): self.x=x\nA(1)",
+                "fresh",
+            ),
+            (
+                "class A:\n    def §__len__(self): return 1\nlen(A())",
+                "fresh",
+            ),
+            (
+                "class A:\n    def §__private(self): return 1\nA()._A__private()",
+                "fresh",
+            ),
+        ] {
+            let result = Project::new(&[("a.py", src)]).rename(name);
+            assert!(result.is_err(), "{src}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn python_js_direct_member_and_argument_rename_still_work() {
+        for (file, src, want) in [
+            (
+                "a.py",
+                "class A:\n    def §m(self): return 1\nobj=A()\nobj.m()",
+                "class A:\n    def fresh(self): return 1\nobj=A()\nobj.fresh()",
+            ),
+            (
+                "a.py",
+                "def func(§value): return value\nfunc(value=42)",
+                "def func(fresh): return fresh\nfunc(fresh=42)",
+            ),
+            (
+                "a.js",
+                "class A { §m(){return 1} } const a=new A(); a.m()",
+                "class A { fresh(){return 1} } const a=new A(); a.fresh()",
+            ),
+            (
+                "a.js",
+                "class A { §m(){return 1} } let a=new A(); a=new A(); a.m()",
+                "class A { fresh(){return 1} } let a=new A(); a=new A(); a.fresh()",
+            ),
+        ] {
+            assert_eq!(
+                Project::new(&[(file, src)]).rename("fresh").unwrap(),
+                [want],
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn further_identifier_and_binding_controls() {
+        for (file, src, name) in [
+            ("a.php", "<?php function §Maker(){return 1;} echo maker();", "Fresh"),
+            ("a.php", "<?php function Foo(){return 1;} function §Bar(){return 2;} echo Bar();", "foo"),
+            ("a.java", "class §A {}", "record"),
+            ("a.sh", "§value=1\necho $value\n", "café"),
+            ("a.py", "class A:\n    def m(self, §value): return value\na=A()\nalias=a.m\nalias(value=42)", "fresh"),
+        ] {
+            let result = Project::new(&[(file, src)]).rename(name);
+            assert!(result.is_err(), "{src}: {result:?}");
+        }
+        let p = Project::new(&[
+            ("a.py", "def func(§value): return value"),
+            ("b.py", "from a import func as alias\nalias(value=42)"),
+        ]);
+        assert!(p.rename("fresh").is_err());
+        for (file, src, want) in [
+            ("a.php", "<?php function §Maker(){return 1;} echo Maker();", "<?php function Fresh(){return 1;} echo Fresh();"),
+            ("a.py", "class a:\n    def §m(self): return 1\nobj=a()\nobj.m()", "class a:\n    def Fresh(self): return 1\nobj=a()\nobj.Fresh()"),
+            ("a.js", "class A { §m(){return 1} } class B { m(){return 2} } let obj=new A(); function f(){let obj=new B(); obj.m()} obj.m()", "class A { Fresh(){return 1} } class B { m(){return 2} } let obj=new A(); function f(){let obj=new B(); obj.m()} obj.Fresh()"),
+        ] {
+            assert_eq!(Project::new(&[(file, src)]).rename("Fresh").unwrap(), [want], "{src}");
+        }
     }
 }

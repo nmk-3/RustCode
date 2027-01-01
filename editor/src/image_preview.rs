@@ -30,6 +30,8 @@ struct Stamp {
     modified: Option<SystemTime>,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: Option<crate::document::ReadIdentity>,
 }
 impl Stamp {
     fn from_metadata(metadata: fs::Metadata) -> Option<Self> {
@@ -40,9 +42,26 @@ impl Stamp {
             bytes: metadata.len(), modified: metadata.modified().ok(),
             #[cfg(unix)]
             identity: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(windows)]
+            identity: None,
         })
     }
+    fn from_file(file: &fs::File) -> std::io::Result<Option<Self>> {
+        let stamp = Self::from_metadata(file.metadata()?);
+        // Windows length/mtime alone cannot distinguish a normal replacement
+        // preserving its timestamps. Reuse the editor's read-only native ID
+        // and change-time probe from the same open file handle.
+        #[cfg(windows)]
+        let stamp = stamp.map(|mut stamp| {
+            stamp.identity = crate::document::read_file_identity(file);
+            stamp
+        });
+        Ok(stamp)
+    }
     fn path(path: &Path) -> Option<Self> {
+        #[cfg(windows)]
+        return Self::from_file(&crate::document::open_regular(path).ok()?).ok().flatten();
+        #[cfg(not(windows))]
         fs::metadata(path).ok().and_then(Self::from_metadata)
     }
 }
@@ -83,7 +102,7 @@ fn decode(path: &Path, gpu_side: u32, cancel: &AtomicBool) -> (Option<Stamp>, Re
         if cancel.load(Ordering::Relaxed) { return Err(Failure::Cancelled); }
         let format = format(path).ok_or(Failure::Invalid)?;
         let mut file = crate::document::open_regular(path).map_err(Failure::Io)?;
-        let before = Stamp::from_metadata(file.metadata().map_err(Failure::Io)?).ok_or(Failure::Invalid)?;
+        let before = Stamp::from_file(&file).map_err(Failure::Io)?.ok_or(Failure::Invalid)?;
         stamp = Some(before.clone());
         if before.bytes > MAX_ENCODED { return Err(Failure::TooLarge); }
         // Never trust just metadata: a growing file still cannot exceed the budget.
@@ -97,7 +116,7 @@ fn decode(path: &Path, gpu_side: u32, cancel: &AtomicBool) -> (Option<Stamp>, Re
             bytes.extend_from_slice(&buffer[..n]);
         }
         if before.bytes != bytes.len() as u64
-            || Stamp::from_metadata(file.metadata().map_err(Failure::Io)?).as_ref() != Some(&before)
+            || Stamp::from_file(&file).map_err(Failure::Io)?.as_ref() != Some(&before)
             || Stamp::path(path).as_ref() != Some(&before) {
             return Err(Failure::Changed);
         }
@@ -379,6 +398,52 @@ mod tests {
         previews.retain(|_| false);
         assert!(previews.entries.is_empty());
         assert!(previews.pending.is_none());
+    }
+
+    #[test]
+    fn raster_replacement_with_same_length_and_mtime_invalidates_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("picture.bmp");
+        let replacement = temp.path().join("replacement.bmp");
+        let old_color = [240, 30, 10];
+        let new_color = [10, 30, 240];
+        for (name, color) in [(&path, old_color), (&replacement, new_color)] {
+            image::RgbImage::from_pixel(4, 4, image::Rgb(color)).save(name).unwrap();
+        }
+        let before = Stamp::path(&path).unwrap();
+        #[cfg(windows)]
+        if before.identity.is_none() || Stamp::path(&replacement).unwrap().identity.is_none() {
+            // This optional native identity is unavailable on some filesystems.
+            // The ordinary length/mtime test still covers their fallback.
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut previews = ImagePreviews::default();
+        let settle = |previews: &mut ImagePreviews| {
+            for _ in 0..100 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| previews.ensure(&path, ui.ctx()));
+                output.textures_delta.clear();
+                if previews.entries.get(&path).is_some_and(|e| e.ready.is_some()) { return; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("preview worker did not finish");
+        };
+        settle(&mut previews);
+        let generation = previews.entries[&path].generation;
+        assert!(previews.entries[&path].ready.as_ref().unwrap().is_ok());
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::OpenOptions::new().write(true).open(&replacement).unwrap().set_modified(time).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let after = Stamp::path(&path).unwrap();
+        assert_eq!((after.bytes, after.modified), (before.bytes, before.modified));
+        assert_ne!(after, before);
+        assert!(previews.invalidate_changed());
+        settle(&mut previews);
+        assert_ne!(previews.entries[&path].generation, generation);
+        assert!(previews.entries[&path].ready.as_ref().unwrap().is_ok());
+        assert_eq!(decode(&path, MAX_SIDE, &AtomicBool::new(false)).1.unwrap().image.pixels()[0],
+            egui::Color32::from_rgb(new_color[0], new_color[1], new_color[2]));
     }
 
     #[test]

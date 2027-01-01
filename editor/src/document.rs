@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use encoding_rs::SHIFT_JIS;
 
@@ -20,6 +20,8 @@ mod linux_metadata;
 mod windows_save;
 #[cfg(windows)]
 use windows_save::{RecoveryIdentity, SaveTarget, verify_temp_identity};
+#[cfg(windows)]
+pub(crate) use windows_save::{ReadIdentity, read_identity as read_file_identity};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Encoding {
@@ -171,6 +173,39 @@ fn next_revision() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A retained buffer whose on-disk copy could not be confirmed. Missing is
+/// distinguished from access errors and a non-regular replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryNeeded {
+    Missing,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskObservation {
+    Present(Option<DiskStamp>),
+    Missing,
+    Unavailable,
+}
+
+const MISSING_SETTLE: Duration = Duration::from_millis(200);
+
+fn observe_disk(path: &Path) -> DiskObservation {
+    match path.metadata() {
+        Ok(metadata) if metadata.is_file() => DiskObservation::Present(metadata.modified().ok().map(|time| (time, metadata.len()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => DiskObservation::Missing,
+        _ => DiskObservation::Unavailable,
+    }
+}
+
+/// The original version approved by the editor, or an explicit creation of
+/// a missing path. Passing it into the actual replacement prevents a newer
+/// outside version from becoming the save transaction's initial baseline.
+pub(crate) enum SaveExpectation {
+    Existing { physical: PathBuf, digest: [u8; 32] },
+    Missing,
+}
+
 pub struct Document {
     /// セッション内で一意。egui の Id(カーソルや undo の保存先)に使う。
     pub id: u64,
@@ -183,8 +218,10 @@ pub struct Document {
     saved_text: Arc<String>,
     pub encoding: Encoding,
     pub crlf: bool,
-    /// 保存されている文字コードと改行。削除されたファイルは None。
+    /// 保存されている文字コードと改行。
     saved_format: Option<(Encoding, bool)>,
+    recovery_needed: Option<RecoveryNeeded>,
+    missing_since: Option<Instant>,
     /// 利用者が選んだ字下げ (空白か, 幅)。None なら内容から判定する。
     pub indent_override: Option<(bool, usize)>,
     /// 利用者が選んだ言語(色分けとコメントの形)。None なら拡張子から判定する。
@@ -246,6 +283,8 @@ impl Document {
             encoding: Encoding::Utf8,
             crlf: cfg!(windows),
             saved_format: Some((Encoding::Utf8, cfg!(windows))),
+            recovery_needed: None,
+            missing_since: None,
             indent_override: None,
             language: None,
             disk_stamp: None,
@@ -303,6 +342,8 @@ impl Document {
             encoding,
             crlf,
             saved_format: Some((encoding, crlf)),
+            recovery_needed: None,
+            missing_since: None,
             indent_override: None,
             language: None,
             disk_stamp: stamp,
@@ -328,7 +369,7 @@ impl Document {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.text != *self.saved_text || Some((self.encoding, self.crlf)) != self.saved_format
+        self.recovery_needed.is_some() || self.text != *self.saved_text || Some((self.encoding, self.crlf)) != self.saved_format
     }
 
     /// 保存に使う改行を変える。ファイルへの反映は次の保存のとき。
@@ -359,14 +400,19 @@ impl Document {
         self.display_name().into_owned()
     }
 
+    #[cfg(test)]
     pub fn save_to(&mut self, path: &Path) -> io::Result<()> {
+        self.save_to_expected(path, None)
+    }
+
+    pub(crate) fn save_to_expected(&mut self, path: &Path, expectation: Option<&SaveExpectation>) -> io::Result<()> {
         let bytes = self.to_bytes()?;
         // Keep the original and the dirty buffer intact if the encoded file could not be reopened.
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(io::Error::new(io::ErrorKind::FileTooLarge,
                 t("The encoded document exceeds 8 MiB. Use Save As to export a copy to a new file.").into_owned()));
         }
-        write_file_with_encoding(path, &bytes, Some(self.encoding), MAX_FILE_BYTES, Some(&self.failed_recoveries), create_temp, replace_file)?;
+        write_file_with_expectation(path, &bytes, Some(self.encoding), MAX_FILE_BYTES, Some(&self.failed_recoveries), expectation, create_temp, replace_file)?;
         let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
         // 保存に失敗したときは元の対応を残す。別の文字コードに変えたら引き継がない。
         if self.encoding != Encoding::ShiftJis {
@@ -378,6 +424,8 @@ impl Document {
         self.lsp_source = path.canonicalize().ok();
         update_snapshot(&mut self.saved_text, &self.text, &self.seen_text);
         self.saved_format = Some((self.encoding, self.crlf));
+        self.recovery_needed = None;
+        self.missing_since = None;
         self.disk_stamp = disk_stamp(path);
         self.disk_digest = Some(digest);
         Ok(())
@@ -475,11 +523,8 @@ impl Document {
     }
 
     /// このエディター以外がファイルを書き換えたか。
-    pub fn changed_on_disk(&self) -> bool {
-        match &self.path {
-            Some(p) => disk_stamp(p).is_some_and(|now| Some(now) != self.disk_stamp),
-            None => false,
-        }
+    fn changed_on_disk(&self, observed: DiskObservation) -> bool {
+        matches!(observed, DiskObservation::Present(Some(now)) if Some(now) != self.disk_stamp)
     }
 
     /// Leave ordinary redraw/refresh metadata-only. Before overwriting, check raw bytes even if
@@ -490,17 +535,86 @@ impl Document {
             Ok(metadata) => metadata,
             Err(error) => return error.kind() != io::ErrorKind::NotFound,
         };
-        if metadata.modified().ok().map(|time| (time, metadata.len())) != self.disk_stamp {
+        if self.recovery_needed.is_some() || metadata.modified().ok().map(|time| (time, metadata.len())) != self.disk_stamp {
             return true;
         }
         let Some(expected) = self.disk_digest.as_ref() else { return true };
         !disk_content_digest(path).is_ok_and(|digest| digest.as_slice() == expected.as_ref())
     }
 
+    pub(crate) fn recovery_needed(&self) -> bool {
+        self.recovery_needed.is_some()
+    }
+
+    pub(crate) fn expected_existing_save(&self, path: &Path) -> io::Result<SaveExpectation> {
+        let digest = self.disk_digest.as_ref().ok_or_else(save_changed)?;
+        Ok(SaveExpectation::Existing {
+            physical: path.canonicalize()?,
+            digest: digest.as_ref().try_into().expect("SHA-256 has 32 bytes"),
+        })
+    }
+
+    pub(crate) fn expected_save(&self, path: &Path) -> io::Result<SaveExpectation> {
+        match observe_disk(path) {
+            DiskObservation::Missing => Ok(SaveExpectation::Missing),
+            DiskObservation::Present(_) => self.expected_existing_save(path),
+            DiskObservation::Unavailable => Err(save_changed()),
+        }
+    }
+
+    /// Probe only when the final tab/window is about to discard this buffer.
+    /// Uncertain availability calls for confirmation too, not a claim of
+    /// deletion. Unlike ordinary redraw this deliberately checks fresh metadata.
+    pub(crate) fn protect_before_close(&mut self) {
+        if self.recovery_needed.is_some() { return; }
+        let Some(path) = &self.path else { return };
+        self.recovery_needed = match observe_disk(path) {
+            DiskObservation::Present(_) => None,
+            DiskObservation::Missing => Some(RecoveryNeeded::Missing),
+            DiskObservation::Unavailable => Some(RecoveryNeeded::Unavailable),
+        };
+        if self.recovery_needed.is_some() { self.missing_since = None; }
+    }
+
+    /// A watcher observation of NotFound may be the gap during an atomic
+    /// replacement. Only a second observation after settling commits to
+    /// recovery. Failed metadata for other reasons never implies deletion.
+    fn observe_availability(&mut self, now: Instant, observed: DiskObservation) {
+        if self.recovery_needed.is_some() { return; }
+        match observed {
+            DiskObservation::Missing => {
+                let since = *self.missing_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= MISSING_SETTLE {
+                    self.recovery_needed = Some(RecoveryNeeded::Missing);
+                    self.missing_since = None;
+                }
+            }
+            _ => self.missing_since = None,
+        }
+    }
+
+    pub(crate) fn missing_recheck_after(&self, now: Instant) -> Option<Duration> {
+        self.missing_since.map(|since| MISSING_SETTLE.saturating_sub(now.saturating_duration_since(since)))
+    }
+
+    /// Follow an intentional Explorer rename without inheriting a transient
+    /// missing observation for the old path. Confirmed recovery remains.
+    pub(crate) fn renamed_path(&mut self, path: PathBuf) {
+        self.path = Some(path);
+        self.missing_since = None;
+    }
+
     /// 未編集のドキュメントをディスクの内容に更新する。読み直したら true。
     pub fn reload_if_clean(&mut self) -> bool {
-        // 読めない(消えた、書き込み中など)場合は、今の内容を残す。
-        !self.is_dirty() && self.changed_on_disk() && self.reload().is_ok()
+        let Some(path) = &self.path else { return false };
+        let observed = observe_disk(path);
+        let was_recovery = self.recovery_needed();
+        self.observe_availability(Instant::now(), observed);
+        // Once recovery is required, a new file appearing at the old path
+        // cannot silently replace the retained buffer.
+        if !was_recovery && self.recovery_needed() { return true; }
+        !self.is_dirty() && self.changed_on_disk(observed)
+            && self.reload().is_ok()
     }
 
     /// 未保存の変更があっても、ディスクの内容に置き換える。
@@ -531,9 +645,8 @@ impl Document {
 
     /// ディスク上のファイルが削除されたときに、未保存扱いにする。
     pub fn mark_unsaved(&mut self) {
-        self.saved_format = None;
-        self.disk_stamp = None;
-        self.disk_digest = None;
+        self.recovery_needed = Some(RecoveryNeeded::Missing);
+        self.missing_since = None;
     }
 }
 
@@ -598,6 +711,24 @@ fn write_file_with_encoding(
     create: impl FnOnce(&Path) -> io::Result<(PathBuf, std::fs::File)>,
     replace: impl FnOnce(&Path, &Path, &dyn Fn() -> io::Result<()>, &dyn Fn()) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_file_with_expectation(requested, bytes, _encoding, _content_limit, recoveries, None, create, replace)
+}
+
+fn save_changed() -> io::Error {
+    io::Error::other(t("The file changed during save").into_owned())
+}
+
+#[allow(clippy::too_many_arguments)] // Keep the existing save I/O seams and expected version explicit.
+fn write_file_with_expectation(
+    requested: &Path,
+    bytes: &[u8],
+    _encoding: Option<Encoding>,
+    _content_limit: u64,
+    recoveries: Option<&RefCell<Vec<Recovery>>>,
+    expectation: Option<&SaveExpectation>,
+    create: impl FnOnce(&Path) -> io::Result<(PathBuf, std::fs::File)>,
+    replace: impl FnOnce(&Path, &Path, &dyn Fn() -> io::Result<()>, &dyn Fn()) -> io::Result<()>,
+) -> io::Result<()> {
     // Resolve an existing symlink to its target. Merely failing to resolve a path does not
     // establish that it is safe to open that path with truncate(true).
     let existing = match requested.canonicalize() {
@@ -605,11 +736,34 @@ fn write_file_with_encoding(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
+    match expectation {
+        Some(SaveExpectation::Missing) if existing.is_some() => return Err(save_changed()),
+        Some(SaveExpectation::Existing { physical, .. }) if existing.as_deref() != Some(physical.as_path()) => return Err(save_changed()),
+        _ => {}
+    }
     let path = existing.as_deref().unwrap_or(requested);
     #[cfg(unix)]
     let original = existing.as_deref().map(|p| SaveTarget::open(p, _encoding.map(|_| _content_limit))).transpose()?;
     #[cfg(windows)]
     let original = RefCell::new(existing.as_deref().map(|p| SaveTarget::open(p, _content_limit)).transpose()?);
+    if let Some(SaveExpectation::Existing { digest, .. }) = expectation {
+        #[cfg(unix)]
+        {
+            let target = original.as_ref().ok_or_else(save_changed)?;
+            if target.content_digest.as_ref().map(|(d, _)| d) != Some(digest) { return Err(save_changed()); }
+            target.verify(requested, path)?;
+        }
+        #[cfg(windows)]
+        {
+            let held = original.borrow();
+            let target = held.as_ref().ok_or_else(save_changed)?;
+            target.verify(requested, path)?;
+            if disk_content_digest(path)? != *digest { return Err(save_changed()); }
+            target.verify(requested, path)?;
+        }
+        #[cfg(not(any(unix, windows)))]
+        if disk_content_digest(path)? != *digest { return Err(save_changed()); }
+    }
     #[cfg(not(any(unix, windows)))]
     if existing.is_some() && std::fs::metadata(path)?.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -1210,6 +1364,85 @@ mod tests {
     use crate::paths::TempDir;
 
     #[test]
+    fn missing_observations_settle_and_keep_original_format_and_digest() {
+        let dir = TempDir::new("missing-observation");
+        let path = dir.file("note.txt", "original");
+        let mut doc = Document::open(1, &path).unwrap();
+        let digest = doc.disk_digest.as_ref().unwrap().as_ref().to_vec();
+        let now = Instant::now();
+        // Establish that a transient absence and an access error do not make
+        // a clean document unsaved or start a confirmed-deletion recovery.
+        doc.observe_availability(now, DiskObservation::Missing);
+        assert!(!doc.is_dirty());
+        doc.observe_availability(now + MISSING_SETTLE / 2, DiskObservation::Unavailable);
+        assert!(!doc.is_dirty() && doc.missing_since.is_none());
+        doc.observe_availability(now + MISSING_SETTLE, DiskObservation::Missing);
+        doc.observe_availability(now + MISSING_SETTLE * 2, DiskObservation::Present(doc.disk_stamp));
+        assert!(!doc.is_dirty() && doc.missing_since.is_none());
+        doc.observe_availability(now + MISSING_SETTLE * 3, DiskObservation::Missing);
+        doc.observe_availability(now + MISSING_SETTLE * 4, DiskObservation::Missing);
+        assert!(doc.is_dirty() && doc.recovery_needed());
+        assert_eq!(doc.recovery_needed, Some(RecoveryNeeded::Missing));
+        assert_eq!(doc.text, "original");
+        assert_eq!(doc.disk_digest.as_ref().unwrap().as_ref(), digest.as_slice());
+        assert!(doc.saved_format.is_some());
+        // The path may reappear, but automatic reload may not discard recovery.
+        std::fs::write(&path, "replacement").unwrap();
+        assert!(!doc.reload_if_clean());
+        assert_eq!(doc.text, "original");
+        assert!(doc.conflict_before_save());
+        doc.reload().unwrap();
+        assert_eq!(doc.text, "replacement");
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn missing_and_unavailable_close_checks_preserve_the_buffer() {
+        let dir = TempDir::new("missing-before-close");
+        let path = dir.file("note.txt", "original");
+        let mut doc = Document::open(1, &path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        doc.protect_before_close();
+        assert_eq!(doc.recovery_needed, Some(RecoveryNeeded::Unavailable));
+        assert_eq!(doc.text, "original");
+        std::fs::remove_dir(&path).unwrap();
+        // A fresh document with the old path missing is detected on close.
+        let mut missing = Document::untitled(2, 1);
+        missing.path = Some(path);
+        missing.protect_before_close();
+        assert_eq!(missing.recovery_needed, Some(RecoveryNeeded::Missing));
+    }
+
+    #[test]
+    fn expected_save_refuses_later_versions_and_recreated_paths() {
+        let dir = TempDir::new("expected-save");
+        let path = dir.file("note.txt", "initial");
+        let mut doc = Document::open(1, &path).unwrap();
+        doc.text = "editor".into();
+        let expected = doc.expected_existing_save(&path).unwrap();
+        std::fs::write(&path, "outside").unwrap();
+        assert!(doc.save_to_expected(&path, Some(&expected)).is_err());
+        assert!(doc.is_dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "outside");
+        std::fs::remove_file(&path).unwrap();
+        assert!(doc.save_to_expected(&path, Some(&expected)).is_err());
+        assert!(!path.exists(), "an existing-version save must not create the file");
+        let missing = doc.expected_save(&path).unwrap();
+        std::fs::write(&path, "new file").unwrap();
+        assert!(doc.save_to_expected(&path, Some(&missing)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new file");
+        std::fs::remove_file(&path).unwrap();
+        doc.save_to_expected(&path, Some(&missing)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "editor");
+        assert!(!doc.is_dirty());
+        doc.text = "updated".into();
+        let expected = doc.expected_existing_save(&path).unwrap();
+        doc.save_to_expected(&path, Some(&expected)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "updated");
+    }
+
+    #[test]
     fn unchanged_line_edges_match_allocating_reference() {
         let texts = [
             "", "\n", "\r", "a", "a\n", "\na", "a\r\nb", "a\nb", "a\nb\n",
@@ -1395,7 +1628,7 @@ mod tests {
         doc.text = "new".into();
         doc.save_to(&path).unwrap();
         assert_eq!((std::fs::read_to_string(&path).unwrap().as_str(), entries()), ("new", 1));
-        assert!(!doc.changed_on_disk());
+        assert!(!doc.changed_on_disk(observe_disk(&path)));
 
         // 読み取り専用のファイルは書き換えず、一時ファイルも残さない。
         let mut permissions = std::fs::metadata(&path).unwrap().permissions();
@@ -1709,7 +1942,7 @@ mod tests {
         assert!(!doc.conflict_before_save());
         std::fs::write(&path, "new").unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
-        assert!(!doc.changed_on_disk());
+        assert!(!doc.changed_on_disk(observe_disk(&path)));
         assert!(doc.conflict_before_save());
         doc.reload().unwrap();
         assert!(!doc.conflict_before_save());
@@ -1748,7 +1981,7 @@ mod tests {
 
         doc.set_crlf(true);
         assert!(doc.is_dirty() && doc.revision != revision);
-        assert!(!doc.changed_on_disk(), "外で変更されたとは扱わない");
+        assert!(!doc.changed_on_disk(observe_disk(&path)), "外で変更されたとは扱わない");
         doc.set_crlf(false);
         assert!(!doc.is_dirty(), "元に戻せば未保存ではない");
 
@@ -1879,7 +2112,7 @@ mod regression_tests {
         let time = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::fs::write(&path, "ab").unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
-        assert!(doc.changed_on_disk());
+        assert!(doc.changed_on_disk(observe_disk(&path)));
     }
 }
 

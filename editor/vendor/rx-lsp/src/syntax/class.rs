@@ -86,6 +86,24 @@ impl Parser<'_> {
                 } else {
                     Some(last)
                 }
+            } else if c == '\\' && self.lang == Java && self.eat("Q") {
+                // Java quotes a sequence of individual literal atoms, not
+                // a character set. Only the first and last affect a range.
+                let Some((quoted, _)) = self.rest().split_once("\\E") else {
+                    return Err((open, "文字クラスを ] で閉じてください"));
+                };
+                self.at += quoted.len() + 2;
+                let mut chars = quoted.chars();
+                let Some(first) = chars.next() else {
+                    continue;
+                };
+                let last = chars.next_back();
+                if dash.is_some() {
+                    suffix = last.map(u32::from);
+                    Some(u32::from(first))
+                } else {
+                    Some(u32::from(last.unwrap_or(first)))
+                }
             } else if c == '\\' && matches!(self.lang, C | Bash) {
                 if !self.rest().starts_with(']') {
                     self.next();
@@ -110,7 +128,13 @@ impl Parser<'_> {
                     if a > b && !(matches!(self.lang, C | Cpp | Bash) && (a > 127 || b > 127)) {
                         return Err((pos, "文字範囲の開始文字が終了文字を超えています"));
                     }
-                } else if matches!(self.lang, Python | Java) || self.unicode {
+                } else if (matches!(self.lang, Python | Java) || self.unicode)
+                    // Named Unicode characters are single atoms; this parser
+                    // cannot resolve their value without a Unicode name table.
+                    && !(matches!(self.lang, Python | Java)
+                        && self.s[i..self.at].starts_with("\\N{"))
+                    && !(self.lang == Java && self.s[i..self.at].starts_with("\\c"))
+                {
                     return Err((pos, "文字範囲の端には単一の文字が必要です"));
                 }
                 previous = suffix;

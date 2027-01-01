@@ -209,6 +209,9 @@ impl Parser<'_> {
                 let Some((name, _)) = self.rest().split_once('}') else {
                     return Err((i, "Unicode 文字名を } で閉じてください"));
                 };
+                if name.is_empty() {
+                    return Err((i, "Unicode 文字名が空です"));
+                }
                 self.at += name.len() + 1;
                 return Ok(None);
             }
@@ -278,14 +281,20 @@ impl Parser<'_> {
             {
                 return Ok(self.next().map(|code| code as u32 % 32));
             }
-            'c' if self.unicode || self.lang == Java => {
+            // java.util.regex uses XOR 64 on the actual character, not
+            // the uppercase/modulo-32 convention of other engines.
+            'c' if self.lang == Java => {
+                let code = self.next().ok_or((i, invalid))?;
+                return Ok(code.is_ascii().then_some(u32::from(code) ^ 0x40));
+            }
+            'c' if self.unicode => {
                 let code = self.next().ok_or((i, invalid))?;
                 if self.unicode && !code.is_ascii_alphabetic() {
                     return Err((i, invalid));
                 }
                 return Ok(Some(code as u32 % 32));
             }
-            'a' if class && matches!(self.lang, Python | Java | Ruby) => '\x07',
+            'a' if class && matches!(self.lang, Python | Java | Ruby | Go | CSharp | Php) => '\x07',
             'e' if class && matches!(self.lang, Java | Ruby) => '\x1b',
             'n' => '\n',
             'r' => '\r',

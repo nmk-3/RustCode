@@ -120,7 +120,7 @@ pub(super) fn utf16_positions(capabilities: &Value, legacy: Option<&Value>) -> b
         && utf16(legacy)
 }
 
-pub fn initialize_params(root: &std::path::Path, options: Value, pull_diagnostics: bool) -> Value {
+pub fn initialize_params(root: &std::path::Path, options: Value, pull_diagnostics: bool, snippet_support: bool) -> Value {
     let uri = super::text::path_to_uri(root);
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut params = json!({
@@ -142,7 +142,7 @@ pub fn initialize_params(root: &std::path::Path, options: Value, pull_diagnostic
                 "completion": {
                     "contextSupport": true,
                     "completionItem": {
-                        "snippetSupport": true,
+                        "snippetSupport": snippet_support,
                         "insertReplaceSupport": true,
                         "labelDetailsSupport": true,
                         "deprecatedSupport": true,
@@ -421,13 +421,24 @@ fn completion_extra_edits(item: &Value, lines: &LineIndex, work: &mut usize) -> 
 }
 
 /// 1 つの候補。`resolvable` なら、後で詳しく聞くために元の形を残す。
+#[cfg(test)]
 pub fn completion_item(item: Value, lines: &LineIndex, resolvable: bool, asked: Option<Pos>) -> Option<CompletionItem> {
+    completion_item_with_snippets(item, lines, resolvable, asked, true)
+}
+
+pub(super) fn completion_item_with_snippets(item: Value, lines: &LineIndex, resolvable: bool, asked: Option<Pos>,
+    snippet_support: bool) -> Option<CompletionItem> {
     let mut work = MAX_COMPLETION_POSITION_WORK;
-    completion_item_bounded(item, lines, resolvable, asked, &mut work, None)
+    completion_item_bounded(item, lines, resolvable, asked, &mut work, None, snippet_support)
 }
 
 fn completion_item_bounded(item: Value, lines: &LineIndex, resolvable: bool, asked: Option<Pos>, work: &mut usize,
-    kotlin: Option<&super::kotlin::OfferContext<'_>>) -> Option<CompletionItem> {
+    kotlin: Option<&super::kotlin::OfferContext<'_>>, snippet_support: bool) -> Option<CompletionItem> {
+    // The external server was told we do not implement LSP snippet sessions.
+    // Reject the whole unsolicited snippet, including its additional edits.
+    if !snippet_support && item.get("insertTextFormat").is_some_and(|f| !f.is_null() && *f != 1) {
+        return None;
+    }
     let label = item["label"].as_str()?;
     let filter = item["filterText"].as_str().unwrap_or(label);
     let sort = item["sortText"].as_str().unwrap_or(label);
@@ -495,28 +506,33 @@ fn completion_item_bounded(item: Value, lines: &LineIndex, resolvable: bool, ask
 
 /// (候補, まだ続きがある)。
 pub fn completion(result: Value, lines: &LineIndex, resolvable: bool, asked: Pos) -> (Vec<CompletionItem>, bool) {
-    completion_with_kotlin(result,lines,resolvable,asked,None)
+    completion_with_kotlin(result,lines,resolvable,asked,None,true)
 }
 
 pub(super) fn completion_with_kotlin(result: Value, lines: &LineIndex, resolvable: bool, asked: Pos,
-    kotlin: Option<&super::kotlin::OfferContext<'_>>) -> (Vec<CompletionItem>, bool) {
-    let (items, incomplete) = match result {
-        Value::Array(items) => (items, false),
+    kotlin: Option<&super::kotlin::OfferContext<'_>>, snippet_support: bool) -> (Vec<CompletionItem>, bool) {
+    let (items, incomplete, unsupported_default_format) = match result {
+        Value::Array(items) => (items, false, false),
         Value::Object(mut map) => {
             let incomplete = map.get("isIncomplete") == Some(&Value::Bool(true));
+            // We do not request itemDefaults; even an unsolicited default must
+            // not turn a snippet into seemingly plain text.
+            let unsupported = map.get("itemDefaults").and_then(|d| d.get("insertTextFormat"))
+                .is_some_and(|f| !f.is_null() && *f != 1);
             match map.remove("items") {
-                Some(Value::Array(items)) => (items, incomplete),
-                _ => (Vec::new(), incomplete),
+                Some(Value::Array(items)) => (items, incomplete, unsupported),
+                _ => (Vec::new(), incomplete, unsupported),
             }
         }
-        _ => (Vec::new(), false),
+        _ => (Vec::new(), false, false),
     };
     // Keep a bounded server-ordered prefix, and do not reinterpret a local cap as
     // isIncomplete: that would invite repeated requests for the same oversized reply.
     let mut work = MAX_COMPLETION_POSITION_WORK;
     let mut found = Vec::new();
     for item in items.into_iter().take(MAX_COMPLETION_ITEMS) {
-        if let Some(item) = completion_item_bounded(item, lines, resolvable, Some(asked), &mut work, kotlin) {
+        if !snippet_support && unsupported_default_format && item["insertTextFormat"] != 1 { continue; }
+        if let Some(item) = completion_item_bounded(item, lines, resolvable, Some(asked), &mut work, kotlin, snippet_support) {
             found.push(item);
         }
         if work == 0 { break; }
