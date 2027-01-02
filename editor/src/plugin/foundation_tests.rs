@@ -441,7 +441,7 @@ fn dialog_answers_reach_the_callback_and_stop_with_the_plugin() {
     host.run_command("plugin.p.act", &ctx());
     host.load(&temp.plugins(), &BTreeSet::new());
     assert!(!host.scan_retry_pending(), "reload unexpectedly deferred on the scan lease");
-    assert_eq!(host.take_scan_error(), None, "reload failed");
+    assert_eq!(host.scan_error(), None, "reload failed");
     assert!(!host.has_dialog());
     assert!(host.next_delivery().is_none());
     assert_eq!(host.services.borrow().tasks.running(), 0);
@@ -620,4 +620,51 @@ fn user_shortcut_reservations_keep_plugin_bindings_and_labels_consistent() {
     host.reserve_user_shortcuts(Vec::new());
     assert_eq!(host.keybindings().len(), 1);
     assert_eq!(host.commands()[0].keybinding, "Ctrl+Alt+9");
+}
+
+
+#[test]
+fn blocked_plugin_settings_scan_is_reported_until_explicit_retry() {
+    let temp = TempDir::with_plugins();
+    temp.plugin("p", ACT, r#"fn act() { notify("ready"); }"#);
+    let settings = temp.data().join(SETTINGS_FILE);
+    // Simulate an ordinary unreadable/incomplete settings save in our
+    // temporary fixture, never in user data.
+    let incomplete = b"{";
+    std::fs::write(&settings, incomplete).unwrap();
+    let mut host = temp.host();
+    assert!(host.plugins.is_empty());
+    assert!(!host.scan_finished());
+    assert!(host.scan_error().is_some_and(|error| error.contains(SETTINGS_FILE)));
+    assert_eq!(std::fs::read(&settings).unwrap(), incomplete);
+    // Reading the status, such as a toast and later the Extensions panel,
+    // must not clear it or automatically replace the settings.
+    assert!(host.scan_error().is_some());
+    std::fs::write(&settings, "{}").unwrap();
+    host.load(&temp.plugins(), &BTreeSet::new());
+    assert!(host.scan_finished());
+    assert!(host.scan_error().is_none());
+    assert_eq!(host.run_command("plugin.p.act", &ctx()), [PluginEffect::Notify("ready".into())]);
+}
+
+#[test]
+fn blocked_plugin_recovery_scan_keeps_record_and_reports_retry() {
+    let temp = TempDir::with_plugins();
+    temp.plugin("p", ACT, r#"fn act() { notify("ready"); }"#);
+    // A directory at the recovery-record location represents a failed
+    // ordinary read, not a valid journal. It must never be removed by Reload.
+    let pending = temp.plugins().join(".rustcode-official-runtime").join("pending.json");
+    std::fs::create_dir_all(&pending).unwrap();
+    let mut host = temp.host();
+    assert!(host.plugins.is_empty());
+    assert!(!host.scan_finished());
+    assert!(host.scan_error().is_some());
+    assert!(pending.is_dir());
+    // Explicit fixture repair; the host must recover only through its
+    // original validated scan path on the next Reload.
+    std::fs::remove_dir(&pending).unwrap();
+    host.load(&temp.plugins(), &BTreeSet::new());
+    assert!(host.scan_finished());
+    assert!(host.scan_error().is_none());
+    assert_eq!(host.run_command("plugin.p.act", &ctx()), [PluginEffect::Notify("ready".into())]);
 }

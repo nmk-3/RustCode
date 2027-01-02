@@ -474,13 +474,36 @@ fn terminal_text(text: &str, modifiers: egui::Modifiers, mac: bool, output: &mut
     output.extend_from_slice(text.as_bytes());
 }
 
-/// フォーカス中のキー入力をシェルへ送る。
-fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selection>, preedit: &mut Preedit) {
-    let (events, modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
-    let (app_cursor, bracketed, rows) = {
-        let parser = session.parser();
-        let screen = parser.screen();
-        (screen.application_cursor(), screen.bracketed_paste(), screen.size().0)
+#[derive(Clone, Copy)]
+enum TerminalInputAction {
+    CopySelection,
+    RequestPaste,
+    ScrollPage(bool),
+}
+
+/// Translate an input frame, preserving event order. Tests can capture the
+/// bytes and actions without creating a shell or sending anything to a PTY.
+fn keyboard_input(events: Vec<Event>, frame_modifiers: egui::Modifiers, app_cursor: bool, bracketed: bool,
+    mac: bool, preedit: &mut Preedit, mut action: impl FnMut(TerminalInputAction) -> bool) -> Vec<u8> {
+    // An IME commit and its corresponding Enter can arrive in either order.
+    // Avoid submitting the terminal line in that ambiguous frame; a normal
+    // Enter in the following frame is unaffected. A bare CR/LF commit without
+    // composition is still ignored as text, leaving the ordinary key intact.
+    let composition = |text: &str| !text.is_empty() && text != "\r" && text != "\n";
+    let ime_frame = !preedit.text.is_empty() || events.iter().any(|event| match event {
+        Event::Ime(ImeEvent::Preedit { text, .. }) | Event::Ime(ImeEvent::Commit(text)) => composition(text),
+        _ => false,
+    });
+
+    // The frame-level snapshot is the final modifier state, not the state of
+    // earlier Text events. Native Text normally follows Key carrying its own
+    // modifiers. ModifiersChanged also covers text without a mapped key.
+    // When state before the first change is unknown, do not invent Alt.
+    let mut text_modifiers = if events.iter().any(|event|
+        matches!(event, Event::ModifiersChanged(_) | Event::WindowFocused(false))) {
+        egui::Modifiers::NONE
+    } else {
+        frame_modifiers
     };
     let mut output = Vec::new();
     let mut clipboard_key = None;
@@ -488,8 +511,14 @@ fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selec
         // The metadata is valid only for the very next event. It must
         // never attach an old key to an injected or unrelated Copy/Cut.
         let origin = next_clipboard_origin(&mut clipboard_key, &event);
+        match &event {
+            Event::ModifiersChanged(modifiers) | Event::Key { modifiers, .. }
+                | Event::ClipboardKey { modifiers, .. } => text_modifiers = *modifiers,
+            Event::WindowFocused(false) => text_modifiers = egui::Modifiers::NONE,
+            _ => {}
+        }
         match event {
-            Event::Text(text) => terminal_text(&text, modifiers, cfg!(target_os = "macos"), &mut output),
+            Event::Text(text) => terminal_text(&text, text_modifiers, mac, &mut output),
             Event::Ime(ImeEvent::Preedit { text, active_range_chars }) => {
                 if text == "\r" || text == "\n" {
                     preedit.clear();
@@ -508,20 +537,20 @@ fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selec
             Event::Ime(_) => preedit.clear(),
             Event::Copy | Event::Cut => {
                 let key = if matches!(event, Event::Copy) { Key::Copy } else { Key::Cut };
-                clipboard_input(key, origin, app_cursor, cfg!(target_os = "macos"),
-                    || copy_selection(ctx, session, selection), &mut output);
+                clipboard_input(key, origin, app_cursor, mac,
+                    || action(TerminalInputAction::CopySelection), &mut output);
             }
             Event::Paste(text) => output.extend(keys::encode_paste(&text, bracketed)),
+            Event::Key { key: Key::Enter, pressed: true, .. } if ime_frame => {},
             Event::Key { key, pressed: true, modifiers, .. }
-                if preedit.text.is_empty() && !(cfg!(target_os = "macos") && modifiers.command) => {
+                if preedit.text.is_empty() && !(mac && modifiers.command) => {
                 let shifted = modifiers.ctrl && modifiers.shift;
                 if shifted && key == Key::C {
-                    copy_selection(ctx, session, selection);
+                    action(TerminalInputAction::CopySelection);
                 } else if shifted && key == Key::V {
-                    ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+                    action(TerminalInputAction::RequestPaste);
                 } else if modifiers.shift_only() && matches!(key, Key::PageUp | Key::PageDown) {
-                    let page = isize::from(rows.saturating_sub(1) as i16);
-                    scroll(session, if key == Key::PageUp { page } else { -page });
+                    action(TerminalInputAction::ScrollPage(key == Key::PageUp));
                 } else if let Some(bytes) = keys::encode_key(key, modifiers, app_cursor) {
                     output.extend(bytes);
                 }
@@ -529,6 +558,31 @@ fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selec
             _ => {}
         }
     }
+    output
+}
+
+/// フォーカス中のキー入力をシェルへ送る。
+fn keyboard(ctx: &egui::Context, session: &Session, selection: &mut Option<Selection>, preedit: &mut Preedit) {
+    let (events, modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
+    let (app_cursor, bracketed, rows) = {
+        let parser = session.parser();
+        let screen = parser.screen();
+        (screen.application_cursor(), screen.bracketed_paste(), screen.size().0)
+    };
+    let output = keyboard_input(events, modifiers, app_cursor, bracketed, cfg!(target_os = "macos"), preedit, |action| {
+        match action {
+            TerminalInputAction::CopySelection => copy_selection(ctx, session, selection),
+            TerminalInputAction::RequestPaste => {
+                ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+                false
+            }
+            TerminalInputAction::ScrollPage(up) => {
+                let page = isize::from(rows.saturating_sub(1) as i16);
+                scroll(session, if up { page } else { -page });
+                false
+            }
+        }
+    });
     if !output.is_empty() {
         // 入力したら最新の行に戻る。
         session.parser().screen_mut().set_scrollback(0);
@@ -771,6 +825,111 @@ mod tests {
             assert!(panel.tabs[0].session.is_ok());
             assert_eq!(panel.tabs[0].runner, runner, "retain tab reuse category");
             assert!(panel.focus_requested);
+        }
+    }
+
+    fn input_key(key: Key, modifiers: egui::Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn captured_input(events: Vec<Event>, modifiers: egui::Modifiers, mac: bool, preedit: &mut Preedit) -> Vec<u8> {
+        keyboard_input(events, modifiers, false, false, mac, preedit, |_| panic!("unexpected terminal action"))
+    }
+
+    #[test]
+    fn terminal_ime_confirmation_does_not_submit_line() {
+        let enter = input_key(Key::Enter, egui::Modifiers::NONE);
+        let pre = |text: &str| Event::Ime(ImeEvent::Preedit { text: text.into(), active_range_chars: None });
+        let commit = Event::Ime(ImeEvent::Commit("日本".into()));
+        for mac in [false, true] {
+            for events in [
+                vec![commit.clone(), enter.clone()],
+                vec![enter.clone(), commit.clone()],
+                vec![pre(""), enter.clone(), commit.clone()],
+                vec![pre(""), commit.clone(), enter.clone()],
+            ] {
+                let mut preedit = Preedit::default();
+                assert!(captured_input(vec![pre("にほん")], egui::Modifiers::NONE, mac, &mut preedit).is_empty());
+                assert_eq!(captured_input(events, egui::Modifiers::NONE, mac, &mut preedit), "日本".as_bytes());
+                assert!(preedit.text.is_empty());
+                assert_eq!(captured_input(vec![enter.clone()], egui::Modifiers::NONE, mac, &mut preedit), b"\r");
+            }
+            // A commit packet can also arrive without a previous preedit.
+            let mut preedit = Preedit::default();
+            assert_eq!(captured_input(vec![commit.clone(), enter.clone()], egui::Modifiers::NONE, mac, &mut preedit), "日本".as_bytes());
+            // A bare CR commit is not composition text and plain Enter remains available.
+            assert_eq!(captured_input(vec![Event::Ime(ImeEvent::Commit("\r".into())), enter.clone()],
+                egui::Modifiers::NONE, mac, &mut preedit), b"\r");
+        }
+    }
+
+    #[test]
+    fn terminal_text_uses_modifiers_in_event_order() {
+        let none = egui::Modifiers::NONE;
+        let alt = egui::Modifiers::ALT;
+        let alt_gr = alt | egui::Modifiers::CTRL;
+        let text = |text: &str| Event::Text(text.into());
+        let mut preedit = Preedit::default();
+        // First text is Alt-modified even though Alt is released by frame end.
+        let events = vec![Event::ModifiersChanged(alt), input_key(Key::A, alt), text("a"),
+            Event::ModifiersChanged(none), input_key(Key::B, none), text("b")];
+        assert_eq!(captured_input(events.clone(), none, false, &mut preedit), b"\x1bab");
+        assert_eq!(captured_input(events, none, true, &mut preedit), b"ab");
+        // First ordinary text must not inherit a later Alt press.
+        assert_eq!(captured_input(vec![input_key(Key::A, none), text("a"),
+            Event::ModifiersChanged(alt), input_key(Key::B, alt), text("b")], alt, false, &mut preedit), b"a\x1bb");
+        // Known modifier changes work for text without a mapped physical key.
+        assert_eq!(captured_input(vec![Event::ModifiersChanged(none), text("日"),
+            Event::ModifiersChanged(alt), text("x")], alt, false, &mut preedit), "日\x1bx".as_bytes());
+        assert_eq!(captured_input(vec![Event::ModifiersChanged(alt_gr), text("ś")], alt_gr, false, &mut preedit), "ś".as_bytes());
+        // Without state before a later change, avoid synthesizing a stray prefix.
+        assert_eq!(captured_input(vec![text("日"), Event::ModifiersChanged(alt)], alt, false, &mut preedit), "日".as_bytes());
+        assert_eq!(captured_input(vec![Event::WindowFocused(false), text("日")], alt, false, &mut preedit), "日".as_bytes());
+    }
+
+    #[test]
+    fn terminal_input_keeps_selection_paste_and_scroll_actions() {
+        let none = egui::Modifiers::NONE;
+        let mut preedit = Preedit::default();
+        for mac in [false, true] {
+            let mut shifted_ctrl = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+            shifted_ctrl.command = !mac;
+            let mut actions = Vec::new();
+            let events = vec![input_key(Key::C, shifted_ctrl), input_key(Key::V, shifted_ctrl),
+                input_key(Key::PageUp, egui::Modifiers::SHIFT), input_key(Key::PageDown, egui::Modifiers::SHIFT)];
+            let bytes = keyboard_input(events, none, false, false, mac, &mut preedit, |action| {
+                match action {
+                    TerminalInputAction::CopySelection => { actions.push("copy"); true }
+                    TerminalInputAction::RequestPaste => { actions.push("paste"); false }
+                    TerminalInputAction::ScrollPage(true) => { actions.push("up"); false }
+                    TerminalInputAction::ScrollPage(false) => { actions.push("down"); false }
+                }
+            });
+            assert_eq!(actions, ["copy", "paste", "up", "down"]);
+            assert!(bytes.is_empty(), "UI-only actions must not write terminal bytes");
+        }
+        for bracketed in [false, true] {
+            let events = vec![Event::Text("前".into()), Event::Paste("日本\n語".into()),
+                input_key(Key::Enter, none), Event::Text("後".into())];
+            let bytes = keyboard_input(events, none, false, bracketed, false, &mut preedit,
+                |_| panic!("paste content is not a UI action"));
+            let expected = if bracketed { "前\x1b[200~日本\r語\x1b[201~\r後" } else { "前日本\r語\r後" };
+            assert_eq!(bytes, expected.as_bytes());
+        }
+        // Mac Cmd+C is a UI copy even when no selection exists; it must not
+        // turn into an interrupt. A raw command-key event also stays local.
+        let cmd = egui::Modifiers::COMMAND | egui::Modifiers::MAC_CMD;
+        for selected in [false, true] {
+            let mut copied = 0;
+            let events = vec![Event::ClipboardKey { key: Key::C, modifiers: cmd }, Event::Copy,
+                input_key(Key::C, cmd)];
+            let bytes = keyboard_input(events, cmd, false, false, true, &mut preedit, |action| {
+                assert!(matches!(action, TerminalInputAction::CopySelection));
+                copied += 1;
+                selected
+            });
+            assert_eq!(copied, 1);
+            assert!(bytes.is_empty());
         }
     }
 

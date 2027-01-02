@@ -65,7 +65,7 @@ use crate::lsp::LanguageService;
 use crate::palette::Palette;
 use crate::plugin::{PluginEvent, PluginHost};
 use crate::search::SearchPanel;
-use crate::settings::Settings;
+use crate::settings::{Settings, SettingsLoadStatus};
 use crate::terminal::TerminalPanel;
 use crate::theme::{self, Theme};
 use crate::trust::Trust;
@@ -207,6 +207,11 @@ pub struct App {
     pub(crate) settings_edited: bool,
     /// 設定ファイルに誤りがある。直るまで、上書きしない。
     pub(crate) settings_broken: bool,
+    /// A startup scan skipped for unavailable settings must run after repair.
+    /// An already-loaded, known configuration need not restart for identical settings.
+    plugins_load_deferred: bool,
+    /// An explicit Reload waits through the bounded scan lease retry.
+    plugins_reload_requested: bool,
     /// 先に打った文字を本文へ入れてから実行するコマンド。
     pub(crate) deferred_command: Option<String>,
     /// ウィンドウに最後に設定したタイトル。
@@ -352,13 +357,19 @@ impl App {
     }
 
     /// 読めない設定ファイルは、直して保存するまで上書きしない(起動直後にフォルダーを開くだけでも保存が走る)。
-    fn note_broken_settings(&mut self, backup: Option<PathBuf>) {
-        // 控えを書けなかった場合も守れるように、ファイルそのものを調べる。
-        self.settings_broken = self.settings_file.is_file() && Settings::read(&self.settings_file).is_none();
-        if let Some(backup) = backup {
-            self.notify(tf("Cannot read settings. The original was kept at {path}", &[("path", &backup.display())]));
-        } else if self.settings_broken {
-            self.notify(t("settings.json has a syntax error. Settings will not be rewritten until you fix and save it."));
+    fn note_broken_settings(&mut self, status: SettingsLoadStatus) {
+        self.settings_broken = status.is_broken();
+        match status {
+            SettingsLoadStatus::Malformed(Some(backup)) => {
+                self.notify(tf("Cannot read settings. The original was kept at {path}", &[("path", &backup.display())]));
+            }
+            SettingsLoadStatus::Malformed(None) => {
+                self.notify(t("settings.json has a syntax error. Settings will not be rewritten until you fix and save it."));
+            }
+            SettingsLoadStatus::Unavailable(error) => {
+                self.notify(tf("Cannot open {path}: {error}", &[("path", &self.settings_file.display()), ("error", &error)]));
+            }
+            _ => {}
         }
     }
 
@@ -443,6 +454,8 @@ impl App {
             settings_file: Settings::path(),
             settings_edited: false,
             settings_broken: false,
+            plugins_load_deferred: false,
+            plugins_reload_requested: false,
             deferred_command: None,
             window_title: String::new(),
             terminal_had_focus: false,
@@ -491,30 +504,77 @@ impl App {
         result.is_ok()
     }
 
-    /// エディターで保存した settings.json を反映する。
-    fn settings_frame(&mut self, ctx: &egui::Context) {
-        if !std::mem::take(&mut self.settings_edited) {
-            return;
+    fn notify_plugin_settings_repair(&mut self) {
+        let reason = tf("Cannot save settings: {error}", &[("error", &self.settings_file.display())]);
+        self.notify(format!("{} · {} · {}", reason, t("Preferences: Open settings.json"), t("Plugins: Reload")));
+    }
+
+    /// Do not change the live plugin configuration unless the settings update
+    /// was successfully persisted. This also covers write failures after a
+    /// normal startup, without changing the permission or owner checks.
+    fn change_plugin_enabled_with(&mut self, id: &str, enabled: bool, persist: impl FnOnce(&mut Self) -> bool) -> bool {
+        if self.settings_broken {
+            self.notify_plugin_settings_repair();
+            return false;
         }
-        match Settings::read_with_default(&self.settings_file, self.settings.default_theme) {
-            Some(settings) => {
-                let plugins_changed = settings.disabled_plugins != self.settings.disabled_plugins;
-                self.settings_base = settings.clone();
-                self.settings = settings;
+        let previous = self.settings.disabled_plugins.clone();
+        if enabled {
+            self.settings.disabled_plugins.remove(id);
+        } else {
+            self.settings.disabled_plugins.insert(id.to_owned());
+        }
+        if persist(self) { return true; }
+        self.settings.disabled_plugins = previous;
+        // The last known runtime configuration stays intact. Require a
+        // verified settings reload before another enable/disable attempt.
+        self.settings_broken = true;
+        self.notify_plugin_settings_repair();
+        false
+    }
+
+    /// Apply a verified settings snapshot. A skipped startup scan must run
+    /// after repair; an already loaded matching configuration can stay intact.
+    fn accept_loaded_settings(&mut self, settings: Settings) -> bool {
+        let plugins_changed = std::mem::take(&mut self.plugins_load_deferred)
+            || settings.disabled_plugins != self.settings.disabled_plugins;
+        self.settings_base = settings.clone();
+        self.settings = settings;
+        self.settings_broken = false;
+        plugins_changed
+    }
+
+    /// エディターで保存した settings.json を反映する。
+    fn settings_frame(&mut self, ctx: &egui::Context) -> bool {
+        if !std::mem::take(&mut self.settings_edited) {
+            return false;
+        }
+        let mut reloaded = false;
+        match Settings::read_result_with_default(&self.settings_file, self.settings.default_theme) {
+            Ok(settings) => {
+                let recovered = self.settings_broken;
+                let plugins_changed = self.accept_loaded_settings(settings);
                 self.sync_shortcut_reservations();
-                self.settings_broken = false;
                 self.apply_theme(ctx);
                 if plugins_changed {
                     self.reload_plugins(ctx);
+                    reloaded = true;
+                }
+                if recovered && !cfg!(test) {
+                    self.plugins.start_official_updates();
                 }
                 self.notify(t("Settings applied"));
             }
-            None => {
-                self.settings_broken = true;
-                self.notify(t("settings.json has a syntax error. Settings will not be rewritten until you fix and save it."));
+            Err(error) => {
+                let status = if error.kind() == std::io::ErrorKind::InvalidData {
+                    SettingsLoadStatus::Malformed(None)
+                } else {
+                    SettingsLoadStatus::Unavailable(error)
+                };
+                self.note_broken_settings(status);
             }
         }
         ctx.request_repaint();
+        reloaded
     }
 
     /// 設定のファイルを開く。まだなければ、今の内容で作る。
@@ -1150,19 +1210,107 @@ mod broken_settings_tests {
 
     #[test]
     fn a_broken_settings_file_is_not_overwritten_from_startup_on() {
-        let path = std::env::temp_dir().join(format!("rustcode-broken-settings-{}.json", std::process::id()));
+        let dir = crate::paths::TempDir::new("broken-settings-startup");
+        let path = dir.0.join("settings.json");
         let mut app = App::with_settings(Settings::default());
         app.settings_file = path.clone();
-        app.note_broken_settings(None);
+        app.note_broken_settings(SettingsLoadStatus::Missing);
         assert!(!app.settings_broken, "ファイルがないのは誤りではない");
         std::fs::write(&path, "{\"font_size\":20,}").unwrap();
         // 控えを書けたかどうかに関係なく、上書きを止める。
         for backup in [None, Some(path.with_extension("json.bak"))] {
             app.settings_broken = false;
             app.toasts.clear();
-            app.note_broken_settings(backup);
+            app.note_broken_settings(SettingsLoadStatus::Malformed(backup));
             assert!(app.settings_broken && app.toasts.len() == 1);
+            assert!(!app.try_save_settings());
         }
-        std::fs::remove_file(path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"font_size\":20,}");
+    }
+
+    #[test]
+    fn broken_settings_block_reload_and_change_of_disabled_plugins() {
+        let mut settings = Settings::default();
+        settings.disabled_plugins.insert("sample".into());
+        let mut app = App::with_settings(settings);
+        app.note_broken_settings(SettingsLoadStatus::Malformed(None));
+        let ctx = egui::Context::default();
+        // Both paths must stop before a scan or runtime startup. No plugin
+        // fixtures or real profile access are required for this check.
+        app.handle_action(crate::commands::AppAction::SetPluginEnabled {
+            id: "sample".into(), enabled: true,
+        }, &ctx);
+        app.reload_plugins(&ctx);
+        assert!(app.settings.disabled_plugins.contains("sample"));
+        assert!(app.settings_broken);
+    }
+
+    #[test]
+    fn explicit_plugin_reload_notifies_once_after_deferred_success() {
+        let mut app = App::with_settings(Settings::default());
+        app.toasts.clear();
+        app.plugins_reload_requested = true;
+        app.finish_requested_plugin_reload(false, true);
+        assert!(app.plugins_reload_requested);
+        assert!(app.toasts.is_empty());
+        app.finish_requested_plugin_reload(true, false);
+        assert!(!app.plugins_reload_requested);
+        assert_eq!(app.toasts.len(), 1);
+        app.finish_requested_plugin_reload(true, false);
+        assert_eq!(app.toasts.len(), 1, "background reload must not repeat notification");
+
+        app.plugins_reload_requested = true;
+        app.finish_requested_plugin_reload(false, false);
+        assert!(!app.plugins_reload_requested);
+        app.finish_requested_plugin_reload(true, false);
+        assert_eq!(app.toasts.len(), 1, "failed explicit reload must not authorize later unsolicited review");
+    }
+
+    #[test]
+    fn recovered_settings_reload_only_deferred_or_changed_configurations() {
+        let mut app = App::with_settings(Settings::default());
+        app.note_broken_settings(SettingsLoadStatus::Unavailable(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(app.settings_broken);
+        assert!(!app.try_save_settings());
+        app.plugins_load_deferred = true;
+        let settings = Settings::default();
+        assert!(app.accept_loaded_settings(settings.clone()));
+        assert!(!app.settings_broken);
+        assert!(!app.plugins_load_deferred);
+
+        // Runtime recovery to the last known configuration needs no
+        // automatic restart. An explicit Plugins: Reload is separate.
+        app.note_broken_settings(SettingsLoadStatus::Malformed(None));
+        assert!(!app.accept_loaded_settings(settings.clone()));
+        assert!(!app.settings_broken);
+        let mut changed = settings;
+        changed.disabled_plugins.insert("sample".into());
+        assert!(app.accept_loaded_settings(changed));
+    }
+
+    #[test]
+    fn failed_plugin_enable_or_disable_write_retains_last_known_configuration() {
+        for (enabled, was_disabled) in [(true, true), (false, false)] {
+            let mut settings = Settings::default();
+            settings.disabled_plugins.insert("unrelated".into());
+            if was_disabled { settings.disabled_plugins.insert("sample".into()); }
+            let mut app = App::with_settings(settings);
+            let previous = app.settings.disabled_plugins.clone();
+            let base = app.settings_base.disabled_plugins.clone();
+            assert!(!app.change_plugin_enabled_with("sample", enabled, |app| {
+                assert_eq!(app.settings.disabled_plugins.contains("sample"), !enabled);
+                false
+            }));
+            assert_eq!(app.settings.disabled_plugins, previous);
+            assert_eq!(app.settings_base.disabled_plugins, base);
+            assert!(app.settings_broken);
+            assert!(!app.plugins_load_deferred, "a running configuration was retained");
+            assert!(!app.change_plugin_enabled_with("sample", enabled, |_| {
+                panic!("unverified settings must not be written again")
+            }));
+            assert_eq!(app.settings.disabled_plugins, previous);
+            assert!(!app.accept_loaded_settings(app.settings.clone()));
+            assert!(!app.settings_broken);
+        }
     }
 }

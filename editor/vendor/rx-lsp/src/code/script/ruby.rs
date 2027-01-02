@@ -1455,6 +1455,11 @@ pub fn parse(src: &str) -> File {
                 continue;
             }
             if !b.ident(name) {
+                // Operator methods need their own receiver/function scope.
+                // Until modeled, never certify edits to a matching name
+                // across this unparsed method body.
+                let end = ends.get(&i).copied().unwrap_or_else(|| line_end(&b, i));
+                b.mark_rename_opaque(i + 1, end);
                 i += 1;
                 continue;
             }

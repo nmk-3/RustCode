@@ -1174,6 +1174,33 @@ impl Modern<'_> {
         } else {
             self.line_end(a, hi).max(a)
         };
+        // A computed property without a top-level initializer owns
+        // an accessor scope. Keep the current parser for navigation, but
+        // don't certify names in that body as the surrounding type's names.
+        // In Kotlin distinguish an explicit get()/set(...) block from a
+        // trailing lambda or other brace in an ordinary property expression.
+        let accessor = if b.file.scopes[parent as usize].kind == ScopeKind::Type {
+            let mut k = a;
+            let mut found = None;
+            while k < end && !b.is(k, "=") {
+                let body = if self.swift() && b.is(k, "{") {
+                    Some(k)
+                } else if !self.swift() && b.any(k, &["get", "set"]) && b.is(k + 1, "(") {
+                    let body = b.close(k + 1).saturating_add(1);
+                    (body < end && b.is(body, "{")).then_some(body)
+                } else {
+                    None
+                };
+                if let Some(body) = body {
+                    found = Some((body + 1, b.close(body).min(end)));
+                    break;
+                }
+                k = self.jump(k, end).max(k + 1);
+            }
+            found
+        } else {
+            None
+        };
         let eq = (a..end).find(|&k| b.is(k, "="));
         let ty = if b.is(a, ":") {
             nominal_type(b, a + 1, eq.unwrap_or(end))
@@ -1210,6 +1237,9 @@ impl Modern<'_> {
             v.head = full;
             v.ty = ty.clone();
             v.from = full.1;
+        }
+        if let Some((lo, hi)) = accessor {
+            self.0.mark_rename_opaque(lo, hi);
         }
         if let Some(k) = eq {
             if depth < DEPTH {
@@ -1302,6 +1332,15 @@ impl Modern<'_> {
             let s = self.0.sym(id);
             s.from = from;
             s.ty = ty;
+        }
+        // The control header previously skipped the ordinary call-label
+        // parser. Reuse its Swift ':' and Kotlin '=' argument classification
+        // for nested call lists; a label is not an enclosing local variable.
+        for k in i + 1..h {
+            if self.0.is(k, "(") {
+                let end = self.0.close(k).min(h);
+                self.arguments(k, end);
+            }
         }
         self.body(h + 1, z, inner, depth + 1);
         z.saturating_add(1).min(hi)

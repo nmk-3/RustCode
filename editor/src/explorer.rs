@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Align2, FontId, Id, Key, Layout, Rect, Sense, pos2, vec2};
@@ -32,8 +32,13 @@ fn row_indent(depth: usize, width: f32) -> f32 {
 const LEFT: f32 = 6.0;
 /// 監視が使えないときに読み直す間隔。
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+// The native watcher may remain attached to an old directory after its
+// original name is recreated. Check only the root's identity, off the UI
+// thread, and retry at the existing polling cadence when registration fails.
+const ROOT_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
 type Listing = Result<Vec<Entry>, String>;
+type WatchKeys = Arc<HashSet<String>>;
 
 #[derive(Default)]
 pub struct Explorer {
@@ -49,8 +54,9 @@ pub struct Explorer {
     cache: HashMap<PathBuf, Listing>,
     loader: Loader,
     watch: Option<Watch>,
-    watch_tried: bool,
     watch_pending: Option<Receiver<Option<Watch>>>,
+    watch_generation: Arc<()>,
+    watch_retry_at: Option<Instant>,
     last_file_poll: Option<Instant>,
     /// ルートの一覧を頼んだ。
     listed: bool,
@@ -58,6 +64,9 @@ pub struct Explorer {
     touched: Arc<Mutex<Touched>>,
     /// `touched` に伝えてあるファイル。
     watched_files: Vec<PathBuf>,
+    // Shared immutable keys, so rearming never probes the open files on the
+    // UI thread or waits for an old callback's touched lock.
+    watched_keys: WatchKeys,
     last_poll: Option<Instant>,
     selected: Option<(PathBuf, bool)>, // path, is_directory (known before a listing arrives)
     last_active: Option<PathBuf>,
@@ -124,7 +133,7 @@ struct Dirty {
 /// 開いているファイルの外からの書き換え。
 #[derive(Default)]
 struct Touched {
-    files: HashSet<String>,
+    files: WatchKeys,
     at: Option<Instant>,
     /// 最後に読み直しを知らせた時刻。
     told: Option<Instant>,
@@ -267,10 +276,47 @@ impl LspWatchQueue {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct RootIdentity {
+    physical: PathBuf,
+    id: (u64, u128),
+}
+
+enum RootObservation {
+    Present(RootIdentity),
+    Absent,
+    Unknown,
+}
+
+// This is a read-only observation for watcher liveness, not a workspace
+// authorization decision. Do not weaken the existing subscription path or
+// use the physical path to grant access to anything.
+fn observe_watch_root(root: &Path) -> RootObservation {
+    let unavailable = |error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::NotFound { RootObservation::Absent }
+        else { RootObservation::Unknown }
+    };
+    let physical = match root.canonicalize() {
+        Ok(path) => path,
+        Err(error) => return unavailable(error),
+    };
+    match physical.metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return RootObservation::Absent,
+        Err(error) => return unavailable(error),
+    }
+    match crate::plugin::entry_id(&physical) {
+        Ok(id) => RootObservation::Present(RootIdentity { physical, id }),
+        Err(error) => unavailable(error),
+    }
+}
+
 struct Watch {
     _watcher: notify::RecommendedWatcher,
     dirty: Arc<Mutex<Dirty>>,
     lsp_dirty: Arc<Mutex<LspWatchQueue>>,
+    invalidated: Arc<AtomicBool>,
+    refreshed_keys: Option<(WatchKeys, WatchKeys)>,
 }
 
 // One installer per process. A folder switch drops the old receiver/touched state;
@@ -279,24 +325,116 @@ struct WatchRequest {
     root: PathBuf,
     ctx: egui::Context,
     touched: std::sync::Weak<Mutex<Touched>>,
+    generation: std::sync::Weak<()>,
     result: Sender<Option<Watch>>,
+    refresh_keys: Option<(WatchKeys, Vec<PathBuf>)>,
 }
 
-fn install_watch(request: WatchRequest) {
-    static INSTALLER: std::sync::OnceLock<Sender<WatchRequest>> = std::sync::OnceLock::new();
+// A healthy native subscription needs no GUI repaint to check its identity.
+// The existing single installer owns these deadlines; generations disappear
+// with their Explorer, and only a real invalidation wakes the UI.
+struct RootMonitor {
+    root: PathBuf,
+    ctx: egui::Context,
+    generation: std::sync::Weak<()>,
+    invalidated: std::sync::Weak<AtomicBool>,
+    identity: Option<RootIdentity>,
+    at: Instant,
+}
+
+impl RootMonitor {
+    fn alive(&self) -> bool {
+        self.generation.strong_count() != 0
+            && self.invalidated.upgrade().is_some_and(|flag| !flag.load(Ordering::Relaxed))
+    }
+
+    fn probe(&mut self) -> bool {
+        if !self.alive() { return false; }
+        let observation = observe_watch_root(&self.root);
+        // The root can change while native metadata is being read. No result
+        // from an expired generation can affect a replacement subscription.
+        if !self.alive() { return false; }
+        let rearm = match observation {
+            RootObservation::Absent => true,
+            // Never adopt a newly available identity on a watcher whose
+            // installation could not establish that identity.
+            RootObservation::Present(identity) => self.identity.as_ref() != Some(&identity),
+            RootObservation::Unknown => false,
+        };
+        if rearm {
+            if let Some(flag) = self.invalidated.upgrade()
+                && self.generation.strong_count() != 0
+                && !flag.swap(true, Ordering::Relaxed)
+            {
+                self.ctx.request_repaint();
+            }
+            false
+        } else {
+            self.at = Instant::now() + ROOT_PROBE_INTERVAL;
+            true
+        }
+    }
+}
+
+enum WatchWork {
+    Install(WatchRequest),
+    Retire(Watch),
+}
+
+fn watch_work(work: WatchWork) {
+    static INSTALLER: std::sync::OnceLock<Sender<WatchWork>> = std::sync::OnceLock::new();
     let tx = INSTALLER.get_or_init(|| {
-        let (tx, rx) = channel::<WatchRequest>();
+        let (tx, rx) = channel::<WatchWork>();
         std::thread::spawn(move || {
-            for request in rx {
-                if let Some(touched) = request.touched.upgrade() {
-                    let watch = Watch::start(&request.root, &request.ctx, touched);
-                    if request.result.send(watch).is_ok() { request.ctx.request_repaint(); }
+            let mut monitors = Vec::<RootMonitor>::new();
+            loop {
+                let now = Instant::now();
+                monitors.retain_mut(|monitor| monitor.alive() && (now < monitor.at || monitor.probe()));
+                let work = match monitors.iter().map(|monitor| monitor.at).min() {
+                    Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(work) => work,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    },
+                    None => match rx.recv() {
+                        Ok(work) => work,
+                        Err(_) => break,
+                    },
+                };
+                match work {
+                    WatchWork::Install(request) => {
+                        if request.generation.strong_count() == 0 { continue; }
+                        if let Some(touched) = request.touched.upgrade() {
+                            let mut monitor = None;
+                            let watch = Watch::start(&request.root, &request.ctx, touched).map(|(mut watch, identity)| {
+                                // Windows resolved spellings can change across
+                                // a root replacement. Compare the key snapshot
+                                // on delivery; new tab lists must win.
+                                watch.refreshed_keys = request.refresh_keys.map(|(prior, paths)| {
+                                    (prior, Arc::new(watch_file_keys(&paths)))
+                                });
+                                monitor = Some(RootMonitor {
+                                    root: request.root, ctx: request.ctx.clone(),
+                                    generation: request.generation.clone(), invalidated: Arc::downgrade(&watch.invalidated),
+                                    identity, at: Instant::now() + ROOT_PROBE_INTERVAL,
+                                });
+                                watch
+                            });
+                            if request.generation.strong_count() != 0 && request.result.send(watch).is_ok() {
+                                if let Some(monitor) = monitor { monitors.push(monitor); }
+                                request.ctx.request_repaint();
+                            }
+                        }
+                    }
+                    // Native watcher destruction may wait for its backend.
+                    // Do not make the UI wait while rearming a subscription.
+                    WatchWork::Retire(watch) => drop(watch),
                 }
             }
         });
         tx
     });
-    let _ = tx.send(request);
+    let _ = tx.send(work);
 }
 
 // FSEvents reports physical paths, while the Explorer and tabs can use a symlink
@@ -357,7 +495,11 @@ impl WatchRoot {
 }
 
 impl Watch {
-    fn start(root: &Path, ctx: &egui::Context, touched: Arc<Mutex<Touched>>) -> Option<Self> {
+    fn start(root: &Path, ctx: &egui::Context, touched: Arc<Mutex<Touched>>) -> Option<(Self, Option<RootIdentity>)> {
+        let before = observe_watch_root(root);
+        if matches!(before, RootObservation::Absent) { return None; }
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let invalidation = invalidated.clone();
         let dirty = Arc::new(Mutex::new(Dirty::default()));
         // Registration may race the server's first workspace scan. Seed
         // a coarse refresh on the worker, before callbacks acquire the queue.
@@ -376,6 +518,18 @@ impl Watch {
         let watch_path = base.native().to_path_buf();
         let (shared, ctx) = (dirty.clone(), ctx.clone());
         let mut watcher = notify::RecommendedWatcher::new(move |event: notify::Result<notify::Event>| {
+            // A root-specific removal/rename, or a backend error, may detach
+            // this subscription even when the same directory later returns.
+            // Other ordinary descendant events do not trigger re-registration.
+            if invalidation.load(Ordering::Relaxed) { return; }
+            if match &event {
+                Err(_) => true,
+                Ok(e) => matches!(e.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)))
+                    && e.paths.iter().any(|path| path.as_path() == base.native() || path == &base.display),
+            } {
+                invalidation.store(true, Ordering::Relaxed);
+                ctx.request_repaint();
+            }
             if let Ok(mut queue) = lsp_events.lock() {
                 queue.record(&base, &event);
                 if queue.at.is_some() { ctx.request_repaint_after(SETTLE); }
@@ -438,7 +592,18 @@ impl Watch {
             }
         }, notify::Config::default().with_follow_symlinks(false)).ok()?;
         watcher.watch(&watch_path, RecursiveMode::Recursive).ok()?;
-        Some(Self { _watcher: watcher, dirty, lsp_dirty })
+        let after = observe_watch_root(root);
+        let identity = match (before, after) {
+            (RootObservation::Present(a), RootObservation::Present(b)) if a == b => Some(b),
+            // Some filesystems do not implement native identity. Keep the
+            // previous event-only subscription behavior when both probes
+            // agree that identity is unknown.
+            (RootObservation::Unknown, RootObservation::Unknown) => None,
+            // A root that vanished, changed, or became observable only after
+            // registration has not proved that the watcher attached to it.
+            _ => return None,
+        };
+        Some((Self { _watcher: watcher, dirty, lsp_dirty, invalidated, refreshed_keys: None }, identity))
     }
 }
 
@@ -757,11 +922,13 @@ impl Explorer {
         if self.root.as_ref() == Some(&root) {
             return;
         }
+        self.stop_watch();
         let deletes = std::mem::take(&mut self.deletes);
         *self = Self { root: Some(root), deletes, ..Self::default() };
     }
 
     pub(crate) fn clear_root(&mut self) {
+        self.stop_watch();
         let deletes = std::mem::take(&mut self.deletes);
         *self = Self { deletes, ..Self::default() };
     }
@@ -861,26 +1028,78 @@ impl Explorer {
         actions
     }
 
-    fn start_watch(&mut self, root: &Path, ctx: &egui::Context) {
-        if !self.watch_tried {
-            self.watch_tried = true;
-            let (result, rx) = channel();
-            self.watch_pending = Some(rx);
-            install_watch(WatchRequest { root: root.to_path_buf(), ctx: ctx.clone(), touched: Arc::downgrade(&self.touched), result });
+    fn stop_watch(&mut self) {
+        // Observations, queued registrations and callbacks are generation
+        // owned. Drop the generation before retiring the backend.
+        self.watch_generation = Arc::new(());
+        if let Some(watch) = self.watch.take() {
+            watch.invalidated.store(true, Ordering::Relaxed);
+            watch_work(WatchWork::Retire(watch));
         }
+        self.watch_pending = None;
+    }
+
+    fn retire_watch(&mut self, now: Instant) {
+        self.stop_watch();
+        // A fresh touched queue prevents delayed events from contaminating the
+        // replacement subscription; the existing immutable keys are reused.
+        self.touched = Arc::new(Mutex::new(Touched {
+            files: self.watched_keys.clone(), at: Some(now), told: None,
+        }));
+        self.watch_retry_at = Some(now + POLL_INTERVAL);
+        self.last_poll = None;
+        self.last_file_poll = None;
+    }
+
+    fn start_watch(&mut self, root: &Path, ctx: &egui::Context) {
+        let now = Instant::now();
         if let Some(rx) = &self.watch_pending {
             match rx.try_recv() {
-                Ok(watch) => {
+                Ok(mut watch) => {
                     // Cover changes between the first listing and callback registration.
-                    if let Some(watch) = &watch {
+                    if let Some(watch) = &mut watch {
                         watch.dirty.lock().unwrap_or_else(|e| e.into_inner()).all = true;
-                        self.touched.lock().unwrap_or_else(|e| e.into_inner()).at = Some(Instant::now());
+                        let mut touched = self.touched.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((prior, fresh)) = watch.refreshed_keys.take()
+                            && Arc::ptr_eq(&prior, &self.watched_keys)
+                        {
+                            self.watched_keys = fresh.clone();
+                            touched.files = fresh;
+                        }
+                        touched.at = Some(now);
+                        self.watch_retry_at = None;
+                    } else {
+                        self.watch_retry_at = Some(now + POLL_INTERVAL);
                     }
                     self.watch = watch;
                     self.watch_pending = None;
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.watch_pending = None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.watch_pending = None;
+                    self.watch_retry_at = Some(now + POLL_INTERVAL);
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if self.watch.as_ref().is_some_and(|watch| watch.invalidated.load(Ordering::Relaxed)) {
+            self.retire_watch(now);
+        }
+        if self.watch.is_none() && self.watch_pending.is_none() {
+            let at = self.watch_retry_at.unwrap_or(now);
+            if now >= at {
+                let (result, rx) = channel();
+                self.watch_pending = Some(rx);
+                let refresh_keys = (self.watch_retry_at.is_some() && !self.watched_files.is_empty())
+                    .then(|| (self.watched_keys.clone(), self.watched_files.clone()));
+                watch_work(WatchWork::Install(WatchRequest {
+                    root: root.to_path_buf(), ctx: ctx.clone(), touched: Arc::downgrade(&self.touched),
+                    generation: Arc::downgrade(&self.watch_generation), result, refresh_keys,
+                }));
+            } else {
+                // Only an unavailable watcher needs the ordinary polling
+                // wake. There is no healthy-subscription countdown on the UI.
+                ctx.request_repaint_after(POLL_INTERVAL);
             }
         }
     }
@@ -894,7 +1113,8 @@ impl Explorer {
             return;
         }
         self.watched_files = files.map(Path::to_path_buf).collect();
-        let keys = watch_file_keys(&self.watched_files);
+        let keys = Arc::new(watch_file_keys(&self.watched_files));
+        self.watched_keys = keys.clone();
         if let Ok(mut touched) = self.touched.lock() {
             touched.files = keys;
         }
@@ -905,6 +1125,12 @@ impl Explorer {
     /// Switching roots drops the old Watch and therefore all old queued paths.
     pub(crate) fn take_lsp_watch(&mut self, ctx: &egui::Context) -> Option<LspWatchBatch> {
         let watch = self.watch.as_ref()?;
+        // This may be called before watch_files in the current frame. Never
+        // forward queued paths from a subscription already known to be stale.
+        if watch.invalidated.load(Ordering::Relaxed) {
+            ctx.request_repaint();
+            return None;
+        }
         match watch.lsp_dirty.try_lock() {
             Ok(mut queue) => queue.take(ctx),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -1862,7 +2088,7 @@ mod tests {
         let mut explorer = Explorer::default();
         explorer.set_root(root.clone());
         // 実際のフォルダーは読まず、一覧だけを差し替える。
-        explorer.watch_tried = true;
+        explorer.watch_retry_at = Some(Instant::now() + Duration::from_secs(3600));
         explorer.listed = true;
         explorer.last_poll = Some(Instant::now());
         let target = entry(root.join("b.txt"), false);
@@ -2076,6 +2302,172 @@ mod tests {
     }
 
     #[test]
+    fn initial_missing_root_retries_with_backoff_and_rejects_retired_probe() {
+        let temp = crate::paths::TempDir::new("watch-root-retry");
+        let root = temp.0.join("later");
+        let ctx = egui::Context::default();
+        let mut explorer = Explorer::default();
+        explorer.set_root(root.clone());
+        explorer.start_watch(&root, &ctx);
+        let started = Instant::now();
+        while explorer.watch_pending.is_some() {
+            explorer.start_watch(&root, &ctx);
+            assert!(started.elapsed() < Duration::from_secs(10), "missing-root registration result");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(explorer.watch.is_none());
+        let retry = explorer.watch_retry_at.unwrap();
+        assert!(retry > Instant::now());
+        for _ in 0..5 {
+            explorer.start_watch(&root, &ctx);
+            assert!(explorer.watch_pending.is_none(), "no registration retry before deadline");
+        }
+        std::fs::create_dir(&root).unwrap();
+        explorer.watch_retry_at = Some(Instant::now());
+        let started = Instant::now();
+        while explorer.watch.is_none() {
+            explorer.start_watch(&root, &ctx);
+            assert!(started.elapsed() < Duration::from_secs(10), "recreated root registration");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A background monitor for this subscription cannot remain live or
+        // wake a replacement generation after retirement.
+        let opened = root.join("ordinary.txt");
+        std::fs::write(&opened, "ordinary").unwrap();
+        explorer.watch_files(&ctx, std::iter::once(opened.as_path()));
+        let old_touched = explorer.touched.clone();
+        let old_keys = explorer.watched_keys.clone();
+        let old_generation = Arc::downgrade(&explorer.watch_generation);
+        let old_flag = Arc::downgrade(&explorer.watch.as_ref().unwrap().invalidated);
+        explorer.retire_watch(Instant::now());
+        assert!(!Arc::ptr_eq(&old_touched, &explorer.touched));
+        assert!(Arc::ptr_eq(&old_keys, &explorer.touched.lock().unwrap().files));
+        assert!(old_generation.upgrade().is_none());
+        let mut retired = RootMonitor {
+            root: root.clone(), ctx: ctx.clone(), generation: old_generation, invalidated: old_flag,
+            identity: None, at: Instant::now(),
+        };
+        assert!(!retired.alive() && !retired.probe());
+        assert!(explorer.watch.is_none() && explorer.watch_pending.is_none());
+        assert!(explorer.watch_retry_at.unwrap() > Instant::now());
+    }
+
+    #[test]
+    fn healthy_root_monitor_is_silent_and_root_disappearance_wakes_the_ui() {
+        let temp = crate::paths::TempDir::new("watch-monitor-idle");
+        let root = temp.0.join("workspace");
+        let moved = temp.0.join("moved");
+        std::fs::create_dir(&root).unwrap();
+        let identity = match observe_watch_root(&root) {
+            RootObservation::Present(id) => Some(id),
+            RootObservation::Unknown => None,
+            RootObservation::Absent => panic!("created root was not observed"),
+        };
+        let ctx = egui::Context::default();
+        let notices = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = notices.clone();
+        // Count every request, including a request that would not alter an
+        // already scheduled repaint; this is not merely an animation timer.
+        ctx.set_repaint_observer(move |_| { count.fetch_add(1, Ordering::Relaxed); });
+        let generation = Arc::new(());
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let mut monitor = RootMonitor {
+            root: root.clone(), ctx, generation: Arc::downgrade(&generation), invalidated: Arc::downgrade(&invalidated),
+            identity, at: Instant::now(),
+        };
+        for _ in 0..3 {
+            let now = Instant::now();
+            assert!(monitor.probe(), "healthy root stays subscribed");
+            assert!(monitor.at >= now + ROOT_PROBE_INTERVAL);
+            assert!(!invalidated.load(Ordering::Relaxed));
+        }
+        assert_eq!(notices.load(Ordering::Relaxed), 0, "healthy maintenance must not schedule a GUI repaint");
+        std::fs::rename(root, moved).unwrap();
+        assert!(!monitor.probe());
+        assert!(invalidated.load(Ordering::Relaxed));
+        assert_eq!(notices.load(Ordering::Relaxed), 1, "root loss requests one actual wake");
+        assert!(!monitor.probe(), "retired generation is not probed again");
+        assert_eq!(notices.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn watcher_rearms_after_the_original_root_moves_and_is_recreated() {
+        let temp = crate::paths::TempDir::new("watch-root-replacement");
+        let root = temp.0.join("workspace");
+        let previous = temp.0.join("previous");
+        std::fs::create_dir(&root).unwrap();
+        let opened = root.join("opened.txt");
+        std::fs::write(&opened, "first").unwrap();
+        std::fs::write(root.join("old.txt"), "old").unwrap();
+        let ctx = egui::Context::default();
+        let mut explorer = Explorer::default();
+        explorer.set_root(root.clone());
+        let pump = |explorer: &mut Explorer| {
+            explorer.watch_files(&ctx, std::iter::once(opened.as_path()));
+            explorer.update(&root, &ctx);
+        };
+        let started = Instant::now();
+        while explorer.watch.is_none() || !explorer.cache.get(&root).and_then(|r| r.as_ref().ok())
+            .is_some_and(|entries| entries.iter().any(|e| e.name == "old.txt"))
+        {
+            pump(&mut explorer);
+            assert!(started.elapsed() < Duration::from_secs(10), "initial watcher and listing");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let before = explorer.touched.clone();
+        let started = Instant::now();
+        while explorer.take_lsp_watch(&ctx).is_none() {
+            pump(&mut explorer);
+            assert!(started.elapsed() < Duration::from_secs(10), "initial watcher batch");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Ordinary local directory replacement, not a special watcher path.
+        std::fs::rename(&root, &previous).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&opened, "after recreation").unwrap();
+        std::fs::write(root.join("new.txt"), "new").unwrap();
+        let started = Instant::now();
+        let mut new_rescan = false;
+        loop {
+            pump(&mut explorer);
+            let rearmed = explorer.watch.is_some() && !Arc::ptr_eq(&before, &explorer.touched);
+            if rearmed {
+                new_rescan |= explorer.take_lsp_watch(&ctx).is_some_and(|batch| batch.rescan);
+            }
+            let listing_new = explorer.cache.get(&root).and_then(|r| r.as_ref().ok()).is_some_and(|entries|
+                entries.iter().any(|e| e.name == "new.txt") && !entries.iter().any(|e| e.name == "old.txt"));
+            if rearmed && new_rescan && listing_new { break; }
+            assert!(started.elapsed() < Duration::from_secs(20), "root replacement re-registration/listing/rescan");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Drain the subscription's initial catch-up. It must then report
+        // later ordinary modifications from the new root, not the old one.
+        let started = Instant::now();
+        loop {
+            pump(&mut explorer);
+            explorer.files_touched(&ctx);
+            if explorer.touched.lock().unwrap().at.is_none() { break; }
+            assert!(started.elapsed() < Duration::from_secs(10), "initial file touch settled");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let fresh = root.join("fresh.txt");
+        std::fs::write(&opened, "next edit").unwrap();
+        std::fs::write(&fresh, "new entry").unwrap();
+        let started = Instant::now();
+        let mut file_touched = false;
+        loop {
+            pump(&mut explorer);
+            file_touched |= explorer.files_touched(&ctx);
+            let listed = explorer.cache.get(&root).and_then(|r| r.as_ref().ok())
+                .is_some_and(|entries| entries.iter().any(|e| e.name == "fresh.txt"));
+            if file_touched && listed { break; }
+            assert!(started.elapsed() < Duration::from_secs(10), "new watcher reports subsequent edits");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
     fn watcher_refreshes_listing_and_keeps_folders_renamable() {
         let temp = crate::paths::TempDir::new("explorer-watch");
         let actual = temp.0.join("project");
@@ -2117,6 +2509,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        let generation = explorer.touched.clone();
         std::fs::write(actual.join("sub").join("外部で作成.txt"), "").unwrap();
         wait(&mut explorer, &dir.join("sub"), "外部で作成.txt");
 
@@ -2133,5 +2526,7 @@ mod tests {
         // 監視中でもサブフォルダーは改名できる。
         std::fs::rename(actual.join("sub"), actual.join("renamed")).unwrap();
         wait(&mut explorer, &dir, "renamed");
+        assert!(Arc::ptr_eq(&generation, &explorer.touched), "ordinary descendant events must not rearm the root");
+        assert!(explorer.watch.is_some());
     }
 }

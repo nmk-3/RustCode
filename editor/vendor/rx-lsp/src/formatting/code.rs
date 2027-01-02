@@ -611,6 +611,136 @@ fn plain_assignment(lang: Lang, tokens: &[Token<'_>]) -> bool {
         || matches!(ts[2].text, "true" | "false" | "nil")
 }
 
+/// Small, same-line grammar contexts whose layout rules differ from the
+/// generic punctuation rules. Keep ambiguous and multiline cases unchanged
+/// from the existing conservative formatter rather than infer a grammar.
+fn context_gaps(lang: Lang, tokens: &[Token<'_>], outer_empty: bool) -> Vec<Option<&'static str>> {
+    let atom = |token: Token<'_>| matches!(token.kind, Kind::Word | Kind::Number | Kind::Literal);
+    if matches!(lang, Lang::JS | Lang::Java | Lang::CSharp) {
+        if !tokens.iter().any(|t| t.text == "?") {
+            return Vec::new();
+        }
+        let mut gaps = vec![None; tokens.len()];
+        // Normalize only adjacent, simple conditional operands. Nullable
+        // type markers, wildcard and optional-access tokens do not match.
+        for (i, five) in tokens.windows(5).enumerate() {
+            if atom(five[0])
+                && operand_end(five[0])
+                && five[1].text == "?"
+                && atom(five[2])
+                && five[3].text == ":"
+                && atom(five[4])
+            {
+                gaps[i + 1..i + 5].fill(Some(" "));
+            }
+        }
+        return gaps;
+    }
+    if lang != Lang::Python || !outer_empty || !tokens.iter().any(|t| matches!(t.text, "=" | ":")) {
+        return Vec::new();
+    }
+    let mut gaps = vec![None; tokens.len()];
+    // Track physical-line delimiters and comma-separated slots. The caller
+    // already rejects an unbalanced document; do not guess across lines.
+    let mut frames: Vec<(usize, usize)> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token.text {
+            "(" | "[" | "{" => frames.push((i, i + 1)),
+            "," => {
+                if let Some((_, slot)) = frames.last_mut() {
+                    *slot = i + 1;
+                }
+            }
+            "=" => {
+                if let Some(&(open, slot)) = frames.last() {
+                    // A bare name in a normal call/parameter slot has no
+                    // spaces around '='. An annotated parameter is longer
+                    // than one token and retains the ordinary spaced '='.
+                    let callable =
+                        open.checked_sub(1)
+                            .and_then(|n| tokens.get(n))
+                            .is_some_and(|t| {
+                                t.kind == Kind::Word
+                                    && !matches!(
+                                        t.text,
+                                        "if" | "elif"
+                                            | "while"
+                                            | "for"
+                                            | "with"
+                                            | "return"
+                                            | "yield"
+                                            | "assert"
+                                            | "raise"
+                                            | "except"
+                                            | "in"
+                                            | "is"
+                                            | "not"
+                                            | "and"
+                                            | "or"
+                                            | "lambda"
+                                            | "match"
+                                            | "case"
+                                            | "await"
+                                    )
+                            });
+                    if tokens[open].text == "("
+                        && callable
+                        && i == slot + 1
+                        && tokens[slot].kind == Kind::Word
+                        && tokens.get(i + 1).is_some_and(|n| n.kind != Kind::Comment)
+                    {
+                        gaps[i] = Some("");
+                        gaps[i + 1] = Some("");
+                    }
+                }
+            }
+            ")" | "]" | "}" => {
+                let Some((open, _)) = frames.pop() else { break };
+                if closing(token.text) != Some(tokens[open].text) {
+                    break;
+                }
+                // PEP8 simple slices: at most two colons, and each bound
+                // is a single name/number or omitted. Complex bounds and
+                // multidimensional slices keep the existing heuristic.
+                if token.text == "]"
+                    && i > open + 1
+                    && i - open <= 6
+                    && open
+                        .checked_sub(1)
+                        .and_then(|n| tokens.get(n))
+                        .is_some_and(|t| operand_end(*t))
+                {
+                    let slice = &tokens[open + 1..i];
+                    let mut colons = 0;
+                    let mut bound = false;
+                    let simple = slice.iter().all(|t| {
+                        if t.text == ":" {
+                            colons += 1;
+                            bound = false;
+                            colons <= 2
+                        } else if !bound && matches!(t.kind, Kind::Word | Kind::Number) {
+                            bound = true;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if simple && colons > 0 {
+                        for (j, t) in slice.iter().enumerate() {
+                            if t.text == ":" {
+                                gaps[open + 1 + j] = Some("");
+                                gaps[open + 2 + j] = Some("");
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    gaps
+}
+
 fn gap<'a>(lang: Lang, src: &'a str, tokens: &[Token<'a>], i: usize, simple: bool) -> &'a str {
     let left = tokens[i - 1];
     let right = tokens[i];
@@ -1017,8 +1147,15 @@ pub(super) fn format(lang: Lang, src: &str, options: &Options) -> Option<String>
             formatted.push_str(lead);
         }
         formatted.push_str(tokens[0].text);
+        let contextual = context_gaps(lang, &tokens, stack.is_empty());
         for i in 1..tokens.len() {
-            formatted.push_str(gap(lang, line, &tokens, i, simple));
+            formatted.push_str(
+                contextual
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .unwrap_or_else(|| gap(lang, line, &tokens, i, simple)),
+            );
             formatted.push_str(tokens[i].text);
         }
         formatted.push_str(&line[tokens.last()?.end..]);
@@ -1103,6 +1240,32 @@ mod tests {
             "fun f(){\nval x=1\n}",
             "fun f() {\n  val x = 1\n}",
         );
+    }
+
+    #[test]
+    fn simple_conditional_spacing_keeps_nullable_and_optional_access_contexts() {
+        check(
+            Lang::JS,
+            "const x=a?b:c;\nconst y=a?.name ?? b;",
+            "const x = a ? b : c;\nconst y = a?.name ?? b;",
+        );
+        check(
+            Lang::Java,
+            "int x=a?b:c;\nList<?> values;",
+            "int x = a ? b : c;\nList<?> values;",
+        );
+        check(
+            Lang::CSharp,
+            "int x=a?b:c;\nint? value=null;",
+            "int x = a ? b : c;\nint? value = null;",
+        );
+    }
+
+    #[test]
+    fn normal_python_keyword_defaults_and_simple_slices_have_distinct_spacing() {
+        check(Lang::Python,
+            "def f(x = 1, y:int=2):\n    return x + y\nprint(value, end = \"\")\nx=1\nitems = values[lo : hi : step]\nhead = values[: 2]\ntail = values[1 :]\nrest = values[:: -1]\nobj={\"x\":1}",
+            "def f(x=1, y: int = 2):\n    return x + y\nprint(value, end=\"\")\nx = 1\nitems = values[lo:hi:step]\nhead = values[:2]\ntail = values[1:]\nrest = values[:: -1]\nobj = { \"x\": 1 }");
     }
 
     #[test]

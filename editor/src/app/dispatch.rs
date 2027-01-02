@@ -352,9 +352,19 @@ impl App {
                 self.save_settings();
             }
             "plugins.reload" => {
-                self.reload_plugins(ctx);
-                self.plugins.review_all();
-                self.notify(t("Plugins reloaded"));
+                self.plugins_reload_requested = true;
+                if self.settings_broken {
+                    // An explicit reload can recover after an external repair.
+                    self.settings_edited = true;
+                    let reloaded = self.settings_frame(ctx);
+                    if self.settings_broken {
+                        self.plugins_reload_requested = false;
+                        return true;
+                    }
+                    if !reloaded { self.reload_plugins(ctx); }
+                } else {
+                    self.reload_plugins(ctx);
+                }
             }
             "plugins.create" => self.dialog = Some(Dialog::NewPlugin(Default::default())),
             "plugins.install" => {
@@ -468,12 +478,7 @@ impl App {
             AppAction::RunCommand(id) => self.run_command(&id, Some(ctx)),
             AppAction::Notify(m) => self.notify(m),
             AppAction::SetPluginEnabled { id, enabled } => {
-                if enabled {
-                    self.settings.disabled_plugins.remove(&id);
-                } else {
-                    self.settings.disabled_plugins.insert(id.clone());
-                }
-                self.save_settings();
+                if !self.change_plugin_enabled_with(&id, enabled, Self::try_save_settings) { return; }
                 self.reload_plugins(ctx);
                 if enabled {
                     self.plugins.request_review(&id);

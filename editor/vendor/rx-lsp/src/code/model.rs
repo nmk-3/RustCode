@@ -171,6 +171,9 @@ pub struct File {
     /// Index of the partner bracket, or NONE.
     pub mate: Vec<u32>,
     pub roles: HashMap<u32, Role>,
+    /// Token ranges whose binding identities are not established well enough
+    /// for editing. Unlike Role::Uncertain, these do not affect navigation.
+    rename_opaque: Vec<(usize, usize)>,
     /// The type whose member a `Role::Member` token names, where the parser
     /// can tell and the resolver cannot: `struct P p = { .x = 1 }`.
     pub owners: HashMap<u32, Box<str>>,
@@ -242,6 +245,7 @@ impl<'a> Builder<'a> {
                 comments,
                 mate: Vec::new(),
                 roles: HashMap::new(),
+                rename_opaque: Vec::new(),
                 owners: HashMap::new(),
                 aliased: HashMap::new(),
                 folds: Vec::new(),
@@ -449,6 +453,14 @@ impl<'a> Builder<'a> {
     pub fn mark(&mut self, i: usize, role: Role) {
         self.file.roles.insert(i as u32, role);
     }
+    /// Record an unsupported edit scope without changing read-only roles.
+    pub fn mark_rename_opaque(&mut self, lo: usize, hi: usize) {
+        let hi = hi.min(self.len());
+        if lo < hi {
+            self.file.rename_opaque.push((lo, hi));
+        }
+    }
+
     /// Token `i` names a member of the type `owner`.
     pub fn member_of(&mut self, i: usize, owner: &str) {
         self.mark(i, Role::Member);
@@ -529,6 +541,18 @@ impl<'a> Builder<'a> {
             }
             f.scope_of.push(*stack.last().unwrap());
         }
+        // Merge overlapping token intervals so checks are logarithmic and
+        // nested scopes do not retain duplicate records.
+        f.rename_opaque.sort_unstable();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for (lo, hi) in std::mem::take(&mut f.rename_opaque) {
+            if let Some(last) = ranges.last_mut().filter(|last| lo <= last.1) {
+                last.1 = last.1.max(hi);
+            } else {
+                ranges.push((lo, hi));
+            }
+        }
+        f.rename_opaque = ranges;
         f.tokens = self.toks;
         f.mate = self.mate;
         self.file
@@ -565,6 +589,12 @@ fn hoists(lang: Lang) -> bool {
 }
 
 impl File {
+    pub fn rename_opaque(&self, token: usize) -> bool {
+        self.rename_opaque
+            .get(self.rename_opaque.partition_point(|&(_, hi)| hi <= token))
+            .is_some_and(|&(lo, _)| lo <= token)
+    }
+
     pub fn text<'s>(&self, src: &'s str, i: usize) -> &'s str {
         self.tokens
             .get(i)

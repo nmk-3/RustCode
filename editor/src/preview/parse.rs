@@ -1,4 +1,6 @@
 //! Markdown を、描画しやすいブロックの並びにする。
+use std::borrow::Cow;
+
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -9,12 +11,51 @@ pub struct Style {
     pub code: bool,
 }
 
+// Presentation only: do not assemble a large layout job from an embedded
+// image payload, and truncate ordinary lengthy image names at a UTF-8 boundary.
+const MAX_IMAGE_TEXT_PREFIX: usize = 96;
+
+fn short_image_text(text: &str) -> Cow<'_, str> {
+    match text.char_indices().nth(MAX_IMAGE_TEXT_PREFIX) {
+        Some((end, _)) => Cow::Owned(format!("{}…", &text[..end])),
+        None => Cow::Borrowed(text),
+    }
+}
+
+pub(super) fn image_url_label(url: &str) -> Cow<'_, str> {
+    if url.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) {
+        Cow::Borrowed("data:…")
+    } else {
+        short_image_text(url)
+    }
+}
+
+pub(super) fn image_label<'a>(alt: &'a str, url: &'a str) -> Cow<'a, str> {
+    if alt.is_empty() { image_url_label(url) } else { short_image_text(alt) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DisplayText { Full, ImageAlt, ImageUrl }
+
 /// 同じ書式で続く文字列。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Span {
     pub text: String,
     pub style: Style,
     pub link: Option<String>,
+    // Keep the full original inline text for heading anchors and link
+    // identity. Only the displayed fallback of a long image is shortened.
+    display: DisplayText,
+}
+
+impl Span {
+    pub(super) fn display_text(&self) -> Cow<'_, str> {
+        match self.display {
+            DisplayText::Full => Cow::Borrowed(&self.text),
+            DisplayText::ImageAlt => short_image_text(&self.text),
+            DisplayText::ImageUrl => image_url_label(&self.text),
+        }
+    }
 }
 
 pub type Inlines = Vec<Span>;
@@ -30,7 +71,7 @@ pub enum Marker {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Kind {
-    Heading { level: usize, inlines: Inlines },
+    Heading { level: usize, inlines: Inlines, marker: Option<Marker> },
     Paragraph(Inlines),
     Item { marker: Marker, inlines: Inlines },
     Code { language: String, text: String },
@@ -102,6 +143,11 @@ impl Builder {
         if text.is_empty() {
             return;
         }
+        self.apply_soft_break(text);
+        self.push_span(text, self.style(code), self.link.clone());
+    }
+
+    fn apply_soft_break(&mut self, text: &str) {
         if let Some((style, link)) = self.soft_break.take() {
             let previous = self.inlines.last().and_then(|s| s.text.chars().next_back());
             let next = text.chars().next();
@@ -109,11 +155,21 @@ impl Builder {
                 self.push_span(" ", style, link);
             }
         }
-        let style = self.style(code);
-        match self.inlines.last_mut() {
-            Some(last) if last.style == style && last.link == self.link => last.text.push_str(text),
-            _ => self.inlines.push(Span { text: text.to_owned(), style, link: self.link.clone() }),
+    }
+
+    fn inline_image(&mut self, url: String, alt: String) {
+        let full: &str = if alt.is_empty() { &url } else { &alt };
+        if image_label(&alt, &url).as_ref() == full {
+            self.text(full, false);
+            return;
         }
+        self.apply_soft_break(full);
+        let (text, display) = if alt.is_empty() {
+            (url, DisplayText::ImageUrl)
+        } else {
+            (alt, DisplayText::ImageAlt)
+        };
+        self.inlines.push(Span { text, style: self.style(false), link: self.link.clone(), display });
     }
 
     fn style(&self, code: bool) -> Style {
@@ -122,8 +178,8 @@ impl Builder {
 
     fn push_span(&mut self, text: &str, style: Style, link: Option<String>) {
         match self.inlines.last_mut() {
-            Some(last) if last.style == style && last.link == link => last.text.push_str(text),
-            _ => self.inlines.push(Span { text: text.to_owned(), style, link }),
+            Some(last) if last.display == DisplayText::Full && last.style == style && last.link == link => last.text.push_str(text),
+            _ => self.inlines.push(Span { text: text.to_owned(), style, link, display: DisplayText::Full }),
         }
     }
 
@@ -221,7 +277,11 @@ impl Builder {
                 self.heading = false;
                 self.soft_break = None;
                 let inlines = std::mem::take(&mut self.inlines);
-                self.push_block(Kind::Heading { level: level as usize, inlines });
+                // When a list item's first block is a heading, its marker
+                // belongs to that heading, not a later empty Item block.
+                // A subsequent heading in the same item has no marker.
+                let marker = self.marker.take();
+                self.push_block(Kind::Heading { level: level as usize, inlines, marker });
             }
             TagEnd::BlockQuote(_) => {
                 self.flush();
@@ -245,7 +305,7 @@ impl Builder {
                 if let Some((url, alt)) = self.image.take() {
                     // 表と見出しの中では分けずに、代わりの文字をその場に置く。
                     if self.table.is_some() || self.heading {
-                        self.text(if alt.is_empty() { &url } else { &alt }, false);
+                        self.inline_image(url, alt);
                     } else {
                         self.flush();
                         self.push_block(Kind::Image { alt, url });
@@ -394,6 +454,44 @@ mod tests {
     }
 
     #[test]
+    fn list_headings_consume_their_item_marker_once() {
+        let blocks = parse("# Top\n\n- ## First\n  - ### Nested\n  - Child\n- Plain\n\n  ## Later\n\n3. ### Ordered\n4. Next\n\n- [x] Done\n");
+        let summary: Vec<_> = blocks.iter().filter_map(|block| match &block.kind {
+            Kind::Heading { inlines, marker, .. } => Some((block.depth, *marker, plain(inlines))),
+            Kind::Item { inlines, marker } => Some((block.depth, Some(*marker), plain(inlines))),
+            _ => None,
+        }).collect();
+        assert_eq!(summary, [
+            (0, None, "Top".to_owned()),
+            (1, Some(Marker::Bullet), "First".to_owned()),
+            (2, Some(Marker::Bullet), "Nested".to_owned()),
+            (2, Some(Marker::Bullet), "Child".to_owned()),
+            (1, Some(Marker::Bullet), "Plain".to_owned()),
+            (1, None, "Later".to_owned()),
+            (1, Some(Marker::Number(3)), "Ordered".to_owned()),
+            (1, Some(Marker::Number(4)), "Next".to_owned()),
+            (1, Some(Marker::Task(true)), "Done".to_owned()),
+        ]);
+        assert!(!blocks.iter().any(|block| matches!(&block.kind, Kind::Item { inlines, .. } if inlines.is_empty())));
+    }
+
+    #[test]
+    fn heading_after_task_and_first_child_setext_keep_distinct_markers() {
+        let blocks = parse("- [x] Done\n\n  ## Follow-up\n\n- Setext\n  ======\n- Next\n");
+        let summary: Vec<_> = blocks.iter().map(|block| match &block.kind {
+            Kind::Heading { level, inlines, marker } => (block.depth, Some(*level), *marker, plain(inlines)),
+            Kind::Item { inlines, marker } => (block.depth, None, Some(*marker), plain(inlines)),
+            other => panic!("unexpected block: {other:?}"),
+        }).collect();
+        assert_eq!(summary, [
+            (1, None, Some(Marker::Task(true)), "Done".to_owned()),
+            (1, Some(2), None, "Follow-up".to_owned()),
+            (1, Some(1), Some(Marker::Bullet), "Setext".to_owned()),
+            (1, None, Some(Marker::Bullet), "Next".to_owned()),
+        ]);
+    }
+
+    #[test]
     fn japanese_lines_join_without_spaces() {
         let blocks = parse("日本語の\n文章\nand\nwords\n");
         assert!(matches!(&blocks[0].kind, Kind::Paragraph(i) if plain(i) == "日本語の文章 and words"));
@@ -443,6 +541,39 @@ mod tests {
         assert!(matches!(&blocks[0].kind, Kind::Paragraph(i) if plain(i) == "A fast editor for everyone\nnext\n"));
         assert_eq!(strip_html("a<!--\nsecret\n--> b"), "a b");
         assert_eq!(strip_html("a<bravo>b"), "ab");
+    }
+
+    #[test]
+    fn image_display_shortening_preserves_short_text_and_utf8_boundaries() {
+        assert_eq!(image_label("図", "picture.png"), "図");
+        assert_eq!(image_label("", "画像.png"), "画像.png");
+        assert_eq!(image_url_label("https://example.invalid/image.png"), "https://example.invalid/image.png");
+        assert_eq!(image_url_label("data:image/png;base64,AA=="), "data:…");
+        assert_eq!(image_url_label("DATA:image/png;base64,AA=="), "data:…");
+        let long = "図🙂".repeat(60);
+        let expected = format!("{}…", "図🙂".repeat(48));
+        assert_eq!(image_label(&long, "image.png"), expected);
+        assert_eq!(image_url_label(&long), expected);
+        assert_eq!(short_image_text(&"図".repeat(MAX_IMAGE_TEXT_PREFIX)).chars().count(), MAX_IMAGE_TEXT_PREFIX);
+    }
+
+    #[test]
+    fn inline_image_display_does_not_replace_anchor_text_or_link_target() {
+        let data = "data:image/png;base64,AA==";
+        let long_alt = "図🙂".repeat(60);
+        let markdown = format!("| icon |\n| --- |\n| ![]({data}) |\n\n# Picture ![{long_alt}](picture.png)\n\n| link |\n| --- |\n| [![{long_alt}](picture.png)](https://example.invalid/) |");
+        let blocks = parse(&markdown);
+        assert!(matches!(&blocks[0].kind, Kind::Table { rows, .. } if
+            rows[1][0][0].text == data && rows[1][0][0].display_text() == "data:…"));
+        assert!(matches!(&blocks[1].kind, Kind::Heading { inlines, .. } if
+            plain(inlines) == format!("Picture {long_alt}")
+            && inlines.iter().any(|s| s.text == long_alt && s.display_text().ends_with('…'))));
+        assert!(matches!(&blocks[2].kind, Kind::Table { rows, .. } if
+            rows[1][0][0].text == long_alt
+            && rows[1][0][0].display_text().ends_with('…')
+            && rows[1][0][0].link.as_deref() == Some("https://example.invalid/")));
+        let blocks = parse(&format!("![]({data})"));
+        assert!(matches!(&blocks[0].kind, Kind::Image { alt, url } if alt.is_empty() && url == data));
     }
 
     #[test]

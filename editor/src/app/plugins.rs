@@ -54,6 +54,10 @@ impl App {
         self.plugins.set_workspace_trust(self.trust.clone());
         let waker = ctx.clone();
         self.plugins.set_waker(Arc::new(move || waker.request_repaint()));
+        if self.settings_broken {
+            self.plugins_load_deferred = true;
+            return;
+        }
         self.load_plugins();
         // The production startup path may check the official repository;
         // UI and harness tests must never start external network work.
@@ -66,14 +70,19 @@ impl App {
         }
     }
 
-    pub(crate) fn load_plugins(&mut self) {
+    pub(crate) fn load_plugins(&mut self) -> bool {
+        // A fallback settings snapshot has no reliable disabled-plugin list.
+        // Do not scan, activate, or retire plugin owners until settings recover.
+        if self.settings_broken { return false; }
         // On macOS establish the mutable roots before scanning plugins. Native
         // directory identity is needed for case-insensitive filesystem guards.
         #[cfg(target_os = "macos")]
         for dir in [paths::config_dir(), paths::data_dir(), paths::plugins_dir()] {
-            if let Err(error) = std::fs::create_dir_all(dir) {
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                let error = format!("{}: {error}", dir.display());
+                self.plugins.record_scan_error(error.clone());
                 self.notify(tf("Cannot read the plugins folder: {error}", &[("error", &error)]));
-                return;
+                return false;
             }
         }
         self.sync_shortcut_reservations();
@@ -82,16 +91,37 @@ impl App {
             &paths::bundled_plugins_dir(),
             &self.settings.disabled_plugins,
         );
-        if let Some(error) = self.plugins.take_scan_error() {
+        if let Some(error) = self.plugins.scan_error().map(str::to_owned) {
             self.notify(tf("Cannot read the plugins folder: {error}", &[("error", &error)]));
         }
+        self.plugins.scan_finished()
     }
 
-    pub(crate) fn reload_plugins(&mut self, ctx: &egui::Context) {
-        self.load_plugins();
+    pub(crate) fn reload_plugins(&mut self, ctx: &egui::Context) -> bool {
+        if self.settings_broken {
+            self.plugins_reload_requested = false;
+            return false;
+        }
+        let completed = self.load_plugins();
         if !self.plugins.scan_retry_pending() {
             self.apply_theme(ctx);
-            self.emit(PluginEvent::Startup);
+            // A failed scan leaves the old running owners untouched. Do not
+            // emit their startup event again as if a reload succeeded.
+            if completed {
+                self.emit(PluginEvent::Startup);
+            }
+        }
+        self.finish_requested_plugin_reload(completed, self.plugins.scan_retry_pending());
+        completed
+    }
+
+    /// One explicit Reload may finish on a later frame. Only successful scans
+    /// request the regular consent reviews; a failed scan never queues them.
+    pub(super) fn finish_requested_plugin_reload(&mut self, completed: bool, deferred: bool) {
+        if deferred { return; }
+        if std::mem::take(&mut self.plugins_reload_requested) && completed {
+            self.plugins.review_all();
+            self.notify(t("Plugins reloaded"));
         }
     }
 

@@ -451,10 +451,7 @@ impl PluginHost {
                 self.scan_retry = Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
                 self.scan_error = None;
             } else {
-                self.scan_retry = None;
-                self.scan_retry_count = 0;
-                self.scan_error = Some(error.clone());
-                self.log_line(&error);
+                self.record_scan_error(error);
             }
             self.runtime_updates.replace_candidates(Vec::new());
             // A failed scan must not keep a plugin running after the user
@@ -819,9 +816,22 @@ impl PluginHost {
         }).collect());
     }
 
-    pub(crate) fn take_scan_error(&mut self) -> Option<String> { self.scan_error.take() }
+    /// The reason remains visible in Extensions until the next successful
+    /// scan; a transient notification must not make a blocked scan look empty.
+    pub(crate) fn scan_error(&self) -> Option<&str> { self.scan_error.as_deref() }
+
+    pub(crate) fn record_scan_error(&mut self, error: String) {
+        self.scan_retry = None;
+        self.scan_retry_count = 0;
+        self.log_line(&error);
+        self.scan_error = Some(error);
+    }
 
     pub(crate) fn scan_retry_pending(&self) -> bool { self.scan_retry.is_some() }
+
+    pub(crate) fn scan_finished(&self) -> bool {
+        self.scan_error.is_none() && !self.scan_retry_pending()
+    }
 
     pub(crate) fn scan_retry_due(&mut self, ctx: &eframe::egui::Context) -> bool {
         let Some(when) = self.scan_retry else { return false };

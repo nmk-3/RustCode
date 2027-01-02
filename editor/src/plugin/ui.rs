@@ -19,7 +19,12 @@ impl Plugin {
 
 impl PluginHost {
     /// サイドバーの「拡張機能」。ボタン操作は `AppAction` で返す。
+    #[cfg(test)]
     pub fn extensions_ui(&mut self, ui: &mut egui::Ui, theme: &Theme) -> Vec<AppAction> {
+        self.extensions_ui_with_settings_error(ui, theme, None)
+    }
+
+    pub(crate) fn extensions_ui_with_settings_error(&mut self, ui: &mut egui::Ui, theme: &Theme, settings_error: Option<&str>) -> Vec<AppAction> {
         let mut actions = Vec::new();
 
         let filter_id = egui::Id::unique("extension-filter");
@@ -63,6 +68,22 @@ impl PluginHost {
         }
         list.show(ui, |ui| {
             ui.set_width((ui.available_width() - gutter).max(1.0));
+            if let Some(error) = settings_error {
+                ui.add(egui::Label::new(RichText::new(error).color(theme.warning)).wrap());
+                ui.add_space(6.0);
+            } else if let Some(error) = self.scan_error() {
+                // Display the same diagnostic after the toast disappears.
+                // The regular Reload footer is still available; never delete
+                // a recovery record or change an owner to clear this banner.
+                let error = crate::i18n::sanitize(error);
+                let label: String = error.chars().take(512).collect();
+                let message = crate::tr!("Cannot read the plugins folder: {error}", error = label);
+                ui.add(egui::Label::new(RichText::new(message).color(theme.warning)).wrap());
+                ui.add_space(6.0);
+            } else if self.scan_retry_pending() {
+                ui.add(egui::Label::new(RichText::new(crate::tr!("Loading…")).color(theme.text_dim)).wrap());
+                ui.add_space(6.0);
+            }
             let enabled = self.plugins.iter().filter(|p| p.enabled).count();
             // 折りたためる見出し。件数と、有効なものの数を出す。
             let open_id = egui::Id::unique("extensions-installed-open");
@@ -73,10 +94,12 @@ impl PluginHost {
             ui.add_space(4.0);
             if open {
                 if self.plugins.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(crate::tr!("No plugins.")).color(theme.text_dim)).wrap());
-                    ui.add_space(6.0);
-                    if widgets::button(ui, theme, &crate::tr!("Create New"), true).clicked() {
-                        actions.push(AppAction::RunCommand("plugins.create".into()));
+                    if settings_error.is_none() && self.scan_finished() {
+                        ui.add(egui::Label::new(RichText::new(crate::tr!("No plugins.")).color(theme.text_dim)).wrap());
+                        ui.add_space(6.0);
+                        if widgets::button(ui, theme, &crate::tr!("Create New"), true).clicked() {
+                            actions.push(AppAction::RunCommand("plugins.create".into()));
+                        }
                     }
                 } else {
                     let mut matching = self.plugins.iter().filter(|p| {

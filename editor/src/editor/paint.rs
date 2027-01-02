@@ -235,6 +235,67 @@ fn minimap_color(row: &Row, vertex: usize, selected: Option<(Range<usize>, Paint
     )
 }
 
+/// The slider has a finite physical travel even when the document scroll
+/// range is very large. Use those two ranges directly instead of subtracting
+/// nearly equal per-point scales.
+struct MinimapSlider {
+    top: f32,
+    height: f32,
+    travel: f64,
+    max_scroll: f32,
+}
+
+impl MinimapSlider {
+    fn new(rect_height: f32, line_height: f32, overflow: f32, scroll: &Scroll, max_scroll: f32) -> Self {
+        let rect_height = if rect_height.is_finite() { rect_height.max(0.0) } else { 0.0 };
+        let valid = line_height.is_finite() && line_height > 0.0
+            && scroll.view.is_finite() && scroll.view > 0.0;
+        let height = if valid {
+            (scroll.view / line_height * MINI_ROW).clamp(0.0, rect_height)
+        } else {
+            rect_height
+        };
+        let available = f64::from((rect_height - height).max(0.0));
+        let travel = if valid && max_scroll.is_finite() && max_scroll > 0.0 {
+            if overflow > 0.0 {
+                // The mini-document fills the track. Both endpoints must
+                // stay inside it, even when the editor has a blank tail.
+                available
+            } else {
+                // Short documents retain their existing scaled positioning
+                // instead of spreading a few lines over the full track.
+                (f64::from(max_scroll) * f64::from(MINI_ROW) / f64::from(line_height)).min(available)
+            }
+        } else {
+            0.0
+        };
+        let ratio = if travel > 0.0 && scroll.offset.is_finite() {
+            (f64::from(scroll.offset) / f64::from(max_scroll)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self { top: (ratio * travel) as f32, height, travel, max_scroll }
+    }
+
+    fn grab_at(&self, y: f32) -> f32 {
+        let inside = y - self.top;
+        // Keep the exact offset within the thumb when grabbed; a click
+        // outside it moves the thumb center to the requested position.
+        if (0.0..=self.height).contains(&inside) { inside } else { self.height / 2.0 }
+    }
+
+    fn scroll_at(&self, y: f32, held: f32) -> Option<f32> {
+        if self.travel <= 0.0 || !y.is_finite() || !held.is_finite() {
+            return None;
+        }
+        // A viewport resize during a drag can shrink the thumb. Clamp the
+        // old grab point to the current thumb without moving ordinary drags.
+        let fraction = ((f64::from(y) - f64::from(held.clamp(0.0, self.height))) / self.travel)
+            .clamp(0.0, 1.0);
+        Some((fraction * f64::from(self.max_scroll)) as f32)
+    }
+}
+
 /// ミニマップを描き、クリックやドラッグで指定されたスクロール位置を返す。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn minimap(
@@ -262,8 +323,7 @@ pub(super) fn minimap(
     let overflow = (content - rect.height()).max(0.0);
     let ratio = if max_scroll > 0.0 { (scroll.offset / max_scroll).clamp(0.0, 1.0) } else { 0.0 };
     let shift = ratio * overflow;
-    let slider_top = scroll.offset / line_height * MINI_ROW - shift;
-    let slider_height = (scroll.view / line_height * MINI_ROW).min(rect.height());
+    let slider_geometry = MinimapSlider::new(rect.height(), line_height, overflow, &scroll, max_scroll);
 
     let painter = ui.painter_at(rect);
     let first = (shift / MINI_ROW) as usize;
@@ -336,7 +396,8 @@ pub(super) fn minimap(
 
     let alpha = if response.hovered() || grab.is_some() { 40 } else { 22 };
     let tint = if theme.dark { Color32::from_white_alpha(alpha) } else { Color32::from_black_alpha(alpha) };
-    let slider = Rect::from_min_size(pos2(rect.left(), rect.top() + slider_top), vec2(rect.width(), slider_height));
+    let slider = Rect::from_min_size(pos2(rect.left(), rect.top() + slider_geometry.top),
+        vec2(rect.width(), slider_geometry.height));
     painter.rect_filled(slider, 3.0, tint);
 
     if response.hovered() {
@@ -351,14 +412,8 @@ pub(super) fn minimap(
         return None;
     };
     let y = pointer.y - rect.top();
-    let held = *grab.get_or_insert_with(|| {
-        let inside = y - slider_top;
-        // つまみの外を押したときは、そこが中央になるように移動する。
-        if (0.0..=slider_height).contains(&inside) { inside } else { slider_height / 2.0 }
-    });
-    // スクロール量 1 あたりのつまみの移動量。
-    let step = MINI_ROW / line_height - if max_scroll > 0.0 { overflow / max_scroll } else { 0.0 };
-    (step > 1e-4).then(|| ((y - held) / step).clamp(0.0, max_scroll))
+    let held = *grab.get_or_insert_with(|| slider_geometry.grab_at(y));
+    slider_geometry.scroll_at(y, held)
 }
 
 #[cfg(test)]
@@ -367,6 +422,112 @@ mod tests {
     use egui::epaint::text::{LayoutJob, TextFormat, cursor::CCursor};
     use egui::text_selection::{CCursorRange, visuals::paint_text_selection};
     use std::sync::Arc;
+
+    fn virtual_minimap_slider(rows: usize, rect_height: f32, scroll: &Scroll, line_height: f32) -> MinimapSlider {
+        let overflow = (rows as f32 * MINI_ROW - rect_height).max(0.0);
+        MinimapSlider::new(rect_height, line_height, overflow, scroll, (scroll.content - scroll.view).max(0.0))
+    }
+
+    #[test]
+    fn minimap_normalized_slider_maps_virtual_scroll_range_without_cutoff() {
+        // These are just scalar inputs; no large document or galley is made.
+        for rows in [100, 100_000, 200_000] {
+            let content = rows as f32 * 20.0;
+            let max = content - 400.0;
+            let scroll = Scroll { offset: max / 2.0, view: 400.0, content, folded: false };
+            let slider = virtual_minimap_slider(rows, 400.0, &scroll, 20.0);
+            let expected_travel = if rows == 100 { 160.0 } else { 360.0 };
+            assert_eq!(slider.height, 40.0);
+            assert_eq!(slider.travel, expected_travel);
+            assert!((slider.top - expected_travel as f32 / 2.0).abs() <= 0.01);
+            let held = slider.grab_at(slider.top + 12.0);
+            assert_eq!(held, 12.0);
+            assert!((slider.scroll_at(slider.top + held, held).unwrap() - max / 2.0).abs() <= 1.0);
+            assert_eq!(slider.scroll_at(-100.0, held), Some(0.0));
+            assert_eq!(slider.scroll_at(1000.0, held), Some(max));
+            let quarter = slider.scroll_at(expected_travel as f32 / 4.0 + held, held).unwrap();
+            assert!((quarter - max / 4.0).abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn minimap_slider_bounds_short_tail_and_zero_travel() {
+        // A short file can still scroll a little due to the editor's normal
+        // blank space after the last line. Keep the short-file scale.
+        let short = Scroll { offset: 50.0, view: 400.0, content: 500.0, folded: false };
+        let slider = virtual_minimap_slider(6, 400.0, &short, 20.0);
+        assert_eq!((slider.top, slider.height, slider.travel), (5.0, 40.0, 10.0));
+        assert_eq!(slider.grab_at(100.0), 20.0);
+        assert_eq!(slider.scroll_at(25.0, 20.0), Some(50.0));
+        // The grab point can be larger after the viewport shrinks.
+        assert_eq!(slider.scroll_at(45.0, 60.0), Some(50.0));
+
+        // Even with the normal editor scroll tail, the thumb remains entirely
+        // in the minimap at the end of a long document.
+        let tail = Scroll { offset: 20_000.0, view: 400.0, content: 20_400.0, folded: false };
+        let slider = virtual_minimap_slider(1000, 400.0, &tail, 20.0);
+        assert_eq!(slider.top + slider.height, 400.0);
+        assert_eq!(slider.scroll_at(slider.top + 20.0, 20.0), Some(20_000.0));
+
+        let no_scroll = Scroll { offset: 0.0, view: 400.0, content: 160.0, folded: false };
+        assert_eq!(virtual_minimap_slider(8, 400.0, &no_scroll, 20.0).scroll_at(20.0, 0.0), None);
+        for (height, line) in [(0.0, 20.0), (20.0, 20.0), (400.0, 0.0)] {
+            let slider = virtual_minimap_slider(1000, height, &tail, line);
+            assert!(slider.top >= 0.0 && slider.top + slider.height <= height);
+            assert_eq!(slider.scroll_at(20.0, 0.0), None);
+        }
+        let empty_view = Scroll { offset: 0.0, view: 0.0, content: 500.0, folded: false };
+        assert_eq!(virtual_minimap_slider(25, 400.0, &empty_view, 20.0).scroll_at(20.0, 0.0), None);
+    }
+
+    #[test]
+    fn minimap_ordinary_small_document_click_drag_release_and_wheel() {
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(84.0, 180.0));
+        let mut job = LayoutJob::default();
+        job.append(&"row\n".repeat(36), 0.0, TextFormat {
+            font_id: FontId::monospace(14.0), line_height: Some(20.0), color: Color32::WHITE,
+            ..Default::default()
+        });
+        let frame = |grab: &mut Option<f32>, offset: f32, time: f64, events: Vec<egui::Event>| {
+            let mut next = None;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 220.0))),
+                time: Some(time), events, ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let galley = ui.fonts_mut(|fonts| fonts.layout_job(job.clone()));
+                let scroll = Scroll { offset, view: 80.0, content: galley.size().y, folded: false };
+                next = minimap(ui, rect, &theme, &galley, scroll, 20.0, 8.0, grab, &[], None);
+            });
+            output.textures_delta.clear();
+            next
+        };
+        let mut grab = None;
+        assert_eq!(frame(&mut grab, 0.0, 0.0, Vec::new()), None);
+        let from = rect.left_top() + vec2(20.0, 28.0);
+        let to = from + vec2(0.0, 10.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let clicked = frame(&mut grab, 0.0, 0.1,
+            vec![egui::Event::PointerMoved(from), button(from, true)]).expect("minimap click");
+        assert!((clicked - 240.0).abs() < 0.1);
+        assert_eq!(grab, Some(4.0));
+        let dragged = frame(&mut grab, clicked, 0.2, vec![egui::Event::PointerMoved(to)]).expect("minimap drag");
+        assert!((dragged - 340.0).abs() < 0.1);
+        assert_eq!(frame(&mut grab, dragged, 0.3, vec![button(to, false)]), None);
+        assert_eq!(grab, None);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -30.0),
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let wheeled = frame(&mut grab, 100.0, 0.4,
+            vec![egui::Event::PointerMoved(to), wheel]).expect("ordinary wheel");
+        assert!(wheeled > 100.0 && wheeled <= 660.0);
+    }
 
     #[test]
     fn minimap_selection_matches_old_full_mesh_across_viewport_boundaries() {

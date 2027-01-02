@@ -527,10 +527,7 @@ fn setting(ui: &mut egui::Ui, theme: &Theme, row: &Row, settings: &mut Settings,
                     });
                 }
                 Control::FontSize => {
-                    ui.spacing_mut().slider_width = ui.spacing().slider_width.min((ui.available_width() - 66.0).max(50.0));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut settings.font_size, 8.0..=32.0).step_by(1.0).suffix(" px"))
-                        .changed();
+                    changed |= font_size_slider(ui, &mut settings.font_size).changed();
                 }
                 Control::TabSize => {
                     ui.horizontal_wrapped(|ui| {
@@ -553,6 +550,16 @@ fn setting(ui: &mut egui::Ui, theme: &Theme, row: &Row, settings: &mut Settings,
     modified_edge(ui, theme, response.rect, modified, Id::unique(("setting-edge", row.key)));
     ui.add_space(8.0);
     changed
+}
+
+fn font_size_slider(ui: &mut egui::Ui, size: &mut f32) -> egui::Response {
+    ui.spacing_mut().slider_width = ui.spacing().slider_width.min((ui.available_width() - 66.0).max(50.0));
+    // Settings already sanitize the valid range. Always-clamping also
+    // snaps an existing fractional value to the step grid on every draw.
+    // Keep the stored value until an actual slider or value-field edit.
+    ui.add(egui::Slider::new(size, 8.0..=32.0)
+        .clamping(egui::SliderClamping::Edits)
+        .step_by(1.0).suffix(" px"))
 }
 
 /// 既定値から変えた項目の左端に、アクセント色の縦の印を出す。
@@ -902,6 +909,119 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn drawing_font_size_setting_does_not_round_or_dirty_other_settings() {
+        let row = ROWS.iter().find(|row| matches!(row.control, Control::FontSize)).unwrap();
+        for (size, ppp, language) in [(14.25, 1.0, "en"), (17.5, 1.5, "ja"), (18.0, 2.0, "auto")] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let theme = Theme::dark_modern();
+            theme.apply(&ctx);
+            let mut settings = Settings { font_size: size, language: language.into(),
+                word_wrap: true, minimap: false, ..Default::default() };
+            let before = serde_json::to_value(&settings).unwrap();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 300.0));
+            for frame in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(frame) * 0.1), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    assert!(!setting(ui, &theme, row, &mut settings, &[]), "passive draw must not schedule a save");
+                });
+                output.textures_delta.clear();
+                assert_eq!(serde_json::to_value(&settings).unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_font_size_slider_edit_still_changes_and_rounds() {
+        let ctx = egui::Context::default();
+        let mut size = 14.25;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 300.0));
+        let frame = |size: &mut f32, time, events, focus| {
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let mut changed = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                let response = font_size_slider(ui, size);
+                changed = response.changed();
+                if focus { response.request_focus(); }
+            });
+            output.textures_delta.clear();
+            changed
+        };
+        assert!(!frame(&mut size, 0.0, Vec::new(), true));
+        assert_eq!(size, 14.25);
+        // Let egui register the rail's directional focus lock on a passive
+        // focused frame before the actual key edit.
+        assert!(!frame(&mut size, 0.05, Vec::new(), false));
+        assert_eq!(size, 14.25);
+        let right = egui::Event::Key { key: egui::Key::ArrowRight, physical_key: None,
+            pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        assert!(frame(&mut size, 0.1, vec![right], false));
+        assert_eq!(size, 15.0);
+        assert!(!frame(&mut size, 0.2, Vec::new(), false));
+        assert_eq!(size, 15.0);
+    }
+
+    #[test]
+    fn font_size_slider_mouse_rail_and_numeric_entry_remain_editable() {
+        // Only a stand-alone in-memory widget and ordinary pointer/key
+        // events; no application settings file is read or written here.
+        let ctx = egui::Context::default();
+        let mut size = 14.25;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 300.0));
+        let frame = |size: &mut f32, time, events| {
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let mut rect = Rect::NOTHING;
+            let mut rail_width = 0.0;
+            let mut changed = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                let response = font_size_slider(ui, size);
+                rail_width = ui.spacing().slider_width;
+                rect = response.rect;
+                changed = response.changed();
+            });
+            output.textures_delta.clear();
+            let number = output.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.text().ends_with(" px") => Some(text.visual_bounding_rect().center()),
+                _ => None,
+            });
+            (changed, rect, rail_width, number)
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let (changed, rect, width, _) = frame(&mut size, 0.0, Vec::new());
+        assert!(!changed);
+        assert_eq!(size, 14.25);
+        let right = pos2(rect.left() + width * 0.8, rect.center().y);
+        let left = pos2(rect.left() + width * 0.3, rect.center().y);
+        let (changed, _, _, _) = frame(&mut size, 0.1, vec![egui::Event::PointerMoved(right), button(right, true)]);
+        assert!(changed && (14.25..=32.0).contains(&size) && size > 14.25 && size.fract() == 0.0);
+        let previous = size;
+        let (changed, _, _, _) = frame(&mut size, 0.2, vec![egui::Event::PointerMoved(left)]);
+        assert!(changed && (8.0..previous).contains(&size) && size.fract() == 0.0);
+        frame(&mut size, 0.3, vec![button(left, false)]);
+        let (changed, _, _, number) = frame(&mut size, 0.4, Vec::new());
+        assert!(!changed);
+
+        // Start from an ordinary integer after the mouse edit. This checks
+        // explicit input, not the distinct unverified focus/blur-only case
+        // of arbitrary-precision preexisting fractional values.
+        let field = number.expect("numeric value field");
+        frame(&mut size, 0.5, vec![egui::Event::PointerMoved(field), button(field, true)]);
+        frame(&mut size, 0.6, vec![button(field, false)]);
+        frame(&mut size, 0.7, Vec::new());
+        let all = egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() } };
+        let (typed, _, _, _) = frame(&mut size, 0.8, vec![all, egui::Event::Text("29".into())]);
+        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE };
+        let (committed, _, _, _) = frame(&mut size, 0.9, vec![enter]);
+        assert!(typed || committed, "a real value edit must report a change");
+        assert_eq!(size, 29.0);
+        assert!(!frame(&mut size, 1.0, Vec::new()).0);
+    }
+
     #[test]
     fn rows_can_be_searched_and_reset() {
         let query = "  MiNiMaP  ".trim().to_lowercase();

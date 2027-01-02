@@ -1,5 +1,6 @@
 //! 確認ダイアログ、ブランチの選択、作成者の設定。
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use eframe::egui::text::LayoutJob;
@@ -43,7 +44,8 @@ pub struct Confirm {
 #[derive(Default)]
 pub struct Picker {
     filter: String,
-    selected: usize,
+    selected: Option<PickerRow>,
+    presented: Vec<PickerRow>,
     composing: bool,
     /// このコミットから新しいブランチを作る。
     from: Option<String>,
@@ -60,10 +62,80 @@ fn matching_branches<'a>(branches: &'a [Branch], typed: &str) -> Vec<&'a Branch>
 }
 
 /// ブランチの選択で決まったこと。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Picked {
     Switch { name: String, remote: bool },
     Create(String),
     Delete(String),
+}
+
+/// A single borrowed lookup per frame: a remote row may resolve to a local
+/// branch, including one excluded by the current text filter.
+fn local_branches(branches: &[Branch]) -> HashMap<&str, &Branch> {
+    let mut local = HashMap::new();
+    for branch in branches.iter().filter(|b| !b.remote) {
+        // Keep the original first-match behavior, even for a repeated row.
+        local.entry(branch.name.as_str()).or_insert(branch);
+    }
+    local
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BranchChoice {
+    Current,
+    Direct,
+    LocalAlias,
+}
+
+/// Display identity plus the effective action. The alias target is a suffix
+/// of the displayed name, so there is no second owned string per row.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PickerRow {
+    Branch { name: String, remote: bool, current: bool, choice: BranchChoice },
+    Create(String),
+}
+
+impl PickerRow {
+    fn branch(branch: &Branch, local: &HashMap<&str, &Branch>) -> Self {
+        let choice = if branch.current {
+            BranchChoice::Current
+        } else if branch.remote {
+            let name = branch.name.split_once('/').map_or("", |(_, rest)| rest);
+            match local.get(name) {
+                Some(b) if b.current => BranchChoice::Current,
+                Some(_) => BranchChoice::LocalAlias,
+                None => BranchChoice::Direct,
+            }
+        } else {
+            BranchChoice::Direct
+        };
+        Self::Branch { name: branch.name.clone(), remote: branch.remote, current: branch.current, choice }
+    }
+
+    fn action(&self) -> Option<Picked> {
+        match self {
+            Self::Branch { choice: BranchChoice::Current, .. } => None,
+            Self::Branch { name, remote, choice: BranchChoice::Direct, .. } =>
+                Some(Picked::Switch { name: name.clone(), remote: *remote }),
+            Self::Branch { name, choice: BranchChoice::LocalAlias, .. } =>
+                Some(Picked::Switch { name: name.split_once('/')?.1.to_owned(), remote: false }),
+            Self::Create(name) => Some(Picked::Create(name.clone())),
+        }
+    }
+}
+
+fn selected_row(
+    old: Option<&PickerRow>, rows: &[PickerRow], reset: bool, up: bool, down: bool,
+) -> Option<usize> {
+    if rows.is_empty() { return None; }
+    let selected = if reset { Some(0) } else { old.and_then(|old| rows.iter().position(|row| row == old)) };
+    if down {
+        Some(selected.map_or(0, |i| (i + 1) % rows.len()))
+    } else if up {
+        Some(selected.map_or(rows.len() - 1, |i| (i + rows.len() - 1) % rows.len()))
+    } else {
+        selected
+    }
 }
 
 impl Dialog {
@@ -503,17 +575,17 @@ impl Picker {
                 .desired_width(f32::INFINITY)
                 .hint_text(RichText::new(hint.as_ref()).color(theme.text_dim)),
         );
-        if !self.focused_once {
+        let first_frame = !self.focused_once;
+        if first_frame {
             edit.request_focus();
             self.focused_once = true;
         }
-        if edit.changed() {
-            self.selected = 0;
-        }
+        let filter_changed = edit.changed();
         ui.add_space(tokens::space::SM);
 
         let typed = self.filter.trim();
-        let exists = branches.iter().any(|b| !b.remote && b.name == typed);
+        let local = local_branches(branches);
+        let exists = local.contains_key(typed);
         let create = (!typed.is_empty() && !exists).then(|| typed.to_owned());
         let shown: Vec<&Branch> = if self.from.is_some() {
             Vec::new()
@@ -521,39 +593,30 @@ impl Picker {
             matching_branches(branches, typed)
         };
         // 作成の行は、絞り込みの結果があるときは後ろに置く(打ち間違いで作らないように)。
-        let rows = shown.len() + usize::from(create.is_some());
-        if rows > 0 {
-            let step = if down { 1 } else if up { rows - 1 } else { 0 };
-            self.selected = (self.selected.min(rows - 1) + step) % rows;
-        }
+        let mut row_keys: Vec<_> = shown.iter().map(|branch| PickerRow::branch(branch, &local)).collect();
+        if let Some(name) = create { row_keys.push(PickerRow::Create(name)); }
+        let rows = row_keys.len();
+        let rows_changed = self.presented != row_keys;
+        let selected = selected_row(self.selected.as_ref(), &row_keys, first_frame || filter_changed, up, down);
+        self.selected = selected.map(|i| row_keys[i].clone());
 
+        // A refresh may change the rows between input and presentation. Do
+        // not act on an unseen order: repaint once, then accept interaction.
+        // A simultaneous filter edit still selects its best match, but Enter
+        // must wait until that result has actually been presented.
+        if rows_changed { ui.ctx().request_repaint(); }
         let mut picked = None;
-        let choose = |i: usize| match shown.get(i) {
-            Some(b) if b.current => None,
-            Some(b) => Some(Picked::Switch { name: b.name.clone(), remote: b.remote }),
-            None => create.clone().map(Picked::Create),
-        };
-        // 同じ名前のローカルブランチがあるリモートは、ローカルのほうに切り替える。
-        let choose = |i: usize| match choose(i) {
-            Some(Picked::Switch { name, remote: true }) => {
-                let local = name.split_once('/').map_or("", |(_, rest)| rest);
-                match branches.iter().find(|b| !b.remote && b.name == local) {
-                    Some(b) if b.current => None,
-                    Some(b) => Some(Picked::Switch { name: b.name.clone(), remote: false }),
-                    None => Some(Picked::Switch { name, remote: true }),
-                }
-            }
-            picked => picked,
-        };
-        if enter && rows > 0 {
-            picked = choose(self.selected);
+        if enter && !rows_changed {
+            picked = selected.and_then(|i| row_keys[i].action());
         }
         egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 140.0).clamp(80.0, 280.0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            for i in 0..rows {
-                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+            for (i, row) in row_keys.iter().enumerate() {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+                let id = ui.make_persistent_id(("git-branch-row", row));
+                let response = ui.interact(rect, id, if rows_changed { Sense::hover() } else { Sense::click() });
                 let hovered = ui.rect_contains_pointer(rect);
-                if i == self.selected {
+                if Some(i) == selected {
                     ui.painter().rect_filled(rect, 4.0, theme.selection);
                     if up || down {
                         response.scroll_to_me(None);
@@ -590,7 +653,7 @@ impl Picker {
                 ui.painter().galley(pos2(rect.left() + 26.0, y - galley.size().y / 2.0), galley, theme.text);
                 let mut delete = false;
                 if let Some(name) = deletable
-                    && hovered
+                    && hovered && !rows_changed
                 {
                     let center = pos2(rect.right() - BUTTON_SIZE / 2.0 - 4.0, y);
                     let id = response.id.with("delete");
@@ -599,8 +662,8 @@ impl Picker {
                         picked = Some(Picked::Delete(name));
                     }
                 }
-                if !delete && response.clicked() {
-                    picked = choose(i);
+                if !rows_changed && !delete && response.clicked() {
+                    picked = row.action();
                 }
             }
             if rows == 0 {
@@ -608,6 +671,7 @@ impl Picker {
                 caption(ui, theme, &note);
             }
         });
+        self.presented = row_keys;
         picked
     }
 }
@@ -765,6 +829,173 @@ mod dialog_design_tests {
 #[cfg(test)]
 mod matching_tests {
     use super::*;
+
+    fn branch(name: &str, remote: bool, current: bool) -> Branch {
+        Branch { name: name.to_owned(), remote, current }
+    }
+
+    fn keys(branches: &[Branch]) -> Vec<PickerRow> {
+        let local = local_branches(branches);
+        matching_branches(branches, "").into_iter().map(|b| PickerRow::branch(b, &local)).collect()
+    }
+
+    #[test]
+    fn selection_tracks_branch_identity_and_never_clamps_to_another_row() {
+        let rows = keys(&[branch("alpha", false, false), branch("beta", false, false)]);
+        let ordered = keys(&[branch("beta", false, false), branch("alpha", false, false)]);
+        assert_eq!(selected_row(None, &rows, true, false, false), Some(0));
+        assert_eq!(selected_row(Some(&rows[0]), &rows, false, false, true), Some(1));
+        assert_eq!(selected_row(Some(&rows[0]), &ordered, false, false, false), Some(1));
+        assert_eq!(selected_row(Some(&rows[0]), &ordered[..1], false, false, false), None);
+        assert_eq!(selected_row(None, &ordered[..1], false, false, false), None);
+        assert_eq!(selected_row(None, &ordered, false, false, true), Some(0));
+        assert_eq!(selected_row(None, &ordered, false, true, false), Some(1));
+        assert_eq!(selected_row(None, &[], true, false, false), None);
+        assert_eq!(selected_row(Some(&rows[0]), &ordered, true, false, false), Some(0));
+    }
+
+    #[test]
+    fn changed_current_and_remote_target_or_create_are_not_the_same_choice() {
+        let original = [branch("origin/topic", true, false)];
+        let old = PickerRow::branch(&original[0], &local_branches(&original));
+        assert_eq!(old.action(), Some(Picked::Switch { name: "origin/topic".into(), remote: true }));
+        let with_local = [branch("topic", false, false), branch("origin/topic", true, false)];
+        let new = PickerRow::branch(&with_local[1], &local_branches(&with_local));
+        assert_eq!(new.action(), Some(Picked::Switch { name: "topic".into(), remote: false }));
+        let rows = keys(&with_local);
+        assert_eq!(selected_row(Some(&old), &rows, false, false, false), None);
+        assert_eq!(selected_row(Some(&PickerRow::Create("topic".into())), &rows, false, false, false), None);
+        let current = [branch("topic", false, true), branch("origin/topic", true, false)];
+        assert_eq!(PickerRow::branch(&current[1], &local_branches(&current)).action(), None);
+        assert_eq!(selected_row(Some(&new), &keys(&current), false, false, false), None);
+        assert_eq!(selected_row(Some(&rows[0]), &keys(&current), false, false, false), None);
+    }
+
+    fn picker_frame(ctx: &egui::Context, picker: &mut Picker, theme: &Theme, branches: &[Branch], events: Vec<egui::Event>) -> (Option<Picked>, Vec<egui::epaint::ClippedShape>) {
+        let mut picked = None;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 400.0));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() }, |ui| {
+            ui.set_width(420.0);
+            picked = picker.ui(ui, theme, branches);
+        });
+        output.textures_delta.clear();
+        (picked, output.shapes)
+    }
+
+    fn key_event(key: Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn picker_refresh_requires_a_presented_order_before_enter() {
+        let theme = Theme::dark();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let mut picker = Picker::default();
+        let original = [branch("alpha", false, false), branch("beta", false, false)];
+        let reordered = [branch("beta", false, false), branch("alpha", false, false)];
+        for _ in 0..2 { assert_eq!(picker_frame(&ctx, &mut picker, &theme, &original, vec![]).0, None); }
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered, vec![key_event(Key::Enter, true)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered, vec![key_event(Key::Enter, false)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered, vec![key_event(Key::Enter, true)]).0,
+            Some(Picked::Switch { name: "alpha".into(), remote: false }));
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered[..1], vec![key_event(Key::Enter, false)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered[..1], vec![key_event(Key::Enter, true)]).0, None);
+        // A new explicit selection is required when the prior branch vanished.
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered[..1], vec![key_event(Key::Enter, false), key_event(Key::ArrowDown, true)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered[..1], vec![key_event(Key::Enter, true)]).0,
+            Some(Picked::Switch { name: "beta".into(), remote: false }));
+    }
+
+    fn selected_rect(shape: &egui::Shape, fill: Color32) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Rect(r) if r.fill == fill && r.rect.height() == 26.0 && r.rect.width() > 100.0 => Some(r.rect),
+            egui::Shape::Vec(items) => items.iter().find_map(|shape| selected_rect(shape, fill)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn picker_row_click_does_not_transfer_to_a_reordered_branch() {
+        fn label_position(shape: &egui::Shape, name: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().trim() == name => Some(text.visual_bounding_rect().center()),
+                egui::Shape::Vec(items) => items.iter().find_map(|shape| label_position(shape, name)),
+                _ => None,
+            }
+        }
+        let theme = Theme::dark();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let mut picker = Picker::default();
+        let original = [branch("alpha", false, false), branch("beta", false, false)];
+        let reordered = [branch("beta", false, false), branch("alpha", false, false)];
+        let _ = picker_frame(&ctx, &mut picker, &theme, &original, vec![]);
+        let (_, shapes) = picker_frame(&ctx, &mut picker, &theme, &original, vec![]);
+        let row = shapes.iter().find_map(|s| selected_rect(&s.shape, theme.selection)).expect("selected row rendered");
+        let at = shapes.iter().find_map(|s| label_position(&s.shape, "alpha")).expect("row rendered");
+        assert!(row.contains(at));
+        let click = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &original, vec![egui::Event::PointerMoved(at), click(at, true)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered, vec![click(at, false)]).0, None);
+        // A fresh click on the newly presented beta row works normally. The
+        // glyph center may differ by font; check the actual original row bounds.
+        let (_, shapes) = picker_frame(&ctx, &mut picker, &theme, &reordered, vec![]);
+        let beta = shapes.iter().find_map(|s| label_position(&s.shape, "beta")).expect("row rendered");
+        assert!(row.contains(beta));
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered, vec![egui::Event::PointerMoved(beta), click(beta, true)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered, vec![click(beta, false)]).0,
+            Some(Picked::Switch { name: "beta".into(), remote: false }));
+    }
+
+    #[test]
+    fn filter_and_enter_wait_for_newly_shown_result_and_create_still_works() {
+        let theme = Theme::dark();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let mut picker = Picker::default();
+        let branches = [branch("alpha", false, false), branch("beta", false, false)];
+        for _ in 0..2 { let _ = picker_frame(&ctx, &mut picker, &theme, &branches, vec![]); }
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &branches, vec![egui::Event::Text("beta".into()), key_event(Key::Enter, true)]).0, None);
+        assert_eq!(picker.filter, "beta");
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &branches, vec![key_event(Key::Enter, false)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &branches, vec![key_event(Key::Enter, true)]).0,
+            Some(Picked::Switch { name: "beta".into(), remote: false }));
+
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let mut picker = Picker { from: Some("commit".into()), ..Picker::default() };
+        for _ in 0..2 { let _ = picker_frame(&ctx, &mut picker, &theme, &branches, vec![]); }
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &branches, vec![egui::Event::Text("topic".into()), key_event(Key::Enter, true)]).0, None);
+        assert_eq!(picker.filter, "topic");
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &branches, vec![key_event(Key::Enter, false)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &branches, vec![key_event(Key::Enter, true)]).0,
+            Some(Picked::Create("topic".into())));
+    }
+
+    #[test]
+    fn delete_click_does_not_transfer_to_a_reordered_branch() {
+        let theme = Theme::dark();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let mut picker = Picker::default();
+        let original = [branch("alpha", false, false), branch("beta", false, false)];
+        let reordered = [branch("beta", false, false), branch("alpha", false, false)];
+        let _ = picker_frame(&ctx, &mut picker, &theme, &original, vec![]);
+        let (_, shapes) = picker_frame(&ctx, &mut picker, &theme, &original, vec![]);
+        let row = shapes.iter().find_map(|s| selected_rect(&s.shape, theme.selection)).expect("selected row rendered");
+        let at = pos2(row.right() - BUTTON_SIZE / 2.0 - 4.0, row.center().y);
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        // Hover to show the delete button, press, then refresh before release.
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &original, vec![egui::Event::PointerMoved(at)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &original, vec![click(true)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered, vec![click(false)]).0, None);
+        // Hover over the newly displayed row and click its own delete button.
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered, vec![egui::Event::PointerMoved(at)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered, vec![click(true)]).0, None);
+        assert_eq!(picker_frame(&ctx, &mut picker, &theme, &reordered, vec![click(false)]).0,
+            Some(Picked::Delete("beta".into())));
+    }
 
     #[test]
     fn exact_branch_names_rank_before_newer_partial_matches() {

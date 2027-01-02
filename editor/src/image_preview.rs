@@ -1,7 +1,7 @@
 //! Bounded local raster preview, separate from editable documents.
 //! A single worker decodes only visible images; hidden tabs own no texture.
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, Vec2, Rect, RichText, vec2};
-use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{ImageDecoder, ImageFormat, ImageReader, Limits, metadata::Orientation};
 use std::{
     collections::HashMap, fs, io::{Cursor, Read}, path::{Path, PathBuf},
     sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, time::SystemTime,
@@ -143,13 +143,55 @@ fn decode(path: &Path, gpu_side: u32, cancel: &AtomicBool) -> (Option<Stamp>, Re
         limits.reserve(decoder.total_bytes()).map_err(map_error)?;
         decoder.set_limits(limits).map_err(map_error)?;
         if cancel.load(Ordering::Relaxed) { return Err(Failure::Cancelled); }
+        let orientation = if format == ImageFormat::Jpeg {
+            decoder.orientation().map_err(map_error)?
+        } else {
+            Orientation::NoTransforms
+        };
+        if cancel.load(Ordering::Relaxed) { return Err(Failure::Cancelled); }
         let rgba = image::DynamicImage::from_decoder(decoder).map_err(map_error)?.into_rgba8();
         if cancel.load(Ordering::Relaxed) { return Err(Failure::Cancelled); }
+        let image = oriented_color_image(&rgba, orientation, cancel)?;
+        if cancel.load(Ordering::Relaxed) { return Err(Failure::Cancelled); }
         if Stamp::path(path).as_ref() != Some(&before) { return Err(Failure::Changed); }
-        let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
         Ok(Decoded { image, bytes: before.bytes })
     })();
     (stamp, result)
+}
+
+// Convert directly to the final egui buffer: rotations/reflections must not
+// allocate a second full RGBA image in addition to the normal preview buffer.
+fn oriented_color_image(rgba: &image::RgbaImage, orientation: Orientation, cancel: &AtomicBool) -> Result<ColorImage, Failure> {
+    use Orientation::*;
+    let (w, h) = rgba.dimensions();
+    if orientation == NoTransforms {
+        return Ok(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw()));
+    }
+    let (out_w, out_h) = match orientation {
+        Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH => (h, w),
+        _ => (w, h),
+    };
+    // Both axes use the same checked GPU/side bound and the pixel count is
+    // unchanged by orientation, so the original allocation budget still holds.
+    let mut pixels = Vec::with_capacity(out_w as usize * out_h as usize);
+    for y in 0..out_h {
+        if cancel.load(Ordering::Relaxed) { return Err(Failure::Cancelled); }
+        for x in 0..out_w {
+            let (sx, sy) = match orientation {
+                NoTransforms => (x, y),
+                FlipHorizontal => (w - 1 - x, y),
+                Rotate180 => (w - 1 - x, h - 1 - y),
+                FlipVertical => (x, h - 1 - y),
+                Rotate90FlipH => (y, x),
+                Rotate90 => (y, h - 1 - x),
+                Rotate270FlipH => (w - 1 - y, h - 1 - x),
+                Rotate270 => (w - 1 - y, x),
+            };
+            let [r, g, b, a] = rgba.get_pixel(sx, sy).0;
+            pixels.push(egui::Color32::from_rgba_unmultiplied(r, g, b, a));
+        }
+    }
+    Ok(ColorImage::new([out_w as usize, out_h as usize], pixels))
 }
 
 struct Picture {
@@ -356,6 +398,66 @@ mod tests {
         assert!(matches!(decode(&oversized, MAX_SIDE, &cancel).1, Err(Failure::TooLarge)));
         cancel.store(true, Ordering::Relaxed);
         assert!(matches!(decode(&png, MAX_SIDE, &cancel).1, Err(Failure::Cancelled)));
+    }
+
+    #[test]
+    fn jpeg_exif_orientations_preserve_pixels_and_swap_dimensions_when_needed() {
+        use image::{ImageEncoder, codecs::jpeg::JpegEncoder};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("orientation.jpg");
+        let cancel = AtomicBool::new(false);
+        // Six distinct grayscale pixels in a non-square image. Use the same
+        // encoder for all cases, then compare decoded pixels rather than the
+        // pre-encoding values (JPEG is lossy even at quality 100).
+        let fixture = image::RgbImage::from_fn(3, 2, |x, y| {
+            image::Rgb([20 + ((3 * y + x) * 40) as u8; 3])
+        });
+        let encode = |orientation: Option<u8>| {
+            let mut bytes = Vec::new();
+            let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 100);
+            if let Some(value) = orientation {
+                // Little-endian TIFF, one SHORT orientation tag, no next IFD.
+                let exif = vec![
+                    b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0,
+                    0x12, 0x01, 3, 0, 1, 0, 0, 0, value, 0, 0, 0, 0, 0, 0, 0,
+                ];
+                encoder.set_exif_metadata(exif).unwrap();
+            }
+            encoder.encode(fixture.as_raw(), 3, 2, image::ExtendedColorType::Rgb8).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let decoded = decode(&path, MAX_SIDE, &cancel).1.unwrap();
+            assert_eq!(decoded.bytes, bytes.len() as u64);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            decoded.image
+        };
+        let original = encode(None);
+        assert_eq!(original.resolution(), [3, 2]);
+        let orig = original.pixels();
+        for (i, c) in orig.iter().enumerate() {
+            assert!(!orig[..i].contains(c), "fixture pixels must be distinct");
+        }
+        // Independently list the expected row-major order (no production
+        // coordinate math reused in the oracle).
+        let cases = [
+            (1, [3, 2], [0, 1, 2, 3, 4, 5]),
+            (2, [3, 2], [2, 1, 0, 5, 4, 3]),
+            (3, [3, 2], [5, 4, 3, 2, 1, 0]),
+            (4, [3, 2], [3, 4, 5, 0, 1, 2]),
+            (5, [2, 3], [0, 3, 1, 4, 2, 5]),
+            (6, [2, 3], [3, 0, 4, 1, 5, 2]),
+            (7, [2, 3], [5, 2, 4, 1, 3, 0]),
+            (8, [2, 3], [2, 5, 1, 4, 0, 3]),
+        ];
+        for (orientation, size, order) in cases {
+            let actual = encode(Some(orientation));
+            let expected = order.map(|index| orig[index]);
+            assert_eq!(actual.resolution(), size, "orientation {orientation}");
+            assert_eq!(actual.pixels(), &expected, "orientation {orientation}");
+        }
+        assert_eq!(encode(Some(0)).pixels(), orig); // invalid tag falls back to identity
+        encode(Some(6));
+        assert!(matches!(decode(&path, 2, &cancel).1, Err(Failure::Dimensions)));
     }
 
     #[test]

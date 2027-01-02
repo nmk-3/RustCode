@@ -472,6 +472,60 @@ fn single_hunks_can_be_staged_and_unstaged() {
 }
 
 #[test]
+fn partial_stage_and_unstage_refuse_different_git_blob_line_endings() {
+    let f = Fixture::new("hunk-eol-changed");
+    f.git(&["config", "core.autocrlf", "false"]);
+    let old = "alpha\r\nbeta\r\ngamma\r\ndelta\r\n";
+    let new = "alpha\r\nBETA\r\ngamma\r\nDELTA\r\n";
+    f.write("note.txt", old);
+    f.commit_all("CRLF baseline");
+    // A normal local configuration change can leave CRLF in the old index
+    // while Git converts the current working copy to LF.
+    f.git(&["config", "core.autocrlf", "true"]);
+    f.write("note.txt", new);
+    let operation = |stage| Op::Hunk {
+        rel: "note.txt".into(), orig: None,
+        old: 1..2, new: 1..2, seen: ("beta".into(), "BETA".into()), stage,
+    };
+    let assert_rejected = |stage, expected: &str| {
+        let before = f.git(&["ls-files", "--stage", "--", "note.txt"]);
+        let result = ops::run(&f.dir, &operation(stage), fake_trash);
+        assert!(matches!(&result, Err(Failure::Other(reason)) if reason.contains("mixed line endings")), "{result:?}");
+        assert_eq!(f.git(&["ls-files", "--stage", "--", "note.txt"]), before);
+        assert_eq!(f.git(&["show", ":note.txt"]), expected);
+        assert_eq!(f.read("note.txt"), new);
+    };
+    assert_rejected(true, old);
+    // Explicit whole-file renormalization can produce LF in the index
+    // while HEAD still stores CRLF. Ordinary add may retain existing CRLF.
+    // Partial Unstage must not combine the two blob formats either.
+    f.git(&["add", "--renormalize", "note.txt"]);
+    assert_rejected(false, &new.replace("\r\n", "\n"));
+}
+
+#[test]
+fn partial_hunks_keep_uniform_crlf_when_git_does_not_normalize() {
+    let f = Fixture::new("hunk-uniform-crlf");
+    f.git(&["config", "core.autocrlf", "false"]);
+    let old = "alpha\r\nbeta\r\ngamma\r\ndelta\r\n";
+    let new = "alpha\r\nBETA\r\ngamma\r\nDELTA\r\n";
+    let staged = "alpha\r\nBETA\r\ngamma\r\ndelta\r\n";
+    f.write("note.txt", old);
+    f.commit_all("CRLF baseline");
+    f.write("note.txt", new);
+    let operation = |stage| Op::Hunk {
+        rel: "note.txt".into(), orig: None,
+        old: 1..2, new: 1..2, seen: ("beta".into(), "BETA".into()), stage,
+    };
+    ops::run(&f.dir, &operation(true), fake_trash).unwrap();
+    assert_eq!(f.git(&["show", ":note.txt"]), staged);
+    assert_eq!(f.read("note.txt"), new);
+    ops::run(&f.dir, &operation(false), fake_trash).unwrap();
+    assert_eq!(f.git(&["show", ":note.txt"]), old);
+    assert_eq!(f.read("note.txt"), new);
+}
+
+#[test]
 fn not_a_repository_until_initialized() {
     let mut f = Fixture::empty("init");
     f.state.trust.revoke(&f.dir).unwrap();

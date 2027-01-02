@@ -7,7 +7,7 @@ use super::plugin_widgets;
 use super::widgets;
 use crate::app::App;
 use crate::commands::AppAction;
-use crate::i18n::{mark, t, t_dyn};
+use crate::i18n::{mark, t, t_dyn, tf};
 use crate::theme::Scale;
 
 impl App {
@@ -49,7 +49,14 @@ impl App {
                             self.search.ui(ui, &self.theme, self.explorer.root(), trusted, self.settings.auto_save, &dirty)
                         },
                         View::Scm => self.git.sidebar_ui(ui, &self.theme),
-                        View::Extensions => self.plugins.extensions_ui(ui, &self.theme),
+                        View::Extensions => {
+                            let settings_error = self.settings_broken.then(|| {
+                                let path = crate::i18n::sanitize(&self.settings_file.display().to_string());
+                                format!("{} · {} · {}", tf("Cannot save settings: {error}", &[("error", &path)]),
+                                    t("Preferences: Open settings.json"), t("Plugins: Reload"))
+                            });
+                            self.plugins.extensions_ui_with_settings_error(ui, &self.theme, settings_error.as_deref())
+                        },
                         View::Plugin(key) => self.plugin_view_ui(ui, key),
                     });
                     ui.take_available_space();

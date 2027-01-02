@@ -41,3 +41,44 @@ characters conservatively, handles Java quoted literal sequences in classes,
 and bounds Python call-literal lookahead across comments and blank lines
 with corresponding incremental scanner rewind. It is not an upstream
 published commit or synchronized standalone release.
+
+## Local UTF-8 coordinate candidate (2027-01-01)
+
+The bounded closed-file UTF-8 reader removes one leading BOM after checking
+the raw byte limit, matching editable document coordinates and the existing
+open-buffer path. Other characters and encoding support are unchanged.
+The editor's raw disk digest and BOM-preserving save path are unchanged.
+Regression coverage compares normal same-package rename coordinates for
+opened and closed buffers, checks raw byte caps, and preserves non-marker
+U+FEFF content. Other clients may retain an initial U+FEFF in open LSP text;
+equivalence with standalone rx-lsp used by such clients is unverified.
+This is an isolated local candidate, not an upstream published commit or
+synchronized standalone release.
+
+## Local ordinary rename scope candidate (2027-01-01)
+
+Conservative edit-only scope annotations reject unproven matching names in
+Java annotation and anonymous-class bodies, Ruby operator-method bodies,
+Swift computed properties, explicit Kotlin computed-accessor blocks without
+a top-level initializer, and Go switch bodies. Swift and Kotlin control
+headers use the existing call-argument label classifier; that intentional
+role classification may also change hover or definition results for
+argument labels. The opaque-scope annotations leave read-only navigation
+unchanged. A proven ordinary local declaration outside an opaque token's
+lexical scope is not fenced by that token; named parameters, nonlocal and
+ambiguous bindings are still guarded. The reported C# case remains
+unconfirmed; hypothetical ordinary regression tests are separated.
+This source-only candidate is not an upstream published commit or a claim of
+standalone synchronization or compiler equivalence.
+
+## Local ordinary formatter spacing candidate (2027-01-02)
+
+The line-preserving formatter normalizes simple adjacent conditional operands
+in JavaScript, Java and C# without changing other question-mark operators.
+Python bare-name call/default slots use compact equals spacing; annotated
+parameters and ordinary assignments retain spaced equals. Simple single
+subscript slices use compact colons. Other grammar contexts and multiline
+continuation behavior retain the existing conservative heuristic, and the
+independent token/physical-line validation remains unchanged. This isolated
+source-only candidate is not an upstream published commit or synchronized
+standalone release.

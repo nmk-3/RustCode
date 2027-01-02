@@ -1093,6 +1093,13 @@ fn apply_hunk(
     if !found {
         return Err(changed());
     }
+    // These are the actual Git blobs, after its clean conversion for Stage.
+    // The UI compares raw working-tree text, so checking its EOLs would
+    // wrongly reject ordinary CRLF worktrees with an LF-normalizing filter.
+    if !compatible_line_endings(&index, &other) {
+        let whole = if stage { t("Stage File") } else { t("Unstage File") };
+        return Err(fail(&format!("{} · {}", t("Unsupported encoding or mixed line endings."), whole)));
+    }
     let result = if stage { splice(&index, old, &other, new) } else { splice(&index, new, &other, old) };
     let id = exec::write(dir, &["hash-object", "-w", "--stdin", "--no-filters"], Some(&result))?;
     let entry = format!("{mode} {}\t{rel}\0", String::from_utf8_lossy(&id).trim());
@@ -1116,6 +1123,43 @@ pub(super) fn decode_diff<'a>(a: &'a [u8], b: &'a [u8]) -> Option<DiffText<'a>> 
     // ASCII だけの側は、BOM がなければ UTF-8 とも Shift_JIS とも混ぜられる。
     let compatible = x == y || x != Encoding::Utf8Bom && y != Encoding::Utf8Bom && (a.is_ascii() || b.is_ascii());
     Some(DiffText { before, after, compatible })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineEndings {
+    None,
+    Lf,
+    CrLf,
+    Mixed,
+}
+
+/// A partial splice preserves raw line bytes. A bare CR or either mixed EOL
+/// format cannot be spliced without guessing which format the index should use.
+fn line_endings(bytes: &[u8]) -> LineEndings {
+    let mut style = LineEndings::None;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+            return LineEndings::Mixed;
+        }
+        if byte == b'\n' {
+            let current = if i > 0 && bytes[i - 1] == b'\r' {
+                LineEndings::CrLf
+            } else {
+                LineEndings::Lf
+            };
+            if style != LineEndings::None && style != current {
+                return LineEndings::Mixed;
+            }
+            style = current;
+        }
+    }
+    style
+}
+
+fn compatible_line_endings(a: &[u8], b: &[u8]) -> bool {
+    let (a, b) = (line_endings(a), line_endings(b));
+    a != LineEndings::Mixed && b != LineEndings::Mixed
+        && (a == b || a == LineEndings::None || b == LineEndings::None)
 }
 
 /// `base` の `range` 行を、`from` の `source` 行に置き換える。改行コードなどのバイト列はそのまま。
@@ -1150,6 +1194,19 @@ fn splice(base: &[u8], range: &Range<usize>, from: &[u8], source: &Range<usize>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_splice_requires_compatible_uniform_line_endings() {
+        assert!(compatible_line_endings(b"a\nb\n", b"x\ny"));
+        assert!(compatible_line_endings(b"a\r\nb\r\n", b"x\r\ny"));
+        assert!(compatible_line_endings(b"a", b"x\r\ny"));
+        assert!(compatible_line_endings(b"a\n", b"x"));
+        assert!(compatible_line_endings(b"a", b"x"));
+        assert!(!compatible_line_endings(b"a\r\n", b"x\n"));
+        assert!(!compatible_line_endings(b"a\r\nb\n", b"x\n"));
+        assert!(!compatible_line_endings(b"a\n", b"x\r\ny\n"));
+        assert!(!compatible_line_endings(b"a\rb", b"x"));
+    }
 
     #[test]
     fn splice_keeps_bytes_and_line_breaks() {

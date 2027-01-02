@@ -154,7 +154,11 @@ impl PluginSettings {
 
     pub(super) fn begin_scan(&mut self) -> io::Result<OwnerScan> {
         let Some(file) = &self.file else { return Ok(OwnerScan { guard: None }) };
-        let lock = open_lock(&file.with_extension("json.lock"))?;
+        let lock_path = file.with_extension("json.lock");
+        let contextual = |path: &Path, error: io::Error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        };
+        let lock = open_lock(&lock_path).map_err(|error| contextual(&lock_path, error))?;
         lock.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
             std::fs::TryLockError::Error(error) => error,
@@ -162,7 +166,7 @@ impl PluginSettings {
         // Guard the lock immediately, including an error while reading settings.
         let scan = OwnerScan { guard: Some(lock) };
         // Don't overwrite unreadable or malformed settings with an empty map.
-        self.values = read_values(file)?;
+        self.values = read_values(file).map_err(|error| contextual(file, error))?;
         Ok(scan)
     }
 

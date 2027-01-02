@@ -1206,6 +1206,37 @@ impl Code {
                 Some(area)
             })
             .flatten();
+        // An uncertain construct in a disjoint lexical scope cannot name
+        // one exact ordinary local binding. Prove this from the declaration
+        // identity and the known local scope, not from the spelling alone.
+        // Parameters may have named argument labels outside their scopes;
+        // fields, imports, type names and ambiguous targets remain guarded.
+        // This narrows only the new edit-only fence, never the hit scan.
+        let opaque_local_spans: Option<Vec<Span>> = if edit_proof
+            && !targets.is_empty()
+            && matches!(s.file.lang, Lang::Java | Lang::Ruby | Lang::Swift | Lang::Kotlin | Lang::Go)
+        {
+            targets.iter().map(|target| {
+                let d = target.symbol.as_ref()?;
+                if !target.local || target.key != s.key
+                    || !matches!(d.kind, Kind::Variable | Kind::Constant)
+                {
+                    return None;
+                }
+                let scope = s.file.scopes.get(d.scope as usize)?;
+                if !matches!(scope.kind, ScopeKind::Function | ScopeKind::Block)
+                    || !(scope.span.0 <= d.at.0 && d.at.1 <= scope.span.1)
+                {
+                    return None;
+                }
+                let token = s.file.token_at(d.at.0)?;
+                let exact = s.file.symbols.get(s.file.declaration(token)?)?;
+                (exact.scope == d.scope && exact.at == d.at && exact.kind == d.kind
+                    && exact.name == d.name).then_some(scope.span)
+            }).collect()
+        } else {
+            None
+        };
         let (first, last) = local_span.map_or((0, s.file.tokens.len()), |(a, b)| {
             (
                 s.file.tokens.partition_point(|t| t.start < a),
@@ -1332,6 +1363,17 @@ impl Code {
                 {
                     complete = false;
                 }
+                continue;
+            }
+            if edit_proof && s.file.rename_opaque(i) {
+                let disjoint = opaque_local_spans.as_ref().is_some_and(|spans| {
+                    spans.iter().all(|&(lo, hi)| t.end <= lo || hi <= t.start)
+                });
+                if !disjoint {
+                    complete = false;
+                }
+                // A provably exterior opaque token is not an occurrence of
+                // the local declaration, even if the old parser guessed so.
                 continue;
             }
             if s.file.roles.get(&(i as u32)) == Some(&Role::Uncertain)
@@ -1583,6 +1625,9 @@ impl Code {
         let Some(i) = s.file.token_at(offset) else {
             return Vec::new();
         };
+        if s.file.rename_opaque(i) {
+            return Vec::new();
+        }
         let resolver = Resolver::new(index, s);
         let found = resolver.resolve(i);
         if !found.certain {
@@ -1964,6 +2009,9 @@ impl Code {
         {
             return fail(format!("「{new}」は名前として使えません"));
         }
+        if s.file.token_at(offset).is_some_and(|i| s.file.rename_opaque(i)) {
+            return fail("この構文の名前の対応を確認できないため、名前を変更しません".into());
+        }
         let index = self.shared.wait(SCAN_WAIT);
         if let Some((token, id)) = Self::alias(s, offset) {
             if Self::incomplete_script_rename(&index, s, &[]) {
@@ -2240,6 +2288,9 @@ impl Code {
                 continue;
             }
             let role = f.roles.get(&(i as u32)).copied();
+            if f.rename_opaque(i) {
+                return fail("すべての参照を確認できないため、名前を変更しません".into());
+            }
             if role == Some(Role::Uncertain)
                 && f.declaration(i).is_none()
                 && !f.aliased.contains_key(&(i as u32))
@@ -3967,6 +4018,47 @@ mod common_safety {
     }
 
     #[test]
+    fn utf8_bom_closed_rename_uses_same_coordinates_as_open_document() {
+        for bom in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "rx-lsp-bom-rename-{}-{bom}", std::process::id()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let dir = std::fs::canonicalize(dir).unwrap();
+            let a = dir.join("a.go");
+            let b = dir.join("b.go");
+            let text = "package p\nfunc Old() {}\n";
+            // The reference is on the first physical line. Test a normal
+            // one-line package and function declaration separated by ';'.
+            let body = "package p; func useValue(){Old()}\n";
+            let raw = format!("{}{body}", if bom { "\u{feff}" } else { "" });
+            std::fs::write(&a, text).unwrap();
+            std::fs::write(&b, &raw).unwrap();
+            let uri = super::super::index::path_to_uri(&a).unwrap();
+            let bur = super::super::index::path_to_uri(&b).unwrap();
+            assert_eq!(read_text(&b).as_deref(), Some(body));
+            let mut code = Code::default();
+            code.shared.scan(dir.clone());
+            assert!(code.shared.wait(SCAN_WAIT).ready());
+            code.update(&uri, Lang::Go, text.into());
+            let params = json!({"textDocument":{"uri":uri},"position":{"line":1,"character":6},"newName":"Fresh"});
+            let rename = |code: &Code| code.request("textDocument/rename", &params).unwrap().unwrap();
+            let closed = rename(&code);
+            let at = body.find("Old()").unwrap();
+            assert_eq!(closed["changes"][&bur], json!([{
+                "range":{"start":{"line":0,"character":at},"end":{"line":0,"character":at+3}},
+                "newText":"Fresh"
+            }]));
+            code.update(&bur, Lang::Go, body.into());
+            assert_eq!(rename(&code), closed);
+            code.close(&bur);
+            assert_eq!(rename(&code), closed);
+            assert_eq!(std::fs::read(&b).unwrap(), raw.as_bytes());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn stale_closed_file_refuses_partial_rename() {
         let dir = std::env::temp_dir().join(format!("rx-lsp-stale-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -4324,5 +4416,313 @@ mod rename_soundness_regression {
         ] {
             assert_eq!(Project::new(&[(file, src)]).rename("Fresh").unwrap(), [want], "{src}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ordinary_rename_scope_review_tests {
+    use crate::code::testing::Project;
+
+    // These are hypothetical ordinary project snippets, not the original
+    // third-party review's unavailable exact test inputs. Project::rename
+    // applies a proposed edit to a *copy* of in-memory text only.
+    // Unsupported/uncertain cases may be refused, but every accepted edit
+    // must preserve the identities and other occurrences exactly.
+    fn check(file: &str, marked: &str, new: &str, expected: &str, may_refuse: bool) {
+        let project = Project::new(&[(file, marked)]);
+        let uri = format!("file:///w/{file}");
+        let original = marked.replace('§', "");
+        let result = project.rename(new);
+        assert_eq!(project.code.source(&uri).unwrap().text.as_str(), original,
+            "rename must only propose edits");
+        match result {
+            Ok(files) => assert_eq!(files, [expected], "{file}: incorrect edit set"),
+            Err(reason) => assert!(may_refuse, "{file}: ordinary control refused: {reason}"),
+        }
+    }
+
+    #[test]
+    fn ordinary_csharp_initializer_labels_retain_owning_type() {
+        check("a.cs",
+            "class A { public int §Count; } class B { public int Count; } class C { A a = new A { Count = 1 }; B b = new B { Count = 2 }; }",
+            "Amount",
+            "class A { public int Amount; } class B { public int Count; } class C { A a = new A { Amount = 1 }; B b = new B { Count = 2 }; }",
+            true);
+        // Ordinary member access, comparable to the initializer labels.
+        check("a.cs",
+            "class A { public int §Count; int Read() { return this.Count; } }",
+            "Amount",
+            "class A { public int Amount; int Read() { return this.Amount; } }",
+            false);
+    }
+
+    #[test]
+    fn ordinary_java_annotation_declaration_and_use_move_together() {
+        check("a.java",
+            "@interface §Tag {} @Tag class Item {}",
+            "Marker",
+            "@interface Marker {} @Marker class Item {}",
+            true);
+        check("a.java",
+            "class Item { int §count; int read(){ return this.count; } }",
+            "total",
+            "class Item { int total; int read(){ return this.total; } }",
+            false);
+    }
+
+    #[test]
+    fn ordinary_java_anonymous_class_has_distinct_method_scope() {
+        check("a.java",
+            "interface Worker { void runTask(); } class Outer { void §runTask() {} void work(){ Worker w = new Worker(){ public void runTask() {} }; runTask(); } }",
+            "outerTask",
+            "interface Worker { void runTask(); } class Outer { void outerTask() {} void work(){ Worker w = new Worker(){ public void runTask() {} }; outerTask(); } }",
+            true);
+    }
+
+    #[test]
+    fn ordinary_ruby_operator_method_keeps_instance_variable_references() {
+        check("a.rb",
+            "class Bag
+ def initialize
+  §@count=0
+ end
+ def <<(item)
+  @count += item
+  self
+ end
+ def read
+  @count
+ end
+end",
+            "@total",
+            "class Bag
+ def initialize
+  @total=0
+ end
+ def <<(item)
+  @total += item
+  self
+ end
+ def read
+  @total
+ end
+end",
+            true);
+        check("a.rb",
+            "def read(§count)
+ count
+end",
+            "total",
+            "def read(total)
+ total
+end",
+            false);
+    }
+
+    #[test]
+    fn ordinary_swift_condition_arguments_preserve_labels() {
+        check("a.swift",
+            "func valid(count: Int) -> Bool { return count > 0 }
+func work() { let §count = 1
+ if valid(count: count) { print(count) }
+}",
+            "total",
+            "func valid(count: Int) -> Bool { return count > 0 }
+func work() { let total = 1
+ if valid(count: total) { print(total) }
+}",
+            true);
+    }
+
+    #[test]
+    fn ordinary_kotlin_condition_arguments_preserve_labels() {
+        check("a.kt",
+            "fun valid(count: Int): Boolean { return count > 0 }
+fun work() { val §count = 1
+ if (valid(count = count)) { println(count) }
+}",
+            "total",
+            "fun valid(count: Int): Boolean { return count > 0 }
+fun work() { val total = 1
+ if (valid(count = total)) { println(total) }
+}",
+            true);
+    }
+
+    #[test]
+    fn ordinary_swift_computed_property_local_scope_is_separate() {
+        check("a.swift",
+            "class Item {
+ var count: Int = 1
+ var computed: Int { let §count = 2
+ return count
+ }
+}",
+            "total",
+            "class Item {
+ var count: Int = 1
+ var computed: Int { let total = 2
+ return total
+ }
+}",
+            true);
+        check("a.swift",
+            "func read() { let §count = 1
+ print(count)
+}",
+            "total",
+            "func read() { let total = 1
+ print(total)
+}",
+            false);
+    }
+
+    #[test]
+    fn ordinary_kotlin_computed_property_local_scope_is_separate() {
+        check("a.kt",
+            "class Item {
+ var count: Int = 1
+ val computed: Int get() { val §count = 2
+ return count
+ }
+}",
+            "total",
+            "class Item {
+ var count: Int = 1
+ val computed: Int get() { val total = 2
+ return total
+ }
+}",
+            true);
+        check("a.kt",
+            "fun read() { val §count = 1
+ println(count)
+}",
+            "total",
+            "fun read() { val total = 1
+ println(total)
+}",
+            false);
+    }
+
+    #[test]
+    fn ordinary_go_switch_cases_keep_distinct_locals() {
+        check("a.go",
+            "package p
+func f(n int) { switch n { case 1: §count := 1; _ = count; case 2: count := 2; _ = count } }",
+            "total",
+            "package p
+func f(n int) { switch n { case 1: total := 1; _ = total; case 2: count := 2; _ = count } }",
+            true);
+        check("a.go",
+            "package p
+func f(§count int) { v := count; { count := 2; _ = count }; _ = v }",
+            "total",
+            "package p
+func f(total int) { v := total; { count := 2; _ = count }; _ = v }",
+            false);
+    }
+
+    #[test]
+    fn ordinary_locals_in_disjoint_scopes_remain_renameable() {
+        check("a.java",
+            "class C { int read(){ int §count=1; return count; } void other(){ Runnable r=new Runnable(){ public void run(){ int count=2; } }; } }",
+            "total",
+            "class C { int read(){ int total=1; return total; } void other(){ Runnable r=new Runnable(){ public void run(){ int count=2; } }; } }",
+            false);
+        check("a.rb",
+            "def read
+ §count=1
+ count
+end
+class Bag
+ def <<(item)
+ count=item
+ count
+ end
+end",
+            "total",
+            "def read
+ total=1
+ total
+end
+class Bag
+ def <<(item)
+ count=item
+ count
+ end
+end",
+            false);
+        check("a.swift",
+            "func read() { let §count = 1
+ print(count)
+}
+class Item { var computed: Int { let count = 2
+ return count
+ } }",
+            "total",
+            "func read() { let total = 1
+ print(total)
+}
+class Item { var computed: Int { let count = 2
+ return count
+ } }",
+            false);
+        check("a.go",
+            "package p
+func f() { §count := 1; _ = count }
+func g(n int){switch n{case 1: count := 2; _ = count}}",
+            "total",
+            "package p
+func f() { total := 1; _ = total }
+func g(n int){switch n{case 1: count := 2; _ = count}}",
+            false);
+    }
+
+    #[test]
+    fn swift_condition_argument_value_keeps_read_only_definition_and_hover() {
+        use crate::code::testing::goto;
+        use serde_json::json;
+        let example = [("a.swift",
+            "func valid(count: Int) -> Bool { return count > 0 }
+func work() { let ¤count = 1
+ if valid(count: §count) { print(count) }
+}")];
+        goto(&example);
+        let project = Project::new(&example);
+        assert!(!project.ask("hover", json!({})).unwrap().is_null());
+    }
+
+    #[test]
+    fn kotlin_computed_accessor_does_not_fence_disjoint_local() {
+        check("a.kt",
+            "fun read() { val §count = 1
+ println(count)
+}
+class Item { val computed: Int get() { val count = 2
+ return count
+ } }",
+            "total",
+            "fun read() { val total = 1
+ println(total)
+}
+class Item { val computed: Int get() { val count = 2
+ return count
+ } }",
+            false);
+    }
+
+    #[test]
+    fn kotlin_condition_argument_value_keeps_read_only_definition_and_hover() {
+        use crate::code::testing::goto;
+        use serde_json::json;
+        let example = [("a.kt",
+            "fun valid(count: Int): Boolean { return count > 0 }
+fun work() { val ¤count = 1
+ if (valid(count = §count)) { println(count) }
+}")];
+        goto(&example);
+        let project = Project::new(&example);
+        assert!(!project.ask("hover", json!({})).unwrap().is_null());
     }
 }

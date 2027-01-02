@@ -113,6 +113,12 @@ impl Go<'_> {
                     end = self.0.close(open).min(hi);
                 }
                 let span = (self.0.start(i), self.0.end(end));
+                // Each Go switch clause has its own implicit block. The
+                // current parser groups all clauses, so editing names in
+                // that body cannot yet prove their declaration identity.
+                if self.0.is(i, "switch") && open < hi && self.0.is(open, "{") {
+                    self.0.mark_rename_opaque(open + 1, end);
+                }
                 let inner = self.0.scope(ScopeKind::Block, span, scope);
                 self.body(i + 1, end.min(hi), inner, depth + 1);
                 end + 1

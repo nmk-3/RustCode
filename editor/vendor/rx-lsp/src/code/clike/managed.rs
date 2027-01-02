@@ -319,6 +319,9 @@ impl Parser<'_> {
                 i += 1;
                 while self.b.kind(i) == Some(Tk::Ident) {
                     self.b.mark(i, Role::Ignore);
+                    // A custom annotation is a type reference even when
+                    // its identity cannot be resolved by the current parser.
+                    self.b.mark_rename_opaque(i, i + 1);
                     i += 1;
                     if !self.b.is(i, ".") {
                         break;
@@ -1161,6 +1164,15 @@ impl Parser<'_> {
                                 }
                             }
                             // Arguments contain ordinary references/lambdas; do not skip them.
+                        }
+                    } else if self.b.is(end, "(") {
+                        let body = self.b.close(end).saturating_add(1);
+                        if body < hi && self.b.is(body, "{") {
+                            // Java's anonymous class owns its declarations
+                            // independently of the surrounding type. Its
+                            // body is not yet modeled as a distinct owner.
+                            let close = self.b.close(body).min(hi);
+                            self.b.mark_rename_opaque(body + 1, close);
                         }
                     }
                 }

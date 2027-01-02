@@ -10,6 +10,8 @@ pub struct Lang {
     quotes: &'static [u8],
     /// 改行をまたげる引用符。
     multiline: &'static [u8],
+    /// Delimiters whose contents do not interpret backslash escapes.
+    raw_quotes: &'static [u8],
     /// `"""` と `'''`。
     triple: bool,
     rust: bool,
@@ -23,6 +25,7 @@ impl Lang {
         block: None,
         quotes: b"",
         multiline: b"",
+        raw_quotes: b"",
         triple: false,
         rust: false,
         offside: false,
@@ -39,9 +42,10 @@ impl Lang {
         const C_LIKE: Lang = Lang { line: &["//"], block: Some(("/*", "*/")), quotes: b"\"'", ..Lang::PLAIN };
         match key {
             "rs" | "rhai" => Lang { quotes: b"\"'", multiline: b"\"", rust: true, ..C_LIKE },
-            "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" | "go" => {
+            "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => {
                 Lang { quotes: b"\"'`", multiline: b"`", ..C_LIKE }
             }
+            "go" => Lang { quotes: b"\"'`", multiline: b"`", raw_quotes: b"`", ..C_LIKE },
             "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "cs" | "java" | "kt" | "kts" | "swift" | "php" | "dart"
             | "scala" | "groovy" | "proto" | "scss" | "less" | "json" | "jsonc" | "json5" => C_LIKE,
             "css" => Lang { line: &[], ..C_LIKE },
@@ -96,13 +100,18 @@ impl Analysis {
         }
         let mut analysis = Self { starts, bytes: text.len(), chars, pairs: Vec::new(), scopes: Vec::new() };
         let mut scopes = Vec::new();
+        let mut python_headers = Vec::new();
         let pairs = scan_brackets(text, lang, |open, close| {
             if !lang.offside && let Some(scope) = analysis.brace_scope(text, open, close) {
                 scopes.push(scope);
             }
-        });
+        }, |at| python_headers.push(analysis.line_of(at)));
         analysis.pairs = pairs;
-        analysis.scopes = if lang.offside { analysis.indent_scopes(text) } else { outermost_per_line(scopes) };
+        analysis.scopes = if lang.offside {
+            analysis.indent_scopes(text, lang.triple.then_some(python_headers.as_slice()))
+        } else {
+            outermost_per_line(scopes)
+        };
         analysis
     }
 
@@ -176,8 +185,9 @@ impl Analysis {
         (end > header + 1).then_some(Scope { header, end })
     }
 
-    fn indent_scopes(&self, text: &str) -> Vec<Scope> {
+    fn indent_scopes(&self, text: &str, python_headers: Option<&[usize]>) -> Vec<Scope> {
         let mut scopes = Vec::new();
+        let mut python_headers = python_headers.map(|headers| headers.iter().copied().peekable());
         // (見出し行, 字下げ幅)。
         let mut open: Vec<(usize, usize)> = Vec::new();
         let mut last = 0;
@@ -199,8 +209,15 @@ impl Analysis {
             }
             let width = indent_width(content, 4);
             close(&mut open, &mut scopes, width, last);
-            let code = content.split('#').next().unwrap_or("").trim_end();
-            if code.ends_with(':') {
+            let header = if let Some(headers) = &mut python_headers {
+                // The Python lexical pass already ignored quoted '#' and
+                // colons in strings/comments, including multiline strings.
+                headers.next_if_eq(&line).is_some()
+            } else {
+                // Preserve the existing indentation heuristic for YAML.
+                content.split('#').next().unwrap_or("").trim_end().ends_with(':')
+            };
+            if header {
                 open.push((line, width));
             }
             last = line;
@@ -236,7 +253,10 @@ pub fn sticky_lines(scopes: &[Scope], top: usize, max: usize) -> Vec<usize> {
 const NONE: usize = usize::MAX;
 
 /// 文字列とコメントの中を除いて、括弧を文字位置の順に集める(相手のないものは除く)。
-fn scan_brackets(text: &str, lang: Lang, mut brace: impl FnMut(usize, usize)) -> Vec<(usize, usize)> {
+fn scan_brackets(
+    text: &str, lang: Lang, mut brace: impl FnMut(usize, usize),
+    mut python_header: impl FnMut(usize),
+) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut out: Vec<(usize, usize)> = Vec::new();
     // (開き括弧, `out` の番号)。
@@ -253,6 +273,8 @@ fn scan_brackets(text: &str, lang: Lang, mut brace: impl FnMut(usize, usize)) ->
         relevant[usize::from(b)] = true;
     }
     relevant[usize::from(b'r')] |= lang.rust;
+    let python_offside = lang.offside && lang.triple;
+    relevant[usize::from(b':')] |= python_offside;
     while i < bytes.len() {
         let c = bytes[i];
         if !relevant[usize::from(c)] {
@@ -276,10 +298,14 @@ fn scan_brackets(text: &str, lang: Lang, mut brace: impl FnMut(usize, usize)) ->
             Some(find(i + 2 + hashes, &end).unwrap_or(bytes.len()))
         } else if lang.quotes.contains(&c) {
             if lang.triple && rest.starts_with(&[c, c, c]) {
-                Some(find(i + 3, &[c, c, c]).unwrap_or(bytes.len()))
+                Some(python_triple_end(bytes, i))
             } else if lang.rust && c == b'\'' {
                 // 'a' は文字、'a はライフタイム。
                 Some(i + char_literal_len(&text[i..]).unwrap_or(1))
+            } else if lang.raw_quotes.contains(&c) {
+                // Go backticks delimit raw text; a preceding backslash
+                // never escapes the closing backtick. JS/TS remain escaped.
+                Some(find(i + 1, &[c]).unwrap_or(bytes.len()))
             } else {
                 Some(string_end(bytes, i, lang.multiline.contains(&c)))
             }
@@ -293,6 +319,7 @@ fn scan_brackets(text: &str, lang: Lang, mut brace: impl FnMut(usize, usize)) ->
             continue;
         }
         match c {
+            b':' if python_offside && python_header_colon(&bytes[i + 1..]) => python_header(at),
             b'(' | b'[' | b'{' => {
                 stack.push((c, out.len()));
                 out.push((at, NONE));
@@ -321,6 +348,13 @@ fn scan_brackets(text: &str, lang: Lang, mut brace: impl FnMut(usize, usize)) ->
     out.retain(|&(_, partner)| partner != NONE);
     out.shrink_to_fit();
     out
+}
+
+/// A colon outside quotes/comments ends a simple Python suite header when
+/// only horizontal whitespace or a real line comment remains.
+fn python_header_colon(tail: &[u8]) -> bool {
+    matches!(tail.iter().copied().find(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\x0c')),
+        None | Some(b'\n' | b'#'))
 }
 
 /// Rust block comments can nest. Other languages retain their own termination rules.
@@ -364,6 +398,23 @@ fn char_literal_len(rest: &str) -> Option<usize> {
     }
     let (end, close) = chars.next()?;
     (close == '\'' && first != '\n').then_some(end + 1)
+}
+
+/// Python triple-quoted strings end at three unescaped matching quotes.
+/// Skipping backslash pairs also preserves even/odd backslash parity.
+fn python_triple_end(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut i = start + 3;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+        } else if bytes[i..].starts_with(&[quote, quote, quote]) {
+            return i + 3;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
 }
 
 fn string_end(bytes: &[u8], start: usize, multiline: bool) -> usize {
@@ -471,6 +522,74 @@ mod tests {
         assert_eq!(analyze("rs", "( ] ) }").bracket_at(0), Some((0, 4)));
         let python = "x = \"\"\"(\n\"\"\" + (1) # )";
         assert_eq!(analyze("py", python).bracket_at(at(python, "(1)")), Some((at(python, "(1)"), at(python, ") #"))));
+    }
+
+    #[test]
+    fn python_folding_uses_real_colons_after_quoted_hashes() {
+        for header in [
+            r##"if "#" in value:"##,
+            r#"if 'a\' # b' in value: # real comment"#,
+            r#"if "日本#語" in value:   # real comment"#,
+            "if True: # ordinary comment",
+        ] {
+            let text = format!("{header}\n    pass\noutside = 1\n");
+            assert_eq!(analyze("py", &text).scopes, [Scope { header: 0, end: 2 }], "{text:?}");
+        }
+        // A colon inside a triple-quoted value is not a header.
+        let text = "text = \"\"\"heading\n    not a header: # literal\n        inside\n\"\"\"\nif \"#\":\n    pass\noutside = 1\n";
+        assert_eq!(analyze("py", text).scopes, [Scope { header: 4, end: 6 }]);
+        // YAML's existing offside rule is unchanged.
+        let yaml = "root:\n    nested: # comment\n        key: value\nafter: value\n";
+        assert_eq!(analyze("yaml", yaml).scopes, [
+            Scope { header: 0, end: 3 }, Scope { header: 1, end: 3 },
+        ]);
+    }
+
+    #[test]
+    fn python_triple_quotes_keep_escaped_delimiters_inside_the_string() {
+        // Cover odd backslash parity with both quotes and the raw-string
+        // prefix (which also permits escaped quotes), plus even parity at
+        // the real closing delimiter.
+        for (prefix, quote) in [("", "\"\"\""), ("", "'''"), ("r", "\"\"\"")] {
+            let text = format!("text = {prefix}{quote}escaped \\{quote} (hidden)\nends \\\\{quote}\nif True:\n    call(1)\noutside = 1\n");
+            let a = analyze("py", &text);
+            assert_eq!(a.partner(at(&text, "(hidden)")), None, "{text:?}");
+            let open = at(&text, "(1)");
+            assert_eq!(a.partner(open), Some(open + 2), "{text:?}");
+            assert_eq!(a.scopes, [Scope { header: 2, end: 4 }], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn go_raw_strings_do_not_escape_the_closing_backtick() {
+        let text = "func f() {\n    _ = `日本 (\\`\n    call(1)\n}\n";
+        let a = analyze("go", text);
+        let hidden = at(text, "(\\`");
+        let open = at(text, "(1)");
+        assert_eq!(a.partner(hidden), None);
+        assert_eq!(a.partner(open), Some(open + 2));
+        assert_eq!(a.scopes, [Scope { header: 0, end: 3 }]);
+        let multiline = "func f() {\n    _ = `first {\nsecond \\`\n    call(1)\n}\n";
+        let a = analyze("go", multiline);
+        let open = at(multiline, "(1)");
+        assert_eq!(a.partner(open), Some(open + 2));
+        assert_eq!(a.scopes, [Scope { header: 0, end: 4 }]);
+    }
+
+    #[test]
+    fn javascript_template_and_go_interpreted_strings_keep_escaping() {
+        let js = "function f() {\n const s = `escaped \\` )`;\n g(2);\n}\n";
+        for key in ["js", "ts"] {
+            let a = analyze(key, js);
+            assert_eq!(a.partner(at(js, ")`")), None);
+            let open = at(js, "(2)");
+            assert_eq!(a.partner(open), Some(open + 2));
+        }
+        let go = "func f() {\n _ = \"escaped \\\" (\"\n g(2)\n}\n";
+        let a = analyze("go", go);
+        assert_eq!(a.partner(at(go, "(\"")), None);
+        let open = at(go, "(2)");
+        assert_eq!(a.partner(open), Some(open + 2));
     }
 
     #[test]

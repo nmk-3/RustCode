@@ -208,6 +208,13 @@ pub fn read_text(path: &Path) -> Option<String> {
     if bytes.len() > MAX_CODE {
         return None;
     }
+    // A disk UTF-8 BOM is an encoding marker, not part of the editable
+    // text. Match the editor's opened document coordinates: remove exactly
+    // one leading marker only after enforcing the original raw byte limit.
+    // Keep other characters and the UTF-8-only decoding policy unchanged.
+    if bytes.starts_with(b"\xEF\xBB\xBF") {
+        bytes.drain(..3);
+    }
     String::from_utf8(bytes).ok()
 }
 
@@ -1996,6 +2003,49 @@ mod tests {
         assert!(uri_to_path("file:///w/a%00.go").is_none());
         assert!(uri_to_path("file:///w/a%FF.go").is_none());
         assert!(uri_to_path("file:///w/a%ZZ.go").is_none());
+    }
+
+    #[test]
+    fn bounded_utf8_bom_read_preserves_raw_byte_limit_and_other_markers() {
+        let dir = std::env::temp_dir().join(format!(
+            "rx-lsp-bom-read-{}", std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let path = dir.join("file.go");
+
+        // One leading marker is removed; an additional or interior U+FEFF
+        // remains literal document content, just as in the editor.
+        for (raw, expected) in [
+            ("plain", "plain"),
+            ("\u{feff}plain", "plain"),
+            ("\u{feff}\u{feff}plain", "\u{feff}plain"),
+            ("pl\u{feff}ain", "pl\u{feff}ain"),
+            ("\u{feff}pl\u{feff}ain", "pl\u{feff}ain"),
+        ] {
+            fs::write(&path, raw).unwrap();
+            assert_eq!(read_text(&path).as_deref(), Some(expected));
+        }
+
+        // Check the raw cap, not the decoded text length: a BOM cannot
+        // grant an extra three bytes of disk input.
+        for bom in [false, true] {
+            let mut raw = if bom { b"\xEF\xBB\xBF".to_vec() } else { Vec::new() };
+            let removed = raw.len();
+            raw.resize(MAX_CODE, b'x');
+            fs::write(&path, &raw).unwrap();
+            let accepted = read_text(&path).unwrap();
+            assert_eq!(accepted.len(), MAX_CODE - removed);
+            assert!(accepted.bytes().all(|byte| byte == b'x'));
+            raw.push(b'x');
+            fs::write(&path, &raw).unwrap();
+            assert!(read_text(&path).is_none());
+        }
+
+        // The reader remains UTF-8-only even with a BOM.
+        fs::write(&path, b"\xEF\xBB\xBF\xFF").unwrap();
+        assert!(read_text(&path).is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

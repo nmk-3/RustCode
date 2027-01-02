@@ -123,6 +123,30 @@ impl Default for Settings {
     }
 }
 
+/// Defaults are a presentation fallback, not proof that a previous plugin
+/// enable/disable configuration was read successfully.
+#[derive(Debug)]
+pub(crate) enum SettingsLoadStatus {
+    Loaded,
+    Missing,
+    Malformed(Option<PathBuf>),
+    Unavailable(io::Error),
+}
+
+impl SettingsLoadStatus {
+    pub(crate) fn is_broken(&self) -> bool {
+        matches!(self, Self::Malformed(_) | Self::Unavailable(_))
+    }
+
+    #[cfg(test)]
+    fn backup(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Malformed(backup) => backup.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 impl Settings {
     pub fn path() -> PathBuf {
         crate::paths::config_dir().join("settings.json")
@@ -150,7 +174,12 @@ impl Settings {
     }
 
     pub(crate) fn read_with_default(path: &Path, default_theme: &'static str) -> Option<Self> {
-        Self::parse_with_default(&std::fs::read_to_string(path).ok()?, default_theme)
+        Self::read_result_with_default(path, default_theme).ok()
+    }
+
+    pub(crate) fn read_result_with_default(path: &Path, default_theme: &'static str) -> io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        Self::parse_with_default(&text, default_theme).ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
 
     /// 手で書き換えられた値でも落ちないように、範囲に収める。
@@ -180,7 +209,7 @@ impl Settings {
     }
 
     /// 設定を読む。壊れていて読めなかった場合は、既定値と、控えた先を返す。
-    pub fn load(window_theme: Option<winit::window::Theme>) -> (Self, Option<PathBuf>) {
+    pub(crate) fn load(window_theme: Option<winit::window::Theme>) -> (Self, SettingsLoadStatus) {
         let path = Self::path();
         #[cfg(windows)]
         if path.symlink_metadata().is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
@@ -191,30 +220,36 @@ impl Settings {
         Self::load_from(&path, system_theme::initial(window_theme))
     }
 
-    fn load_from(path: &Path, default_theme: &'static str) -> (Self, Option<PathBuf>) {
+    pub(crate) fn load_from(path: &Path, default_theme: &'static str) -> (Self, SettingsLoadStatus) {
         Self::load_from_with_language(path, default_theme, None)
     }
 
-    fn load_from_with_language(path: &Path, default_theme: &'static str, initial_language: Option<&str>) -> (Self, Option<PathBuf>) {
+    fn load_from_with_language(path: &Path, default_theme: &'static str, initial_language: Option<&str>) -> (Self, SettingsLoadStatus) {
         let defaults = || Settings { theme: default_theme.into(), default_theme, ..Self::default() };
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) => {
-                let mut settings = defaults();
+                // A broken link, directory, or unavailable entry is not a
+                // first launch with no settings file.
                 if error.kind() == io::ErrorKind::NotFound
-                    && let Some(language) = initial_language
-                    && crate::i18n::valid_language_id(language)
+                    && path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
                 {
-                    language.clone_into(&mut settings.language);
+                    let mut settings = defaults();
+                    if let Some(language) = initial_language
+                        && crate::i18n::valid_language_id(language)
+                    {
+                        language.clone_into(&mut settings.language);
+                    }
+                    return (settings, SettingsLoadStatus::Missing);
                 }
-                return (settings, None);
+                return (defaults(), SettingsLoadStatus::Unavailable(error));
             }
         };
         if let Some(settings) = std::str::from_utf8(&bytes).ok().and_then(|s| Self::parse_with_default(s, default_theme)) {
-            return (settings, None);
+            return (settings, SettingsLoadStatus::Loaded);
         }
-        // 次の保存で上書きされるので、手で直せるように控えを残す。
-        (defaults(), backup_broken(path, &bytes))
+        // Preserve the original and a recovery copy; startup cannot restore defaults over it.
+        (defaults(), SettingsLoadStatus::Malformed(backup_broken(path, &bytes)))
     }
 
     /// Persist only changes made in this editor since its last successful
@@ -539,8 +574,36 @@ mod tests {
         settings.save_to(&path).unwrap();
         let (actual, backup) = Settings::load_from(&path, FALLBACK_THEME);
         assert_eq!(actual.font_size, 22.0);
-        assert!(backup.is_none());
+        assert!(matches!(backup, SettingsLoadStatus::Loaded));
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn settings_load_distinguishes_missing_valid_malformed_and_unavailable() {
+        let dir = crate::paths::TempDir::new("settings-load-status");
+        let path = dir.0.join("settings.json");
+        let (_, status) = Settings::load_from(&path, FALLBACK_THEME);
+        assert!(matches!(status, SettingsLoadStatus::Missing));
+        assert!(!path.exists());
+
+        std::fs::write(&path, r#"{"disabled_plugins":["sample"]}"#).unwrap();
+        let (settings, status) = Settings::load_from(&path, FALLBACK_THEME);
+        assert!(matches!(status, SettingsLoadStatus::Loaded));
+        assert!(settings.disabled_plugins.contains("sample"));
+
+        std::fs::write(&path, "{not json").unwrap();
+        let (_, status) = Settings::load_from(&path, FALLBACK_THEME);
+        assert!(status.is_broken());
+        assert!(matches!(status, SettingsLoadStatus::Malformed(_)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+
+        // A directory at the intended settings filename is unavailable, not
+        // evidence of a brand-new profile. No mutation is attempted.
+        let unavailable = dir.0.join("settings-directory.json");
+        std::fs::create_dir(&unavailable).unwrap();
+        let (_, status) = Settings::load_from(&unavailable, FALLBACK_THEME);
+        assert!(matches!(status, SettingsLoadStatus::Unavailable(_)));
+        assert!(unavailable.is_dir());
     }
 
     #[test]
@@ -552,7 +615,7 @@ mod tests {
             let (settings, backup) = Settings::load_from(&missing, baseline);
             assert_eq!(settings.theme, baseline);
             assert_eq!(settings.default_theme, baseline);
-            assert!(backup.is_none());
+            assert!(matches!(backup, SettingsLoadStatus::Missing));
             assert!(!missing.exists(), "initialization must not create settings.json");
 
             for (json, expected) in [
@@ -563,7 +626,7 @@ mod tests {
             ] {
                 std::fs::write(&path, json).unwrap();
                 let (settings, backup) = Settings::load_from(&path, baseline);
-                assert!(backup.is_none());
+                assert!(matches!(backup, SettingsLoadStatus::Loaded));
                 assert_eq!(settings.theme, expected);
                 assert_eq!(settings.default_theme, baseline);
                 assert!(!serde_json::to_string(&settings).unwrap().contains("default_theme"));
@@ -601,12 +664,13 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, "\u{feff}{\"font_size\":20}").unwrap();
         let (s, backup) = Settings::load_from(&path, FALLBACK_THEME);
-        assert_eq!((s.font_size, backup), (20.0, None));
+        assert_eq!(s.font_size, 20.0);
+        assert!(matches!(backup, SettingsLoadStatus::Loaded));
         std::fs::write(&path, "{\"font_size\":20,}").unwrap();
         let (s, backup) = Settings::load_from(&path, "Light Modern");
         assert_eq!(s.font_size, 14.0);
         assert_eq!(s.theme, "Light Modern", "broken settings still use the native theme");
-        assert_eq!(std::fs::read_to_string(backup.unwrap()).unwrap(), "{\"font_size\":20,}");
+        assert_eq!(std::fs::read_to_string(backup.backup().unwrap()).unwrap(), "{\"font_size\":20,}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -622,7 +686,7 @@ mod tests {
         std::fs::write(&path, "{broken").unwrap();
         let expected = dir.join("settings.json.bak100");
         for _ in 0..2 {
-            assert_eq!(Settings::load_from(&path, FALLBACK_THEME).1.as_ref(), Some(&expected));
+            assert_eq!(Settings::load_from(&path, FALLBACK_THEME).1.backup(), Some(&expected));
         }
         assert_eq!(std::fs::read_to_string(&expected).unwrap(), "{broken");
         assert_eq!(std::fs::read_to_string(dir.join("settings.json.bak")).unwrap(), "earlier 0");

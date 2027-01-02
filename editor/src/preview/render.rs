@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use pulldown_cmark::Alignment;
 
-use super::parse::{Block, Inlines, Kind, Marker};
+use super::parse::{Block, Inlines, Kind, Marker, image_label, image_url_label};
 use crate::commands::AppAction;
 use crate::editor::code_job;
 use crate::theme::{self, Theme};
@@ -20,6 +20,36 @@ const MARGIN: f32 = 28.0;
 const INDENT: f32 = 24.0;
 const QUOTE: f32 = 18.0;
 
+// A small table already needs very little work. For longer tables retain
+// only measured row offsets, never a second copy of the cell text or galleys.
+const TABLE_CACHE_MIN_ROWS: usize = 32;
+const TABLE_ROW_OVERSCAN: f32 = 200.0;
+
+struct TableRows {
+    cell_width: u32,
+    min_height: u32,
+    // offsets[r] is the top of row r relative to the first row. The final
+    // entry includes the complete table height, with inter-row gaps included.
+    offsets: Vec<f32>,
+}
+
+impl TableRows {
+    fn matches(&self, cell_width: f32, min_height: f32, rows: usize) -> bool {
+        self.cell_width == cell_width.to_bits()
+            && self.min_height == min_height.to_bits()
+            && self.offsets.len() == rows + 1
+    }
+
+    fn visible_rows(&self, origin_y: f32, clip: Rect) -> std::ops::Range<usize> {
+        let rows = self.offsets.len() - 1;
+        let top = clip.top() - origin_y;
+        let bottom = clip.bottom() - origin_y;
+        let start = self.offsets[1..].partition_point(|end| *end < top);
+        let end = self.offsets[..rows].partition_point(|start| *start <= bottom);
+        start.min(end)..end
+    }
+}
+
 /// 前回の描画で分かったこと。
 #[derive(Default)]
 pub struct Layout {
@@ -29,10 +59,12 @@ pub struct Layout {
     heights: Vec<Option<f32>>,
     /// 色を付けたコードブロック。
     code: std::collections::HashMap<usize, LayoutJob>,
-    /// 高さを測ったときの幅。
+    /// Long-table height measurements, keyed by exact block identity.
+    table_rows: std::collections::HashMap<usize, TableRows>,
+    /// 高さを測ったときの幅（丸めずに保持）。
     width: u32,
-    /// 色を付けたときの (文字の大きさ, テーマ名)。
-    key: (u32, String),
+    /// Font size, theme name, DPI, and installed font/language revision.
+    key: (u32, String, u32, u64),
     /// この見出し(アンカー名)までスクロールする。
     anchor: Option<String>,
 }
@@ -41,6 +73,7 @@ impl Layout {
     pub fn invalidate(&mut self) {
         self.heights.clear();
         self.code.clear();
+        self.table_rows.clear();
     }
 
     /// Moving an unchanged suffix to new indices does not change its layout.
@@ -52,6 +85,7 @@ impl Layout {
             .take_while(|(a, b)| a == b).count();
         let heights = std::mem::take(&mut self.heights);
         let mut code = std::mem::take(&mut self.code);
+        let mut table_rows = std::mem::take(&mut self.table_rows);
         self.heights = vec![None; new.len()];
         for (i, block) in new.iter().enumerate() {
             let previous = if i < prefix {
@@ -66,6 +100,7 @@ impl Layout {
             if let Some(j) = previous {
                 self.heights[i] = heights.get(j).copied().flatten();
                 if let Some(job) = code.remove(&j) { self.code.insert(i, job); }
+                if let Some(rows) = table_rows.remove(&j) { self.table_rows.insert(i, rows); }
             }
         }
     }
@@ -90,15 +125,22 @@ pub fn show(
     let id = *layout.id.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed));
     egui::ScrollArea::vertical().id_salt(("preview", id)).auto_shrink(false).show(ui, |ui| {
         let width = (ui.available_width() - MARGIN * 2.0).clamp(100.0, MAX_WIDTH);
-        if layout.key.0 != size.to_bits() || layout.key.1 != theme.name {
+        let dpi = ui.ctx().pixels_per_point().to_bits();
+        let fonts = crate::i18n::revision();
+        if layout.key.0 != size.to_bits() || layout.key.1 != theme.name
+            || layout.key.2 != dpi || layout.key.3 != fonts
+        {
             layout.key.0 = size.to_bits();
             layout.key.1.clone_from(&theme.name);
+            layout.key.2 = dpi;
+            layout.key.3 = fonts;
             layout.invalidate();
         }
         // 幅が変わっても、色付けはやり直さない。
-        if layout.width != width.round() as u32 {
-            layout.width = width.round() as u32;
+        if layout.width != width.to_bits() {
+            layout.width = width.to_bits();
             layout.heights.clear();
+            layout.table_rows.clear();
         }
         layout.heights.resize(blocks.len(), None);
         let left = ui.max_rect().left() + ((ui.available_width() - width) / 2.0).max(MARGIN);
@@ -224,9 +266,15 @@ impl Painter<'_> {
                 Kind::Paragraph(inlines) => {
                     self.text(ui, inlines, self.size + 0.5, color, false);
                 }
-                Kind::Heading { level, inlines } => {
+                Kind::Heading { level, inlines, marker } => {
                     let scale = [2.1, 1.6, 1.3, 1.14, 1.0, 0.92][(*level - 1).min(5)];
                     ui.add_space(if index == 0 { 0.0 } else { self.size * 0.6 });
+                    if let Some(marker) = marker {
+                        // The usual marker stays in the list gutter, aligned
+                        // with the first line of the larger heading.
+                        let at = ui.cursor().min + vec2(0.0, self.size * (scale - 1.0) * 0.82);
+                        self.marker(ui, *marker, block.depth, at);
+                    }
                     self.text(ui, inlines, self.size * scale, color, true);
                     if *level <= 2 {
                         ui.add_space(6.0);
@@ -241,7 +289,7 @@ impl Painter<'_> {
                     self.text(ui, inlines, self.size + 0.5, color, false);
                 }
                 Kind::Code { language, text } => self.code(ui, index, language, text, layout),
-                Kind::Table { align, rows } => self.table(ui, index, align, rows, color),
+                Kind::Table { align, rows } => self.table(ui, index, align, rows, color, layout),
                 Kind::Rule => {
                     ui.add_space(4.0);
                     let y = ui.cursor().top();
@@ -329,14 +377,15 @@ impl Painter<'_> {
             if span.style.strike {
                 format.strikethrough = Stroke::new(1.0, color);
             }
-            let length = span.text.chars().count();
+            let text = span.display_text();
+            let length = text.chars().count();
             if let Some(url) = &span.link {
                 format.color = ui.visuals().hyperlink_color;
                 format.underline = Stroke::new(1.0, format.color.gamma_multiply(0.6));
                 links.push((chars..chars + length, url));
             }
             chars += length;
-            job.append(&span.text, 0.0, format);
+            job.append(text.as_ref(), 0.0, format);
         }
         let mut label = egui::Label::new(job).wrap();
         if !links.is_empty() {
@@ -425,7 +474,7 @@ impl Painter<'_> {
         }
     }
 
-    fn table(&mut self, ui: &mut egui::Ui, index: usize, align: &[Alignment], rows: &[Vec<Inlines>], color: Color32) {
+    fn table(&mut self, ui: &mut egui::Ui, index: usize, align: &[Alignment], rows: &[Vec<Inlines>], color: Color32, layout: &mut Layout) {
         const GAP: f32 = 16.0;
         const ROW_GAP: f32 = 6.0;
         const FRAME_MARGIN: f32 = 10.0;
@@ -440,13 +489,52 @@ impl Painter<'_> {
             frame.show(ui, |ui| {
                 ui.set_min_width(width);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for (r, row) in rows.iter().enumerate() {
+                let first_y = ui.next_widget_position().y;
+                let min_height = ui.spacing().interact_size.y;
+                let cache_allowed = rows.len() >= TABLE_CACHE_MIN_ROWS && !ui.is_sizing_pass();
+                let known = if cache_allowed {
+                    layout.table_rows.get(&index).filter(|m| m.matches(cell, min_height, rows.len()))
+                } else {
+                    None
+                };
+                // Cross-widget selection needs every label while selecting
+                // or copying. A pointer gesture outside this table is not
+                // evidence of selection here (e.g. the outer scrollbar).
+                // Egui only exposes a global has_selection(), so an existing
+                // selection anywhere remains a conservative full-draw path.
+                let selecting = ui.style().interaction.selectable_labels && known.is_some_and(|metrics| {
+                    let content = Rect::from_min_size(ui.next_widget_position(),
+                        vec2(width, metrics.offsets[rows.len()]));
+                    let hit = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default()
+                        * ui.clip_rect().intersect(content);
+                    ui.input(|i| (i.pointer.any_down() || i.pointer.any_pressed())
+                        && i.pointer.press_origin().or_else(|| i.pointer.interact_pos())
+                            .is_none_or(|pos| hit.contains(pos)))
+                        || ui.ctx().plugin::<LabelSelectionState>().lock().has_selection()
+                });
+                let cached = known.filter(|_| !selecting);
+                let range = cached.map_or(0..rows.len(), |m| {
+                    m.visible_rows(first_y, ui.clip_rect().expand(TABLE_ROW_OVERSCAN))
+                });
+                let mut measured = (cache_allowed && known.is_none()).then(|| {
+                    let mut offsets = Vec::with_capacity(rows.len() + 1);
+                    offsets.push(0.0);
+                    offsets
+                });
+                let mut geometry_changed = false;
+                if let Some(metrics) = cached
+                    && range.start > 0
+                {
+                    ui.add_space(metrics.offsets[range.start]);
+                }
+                for (offset, row) in rows[range.clone()].iter().enumerate() {
+                    let r = range.start + offset;
                     let origin = ui.next_widget_position();
                     // Use the same explicit column positions in every row. Grid's previous-frame
                     // column measurements can be narrower than the laid-out cell, especially when
                     // the available width changes or the cell uses right/center alignment.
                     let stripe = (r % 2 == 1).then(|| ui.painter().add(egui::Shape::Noop));
-                    let mut height = ui.spacing().interact_size.y;
+                    let mut height = min_height;
                     for (c, inlines) in row.iter().enumerate() {
                         let alignment = match align.get(c) {
                             Some(Alignment::Right) => egui::Align::Max,
@@ -456,7 +544,7 @@ impl Painter<'_> {
                         let min = origin + vec2(c as f32 * (cell + GAP), 0.0);
                         let rect = Rect::from_min_size(min, vec2(cell, f32::INFINITY));
                         let mut child = ui.new_child(egui::UiBuilder::new()
-                            .id_salt(("preview-cell", r, c))
+                            .scope_id(ui.make_persistent_id(("preview-cell", r, c)))
                             .max_rect(rect)
                             .layout(egui::Layout::top_down(alignment)));
                         child.set_width(cell);
@@ -476,6 +564,29 @@ impl Painter<'_> {
                     if r + 1 < rows.len() {
                         ui.add_space(ROW_GAP);
                     }
+                    let end = ui.next_widget_position().y;
+                    if let Some(offsets) = &mut measured {
+                        offsets.push(end - first_y);
+                    }
+                    if let Some(metrics) = known {
+                        let expected = metrics.offsets[r + 1] - metrics.offsets[r];
+                        // A renderer/style geometry change not covered by the
+                        // key must remeasure rather than keep stale offsets.
+                        geometry_changed |= (end - origin.y - expected).abs() > 0.1;
+                    }
+                }
+                if let Some(metrics) = cached
+                    && range.end < rows.len()
+                {
+                    ui.add_space(metrics.offsets[rows.len()] - metrics.offsets[range.end]);
+                }
+                if let Some(offsets) = measured {
+                    layout.table_rows.insert(index, TableRows {
+                        cell_width: cell.to_bits(), min_height: min_height.to_bits(), offsets,
+                    });
+                } else if geometry_changed {
+                    layout.table_rows.remove(&index);
+                    ui.ctx().request_repaint();
                 }
             });
         });
@@ -486,7 +597,7 @@ impl Painter<'_> {
         let theme = self.theme;
         let width = ui.available_width().min(360.0);
         let (rect, response) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
-        response.on_hover_text(url);
+        response.on_hover_text(image_url_label(url).into_owned());
         let painter = ui.painter_at(rect);
         painter.rect(rect, 6.0, theme.raised(theme.editor_bg, 0.04), Stroke::new(1.0, theme.border), StrokeKind::Inside);
         let icon = Rect::from_min_size(rect.min + vec2(12.0, 13.0), vec2(22.0, 18.0));
@@ -503,11 +614,11 @@ impl Painter<'_> {
             ],
             stroke,
         );
-        let label = if alt.is_empty() { url } else { alt };
+        let label = image_label(alt, url);
         painter.text(
             pos2(icon.right() + 10.0, rect.center().y),
             Align2::LEFT_CENTER,
-            label,
+            label.as_ref(),
             FontId::proportional(self.size),
             theme.text_dim,
         );
@@ -531,6 +642,111 @@ mod tests {
             let bounds = text_shape_bounds(&shape.shape, label)?;
             (!visible || shape.clip_rect.intersects(bounds)).then_some(bounds)
         })
+    }
+
+    fn bullet_positions(shape: &egui::Shape, out: &mut Vec<egui::Pos2>) {
+        match shape {
+            egui::Shape::Circle(circle) if (circle.radius - 2.8).abs() < 0.01 || (circle.radius - 2.6).abs() < 0.01 => {
+                out.push(circle.center);
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| bullet_positions(shape, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn list_heading_markers_draw_next_to_content_without_empty_followup() {
+        let source = "# Top\n\n- ## First\n  - ### Nested\n  - Child\n- Plain\n\n  ## Later\n\n3. ### Ordered\n4. Next\n";
+        let blocks = crate::preview::parse::parse(source);
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx);
+        let mut layout = Layout::default();
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(860.0, 1000.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.style_mut().interaction.selectable_labels = true;
+            show(ui, &theme, &blocks, &mut layout, 14.0, &mut actions);
+        });
+        let mut bullets = Vec::new();
+        output.shapes.iter().for_each(|shape| bullet_positions(&shape.shape, &mut bullets));
+        assert_eq!(bullets.len(), 4, "one marker for each actual bullet item");
+        let bounds = |label: &str| cell_bounds(&output.shapes, label, true).unwrap_or_else(|| panic!("missing {label}"));
+        for label in ["First", "Nested", "Child", "Plain"] {
+            let text = bounds(label);
+            assert!(bullets.iter().any(|p| p.x < text.left()
+                && (text.top() - 6.0..=text.bottom() + 6.0).contains(&p.y)),
+                "{label} missing its own marker: {bullets:?}");
+        }
+        for label in ["Top", "Later"] {
+            let text = bounds(label);
+            assert!(!bullets.iter().any(|p| (text.top() - 2.0..=text.bottom() + 2.0).contains(&p.y)),
+                "heading {label} must not have another bullet");
+        }
+        for (number, label) in [("3.", "Ordered"), ("4.", "Next")] {
+            let mark = bounds(number);
+            let text = bounds(label);
+            assert!(mark.right() <= text.left());
+            assert!((text.top() - 6.0..=text.bottom() + 6.0).contains(&mark.center().y));
+        }
+        assert_eq!(heading_index(&blocks, "first"), Some(1));
+        output.textures_delta.clear();
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn list_heading_duplicate_anchors_ignore_markers() {
+        let blocks = crate::preview::parse::parse("# Repeat\n\n- ## Repeat\n  - ### Repeat\n\n# Repeat");
+        for (index, id) in ["repeat", "repeat-1", "repeat-2", "repeat-3"].into_iter().enumerate() {
+            assert_eq!(heading_index(&blocks, id), Some(index));
+        }
+    }
+
+    fn heading_first_row(shape: &egui::Shape, text: &str) -> Option<Rect> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                assert!(t.galley.rows.len() > 1, "heading should wrap in the narrow test");
+                t.galley.rows.first().map(|row| row.rect().translate(t.pos.to_vec2()))
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| heading_first_row(shape, text)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn narrow_wrapped_list_heading_markers_fit_the_first_line() {
+        let titles = [
+            "A large heading that wraps into several ordinary lines of text",
+            "A tiny heading that likewise wraps into several ordinary lines of text",
+        ];
+        let blocks = crate::preview::parse::parse(&format!("- # {}\n- ###### {}\n", titles[0], titles[1]));
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx);
+        let mut layout = Layout::default();
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 900.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.style_mut().interaction.selectable_labels = true;
+            show(ui, &theme, &blocks, &mut layout, 14.0, &mut actions);
+        });
+        let mut bullets = Vec::new();
+        for shape in &output.shapes { bullet_positions(&shape.shape, &mut bullets); }
+        assert_eq!(bullets.len(), 2);
+        for (title, marker) in titles.into_iter().zip(bullets) {
+            let first_row = output.shapes.iter().find_map(|shape| heading_first_row(&shape.shape, title)).expect(title);
+            assert!(marker.x < first_row.left() && screen.contains(marker));
+            // The current list marker offset is typographic approximation,
+            // not a per-font glyph baseline. Keep it inside the first row,
+            // rather than centered across a multiline heading.
+            assert!((first_row.top()..=first_row.bottom()).contains(&marker.y));
+        }
+        output.textures_delta.clear();
+        assert!(actions.is_empty());
     }
 
     #[test]
@@ -606,6 +822,281 @@ mod tests {
                 assert!(right_visible, "horizontal scrolling never revealed the final column");
             }
         }
+    }
+
+    fn ordinary_table_source(rows: usize) -> String {
+        let mut markdown = "| Row | Details | Link |\n| :--- | :---: | ---: |\n".to_owned();
+        for i in 0..rows {
+            let detail = if i % 4 == 0 { "日本語の説明 mixed English with wrapping and ordinary words" } else { "短い説明" };
+            markdown.push_str(&format!("| Row {i:02} | {detail} | [Jump {i:02}](#after) |\n"));
+        }
+        markdown.push_str("\n# After\n");
+        markdown
+    }
+
+    fn ordinary_table_frame(
+        ctx: &egui::Context, theme: &Theme, blocks: &[Block], layout: &mut Layout,
+        geometry: (f32, f32, f64), events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let (width, size, time) = geometry;
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 480.0))),
+            time: Some(time), events, ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            // Match the actual editor preview, not the generic theme default.
+            ui.style_mut().interaction.selectable_labels = true;
+            show(ui, theme, blocks, layout, size, &mut actions);
+        });
+        output.textures_delta.clear();
+        assert!(actions.is_empty());
+        output.shapes
+    }
+
+    fn drawn_table_rows(shapes: &[egui::epaint::ClippedShape], rows: usize) -> Vec<usize> {
+        (0..rows).filter(|i| cell_bounds(shapes, &format!("Row {i:02}"), false).is_some()).collect()
+    }
+
+    #[test]
+    fn ordinary_long_table_virtualizes_only_warm_offscreen_rows() {
+        let rows = 64;
+        let blocks = crate::preview::parse::parse(&ordinary_table_source(rows));
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx);
+        let mut layout = Layout::default();
+        ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.0), Vec::new());
+        let measured = layout.table_rows[&0].offsets.clone();
+        assert_eq!(measured.len(), rows + 2);
+        let height = layout.heights[0].unwrap();
+        let shapes = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.1), Vec::new());
+        let drawn = drawn_table_rows(&shapes, rows);
+        assert!(drawn.contains(&0) && drawn.len() < rows / 2, "{drawn:?}");
+        assert!(!drawn.contains(&(rows - 1)));
+        assert!((layout.heights[0].unwrap() - height).abs() < 0.1);
+        assert_eq!(layout.table_rows[&0].offsets, measured);
+
+        // Ordinary scrolling reaches later rows without rendering every row.
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -1200.0),
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.2),
+            vec![egui::Event::PointerMoved(pos2(350.0, 200.0)), wheel]);
+        let mut shapes = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.3), Vec::new());
+        for frame in 1..16 {
+            shapes = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout,
+                (720.0, 14.0, 0.3 + frame as f64 * 0.05), Vec::new());
+        }
+        let drawn = drawn_table_rows(&shapes, rows);
+        assert!(drawn.iter().any(|&i| i > 20) && drawn.len() < rows / 2, "{drawn:?}");
+        assert!(!drawn.contains(&0));
+        assert!((layout.heights[0].unwrap() - height).abs() < 0.1);
+
+        // Use a real visible row's link, with no external navigation.
+        let link = drawn.iter().find_map(|i| cell_bounds(&shapes, &format!("Jump {i:02}"), true)
+            .map(|bounds| bounds.center())
+            .filter(|center| (70.0..410.0).contains(&center.y)))
+            .expect("a visible link");
+        let click = |pressed| egui::Event::PointerButton {
+            pos: link, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 1.2),
+            vec![egui::Event::PointerMoved(link), click(true)]);
+        ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 1.3), vec![click(false)]);
+        assert_eq!(layout.anchor.as_deref(), Some("after"));
+        ctx.plugin::<LabelSelectionState>().lock().clear_selection();
+        let mut shapes = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 1.4), Vec::new());
+        for frame in 1..12 {
+            shapes = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout,
+                (720.0, 14.0, 1.4 + frame as f64 * 0.1), Vec::new());
+        }
+        assert!(cell_bounds(&shapes, "After", true).is_some(), "the internal anchor must reach the following heading");
+        assert!(drawn_table_rows(&shapes, rows).contains(&(rows - 1)));
+        assert!((layout.heights[0].unwrap() - height).abs() < 0.1);
+    }
+
+    #[test]
+    fn ordinary_table_scrollbar_drag_stays_virtualized() {
+        let rows = 64;
+        let blocks = crate::preview::parse::parse(&ordinary_table_source(rows));
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx);
+        let mut layout = Layout::default();
+        ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.0), Vec::new());
+        // Activate the normal floating vertical scrollbar outside the table.
+        let hover = pos2(710.0, 65.0);
+        let mut shapes = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.1),
+            vec![egui::Event::PointerMoved(hover)]);
+        for frame in 1..5 {
+            shapes = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout,
+                (720.0, 14.0, 0.1 + frame as f64 * 0.1), Vec::new());
+        }
+        let bar = shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(shape) if shape.rect.width() <= 12.0 && shape.rect.height() >= 30.0
+                && shape.rect.height() < 240.0 && shape.rect.right() > 690.0 => Some(shape.rect),
+            _ => None,
+        }).max_by(|a, b| a.height().total_cmp(&b.height())).expect("visible vertical scroll handle");
+        let from = bar.center();
+        let to = from + vec2(0.0, 150.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let pressed = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.6),
+            vec![egui::Event::PointerMoved(from), button(from, true)]);
+        assert!(drawn_table_rows(&pressed, rows).len() < rows / 2, "scrollbar press is not text selection");
+        let dragged = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.7),
+            vec![egui::Event::PointerMoved(to)]);
+        assert!(drawn_table_rows(&dragged, rows).len() < rows / 2, "scrollbar drag is not text selection");
+        ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.8), vec![button(to, false)]);
+        let after = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.9), Vec::new());
+        let drawn = drawn_table_rows(&after, rows);
+        assert!(drawn.iter().any(|&i| i > 20) && drawn.len() < rows / 2, "{drawn:?}");
+    }
+
+    #[test]
+    fn ordinary_table_cross_row_selection_keeps_all_labels_for_copy() {
+        let rows = 48;
+        let blocks = crate::preview::parse::parse(&ordinary_table_source(rows));
+        let ctx = egui::Context::default();
+        let theme = Theme::dark();
+        theme.apply(&ctx);
+        let mut layout = Layout::default();
+        ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.0), Vec::new());
+        let shapes = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.1), Vec::new());
+        let a = cell_bounds(&shapes, "Row 00", true).expect("first row visible");
+        let b = cell_bounds(&shapes, "Row 02", true).expect("third row visible");
+        let from = pos2(a.left() + 1.0, a.center().y);
+        let to = pos2(b.right() - 1.0, b.center().y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.2),
+            vec![egui::Event::PointerMoved(from), button(from, true)]);
+        ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.3),
+            vec![egui::Event::PointerMoved(to)]);
+        ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.4), vec![button(to, false)]);
+        assert!(ctx.plugin::<LabelSelectionState>().lock().has_selection());
+
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 480.0))),
+            time: Some(0.5), events: vec![egui::Event::Copy], ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.style_mut().interaction.selectable_labels = true;
+            show(ui, &theme, &blocks, &mut layout, 14.0, &mut actions);
+        });
+        assert!(output.platform_output.commands.iter().any(|command|
+            matches!(command, egui::OutputCommand::CopyText(text) if text.contains("Row 01"))));
+        assert_eq!(drawn_table_rows(&output.shapes, rows).len(), rows, "selection must keep all rows available");
+        output.textures_delta.clear();
+        assert!(actions.is_empty());
+        ctx.plugin::<LabelSelectionState>().lock().clear_selection();
+        let warm = ordinary_table_frame(&ctx, &theme, &blocks, &mut layout, (720.0, 14.0, 0.6), Vec::new());
+        assert!(drawn_table_rows(&warm, rows).len() < rows / 2);
+    }
+
+    #[test]
+    fn ordinary_table_cache_remeasures_after_resize_theme_font_and_edit() {
+        let rows = 48;
+        let source = ordinary_table_source(rows);
+        let blocks = crate::preview::parse::parse(&source);
+        let ctx = egui::Context::default();
+        let dark = Theme::dark();
+        dark.apply(&ctx);
+        let mut layout = Layout::default();
+        ordinary_table_frame(&ctx, &dark, &blocks, &mut layout, (800.0, 14.0, 0.0), Vec::new());
+        let before = layout.table_rows[&0].offsets.last().copied().unwrap();
+        let cell = layout.table_rows[&0].cell_width;
+
+        let light = Theme::light();
+        light.apply(&ctx);
+        ordinary_table_frame(&ctx, &light, &blocks, &mut layout, (800.0, 14.0, 0.05), Vec::new());
+        assert_eq!(layout.key.1, light.name);
+        assert!((layout.table_rows[&0].offsets.last().copied().unwrap() - before).abs() < 0.1);
+        ordinary_table_frame(&ctx, &light, &blocks, &mut layout, (800.0, 18.0, 0.1), Vec::new());
+        assert!(layout.table_rows[&0].offsets.last().copied().unwrap() > before,
+            "same-width larger font requires new row heights");
+        ctx.set_pixels_per_point(1.25);
+        ordinary_table_frame(&ctx, &light, &blocks, &mut layout, (800.0, 18.0, 0.15), Vec::new());
+        assert_eq!(layout.key.2, ctx.pixels_per_point().to_bits());
+        ordinary_table_frame(&ctx, &light, &blocks, &mut layout, (390.0, 18.0, 0.2), Vec::new());
+        let after = layout.table_rows[&0].offsets.last().copied().unwrap();
+        assert_ne!(layout.table_rows[&0].cell_width, cell);
+        assert!(after > before);
+        let shapes = ordinary_table_frame(&ctx, &light, &blocks, &mut layout, (390.0, 18.0, 0.3), Vec::new());
+        assert!(drawn_table_rows(&shapes, rows).len() < rows / 2);
+        let header = ["Row", "Details", "Link"];
+        let bounds = header.map(|label| cell_bounds(&shapes, label, false).expect(label));
+        assert!(bounds.windows(2).all(|w| w[0].right() <= w[1].left()));
+
+        ordinary_table_frame(&ctx, &light, &blocks, &mut layout, (260.0, 18.0, 0.4), Vec::new());
+        let narrow = ordinary_table_frame(&ctx, &light, &blocks, &mut layout, (260.0, 18.0, 0.5), Vec::new());
+        let start_x = cell_bounds(&narrow, "Details", true).expect("middle header").left();
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: vec2(-180.0, 0.0),
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        ordinary_table_frame(&ctx, &light, &blocks, &mut layout, (260.0, 18.0, 0.6),
+            vec![egui::Event::PointerMoved(pos2(90.0, 45.0)), wheel]);
+        let mut moved = ordinary_table_frame(&ctx, &light, &blocks, &mut layout, (260.0, 18.0, 0.7), Vec::new());
+        for frame in 1..7 {
+            moved = ordinary_table_frame(&ctx, &light, &blocks, &mut layout,
+                (260.0, 18.0, 0.7 + frame as f64 * 0.05), Vec::new());
+        }
+        assert!(cell_bounds(&moved, "Details", true).expect("middle header after scroll").left() < start_x - 1.0);
+        assert!(cell_bounds(&moved, "Link", true).is_some(), "the final column becomes visible");
+        assert!(drawn_table_rows(&moved, rows).len() < rows / 2);
+
+        let changed = crate::preview::parse::parse(&source.replace("短い説明", "編集済み説明"));
+        layout.reconcile(&blocks, &changed);
+        assert!(!layout.table_rows.contains_key(&0), "changed rows must remeasure");
+
+        let small = crate::preview::parse::parse(&ordinary_table_source(3));
+        layout.reconcile(&changed, &small);
+        ordinary_table_frame(&ctx, &light, &small, &mut layout, (390.0, 18.0, 1.2), Vec::new());
+        assert!(layout.table_rows.is_empty(), "small tables need no row cache");
+    }
+
+    #[test]
+    fn image_placeholder_and_inline_display_use_only_short_labels() {
+        let long_alt = "図🙂".repeat(60);
+        let data = "data:image/png;base64,AA==";
+        let markdown = format!("![]({data})\n\n| image |\n| --- |\n| ![]({data}) |\n\n# Picture ![{long_alt}](picture.png)\n\n![図](picture.png)");
+        let blocks = crate::preview::parse::parse(&markdown);
+        let theme = Theme::dark();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let mut layout = Layout::default();
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(860.0, 1200.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| show(ui, &theme, &blocks, &mut layout, 14.0, &mut actions));
+        let contains = |label: &str| output.shapes.iter().any(|s| text_shape_bounds(&s.shape, label).is_some());
+        // Both the block placeholder and the table cell independently draw
+        // the bounded label; neither produces a full payload text shape.
+        assert!(output.shapes.iter().filter(|s| text_shape_bounds(&s.shape, "data:…").is_some()).count() >= 2);
+        assert!(contains(&format!("Picture {}", image_label(&long_alt, ""))));
+        assert!(contains("図"));
+        assert!(!contains(data));
+        assert!(!contains(&format!("Picture {long_alt}")));
+        output.textures_delta.clear();
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn abbreviated_image_heading_keeps_original_anchor() {
+        let long_alt = "図".repeat(100);
+        let blocks = crate::preview::parse::parse(&format!("# Picture ![{long_alt}](picture.png)\n\n# Short ![図](figure.png)"));
+        assert_eq!(heading_index(&blocks, &format!("picture-{long_alt}")), Some(0));
+        assert_eq!(heading_index(&blocks, "short-図"), Some(1));
     }
 
     #[test]

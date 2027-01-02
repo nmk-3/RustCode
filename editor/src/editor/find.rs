@@ -279,33 +279,58 @@ fn field(
     crate::ui::search_menu_edit::show(&mut child, id, edit)
 }
 
-/// Alt+C などの切り替え。Windows では同時に届く文字入力も取り除く。
-fn take_alt_key(ui: &egui::Ui, key: Key) -> bool {
-    ui.input_mut(|i| {
-        if cfg!(target_os = "macos") {
-            // Option+C/W/R can produce letters/symbols on macOS; leave those key/text pairs
-            // to the search field and never clear unrelated text from the same frame.
-            let mut pressed = false;
-            let mut at = 0;
-            while at < i.events.len() {
-                if let egui::Event::Key { key: actual, modifiers, pressed: true, .. } = &i.events[at]
-                    && *actual == key && modifiers.matches_exact(Modifiers::ALT)
-                    && !crate::shortcuts::text_producing_chord(*modifiers, &i.events[at + 1..])
-                {
-                    i.events.remove(at);
-                    pressed = true;
-                } else {
-                    at += 1;
-                }
-            }
-            return pressed;
+/// Consume only exact Alt search-option presses, never a whole frame's
+/// text. Input events carry no exact key-to-text provenance. On Windows/Linux
+/// accept only the conventional same-letter, immediately following ASCII
+/// event as a shortcut companion; keep preceding, late, non-matching,
+/// multi-character, and composing text intact.
+fn take_alt_options(events: &mut Vec<egui::Event>, macos: bool, composing: bool) -> [bool; 3] {
+    use egui::Event;
+    let mut toggles = [false; 3];
+    if composing || events.iter().any(|event| matches!(event, Event::Ime(_))) {
+        return toggles;
+    }
+    let mut consumed = Vec::new();
+    for (at, event) in events.iter().enumerate() {
+        let Event::Key { key, modifiers, pressed: true, .. } = event else { continue };
+        if !modifiers.matches_exact(Modifiers::ALT) { continue; }
+        let (option, letter) = match key {
+            Key::C => (0, "c"),
+            Key::W => (1, "w"),
+            Key::R => (2, "r"),
+            _ => continue,
+        };
+        let following = &events[at + 1..];
+        // macOS Option often produces text. Give that input precedence, as
+        // before, even if a release occurs between the press and the text.
+        if macos && following.iter().take_while(|e| !matches!(e, Event::Key { pressed: true, .. }))
+            .any(|e| matches!(e, Event::Text(text) if !text.is_empty()))
+        {
+            continue;
         }
-        let pressed = i.consume_key(Modifiers::ALT, key);
-        if pressed {
-            i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+        toggles[option] = true;
+        consumed.push(at);
+        if !macos && matches!(following.first(), Some(Event::Text(text)) if text.eq_ignore_ascii_case(letter)) {
+            consumed.push(at + 1);
         }
-        pressed
-    })
+    }
+    // Remove against the original event order; processing C/W/R separately
+    // could accidentally pair a press with text from a different shortcut.
+    let mut consumed = consumed.into_iter().peekable();
+    let mut at = 0;
+    events.retain(|_| {
+        let remove = consumed.next_if_eq(&at).is_some();
+        at += 1;
+        !remove
+    });
+    toggles
+}
+
+fn take_find_options(input: &mut egui::InputState, macos: bool, composing: bool) -> [bool; 3] {
+    // Other widgets can already have consumed processed events; the original
+    // frame still records whether composition was present.
+    let raw_ime = input.raw.events.iter().any(|event| matches!(event, egui::Event::Ime(_)));
+    take_alt_options(&mut input.events, macos, composing || raw_ime)
 }
 
 /// `area` の右上に描く。`current` は選択中の一致の番号。
@@ -328,8 +353,11 @@ pub fn find_widget(
     let in_widget = ui.memory(|m| m.has_focus(query_id) || m.has_focus(replacement_id));
     let mut refocus = false;
     if in_widget {
-        for (key, option) in [(Key::C, 0), (Key::W, 1), (Key::R, 2)] {
-            if take_alt_key(ui, key) {
+        let composing = [query_id, replacement_id].into_iter().any(|id|
+            ui.memory(|m| m.has_focus(id)) && crate::ui::search_menu_edit::composing(ui.ctx(), id));
+        let toggles = ui.input_mut(|i| take_find_options(i, cfg!(target_os = "macos"), composing));
+        for (option, pressed) in toggles.into_iter().enumerate() {
+            if pressed {
                 toggle(&mut state.options, option);
                 actions.push(FindAction::Changed);
             }
@@ -555,6 +583,77 @@ pub fn goto_widget(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn alt_key(key: Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::ALT }
+    }
+
+    fn text(value: &str) -> egui::Event { egui::Event::Text(value.into()) }
+
+    #[test]
+    fn alt_search_toggles_preserve_unrelated_text_and_original_event_order() {
+        let mut events = vec![text("before"), alt_key(Key::C, true), text("c"), text("日本語"),
+            alt_key(Key::W, true), text("W"), text("after"), alt_key(Key::R, true), text("r")];
+        assert_eq!(take_alt_options(&mut events, false, false), [true, true, true]);
+        assert_eq!(events, vec![text("before"), text("日本語"), text("after")]);
+
+        let mut events = vec![alt_key(Key::W, true), alt_key(Key::C, true), text("w")];
+        assert_eq!(take_alt_options(&mut events, false, false), [true, true, false]);
+        assert_eq!(events, vec![text("w")]);
+
+        let release = alt_key(Key::R, false);
+        let mut events = vec![alt_key(Key::R, true), release.clone(), text("r"), alt_key(Key::C, true), text("cat"),
+            alt_key(Key::W, true), text("日本"), egui::Event::Paste("w".into())];
+        assert_eq!(take_alt_options(&mut events, false, false), [true, true, true]);
+        assert_eq!(events, vec![release, text("r"), text("cat"), text("日本"), egui::Event::Paste("w".into())]);
+    }
+
+    #[test]
+    fn mac_option_and_ime_or_other_modifier_inputs_take_priority() {
+        let original = vec![text("prefix"), alt_key(Key::C, true), alt_key(Key::C, false), text("ç")];
+        let mut events = original.clone();
+        assert_eq!(take_alt_options(&mut events, true, false), [false; 3]);
+        assert_eq!(events, original);
+        let mut events = vec![alt_key(Key::R, true)];
+        assert_eq!(take_alt_options(&mut events, true, false), [false, false, true]);
+        assert!(events.is_empty());
+
+        for macos in [false, true] {
+            for ime in [egui::Event::Ime(egui::ImeEvent::Commit("日本".into())),
+                egui::Event::Ime(egui::ImeEvent::Preedit { text: "日".into(), active_range_chars: None })]
+            {
+                let original = vec![alt_key(Key::W, true), ime, text("w")];
+                let mut events = original.clone();
+                assert_eq!(take_alt_options(&mut events, macos, false), [false; 3]);
+                assert_eq!(events, original);
+            }
+            let original = vec![alt_key(Key::C, true), text("c")];
+            let mut events = original.clone();
+            assert_eq!(take_alt_options(&mut events, macos, true), [false; 3]);
+            assert_eq!(events, original);
+            for modifiers in [Modifiers::ALT | Modifiers::CTRL, Modifiers::ALT | Modifiers::SHIFT] {
+                let original = vec![egui::Event::Key { key: Key::C, physical_key: None, pressed: true, repeat: false, modifiers }, text("C")];
+                let mut events = original.clone();
+                assert_eq!(take_alt_options(&mut events, macos, false), [false; 3]);
+                assert_eq!(events, original);
+            }
+        }
+    }
+
+    #[test]
+    fn raw_frame_ime_still_protects_processed_search_events() {
+        let mut input = egui::InputState::default();
+        let original = vec![alt_key(Key::C, true), text("c")];
+        input.events = original.clone();
+        // Simulate an earlier widget taking the composition event from the
+        // processed vector while RawInput retains it for the frame.
+        input.raw.events = vec![egui::Event::Ime(egui::ImeEvent::Commit("日本".into()))];
+        assert_eq!(take_find_options(&mut input, false, false), [false; 3]);
+        assert_eq!(input.events, original);
+        input.raw.events.clear();
+        assert_eq!(take_find_options(&mut input, false, false), [true, false, false]);
+        assert!(input.events.is_empty());
+    }
 
     #[test]
     fn find_controls_fit_each_group_and_keep_the_match_count_clear() {

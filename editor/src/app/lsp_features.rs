@@ -1237,6 +1237,36 @@ mod rename_ui_tests {
     }
 
     #[test]
+    fn closed_utf8_bom_edit_preserves_encoding_and_raw_disk_until_save() {
+        for bom in [false, true] {
+            let mut f = EditFixture::new(false);
+            let marker = if bom { "\u{feff}" } else { "" };
+            let raw = format!("{marker}old\n");
+            std::fs::write(&f.closed, &raw).unwrap();
+            let mut origin = f.origin();
+            origin.disk.insert(f.closed.clone(), crate::document::disk_content_digest(&f.closed).unwrap());
+            let mut pending = Some(f.app.feature_preview(&origin, vec![replacement(&f.closed, None)]).unwrap());
+            assert_eq!(pending.as_ref().unwrap()[0].before, "old\n");
+            assert_eq!(pending.as_ref().unwrap()[0].after, "new\n");
+            let mut applied = false;
+            let mut output = f.ctx.run_ui(RawInput::default(), |ui| {
+                if let Some(files) = pending.take() {
+                    applied = f.app.feature_apply(&origin, files, ui.ctx());
+                }
+            });
+            output.textures_delta.clear();
+            assert!(applied);
+            assert_eq!(std::fs::read(&f.closed).unwrap(), raw.as_bytes());
+            let i = f.app.docs.iter().position(|doc| doc.path.as_ref() == Some(&f.closed)).unwrap();
+            assert_eq!(f.app.docs[i].text, "new\n");
+            assert_eq!(f.app.docs[i].encoding, if bom { crate::document::Encoding::Utf8Bom } else { crate::document::Encoding::Utf8 });
+            assert!(f.app.docs[i].is_dirty());
+            assert!(f.app.save(i, false, false));
+            assert_eq!(std::fs::read(&f.closed).unwrap(), format!("{marker}new\n").as_bytes());
+        }
+    }
+
+    #[test]
     fn rename_anchor_stays_near_visible_caret_and_inside_resized_viewport() {
         let viewport=egui::Rect::from_min_max(egui::pos2(300.0,80.0),egui::pos2(1180.0,760.0));
         let caret=egui::Rect::from_min_max(egui::pos2(542.0,184.0),egui::pos2(543.0,204.0));
